@@ -1,10 +1,10 @@
 {
 	"nodes":[
-		{"id":"04fcb824cacb969b","x":-1177,"y":-113,"width":300,"height":300,"type":"group","label":"Untitled group"},
-		{"id":"fa060727238f35ae","type":"file","file":"assetink/plan.md","x":-1560,"y":-360,"width":920,"height":600},
-		{"id":"24d98aad8db44c45","type":"file","file":"assetink/README.md","x":-600,"y":-360,"width":920,"height":600},
-		{"id":"b62b2549c41326aa","type":"file","file":"assetink/implementation.md","x":-600,"y":280,"width":920,"height":600},
-		{"id":"4d8275d7acec5033","type":"file","file":"assetink/model.md","x":-1560,"y":280,"width":920,"height":600}
+		{"id":"04fcb824cacb969b","type":"group","x":-1177,"y":-113,"width":300,"height":300,"label":"Untitled group"},
+		{"id":"fa060727238f35ae","type":"file","file":"assetink/plan.md","x":-1560,"y":-360,"width":750,"height":600},
+		{"id":"4d8275d7acec5033","type":"file","file":"assetink/model.md","x":-1560,"y":280,"width":750,"height":600},
+		{"id":"b62b2549c41326aa","type":"file","file":"assetink/implementation.md","x":-800,"y":280,"width":750,"height":600},
+		{"id":"24d98aad8db44c45","type":"file","file":"assetink/README.md","x":-800,"y":-360,"width":750,"height":600}
 	],
 	"edges":[],
 	"metadata":{
