@@ -6,7 +6,6 @@
 - 学習方法
 	- 蒸留：学習済みの拡散モデルを教師にして、その生成過程を少ない手順で再現するよう学習
 	- 直接学習：データにノイズを加え、同じ生成過程の途中の状態から一貫した完成形を予測
-- [Consistency Models論文](https://arxiv.org/abs/2303.01469)
 
 ### Latent Consistency Model
 
