@@ -2,13 +2,14 @@
 
 ### 読み手と目的
 
-誰が読み、読んだあとに何が起きてほしい文書かを決める。分からなければユーザーに聞く。文書タイプが次のどれかなら、対応するファイルを読む。そこに、その文書タイプの必須要素と、AI がやりがちな失敗がある。
+誰が読み、読んだあとに何が起きてほしい文書かを決める。分からなければユーザーに聞く。書くものに応じて次の資料を読む。
 
-- 議事録:`references/doctypes/minutes.md`
-- 調査レポート・分析レポート:`references/doctypes/report.md`
-- 社内ガイド・マニュアル:`references/doctypes/guide.md`
-- リサーチメモ・ディスカッションペーパー・企画書:`references/doctypes/memo.md`
-- スライド構成:`references/doctypes/slide.md`
+- [チャットの返答と作業報告](doctypes/chat.md)
+- [調査・分析・実験レポート（W&B Report の本文を含む）](doctypes/report.md)
+- [議事録](doctypes/minutes.md)
+- [社内ガイド・マニュアル](doctypes/guide.md)
+- [リサーチメモ・ディスカッションペーパー・企画書](doctypes/memo.md)
+- [スライド構成](doctypes/slide.md)
 
 ### 主メッセージと見出し
 
