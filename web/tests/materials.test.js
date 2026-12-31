@@ -14,6 +14,7 @@ import { CanvasEngine, TOOLS } from '../src/canvas/engine.js';
 import { hsvToHex, hexToHsv, hsvToRgb, rgbToHsv } from '../src/canvas/paletteStore.js';
 import { SemanticMaskBuffer, createWoodMetalSample } from '../src/canvas/semanticMask.js';
 import { createPalettePanel } from '../src/canvas/palettePanel.js';
+import { makePointerEvent } from './pointerTestHelper.js';
 
 function assert(condition, message) {
   if (!condition) throw new Error(message || 'Assertion failed');
@@ -103,12 +104,9 @@ function createMatTestEngine({ width = 120, height = 120, dpr = 2 } = {}) {
 function drawPenStroke(engine, points, pointerId = 1) {
   const start = engine.canvasToScreen(points[0].x, points[0].y);
   engine.displayCanvas.dispatchEvent(
-    new PointerEvent('pointerdown', {
-      bubbles: true,
-      cancelable: true,
+    makePointerEvent('pointerdown', {
       pointerId,
       pointerType: 'pen',
-      isPrimary: true,
       clientX: start.clientX,
       clientY: start.clientY,
       pressure: 0.5,
@@ -119,12 +117,9 @@ function drawPenStroke(engine, points, pointerId = 1) {
   for (let i = 1; i < points.length; i += 1) {
     const scr = engine.canvasToScreen(points[i].x, points[i].y);
     engine.displayCanvas.dispatchEvent(
-      new PointerEvent('pointermove', {
-        bubbles: true,
-        cancelable: true,
+      makePointerEvent('pointermove', {
         pointerId,
         pointerType: 'pen',
-        isPrimary: true,
         clientX: scr.clientX,
         clientY: scr.clientY,
         pressure: 0.5,
@@ -135,12 +130,9 @@ function drawPenStroke(engine, points, pointerId = 1) {
   }
   const end = engine.canvasToScreen(points[points.length - 1].x, points[points.length - 1].y);
   engine.displayCanvas.dispatchEvent(
-    new PointerEvent('pointerup', {
-      bubbles: true,
-      cancelable: true,
+    makePointerEvent('pointerup', {
       pointerId,
       pointerType: 'pen',
-      isPrimary: true,
       clientX: end.clientX,
       clientY: end.clientY,
       pressure: 0,
@@ -558,23 +550,23 @@ export function registerMaterialTests(test) {
       hueSlider.dispatchEvent(new Event('input', { bubbles: true }));
       const rect = svCanvas.getBoundingClientRect();
       svCanvas.dispatchEvent(
-        new PointerEvent('pointerdown', {
-          bubbles: true,
-          cancelable: true,
+        makePointerEvent('pointerdown', {
           pointerId: 11,
           pointerType: 'pen',
           clientX: rect.left + (rect.width || 220),
           clientY: rect.top,
+          pressure: 0.5,
+          buttons: 1,
         })
       );
       svCanvas.dispatchEvent(
-        new PointerEvent('pointerup', {
-          bubbles: true,
-          cancelable: true,
+        makePointerEvent('pointerup', {
           pointerId: 11,
           pointerType: 'pen',
           clientX: rect.left + (rect.width || 220),
           clientY: rect.top,
+          pressure: 0,
+          buttons: 0,
         })
       );
       assertEqual(ctx.engine.paletteStore.getActiveMaterial().color, '#00FF00', 'SV+Hue picker updates active material color');
