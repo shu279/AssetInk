@@ -118,6 +118,7 @@ export function mountEditorPanels({
   });
   const statusText = createEl(doc, 'span', {
     id: 'editor-topbar-status-text',
+    className: 'editor-status-text',
     text: '未接続（オフライン）',
   });
   statusPill.appendChild(statusDot);
@@ -125,17 +126,18 @@ export function mountEditorPanels({
 
   const btnTopbarPause = createEl(doc, 'button', {
     id: 'editor-btn-topbar-pause',
-    className: 'btn btn-xs',
+    className: 'btn btn-xs editor-topbar-btn',
     text: '自動更新: ON',
     attrs: {
       type: 'button',
+      'aria-pressed': 'false',
       title: '自動プレビューを一時停止／再開します（手動生成には影響しません）',
     },
   });
 
   const btnTopbarStop = createEl(doc, 'button', {
     id: 'editor-btn-topbar-stop',
-    className: 'btn btn-xs editor-btn-danger',
+    className: 'btn btn-xs editor-btn-danger editor-topbar-btn',
     text: '生成停止',
     attrs: {
       type: 'button',
@@ -1205,11 +1207,12 @@ export function mountEditorPanels({
     statusPill.className = `editor-status-pill ${badge.cls}`;
     statusText.textContent = badge.text;
     statusPill.title = state.selectedServer
-      ? `接続先: ${state.selectedServer.url} (epoch #${state.connectionEpoch})`
-      : '接続先未選択';
+      ? `${badge.text} · 接続先: ${state.selectedServer.url} (epoch #${state.connectionEpoch})`
+      : `${badge.text} · 接続先未選択`;
 
     btnTopbarPause.textContent = state.autoPreviewPaused ? '自動更新: 停止中' : '自動更新: ON';
     btnTopbarPause.classList.toggle('is-paused', state.autoPreviewPaused);
+    btnTopbarPause.setAttribute('aria-pressed', String(Boolean(state.autoPreviewPaused)));
 
     btnTopbarStop.disabled = !state.hasActiveJobs;
     btnStopGeneration.disabled = !state.hasActiveJobs;

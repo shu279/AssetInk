@@ -25,11 +25,29 @@ const QUICK_SWATCHES = [
   '#1F2937', // charcoal
 ];
 
+const NARROW_SIDEBAR_BREAKPOINT_PX = 960;
+
 function isTextInputFocused() {
   const el = document.activeElement;
   if (!el) return false;
   const tag = el.tagName;
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
+}
+
+function isNarrowViewport() {
+  if (typeof window === 'undefined') return false;
+  if (typeof window.matchMedia === 'function') {
+    try {
+      return window.matchMedia(`(max-width: ${NARROW_SIDEBAR_BREAKPOINT_PX}px)`).matches;
+    } catch {
+      // Fall back to innerWidth check below.
+    }
+  }
+  return (
+    Number.isFinite(window.innerWidth) &&
+    window.innerWidth > 0 &&
+    window.innerWidth <= NARROW_SIDEBAR_BREAKPOINT_PX
+  );
 }
 
 export function createAssetInkApp(root = document) {
@@ -58,6 +76,13 @@ export function createAssetInkApp(root = document) {
   const btnZoomIn = root.getElementById('btn-zoom-in');
   const btnZoomFit = root.getElementById('btn-zoom-fit');
   const btnToggleDiag = root.getElementById('btn-toggle-diagnostics');
+  const btnToggleSidebar = root.getElementById('btn-toggle-sidebar');
+
+  const workspaceEl = typeof root.querySelector === 'function' ? root.querySelector('.workspace') : null;
+  const sidebarEl =
+    root.getElementById('inspector-sidebar') ||
+    (typeof root.querySelector === 'function' ? root.querySelector('.sidebar') : null);
+  const sidebarBackdrop = root.getElementById('sidebar-backdrop');
 
   const toolButtons = Array.from(root.querySelectorAll('.tool-btn[data-tool]'));
 
@@ -97,6 +122,7 @@ export function createAssetInkApp(root = document) {
   const btnDiagCopyMd = root.getElementById('btn-diag-copy-md');
   const btnDiagCopyJson = root.getElementById('btn-diag-copy-json');
   const btnDiagReset = root.getElementById('btn-diag-reset');
+  const btnDiagClose = root.getElementById('btn-diag-close');
 
   // Build quick color swatches
   const swatchButtons = [];
@@ -121,6 +147,7 @@ export function createAssetInkApp(root = document) {
     docBadge.textContent = `${state.canvasWidth} × ${state.canvasHeight} px`;
     const hiddenSuffix = state.activeLayerVisible ? '' : ' (非表示)';
     layerBadge.textContent = `${state.activeLayerName || state.activeLayerId} · ${state.activeLayerId} · rev ${state.activeEditRevision}${hiddenSuffix}`;
+    layerBadge.title = layerBadge.textContent;
 
     btnUndo.disabled = !state.history.canUndo;
     btnRedo.disabled = !state.history.canRedo;
@@ -283,6 +310,96 @@ export function createAssetInkApp(root = document) {
   btnToggleDiag.addEventListener('click', () => {
     setDiagnosticsOpen(diagPanel.classList.contains('is-hidden'));
   });
+
+  if (btnDiagClose) {
+    btnDiagClose.addEventListener('click', () => {
+      setDiagnosticsOpen(false);
+    });
+  }
+
+  // Responsive sidebar toggle & overlay drawer wiring
+  let sidebarOpen = !isNarrowViewport();
+  let sidebarUserToggled = false;
+  let sidebarSyncRafId = null;
+
+  function scheduleViewportSync(reason) {
+    if (typeof engine.syncViewportSize === 'function') {
+      engine.syncViewportSize(reason);
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      if (sidebarSyncRafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(sidebarSyncRafId);
+      }
+      sidebarSyncRafId = requestAnimationFrame(() => {
+        sidebarSyncRafId = null;
+        if (typeof engine.syncViewportSize === 'function') {
+          engine.syncViewportSize(reason);
+        }
+      });
+    }
+  }
+
+  function setSidebarOpen(open, { reason = 'sidebar-toggle', syncViewport = true } = {}) {
+    sidebarOpen = Boolean(open);
+    if (sidebarEl) {
+      sidebarEl.classList.toggle('is-collapsed', !sidebarOpen);
+    }
+    if (workspaceEl) {
+      workspaceEl.classList.toggle('is-sidebar-open', sidebarOpen);
+      workspaceEl.classList.toggle('is-sidebar-collapsed', !sidebarOpen);
+    }
+    if (sidebarBackdrop) {
+      sidebarBackdrop.classList.toggle('is-hidden', !sidebarOpen);
+    }
+    if (btnToggleSidebar) {
+      btnToggleSidebar.classList.toggle('is-active', sidebarOpen);
+      btnToggleSidebar.setAttribute('aria-expanded', String(sidebarOpen));
+    }
+    if (syncViewport) {
+      scheduleViewportSync(reason);
+    }
+    return sidebarOpen;
+  }
+
+  setSidebarOpen(sidebarOpen, { reason: 'sidebar-init', syncViewport: false });
+
+  if (btnToggleSidebar) {
+    btnToggleSidebar.addEventListener('click', () => {
+      sidebarUserToggled = true;
+      setSidebarOpen(!sidebarOpen, { reason: 'sidebar-toggle' });
+    });
+  }
+
+  if (sidebarBackdrop) {
+    sidebarBackdrop.addEventListener('click', () => {
+      sidebarUserToggled = true;
+      setSidebarOpen(false, { reason: 'sidebar-backdrop' });
+    });
+  }
+
+  let narrowMediaQuery = null;
+  const handleNarrowMediaChange = (e) => {
+    const matchesNarrow = Boolean(
+      e && typeof e.matches === 'boolean' ? e.matches : isNarrowViewport()
+    );
+    if (!sidebarUserToggled) {
+      setSidebarOpen(!matchesNarrow, { reason: 'responsive-breakpoint' });
+    } else {
+      scheduleViewportSync('responsive-breakpoint');
+    }
+  };
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    try {
+      narrowMediaQuery = window.matchMedia(`(max-width: ${NARROW_SIDEBAR_BREAKPOINT_PX}px)`);
+      if (typeof narrowMediaQuery.addEventListener === 'function') {
+        narrowMediaQuery.addEventListener('change', handleNarrowMediaChange);
+      } else if (typeof narrowMediaQuery.addListener === 'function') {
+        narrowMediaQuery.addListener(handleNarrowMediaChange);
+      }
+    } catch {
+      narrowMediaQuery = null;
+    }
+  }
 
   async function copyText(text, label) {
     try {
@@ -468,6 +585,8 @@ export function createAssetInkApp(root = document) {
     diagnostics: engine.diagnostics,
     slots,
     setDiagnosticsOpen,
+    setSidebarOpen,
+    isSidebarOpen: () => sidebarOpen,
     /**
      * Mount a DOM panel into one of the named extension slots.
      */
@@ -484,6 +603,18 @@ export function createAssetInkApp(root = document) {
       };
     },
     destroy() {
+      if (sidebarSyncRafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(sidebarSyncRafId);
+        sidebarSyncRafId = null;
+      }
+      if (narrowMediaQuery) {
+        if (typeof narrowMediaQuery.removeEventListener === 'function') {
+          narrowMediaQuery.removeEventListener('change', handleNarrowMediaChange);
+        } else if (typeof narrowMediaQuery.removeListener === 'function') {
+          narrowMediaQuery.removeListener(handleNarrowMediaChange);
+        }
+        narrowMediaQuery = null;
+      }
       if (app.storage) {
         app.storage.destroy();
       }
