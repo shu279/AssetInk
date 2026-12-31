@@ -5,14 +5,19 @@
 .editor-topbar-widget {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .editor-status-pill {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  min-height: 24px;
+  min-height: 28px;
+  min-width: 0;
+  max-width: 190px;
   padding: 2px 9px;
   border-radius: 999px;
   border: 1px solid var(--border);
@@ -21,6 +26,22 @@
   font-size: 11px;
   font-weight: 600;
   white-space: nowrap;
+  overflow: hidden;
+}
+
+.editor-status-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.editor-topbar-widget .btn,
+.editor-topbar-btn {
+  min-height: 28px;
+  padding: 3px 8px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .editor-status-dot {
@@ -90,12 +111,15 @@
 
 .editor-panel {
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .editor-field-block {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
 }
 
 .editor-label {
@@ -106,6 +130,8 @@
 .editor-select,
 .editor-input {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   padding: 5px 8px;
   border-radius: 6px;
   border: 1px solid var(--border);
@@ -136,6 +162,9 @@
 
 .editor-btn-full {
   width: 100%;
+  white-space: normal;
+  text-align: center;
+  line-height: 1.3;
 }
 
 .btn.is-paused {
@@ -469,18 +498,27 @@
   width: 100%;
   padding-top: 6px;
   border-top: 1px solid var(--border);
+  flex-shrink: 0;
 }
 
 .editor-lasso-clear-btn {
   width: 54px;
   font-size: 10px;
   padding: 2px 4px;
+  flex-shrink: 0;
 }
 
 .editor-scope-row {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 5px;
+  min-width: 0;
+}
+
+.editor-scope-row .btn {
+  min-width: 0;
+  white-space: normal;
+  text-align: center;
 }
 
 .editor-btn-grow {
@@ -498,4 +536,60 @@
 .editor-panel .is-hidden,
 .editor-topbar-widget .is-hidden {
   display: none !important;
+}
+
+@media (max-width: 1200px) {
+  .editor-topbar-widget {
+    gap: 4px;
+  }
+
+  .editor-status-pill {
+    max-width: 145px;
+    padding: 2px 7px;
+    font-size: 11px;
+  }
+
+  .editor-topbar-widget .btn,
+  .editor-topbar-btn {
+    min-height: 28px;
+    padding: 3px 7px;
+    font-size: 11px;
+  }
+}
+
+@media (max-width: 1180px) {
+  .editor-panel {
+    gap: 6px;
+  }
+}
+
+@media (max-width: 1080px), (max-height: 760px) {
+  .editor-lasso-rail-wrap {
+    padding-top: 5px;
+    gap: 4px;
+  }
+
+  .editor-lasso-clear-btn {
+    width: 50px;
+    min-height: 24px;
+  }
+}
+
+@media (max-width: 900px) {
+  .editor-status-pill {
+    max-width: 120px;
+    padding: 2px 6px;
+    font-size: 10.5px;
+  }
+
+  .editor-topbar-widget .btn,
+  .editor-topbar-btn {
+    min-height: 28px;
+    padding: 2px 6px;
+    font-size: 11px;
+  }
+
+  .editor-lasso-clear-btn {
+    width: 48px;
+  }
 }

@@ -10,30 +10,34 @@
 </head>
 <body>
   <div id="app" class="app-shell">
-    <header class="topbar">
+    <header class="topbar" aria-label="ツールバー">
       <div class="topbar-group topbar-brand">
         <span class="brand-name">AssetInk</span>
         <span id="doc-badge" class="badge" title="キャンバス寸法 (画像ピクセル)">512 × 512 px</span>
         <span id="layer-badge" class="badge badge-muted" title="現在のレイヤーIDと編集版">layer_01 · rev 0</span>
       </div>
 
-      <div class="topbar-group">
+      <div class="topbar-group topbar-actions">
         <button id="btn-new-canvas" class="btn" type="button">新規キャンバス</button>
-        <div class="btn-divider"></div>
+        <div class="btn-divider" aria-hidden="true"></div>
         <button id="btn-undo" class="btn" type="button" disabled title="元に戻す (⌘Z / Ctrl+Z)">元に戻す</button>
         <button id="btn-redo" class="btn" type="button" disabled title="やり直す (⇧⌘Z / Ctrl+Y)">やり直す</button>
         <button id="btn-clear" class="btn btn-subtle" type="button" title="現在のレイヤーを透明にクリア">クリア</button>
       </div>
 
-      <div class="topbar-group">
+      <div class="topbar-group topbar-view">
         <button id="btn-zoom-out" class="btn btn-icon" type="button" title="縮小 (-)">−</button>
         <button id="btn-zoom-reset" class="btn btn-zoom-label" type="button" title="100%に戻す (1)">100%</button>
         <button id="btn-zoom-in" class="btn btn-icon" type="button" title="拡大 (+)">+</button>
         <button id="btn-zoom-fit" class="btn btn-subtle" type="button" title="画面に合わせる (0)">全体</button>
-        <div class="btn-divider"></div>
-        <button id="btn-toggle-diagnostics" class="btn btn-subtle" type="button" aria-expanded="false">ペン診断</button>
+        <div class="btn-divider" aria-hidden="true"></div>
+        <button id="btn-toggle-diagnostics" class="btn btn-subtle" type="button" aria-expanded="false" aria-controls="diagnostics-panel">ペン診断</button>
+      </div>
+
+      <div class="topbar-group topbar-utilities">
         <!-- Extension slot for #10 (server connection indicator) and #14/#15 (save/export) -->
         <div id="topbar-ext-slot" class="ext-slot-inline"></div>
+        <button id="btn-toggle-sidebar" class="btn btn-subtle is-active" type="button" aria-expanded="true" aria-controls="inspector-sidebar" title="設定パネルを開閉">パネル</button>
       </div>
     </header>
 
@@ -73,7 +77,9 @@
         </div>
       </section>
 
-      <aside class="sidebar" aria-label="設定パネル">
+      <div id="sidebar-backdrop" class="sidebar-backdrop is-hidden" aria-hidden="true"></div>
+
+      <aside id="inspector-sidebar" class="sidebar" aria-label="設定パネル">
         <section class="panel" id="brush-panel">
           <h2 class="panel-title">ブラシ / 消しゴム設定</h2>
 
@@ -118,38 +124,39 @@
         <div id="palette-panel-slot" class="ext-slot-stack" data-slot="palette"></div>
         <div id="generation-panel-slot" class="ext-slot-stack" data-slot="generation"></div>
         <div id="storage-panel-slot" class="ext-slot-stack" data-slot="storage"></div>
-
-        <section class="panel diagnostics-panel is-hidden" id="diagnostics-panel" aria-label="ペン・Sidecar診断">
-          <div class="panel-header-row">
-            <h2 class="panel-title">ペン / Sidecar 診断</h2>
-            <div class="diag-actions">
-              <button id="btn-diag-copy-md" class="btn btn-xs" type="button">MDコピー</button>
-              <button id="btn-diag-copy-json" class="btn btn-xs" type="button">JSON</button>
-              <button id="btn-diag-reset" class="btn btn-xs btn-subtle" type="button">リセット</button>
-            </div>
-          </div>
-
-          <dl class="diag-grid" id="diag-live-grid">
-            <dt>ブラウザ</dt><dd id="diag-browser">-</dd>
-            <dt>DPR / 表示</dt><dd id="diag-dpr">-</dd>
-            <dt>入力種別</dt><dd id="diag-pointer-type">-</dd>
-            <dt>筆圧 (pressure)</dt><dd id="diag-pressure">-</dd>
-            <dt>傾き (tiltX/Y)</dt><dd id="diag-tilt">-</dd>
-            <dt>結合イベント数</dt><dd id="diag-coalesced">-</dd>
-            <dt>キャンバス座標</dt><dd id="diag-coords">-</dd>
-          </dl>
-
-          <div class="diag-subhead">pointerType 別の実測集計</div>
-          <div id="diag-stats-table" class="diag-stats-list">
-            <div class="diag-empty">キャンバスに線を描くと記録されます。</div>
-          </div>
-
-          <div class="diag-subhead">DPR 変化・中断イベント履歴</div>
-          <pre id="diag-log" class="diag-log">(まだイベントはありません)</pre>
-          <div id="diag-copy-feedback" class="copy-feedback" aria-live="polite"></div>
-        </section>
       </aside>
     </main>
+
+    <section class="panel diagnostics-panel is-hidden" id="diagnostics-panel" aria-label="ペン・Sidecar診断">
+      <div class="panel-header-row">
+        <h2 class="panel-title">ペン / Sidecar 診断</h2>
+        <div class="diag-actions">
+          <button id="btn-diag-copy-md" class="btn btn-xs" type="button">MDコピー</button>
+          <button id="btn-diag-copy-json" class="btn btn-xs" type="button">JSON</button>
+          <button id="btn-diag-reset" class="btn btn-xs btn-subtle" type="button">リセット</button>
+          <button id="btn-diag-close" class="btn btn-xs btn-subtle" type="button" aria-label="ペン診断を閉じる" title="閉じる">×</button>
+        </div>
+      </div>
+
+      <dl class="diag-grid" id="diag-live-grid">
+        <dt>ブラウザ</dt><dd id="diag-browser">-</dd>
+        <dt>DPR / 表示</dt><dd id="diag-dpr">-</dd>
+        <dt>入力種別</dt><dd id="diag-pointer-type">-</dd>
+        <dt>筆圧 (pressure)</dt><dd id="diag-pressure">-</dd>
+        <dt>傾き (tiltX/Y)</dt><dd id="diag-tilt">-</dd>
+        <dt>結合イベント数</dt><dd id="diag-coalesced">-</dd>
+        <dt>キャンバス座標</dt><dd id="diag-coords">-</dd>
+      </dl>
+
+      <div class="diag-subhead">pointerType 別の実測集計</div>
+      <div id="diag-stats-table" class="diag-stats-list">
+        <div class="diag-empty">キャンバスに線を描くと記録されます。</div>
+      </div>
+
+      <div class="diag-subhead">DPR 変化・中断イベント履歴</div>
+      <pre id="diag-log" class="diag-log">(まだイベントはありません)</pre>
+      <div id="diag-copy-feedback" class="copy-feedback" aria-live="polite"></div>
+    </section>
   </div>
 
   <!-- New Transparent Canvas Modal -->
