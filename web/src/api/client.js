@@ -282,6 +282,10 @@ function createLinkedAbort(externalSignal, timeoutMs) {
 
   const onExternalAbort = () => {
     externallyAborted = true;
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
     controller.abort();
   };
 
