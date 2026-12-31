@@ -1,36 +1,28 @@
 # AssetInk
-
 スケッチの描画中にプレビューを更新し、ユーザーが確定した結果だけを描画に反映する。[機能の計画](plan.md) と [モデルの候補](model.md) を読み、提案と実装済みの機能を区別する。
 
-## ブランチとプルリクエスト
+## Git
+- 作業前に毎回 [manage-git-workflow](.agents/skills/manage-git-workflow/SKILL.md) を読む。同期、ブランチの作成、コミット・プッシュ、PR の作成・マージ、終了・引き継ぎにも使う。
 
-- `main` に直接コミットしない。機能追加、計測、バグ修正など、単独で検証できる変更ごとに作業ブランチを作り、関連する変更は1つのプルリクエスト（PR）にまとめる。
-- 並行して実装するときは、作業ごとにブランチと `git worktree` を分ける。
-- PR の本文に、目的、具体的な変更内容、テストと検証の結果を書く。試行や実測を行った場合は、その結果も載せる。
+## GitHub Issue
+- 着手・再開時は、Issue の指定がなくても [manage-github-issues](.agents/skills/manage-github-issues/SKILL.md) を読む。作業の分割、進捗・失敗・中断の記録、引き継ぎ・完了報告、Issue の操作に使う。
+- 実験の提案、仮説、比較条件、実行計画は担当 Issue に書く。実行中は進捗と残作業を更新し、評価後は主な結果、判断の理由、W&B Run または手元の測定記録への参照を残す。
 
-次の条件をすべて満たせば、ユーザーの確認を待たずに PR をマージコミットで `main` に取り込み、マージ済みの作業ブランチを削除してよい。
+## サブエージェント
+- 作業をサブエージェントに任せるときは [select-subagent-model](.agents/skills/select-subagent-model/SKILL.md) を使う。
 
-1. 関連する自動テストがすべて通った。
-2. 意図しない変更がないことを確認した。実装者以外に検証を依頼するか、自分で差分全体を確認する。
-3. `main` との競合がない。
-4. 既存の実験データや成果物を削除せず、研究方針や評価方法も大きく変えない。削除や大幅な変更を伴う場合は、マージ前にユーザーの明示的な承認を得る。
+## 日本語とチャット
+- レポートや技術文書を含む日本語の執筆・推敲には [write-and-edit-japanese](.agents/skills/write-and-edit-japanese/SKILL.md) を使う。チャットの返答や作業報告にも言語を問わず使う。
 
-## サブエージェントのモデル選択
+## 作業日誌
+- 作業日誌（`log.md`）の作成・追記・整理には [write-daily-progress-log](.agents/skills/write-daily-progress-log/SKILL.md) を使う。
 
-- 作業の難しさに合わせてモデルを選ぶ。複雑な設計、原因の特定が難しい不具合の調査、形式検証には推論能力の高いモデルを使う。
-- ファイルやログの確認、書式の整理、簡単な検証には応答の速い軽量モデルを優先する。
+## 拡散モデルの実験
+- 実験の提案・設計・実行・評価には [plan-and-run-diffusion-experiments](.agents/skills/plan-and-run-diffusion-experiments/SKILL.md) を使う。自動プレビューと手動生成の画質・応答時間を比べるときや、結果を再現するときも使う。
 
-## 作業に合わせて使うスキル
+## W&B
+- 設計前と実行直前に [track-experiments-in-wandb](.agents/skills/track-experiments-in-wandb/SKILL.md) で同じ条件の実験を探す。照会だけなら Run は作らない。
+- 実験時の設定と測定値の詳細は W&B に記録する。同期や可視化にもこのスキルを使う。送信先が未確認なら手元に保存し、担当 Issue に未同期と記す。
 
-- 日本語を書くときや直すときは [自然な日本語](.agents/skills/write-and-edit-japanese/SKILL.md) を使う。チャットの回答や結果報告には [報告の書き方](.agents/skills/write-replies-and-reports/SKILL.md) の文章検査も使う。
-- 作業日誌を頼まれたら [日誌の書き方](.agents/skills/write-daily-progress-log/SKILL.md) に従う。
-- 開発作業を GitHub Issue に分けるときや、作成・更新・クローズ時は [manage-github-issues](.agents/skills/manage-github-issues/SKILL.md) を使う。
-- 拡散モデルの画質や応答時間を比べるときは [推論の比較手順](.agents/skills/plan-and-run-diffusion-experiments/SKILL.md) を使う。プレビューと手動生成の結果は分けて報告する。
-- 画像生成に使う GPU は NVIDIA A100 または H100 に限る。機種の選定、見積もり、起動、接続、終了には [GPU の管理手順](.agents/skills/manage-gpu-resources/SKILL.md) を使う。開発用の SSH 接続先と推論用の GPU サーバーは別に扱う。
-
-## 編集とプッシュ
-
-- **作業開始前**に毎回、ホスト、パス、作業ブランチ、対象ファイルを確認する。Mac と SSH 接続先は別の作業コピーとして扱う。`git fetch` と `git status -sb` で未コミットの変更とリモートとの差を確認する。
-- 追跡先に新しいコミットがあり、手元の変更を保ったまま早送りできる場合は、`git pull --ff-only` で取り込む。履歴が分岐していたら差分を調べる。他の作業者の変更は破棄も上書きもしない。
-- **作業中**は小さな変更ごとに動作を確認し、今回の変更だけをこまめにコミットする。ユーザーがプッシュ不要と指定した場合を除き、コミットのたびに作業ブランチを GitHub にプッシュする。他の作業の未公開コミットを含めず、強制プッシュはしない。
-- **作業終了・引き継ぎ・作業場所の切り替え前**に、未コミットの変更や未プッシュのコミットが残っていないか確認する。引き継ぎ時もユーザーにプッシュの許可を再度求める必要はない。同期先と、未反映の変更があればその内容と理由を伝える。
+## GPU・VM
+- 画像生成には NVIDIA A100 または H100 だけを使う。空きや費用の確認、推論用 VM の起動・接続・監視・終了には [manage-gpu-resources](.agents/skills/manage-gpu-resources/SKILL.md) を使う。

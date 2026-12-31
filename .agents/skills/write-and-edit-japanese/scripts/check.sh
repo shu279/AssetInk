@@ -13,18 +13,18 @@ for input in "$@"; do
     fi
 done
 
-skills="$(CDPATH= cd -P "$(dirname "$0")/.." && pwd)"
-scripts="$skills/write-and-edit-japanese/scripts"
+scripts="$(CDPATH= cd -P "$(dirname "$0")" && pwd)"
+python="$scripts/../../../.venv/bin/python"
 export PYTHONDONTWRITEBYTECODE=1
 
 # SSH and GUI sessions may have a minimal PATH.
 run_check() {
-    if [ -x "$skills/../.venv/bin/python" ]; then
-        "$skills/../.venv/bin/python" "$@"
+    if [ -x "$python" ]; then
+        "$python" "$@"
     elif command -v uv >/dev/null 2>&1; then
         uv run "$@"
     else
-        echo "Install uv or set up .agents/.venv as described in write-replies-and-reports/SKILL.md." >&2
+        echo "Install uv or set up .agents/.venv as described in write-and-edit-japanese/SKILL.md." >&2
         exit 1
     fi
 }
