@@ -1,12 +1,15 @@
 """Multi-material regional conditioning, soft boundary compositing, and swap diagnostics.
 
-Implements Issue #11 regional material conditioning:
+Implements Issue #11 regional material conditioning and Issue #46 CPU acceleration:
 - Strictly separates `materials[]` semantic masks from `region_mask_png_base64` (lasso).
 - Combines shared `global_prompt` with each active material's description so adjacent
   regions (e.g., wood handle + metal ornament) receive distinct texture prompts under
   one consistent overall illustration style.
 - Composites per-region RGB passes with configurable seam feathering (`0..4` px) while
   guaranteeing zero bleed into transparent pixels (`A == 0`) or outside `region_mask`.
+- Uses vectorized NumPy prefix-sum box blur and weighted blending when NumPy is
+  installed, with an optimized zero-dependency stdlib fallback producing bit-for-bit
+  identical output.
 - Provides `analyze_material_swap()` (and CLI `python3 -m server.inference.regional`) to
   measure interior region delta, outside-region drift (`0`), alpha preservation (`0`),
   and exact boundary/seam pixels where cross-material blending occurs.
@@ -17,11 +20,21 @@ from __future__ import annotations
 import copy
 import json
 from dataclasses import dataclass
+from itertools import accumulate, repeat
+from operator import add, floordiv, sub
 from pathlib import Path
 from typing import Any, Callable
 
+try:
+    import numpy as _NP  # type: ignore[import-not-found]
+except ImportError:
+    _NP = None
+
 from server.png_codec import RgbaImage
 from server.protocol import GenerateRequest, MaterialSpec, default_mock_capabilities, parse_generate_request
+
+_NONZERO_TO_FF = b"\x00" + b"\xff" * 255
+_INV_255_LUT = bytes(255 - i for i in range(256))
 
 
 @dataclass(frozen=True)
@@ -75,56 +88,32 @@ def compose_material_prompt(global_prompt: str, mat: MaterialSpec) -> str:
     return ", ".join(parts)
 
 
-def build_regional_conditioning_plan(req: GenerateRequest) -> RegionalConditioningPlan:
-    """Build per-material regional conditioning plan over active opaque/in-lasso pixels."""
+def _build_regional_conditioning_plan_numpy(
+    req: GenerateRequest,
+    base_global: str,
+) -> RegionalConditioningPlan:
+    assert _NP is not None
     width = req.image.width
     height = req.image.height
-    total_pixels = width * height
-    src_pixels = req.image.pixels
     region_mask = req.region_mask_weights
 
-    base_global = req.global_prompt.strip()
-    if not base_global:
-        base_global = "clean stylized game asset illustration"
+    alpha = _NP.frombuffer(req.image.pixels, dtype=_NP.uint8).reshape(height, width, 4)[:, :, 3]
+    active = alpha > 0
+    if region_mask is not None:
+        active = active & (_NP.frombuffer(region_mask, dtype=_NP.uint8).reshape(height, width) > 0)
 
-    # Active mask: opaque/translucent pixels inside lasso region (if lasso is specified)
-    active = bytearray(total_pixels)
-    for px in range(total_pixels):
-        if src_pixels[px * 4 + 3] > 0:
-            if region_mask is None or region_mask[px] > 0:
-                active[px] = 1
-
-    # Track per-pixel coverage across materials so unassigned active pixels get base global prompt
-    covered = bytearray(total_pixels)
+    covered = _NP.zeros((height, width), dtype=_NP.uint8)
     regions: list[MaterialRegionPlan] = []
 
     for mat in req.materials:
-        mat_w = mat.mask_weights
-        eff = bytearray(total_pixels)
-        count = 0
-        min_x = width
-        min_y = height
-        max_x = -1
-        max_y = -1
-        for px in range(total_pixels):
-            if active[px]:
-                w = mat_w[px]
-                if w > 0:
-                    eff[px] = w
-                    covered[px] = max(covered[px], w)
-                    count += 1
-                    x = px % width
-                    y = px // width
-                    if x < min_x:
-                        min_x = x
-                    if x > max_x:
-                        max_x = x
-                    if y < min_y:
-                        min_y = y
-                    if y > max_y:
-                        max_y = y
-
+        mat_w = _NP.frombuffer(mat.mask_weights, dtype=_NP.uint8).reshape(height, width)
+        eff = _NP.where(active, mat_w, _NP.uint8(0))
+        nz = eff > 0
+        count = int(_NP.count_nonzero(nz))
         if count > 0:
+            _NP.maximum(covered, eff, out=covered)
+            ys = _NP.flatnonzero(nz.any(axis=1))
+            xs = _NP.flatnonzero(nz.any(axis=0))
             regions.append(
                 MaterialRegionPlan(
                     material_id=mat.id,
@@ -135,33 +124,327 @@ def build_regional_conditioning_plan(req: GenerateRequest) -> RegionalConditioni
                     palette_colors=mat.palette_colors,
                     opacity=mat.opacity,
                     pixel_count=count,
-                    bbox=(min_x, min_y, max_x + 1, max_y + 1),
-                    mask_weights=bytes(eff),
+                    bbox=(int(xs[0]), int(ys[0]), int(xs[-1]) + 1, int(ys[-1]) + 1),
+                    mask_weights=eff.tobytes(),
                 )
             )
 
-    unassigned_weights = bytearray(total_pixels)
-    unassigned_count = 0
-    for px in range(total_pixels):
-        if active[px] and covered[px] < 255:
-            rem = 255 - covered[px]
-            unassigned_weights[px] = rem
-            unassigned_count += 1
+    unassigned_mask = active & (covered < 255)
+    unassigned_count = int(_NP.count_nonzero(unassigned_mask))
+    if unassigned_count > 0:
+        unassigned_arr = _NP.where(unassigned_mask, _NP.uint8(255) - covered, _NP.uint8(0))
+        unassigned_bytes: bytes | None = unassigned_arr.tobytes()
+    else:
+        unassigned_bytes = None
 
-    pass_count = len(regions) + (1 if (unassigned_count > 0 or not regions) else 0)
-    strategy = "regional_multidiffusion" if (len(regions) >= 2 or (len(regions) == 1 and unassigned_count > 0)) else "single_pass"
-
+    strategy = (
+        "regional_multidiffusion"
+        if (len(regions) >= 2 or (len(regions) == 1 and unassigned_count > 0))
+        else "single_pass"
+    )
     return RegionalConditioningPlan(
         mode=req.mode,
         global_prompt=base_global,
         negative_prompt=req.negative_prompt.strip(),
         regions=tuple(regions),
         unassigned_pixel_count=unassigned_count,
-        unassigned_mask_weights=bytes(unassigned_weights) if unassigned_count > 0 else None,
+        unassigned_mask_weights=unassigned_bytes,
         has_region_mask=region_mask is not None,
         has_reference_image=req.reference_image is not None,
         strategy=strategy,
     )
+
+
+def _build_regional_conditioning_plan_stdlib(
+    req: GenerateRequest,
+    base_global: str,
+) -> RegionalConditioningPlan:
+    width = req.image.width
+    height = req.image.height
+    total_pixels = width * height
+    src_pixels = req.image.pixels
+    region_mask = req.region_mask_weights
+
+    active_bytes = src_pixels[3::4].translate(_NONZERO_TO_FF)
+    active_i = int.from_bytes(active_bytes, "little")
+    if region_mask is not None:
+        rm_bytes = bytes(region_mask) if not isinstance(region_mask, bytes) else region_mask
+        active_i &= int.from_bytes(rm_bytes.translate(_NONZERO_TO_FF), "little")
+
+    if not req.materials:
+        if active_i == 0:
+            unassigned_count = 0
+            unassigned_bytes: bytes | None = None
+        else:
+            unassigned_bytes = active_i.to_bytes(total_pixels, "little")
+            unassigned_count = total_pixels - unassigned_bytes.count(0)
+        return RegionalConditioningPlan(
+            mode=req.mode,
+            global_prompt=base_global,
+            negative_prompt=req.negative_prompt.strip(),
+            regions=(),
+            unassigned_pixel_count=unassigned_count,
+            unassigned_mask_weights=unassigned_bytes,
+            has_region_mask=region_mask is not None,
+            has_reference_image=req.reference_image is not None,
+            strategy="single_pass",
+        )
+
+    all_ones = int.from_bytes(b"\xff" * total_pixels, "little")
+    zero_row = b"\x00" * width
+    covered_i = 0
+    covered_nz_i = 0
+    regions: list[MaterialRegionPlan] = []
+
+    for mat in req.materials:
+        eff_i = int.from_bytes(mat.mask_weights, "little") & active_i
+        if eff_i == 0:
+            continue
+        eff_bytes = eff_i.to_bytes(total_pixels, "little")
+        count = total_pixels - eff_bytes.count(0)
+        eff_nz = eff_bytes.translate(_NONZERO_TO_FF)
+
+        min_y = height
+        max_y = -1
+        min_x = width
+        max_x = -1
+        row_off = 0
+        for y in range(height):
+            row = eff_nz[row_off : row_off + width]
+            row_off += width
+            if row != zero_row:
+                if y < min_y:
+                    min_y = y
+                max_y = y
+                fx = row.find(255)
+                if fx < min_x:
+                    min_x = fx
+                lx = row.rfind(255)
+                if lx > max_x:
+                    max_x = lx
+
+        eff_nz_i = int.from_bytes(eff_nz, "little")
+        ov_i = covered_nz_i & eff_nz_i
+        if ov_i == 0:
+            covered_i |= eff_i
+        else:
+            prev_cov = covered_i.to_bytes(total_pixels, "little")
+            non_ov_mask = all_ones ^ ov_i
+            cov_buf = bytearray(((covered_i & non_ov_mask) | (eff_i & non_ov_mask)).to_bytes(total_pixels, "little"))
+            ov_bytes = ov_i.to_bytes(total_pixels, "little")
+            pos = ov_bytes.find(255, 0)
+            while pos != -1:
+                av = prev_cov[pos]
+                bv = eff_bytes[pos]
+                cov_buf[pos] = av if av >= bv else bv
+                pos = ov_bytes.find(255, pos + 1)
+            covered_i = int.from_bytes(cov_buf, "little")
+        covered_nz_i |= eff_nz_i
+
+        regions.append(
+            MaterialRegionPlan(
+                material_id=mat.id,
+                material_name=mat.name,
+                material_prompt=mat.prompt,
+                combined_prompt=compose_material_prompt(base_global, mat),
+                color=mat.color,
+                palette_colors=mat.palette_colors,
+                opacity=mat.opacity,
+                pixel_count=count,
+                bbox=(min_x, min_y, max_x + 1, max_y + 1),
+                mask_weights=eff_bytes,
+            )
+        )
+
+    covered_bytes = covered_i.to_bytes(total_pixels, "little")
+    unassigned_i = int.from_bytes(covered_bytes.translate(_INV_255_LUT), "little") & active_i
+    if unassigned_i == 0:
+        unassigned_count = 0
+        unassigned_bytes = None
+    else:
+        unassigned_bytes = unassigned_i.to_bytes(total_pixels, "little")
+        unassigned_count = total_pixels - unassigned_bytes.count(0)
+
+    strategy = (
+        "regional_multidiffusion"
+        if (len(regions) >= 2 or (len(regions) == 1 and unassigned_count > 0))
+        else "single_pass"
+    )
+    return RegionalConditioningPlan(
+        mode=req.mode,
+        global_prompt=base_global,
+        negative_prompt=req.negative_prompt.strip(),
+        regions=tuple(regions),
+        unassigned_pixel_count=unassigned_count,
+        unassigned_mask_weights=unassigned_bytes,
+        has_region_mask=region_mask is not None,
+        has_reference_image=req.reference_image is not None,
+        strategy=strategy,
+    )
+
+
+def build_regional_conditioning_plan(req: GenerateRequest) -> RegionalConditioningPlan:
+    """Build per-material regional conditioning plan over active opaque/in-lasso pixels."""
+    base_global = req.global_prompt.strip()
+    if not base_global:
+        base_global = "clean stylized game asset illustration"
+    if _NP is not None:
+        return _build_regional_conditioning_plan_numpy(req, base_global)
+    return _build_regional_conditioning_plan_stdlib(req, base_global)
+
+
+def _feather_mask_weights_numpy(
+    weights: bytes,
+    width: int,
+    height: int,
+    radius: int,
+) -> bytes:
+    assert _NP is not None
+    arr = _NP.frombuffer(weights, dtype=_NP.uint8).reshape(height, width)
+
+    r = _NP.int32(min(radius, max(width, height)))
+    w32 = _NP.int32(width)
+    h32 = _NP.int32(height)
+
+    # Horizontal separable box blur via int32 prefix sums (O(W*H), independent of radius)
+    csum_h = _NP.empty((height, width + 1), dtype=_NP.int32)
+    csum_h[:, 0] = 0
+    _NP.cumsum(arr, axis=1, dtype=_NP.int32, out=csum_h[:, 1:])
+
+    xs = _NP.arange(width, dtype=_NP.int32)
+    x0 = _NP.maximum(_NP.int32(0), xs - r)
+    x1_excl = _NP.minimum(w32, xs + r + _NP.int32(1))
+    h_span = x1_excl - x0
+    horiz = ((csum_h[:, x1_excl] - csum_h[:, x0]) // h_span).astype(_NP.uint8)
+
+    # Vertical separable box blur via int32 prefix sums
+    csum_v = _NP.empty((height + 1, width), dtype=_NP.int32)
+    csum_v[0, :] = 0
+    _NP.cumsum(horiz, axis=0, dtype=_NP.int32, out=csum_v[1:, :])
+
+    ys = _NP.arange(height, dtype=_NP.int32)
+    y0 = _NP.maximum(_NP.int32(0), ys - r)
+    y1_excl = _NP.minimum(h32, ys + r + _NP.int32(1))
+    v_span = (y1_excl - y0)[:, None]
+    out = ((csum_v[y1_excl, :] - csum_v[y0, :]) // v_span).astype(_NP.uint8)
+    return out.tobytes()
+
+
+def _feather_mask_weights_stdlib(
+    weights: bytes,
+    width: int,
+    height: int,
+    radius: int,
+) -> bytes:
+    w_bytes = bytes(weights) if not isinstance(weights, bytes) else weights
+    total = width * height
+    if total == 0:
+        return w_bytes
+    first = w_bytes[0]
+    if w_bytes == bytes((first,)) * total:
+        return w_bytes
+
+    zero_row = b"\x00" * width
+    full_row = b"\xff" * width
+    win = 2 * radius + 1
+
+    # Horizontal pass using C-level itertools.accumulate + map(sub/floordiv)
+    horiz_rows: list[bytes] = []
+    prev_in_row: bytes | None = None
+    prev_h_row = b""
+    if width > 2 * radius:
+        left_spans = tuple(range(radius + 1, win))
+        right_x0 = tuple(range(width - 2 * radius, width - radius))
+        right_spans = tuple(width - x0 for x0 in right_x0)
+        row_off = 0
+        for _ in range(height):
+            row = w_bytes[row_off : row_off + width]
+            row_off += width
+            if row == prev_in_row:
+                horiz_rows.append(prev_h_row)
+                continue
+            prev_in_row = row
+            if row == zero_row or row == full_row:
+                prev_h_row = row
+                horiz_rows.append(row)
+                continue
+            acc = list(accumulate(row, initial=0))
+            left = bytes(acc[s] // s for s in left_spans)
+            mid = bytes(map(floordiv, map(sub, acc[win:], acc[:-win]), repeat(win)))
+            acc_end = acc[width]
+            right = bytes((acc_end - acc[x0]) // s for x0, s in zip(right_x0, right_spans))
+            prev_h_row = left + mid + right
+            horiz_rows.append(prev_h_row)
+    else:
+        x0s = tuple(0 if x < radius else x - radius for x in range(width))
+        x1s = tuple(width if x + radius + 1 > width else x + radius + 1 for x in range(width))
+        spans = tuple(x1 - x0 for x0, x1 in zip(x0s, x1s))
+        row_off = 0
+        for _ in range(height):
+            row = w_bytes[row_off : row_off + width]
+            row_off += width
+            if row == prev_in_row:
+                horiz_rows.append(prev_h_row)
+                continue
+            prev_in_row = row
+            if row == zero_row or row == full_row:
+                prev_h_row = row
+                horiz_rows.append(row)
+                continue
+            acc = list(accumulate(row, initial=0))
+            prev_h_row = bytes((acc[x1] - acc[x0]) // s for x0, x1, s in zip(x0s, x1s, spans))
+            horiz_rows.append(prev_h_row)
+
+    # Vertical sliding-window pass using C-level map(add/sub/floordiv) across rows
+    cur_y0 = 0
+    cur_y1 = height - 1 if radius >= height else radius
+    col_sums = list(horiz_rows[0])
+    for yi in range(1, cur_y1 + 1):
+        r_add = horiz_rows[yi]
+        if r_add != zero_row:
+            col_sums = list(map(add, col_sums, r_add))
+
+    out_rows: list[bytes] = []
+    prev_out_row: bytes | None = None
+    prev_span = -1
+    for y in range(height):
+        target_y0 = 0 if y < radius else y - radius
+        target_y1 = height - 1 if y + radius >= height else y + radius
+        changed = False
+        if cur_y1 + 1 == target_y1 and cur_y0 + 1 == target_y0:
+            # Fast interior 1-row slide: if entering row == leaving row, sums are identical
+            r_add = horiz_rows[target_y1]
+            r_sub = horiz_rows[cur_y0]
+            cur_y1 = target_y1
+            cur_y0 = target_y0
+            if r_add != r_sub:
+                if r_add != zero_row:
+                    col_sums = list(map(add, col_sums, r_add))
+                if r_sub != zero_row:
+                    col_sums = list(map(sub, col_sums, r_sub))
+                changed = True
+        else:
+            while cur_y1 < target_y1:
+                cur_y1 += 1
+                r_add = horiz_rows[cur_y1]
+                if r_add != zero_row:
+                    col_sums = list(map(add, col_sums, r_add))
+                    changed = True
+            while cur_y0 < target_y0:
+                r_sub = horiz_rows[cur_y0]
+                if r_sub != zero_row:
+                    col_sums = list(map(sub, col_sums, r_sub))
+                    changed = True
+                cur_y0 += 1
+        span = cur_y1 - cur_y0 + 1
+        if not changed and span == prev_span and prev_out_row is not None:
+            out_rows.append(prev_out_row)
+        else:
+            prev_out_row = bytes(map(floordiv, col_sums, repeat(span)))
+            prev_span = span
+            out_rows.append(prev_out_row)
+
+    return b"".join(out_rows)
 
 
 def feather_mask_weights(
@@ -173,30 +456,116 @@ def feather_mask_weights(
     """Apply a fast separable box-blur feather of `radius` pixels (0 = exact binary mask)."""
     if radius <= 0:
         return weights
-    # Horizontal pass
-    horiz = bytearray(width * height)
-    for y in range(height):
-        row_off = y * width
-        for x in range(width):
-            x0 = 0 if x - radius < 0 else x - radius
-            x1 = width - 1 if x + radius >= width else x + radius
-            acc = 0
-            for xi in range(x0, x1 + 1):
-                acc += weights[row_off + xi]
-            horiz[row_off + x] = acc // (x1 - x0 + 1)
+    if _NP is not None:
+        return _feather_mask_weights_numpy(weights, width, height, radius)
+    return _feather_mask_weights_stdlib(weights, width, height, radius)
 
-    # Vertical pass
-    out = bytearray(width * height)
-    for y in range(height):
-        y0 = 0 if y - radius < 0 else y - radius
-        y1 = height - 1 if y + radius >= height else y + radius
-        span = y1 - y0 + 1
-        row_off = y * width
-        for x in range(width):
-            acc = 0
-            for yi in range(y0, y1 + 1):
-                acc += horiz[yi * width + x]
-            out[row_off + x] = acc // span
+
+def _composite_regional_rgb_numpy(
+    width: int,
+    height: int,
+    feathered: list[tuple[bytes, bytes]],
+    fallback_rgb: bytes,
+) -> bytes:
+    assert _NP is not None
+    total_pixels = width * height
+    w_sum = _NP.zeros(total_pixels, dtype=_NP.int32)
+    rgb_acc = _NP.zeros((total_pixels, 3), dtype=_NP.int32)
+
+    for fmask, rgb in feathered:
+        w = _NP.frombuffer(fmask, dtype=_NP.uint8).astype(_NP.int32)
+        w_sum += w
+        rgb_arr = _NP.frombuffer(rgb, dtype=_NP.uint8).reshape(total_pixels, 3).astype(_NP.int32)
+        rgb_acc += rgb_arr * w[:, None]
+
+    fb_arr = _NP.frombuffer(fallback_rgb, dtype=_NP.uint8).reshape(total_pixels, 3)
+    nonzero = w_sum > 0
+    safe_w = _NP.where(nonzero, w_sum, _NP.int32(1))
+    half = safe_w >> _NP.int32(1)
+    blended = ((rgb_acc + half[:, None]) // safe_w[:, None]).astype(_NP.uint8)
+    out = _NP.where(nonzero[:, None], blended, fb_arr)
+    return out.tobytes()
+
+
+def _composite_regional_rgb_stdlib(
+    width: int,
+    height: int,
+    feathered: list[tuple[bytes, bytes]],
+    fallback_rgb: bytes,
+) -> bytes:
+    total_pixels = width * height
+    all_ones = int.from_bytes(b"\xff" * total_pixels, "little")
+
+    nz_ints: list[int] = []
+    seen_i = 0
+    overlap_i = 0
+    for fmask, _ in feathered:
+        fm_bytes = bytes(fmask) if not isinstance(fmask, bytes) else fmask
+        nz_i = int.from_bytes(fm_bytes.translate(_NONZERO_TO_FF), "little")
+        overlap_i |= seen_i & nz_i
+        seen_i |= nz_i
+        nz_ints.append(nz_i)
+
+    unseen_i = all_ones ^ seen_i
+    unique_mask_i = all_ones ^ overlap_i
+
+    out_chs: list[bytearray] = []
+    for c in range(3):
+        ch_i = int.from_bytes(fallback_rgb[c::3], "little") & unseen_i
+        for nz_i, (_, rgb) in zip(nz_ints, feathered):
+            solo_i = nz_i & unique_mask_i
+            if solo_i:
+                ch_i |= int.from_bytes(rgb[c::3], "little") & solo_i
+        out_chs.append(bytearray(ch_i.to_bytes(total_pixels, "little")))
+
+    if overlap_i != 0:
+        overlap_bytes = overlap_i.to_bytes(total_pixels, "little")
+        overlap_count = overlap_bytes.count(255)
+        out_r, out_g, out_b = out_chs
+        if overlap_count <= total_pixels // 4:
+            pos = overlap_bytes.find(255, 0)
+            while pos != -1:
+                rgb_off = pos * 3
+                w_sum = 0
+                r_acc = 0
+                g_acc = 0
+                b_acc = 0
+                for fmask, rgb in feathered:
+                    w = fmask[pos]
+                    if w > 0:
+                        w_sum += w
+                        r_acc += rgb[rgb_off] * w
+                        g_acc += rgb[rgb_off + 1] * w
+                        b_acc += rgb[rgb_off + 2] * w
+                half = w_sum >> 1
+                out_r[pos] = (r_acc + half) // w_sum
+                out_g[pos] = (g_acc + half) // w_sum
+                out_b[pos] = (b_acc + half) // w_sum
+                pos = overlap_bytes.find(255, pos + 1)
+        else:
+            for pos in range(total_pixels):
+                if overlap_bytes[pos]:
+                    rgb_off = pos * 3
+                    w_sum = 0
+                    r_acc = 0
+                    g_acc = 0
+                    b_acc = 0
+                    for fmask, rgb in feathered:
+                        w = fmask[pos]
+                        if w > 0:
+                            w_sum += w
+                            r_acc += rgb[rgb_off] * w
+                            g_acc += rgb[rgb_off + 1] * w
+                            b_acc += rgb[rgb_off + 2] * w
+                    half = w_sum >> 1
+                    out_r[pos] = (r_acc + half) // w_sum
+                    out_g[pos] = (g_acc + half) // w_sum
+                    out_b[pos] = (b_acc + half) // w_sum
+
+    out = bytearray(total_pixels * 3)
+    out[0::3] = out_chs[0]
+    out[1::3] = out_chs[1]
+    out[2::3] = out_chs[2]
     return bytes(out)
 
 
@@ -221,33 +590,9 @@ def composite_regional_rgb(
         (feather_mask_weights(mask, width, height, feather_radius), rgb)
         for mask, rgb in regional_passes
     ]
-    total_pixels = width * height
-    out = bytearray(total_pixels * 3)
-
-    for px in range(total_pixels):
-        rgb_off = px * 3
-        w_sum = 0
-        r_acc = 0
-        g_acc = 0
-        b_acc = 0
-        for fmask, rgb in feathered:
-            w = fmask[px]
-            if w > 0:
-                w_sum += w
-                r_acc += rgb[rgb_off] * w
-                g_acc += rgb[rgb_off + 1] * w
-                b_acc += rgb[rgb_off + 2] * w
-        if w_sum == 0:
-            out[rgb_off] = fallback_rgb[rgb_off]
-            out[rgb_off + 1] = fallback_rgb[rgb_off + 1]
-            out[rgb_off + 2] = fallback_rgb[rgb_off + 2]
-        else:
-            half = w_sum // 2
-            out[rgb_off] = (r_acc + half) // w_sum
-            out[rgb_off + 1] = (g_acc + half) // w_sum
-            out[rgb_off + 2] = (b_acc + half) // w_sum
-
-    return bytes(out)
+    if _NP is not None:
+        return _composite_regional_rgb_numpy(width, height, feathered, fallback_rgb)
+    return _composite_regional_rgb_stdlib(width, height, feathered, fallback_rgb)
 
 
 def _pixel_l1_rgb(img_a: RgbaImage, img_b: RgbaImage, px: int) -> int:

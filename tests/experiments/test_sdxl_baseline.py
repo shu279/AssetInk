@@ -9,6 +9,7 @@ from __future__ import annotations
 from contextlib import nullcontext
 import io
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -16,6 +17,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 import zlib
 
 from experiments.generate_test_assets import (
@@ -23,6 +25,7 @@ from experiments.generate_test_assets import (
     generate_baseline_asset,
     render_baseline_sketch,
 )
+from experiments.hf_revision import is_commit_sha, resolve_hf_commit_hash
 from experiments.png_utils import (
     PNG_SIGNATURE,
     PngFormatError,
@@ -811,6 +814,132 @@ class TestPlanGpuVmIntegration(unittest.TestCase):
         self.assertIn("--machine-type=a3-highgpu-1g", h100.stdout)
         self.assertIn("nic-type=GVNIC", h100.stdout)
         self.assertIn("--provisioning-model=FLEX_START", h100.stdout)
+
+
+class TestHfRevisionResolution(unittest.TestCase):
+    SAMPLE_SHA = "462165984030d82259a11f4367a4eed129e94a7b"
+    ALT_SHA = "a" * 40
+
+    def test_pipe_commit_hash_and_component_snapshot_path(self) -> None:
+        self.assertTrue(is_commit_sha(self.SAMPLE_SHA))
+        self.assertFalse(is_commit_sha("main"))
+
+        pipe_direct = types.SimpleNamespace(_commit_hash=self.SAMPLE_SHA)
+        self.assertEqual(
+            resolve_hf_commit_hash("stabilityai/stable-diffusion-xl-base-1.0", pipe=pipe_direct),
+            self.SAMPLE_SHA,
+        )
+
+        # Component _name_or_path pointing into HF snapshot cache resolves SHA even when pipe._commit_hash is None
+        pipe_comp = types.SimpleNamespace(
+            _commit_hash=None,
+            unet=types.SimpleNamespace(
+                config={
+                    "_name_or_path": (
+                        f"/home/user/.cache/huggingface/hub/models--stabilityai--stable-diffusion-xl-base-1.0"
+                        f"/snapshots/{self.SAMPLE_SHA}/unet"
+                    )
+                }
+            ),
+        )
+        self.assertEqual(
+            resolve_hf_commit_hash("stabilityai/stable-diffusion-xl-base-1.0", pipe=pipe_comp),
+            self.SAMPLE_SHA,
+        )
+
+    def test_offline_local_hf_cache_refs_and_snapshot_fallback(self) -> None:
+        repo_id = "stabilityai/stable-diffusion-xl-base-1.0"
+        with tempfile.TemporaryDirectory() as tmp:
+            hub_dir = Path(tmp) / "hub"
+            model_dir = hub_dir / "models--stabilityai--stable-diffusion-xl-base-1.0"
+            refs_dir = model_dir / "refs"
+            snaps_dir = model_dir / "snapshots"
+            refs_dir.mkdir(parents=True)
+            (snaps_dir / self.SAMPLE_SHA).mkdir(parents=True)
+            (snaps_dir / self.SAMPLE_SHA / "model_index.json").write_text("{}", encoding="utf-8")
+            (refs_dir / "main").write_text(self.SAMPLE_SHA + "\n", encoding="utf-8")
+
+            # 1) refs/main resolves both None and "main" via HF_HUB_CACHE env var
+            with mock.patch.dict(os.environ, {"HF_HUB_CACHE": str(hub_dir)}, clear=False):
+                self.assertEqual(resolve_hf_commit_hash(repo_id), self.SAMPLE_SHA)
+                self.assertEqual(resolve_hf_commit_hash(repo_id, requested_revision="main"), self.SAMPLE_SHA)
+                # Unknown non-main branch falls back to requested_revision rather than main's SHA
+                self.assertEqual(resolve_hf_commit_hash(repo_id, requested_revision="custom-tag"), "custom-tag")
+
+            # 2) Explicit branch ref (refs/fp16) resolves its exact SHA
+            (refs_dir / "fp16").write_text(self.ALT_SHA + "\n", encoding="utf-8")
+            self.assertEqual(
+                resolve_hf_commit_hash(repo_id, requested_revision="fp16", cache_dir=hub_dir),
+                self.ALT_SHA,
+            )
+
+            # 3) Missing refs/main falls back cleanly to snapshots/<sha> folder name
+            (refs_dir / "main").unlink()
+            self.assertEqual(resolve_hf_commit_hash(repo_id, cache_dir=hub_dir), self.SAMPLE_SHA)
+
+            # 4) Explicit 40-char requested_revision returned directly even without cache
+            empty_cache = Path(tmp) / "empty_hub"
+            empty_cache.mkdir()
+            with mock.patch.dict(os.environ, {"HF_HUB_CACHE": str(empty_cache), "HF_HOME": str(empty_cache)}, clear=False):
+                self.assertEqual(
+                    resolve_hf_commit_hash(repo_id, requested_revision=self.ALT_SHA, cache_dir=empty_cache),
+                    self.ALT_SHA,
+                )
+                self.assertIsNone(
+                    resolve_hf_commit_hash("nonexistent-org/nonexistent-model-xyz", cache_dir=empty_cache)
+                )
+
+    def test_huggingface_hub_try_to_load_from_cache_and_local_git_dir(self) -> None:
+        repo_id = "stabilityai/stable-diffusion-xl-base-1.0"
+        fake_path = f"/cache/models--stabilityai--stable-diffusion-xl-base-1.0/snapshots/{self.SAMPLE_SHA}/model_index.json"
+        fake_hf = types.SimpleNamespace(
+            try_to_load_from_cache=mock.Mock(return_value=fake_path)
+        )
+        with mock.patch.dict(sys.modules, {"huggingface_hub": fake_hf}):
+            self.assertEqual(resolve_hf_commit_hash(repo_id), self.SAMPLE_SHA)
+            self.assertTrue(fake_hf.try_to_load_from_cache.called)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "local_sdxl"
+            git_refs = repo_dir / ".git" / "refs" / "heads"
+            git_refs.mkdir(parents=True)
+            (repo_dir / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            (git_refs / "main").write_text(self.ALT_SHA + "\n", encoding="utf-8")
+            self.assertEqual(resolve_hf_commit_hash(str(repo_dir)), self.ALT_SHA)
+
+    def test_sdxl_baseline_records_cache_commit_sha_when_pipe_lacks_commit_hash(self) -> None:
+        helper = TestGpuPolicyAndMockedCudaDiffusersBackend()
+        torch_ns, diffusers_ns, pil_mod, _ = helper._build_fake_cuda_modules(
+            device_name="NVIDIA A100-SXM4-40GB"
+        )
+        # Simulate modern Diffusers pipeline where pipe._commit_hash is absent / None
+        diffusers_ns.StableDiffusionXLImg2ImgPipeline._commit_hash = None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sketch = Path(tmp) / "s.png"
+            write_png_file(sketch, 64, 64, _make_sample_rgba(64, 64), color_type=6)
+            hub_dir = Path(tmp) / "hf_hub"
+            refs_dir = hub_dir / "models--stabilityai--stable-diffusion-xl-base-1.0" / "refs"
+            refs_dir.mkdir(parents=True)
+            (refs_dir / "main").write_text(self.SAMPLE_SHA + "\n", encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {"HF_HUB_CACHE": str(hub_dir)}, clear=False):
+                code, manifest, _ = run_baseline(
+                    RunConfig(
+                        input_path=sketch,
+                        output_dir=Path(tmp) / "out_rev",
+                        run_id="a100-cache-rev",
+                        strengths=(0.55,),
+                        backend="diffusers",
+                        device="cuda",
+                        local_files_only=True,
+                    ),
+                    backend=DiffusersSDXLBackend(
+                        torch_module=torch_ns, diffusers_module=diffusers_ns, pil_image_module=pil_mod
+                    ),
+                )
+            self.assertEqual(code, EXIT_OK)
+            self.assertEqual(manifest["model"]["resolved_revision"], self.SAMPLE_SHA)
 
 
 if __name__ == "__main__":

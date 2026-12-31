@@ -40,6 +40,7 @@ from experiments.generate_test_assets import (
     DEFAULT_PROMPT,
     DEFAULT_SEED,
 )
+from experiments.hf_revision import resolve_hf_commit_hash
 from experiments.png_utils import (
     PngFormatError,
     RgbaImage,
@@ -939,7 +940,11 @@ class DiffusersSDXLBackend:
         else:
             load_alloc = load_peak = load_reserved_peak = 0
 
-        resolved_revision = getattr(pipe, "_commit_hash", None) or config.model_revision
+        resolved_revision = resolve_hf_commit_hash(
+            config.model_id,
+            requested_revision=config.model_revision,
+            pipe=pipe,
+        )
         return LoadedModelInfo(
             execution_mode="gpu_diffusers",
             real_gpu_verified=real_gpu_verified,
