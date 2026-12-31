@@ -1,0 +1,164 @@
+{
+  "schema_version": "1.0",
+  "preset_id": "assetink-mvp-sdxl-preview-finish-v1",
+  "verification_status": "provisional_cpu_dry_run_pending_a100_h100",
+  "verification_note": "Selected from Diffusers/model.md constraints and verified via CPU --dry-run and mocked-CUDA unit tests. Final latency, VRAM peaks, visual quality, and StreamDiffusion feasibility must be confirmed on NVIDIA A100 or H100 before closing Issue #8.",
+  "hardware_policy": {
+    "allowed_gpus": [
+      "NVIDIA A100",
+      "NVIDIA H100"
+    ],
+    "allowed_gce_machine_types": [
+      "a2-highgpu-1g",
+      "a3-highgpu-1g"
+    ],
+    "recommended_dtype": "bf16"
+  },
+  "base_model": {
+    "model_id": "stabilityai/stable-diffusion-xl-base-1.0",
+    "variant": "fp16",
+    "dtype": "bf16",
+    "add_watermarker": false,
+    "tf32_enabled": true
+  },
+  "modes": {
+    "preview": {
+      "label": "SDXL + LCM-LoRA (6-step CFG-on preview, single-UNet adapter toggle)",
+      "engine": "diffusers_sdxl_lcm_lora",
+      "supported": true,
+      "scheduler": "lcm",
+      "scheduler_class": "LCMScheduler",
+      "lcm_lora": {
+        "enabled": true,
+        "repo": "latent-consistency/lcm-lora-sdxl",
+        "adapter_name": "lcm",
+        "adapter_scale": 1.0
+      },
+      "streamdiffusion": {
+        "enabled": false,
+        "reason": "Disabled by default for SDXL MVP: upstream StreamDiffusion primarily targets SD1.5/SD-Turbo and lacks verified out-of-the-box SDXL+IP-Adapter+ControlNet compatibility; additionally its default similarity filter (threshold 0.98) skips small incremental strokes (frames 6 and 7 of stroke_history_wood_metal.json). Re-evaluate on A100/H100 only with similar_image_filter=false if installed."
+      },
+      "defaults": {
+        "steps": 6,
+        "strength": 0.55,
+        "effective_steps": 3,
+        "guidance_scale": 1.5,
+        "seed": 42
+      },
+      "limits": {
+        "steps": { "min": 2, "max": 12 },
+        "strength": { "min": 0.2, "max": 1.0 },
+        "guidance_scale": { "min": 1.0, "max": 2.5 }
+      },
+      "supports_negative_prompt": true,
+      "negative_prompt_rule": "Effective only when guidance_scale > 1.0 (CFG enabled). If switched to guidance_scale=1.0 for minimum latency, GET /capabilities MUST report modes.preview.supports_negative_prompt=false.",
+      "supports_reference_image": true,
+      "reference_image_note": "Provisional: verify joint LCM-LoRA + InstantStyle/IP-Adapter quality and VRAM on A100/H100 (Issue #8 Session B). Fall back to text-only preview if artifacts appear.",
+      "supports_controlnet": false,
+      "supports_region_mask": true,
+      "supports_material_masks": true,
+      "alternative_no_cfg_fastest": {
+        "steps": 4,
+        "strength": 0.55,
+        "effective_steps": 2,
+        "guidance_scale": 1.0,
+        "supports_negative_prompt": false
+      }
+    },
+    "finish": {
+      "label": "SDXL Standard (30-step Euler CFG 7.5 high-quality finish)",
+      "engine": "diffusers_sdxl",
+      "supported": true,
+      "scheduler": "euler",
+      "scheduler_class": "EulerDiscreteScheduler",
+      "lcm_lora": {
+        "enabled": false
+      },
+      "reference_style_default": {
+        "candidate_primary": {
+          "method": "instantstyle",
+          "instantstyle_mode": "style_only",
+          "ip_adapter_repo": "h94/IP-Adapter",
+          "ip_adapter_subfolder": "sdxl_models",
+          "ip_adapter_weight": "ip-adapter_sdxl.bin",
+          "instantstyle_scale": 0.8,
+          "scale_spec": { "up": { "block_0": [0.0, 0.8, 0.0] } }
+        },
+        "candidate_fallback": {
+          "method": "text_only",
+          "reason": "Use text-only fallback if Issue #7 A100/H100 visual evaluation finds unacceptable subject leakage or no style benefit from reference image."
+        }
+      },
+      "defaults": {
+        "steps": 30,
+        "strength": 0.55,
+        "effective_steps": 16,
+        "guidance_scale": 7.5,
+        "seed": 42
+      },
+      "limits": {
+        "steps": { "min": 10, "max": 60 },
+        "strength": { "min": 0.1, "max": 1.0 },
+        "guidance_scale": { "min": 1.0, "max": 15.0 }
+      },
+      "supports_negative_prompt": true,
+      "negative_prompt_rule": "Effective when guidance_scale > 1.0 (default 7.5).",
+      "supports_reference_image": true,
+      "supports_controlnet": true,
+      "supports_region_mask": true,
+      "supports_material_masks": true
+    }
+  },
+  "switch_strategy": {
+    "mechanism": "single_resident_unet_lora_toggle_and_scheduler_swap",
+    "description": "Load SDXL base once at startup, load SDXL LCM-LoRA once via PEFT adapter ('lcm') without fusing weights into UNet, and pre-instantiate both LCMScheduler and EulerDiscreteScheduler configs.",
+    "reloads_base_weights": false,
+    "reloads_lora_weights": false,
+    "preview_to_finish_steps": [
+      "pipe.disable_lora()",
+      "pipe.scheduler = euler_scheduler"
+    ],
+    "finish_to_preview_steps": [
+      "pipe.enable_lora()",
+      "pipe.scheduler = lcm_scheduler"
+    ],
+    "expected_vram_behavior": "Zero duplicate UNet allocation during preview <-> finish switches; measure actual switch ms and peak VRAM on A100/H100 in Session B."
+  },
+  "unsupported_combinations": [
+    {
+      "combination": "sdxl_lcm_lora + guidance_scale <= 1.0 + negative_prompt",
+      "reason": "CFG is disabled at guidance_scale <= 1.0, so negative_prompt has zero effect (model.md). Report supports_negative_prompt=false if using guidance_scale=1.0."
+    },
+    {
+      "combination": "sdxl_lcm_lora + high guidance_scale (e.g. 7.5)",
+      "reason": "LCM-LoRA produces over-saturated/corrupted artifacts at standard SDXL CFG scales; keep guidance_scale in 1.0..2.0 (model.md)."
+    },
+    {
+      "combination": "streamdiffusion (default similar_image_filter=true, threshold=0.98) + small incremental fine-line strokes",
+      "reason": "Cosine similarity between consecutive frames after small fine-line edits (e.g. stroke_history_wood_metal.json frames 6 & 7) exceeds 0.99, causing the similarity filter to silently skip regeneration."
+    },
+    {
+      "combination": "streamdiffusion (cfg_type='none' or 'self') + user negative_prompt",
+      "reason": "StreamDiffusion cfg_type 'none' disables CFG and 'self' uses self-negative rather than user-specified negative_prompt; only 'full' or 'initialize' accepts user negative_prompt (model.md)."
+    },
+    {
+      "combination": "upstream StreamDiffusion + SDXL + IP-Adapter + InstantStyle + ControlNet",
+      "reason": "Upstream cumulo-autumn/StreamDiffusion is built for SD1.5/SD2.1/SD-Turbo and does not provide verified SDXL + IP-Adapter + InstantStyle + ControlNet support out of the box. Verify on A100/H100 before ever enabling."
+    },
+    {
+      "combination": "any non-A100/H100 NVIDIA GPU (L4, T4, V100, etc.)",
+      "reason": "Prohibited by AGENTS.md hardware policy; server and experiment CLIs reject non-A100/H100 CUDA devices."
+    }
+  ],
+  "issue_16_replay": {
+    "stroke_history_spec": "experiments/assets/stroke_history_wood_metal.json",
+    "render_frames_command": "python3 experiments/generate_test_assets.py --asset stroke-history --frames-dir experiments/runs/stroke_history_frames --size 1024",
+    "benchmark_command_gpu": ".venv-gpu/bin/python experiments/compare_preview_finish.py --backend diffusers --device cuda --dtype bf16 --output-dir experiments/runs/issue8-preview-finish --repeats 3",
+    "recommended_e2e_sequence_for_issue_16": [
+      "Replay frames 1..5 in preview mode (verify latency and progressive stylization)",
+      "Replay frames 6 & 7 (small incremental strokes) in preview mode (verify small strokes are NOT skipped)",
+      "Switch preview -> finish on frame 6/7 (verify no full model reload and compare finish quality)",
+      "Switch finish -> preview and continue drawing (verify clean return latency and no stale preview overwrite)"
+    ]
+  }
+}

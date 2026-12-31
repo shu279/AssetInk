@@ -1,0 +1,749 @@
+/**
+ * Document and Multi-Layer Store for AssetInk (Issues #3 & #5).
+ *
+ * Layer model (#5 contract for #6, #12, #13, #14, #15):
+ * - Up to 10 layers (MAX_LAYERS = 10) ordered bottom-to-top (index 0 = bottom, length-1 = top).
+ * - Each layer has a strictly monotonic, immutable layer_id ("layer_01", "layer_02", ...)
+ *   independent of z-order and never reused even after deletion.
+ * - Committed layer content is stored in two separate RGBA canvases of exact (width, height):
+ *     1. committedCanvas: confirmed AI generation results (#13)
+ *     2. drawingCanvas: user hand-drawn strokes (#3/#5)
+ *   Both are composited together (committed -> drawing) as the layer's generation input and
+ *   PNG export, and both are erased & restored together on the active layer.
+ * - Unconfirmed previews live in a completely separate display-only previewCanvas with
+ *   previewRevision. Showing, updating, or clearing a preview NEVER modifies drawingCanvas,
+ *   committedCanvas, editRevision, generation input, or undo history.
+ * - editRevision starts at 0 and increments by 1 on every committed state change for that
+ *   layer (brush stroke, eraser stroke, layer clear, generation commit, pixel undo/redo, or
+ *   undo-restore of a deleted layer).
+ */
+
+import { clamp, validateCanvasDimensions } from './coordinates.js';
+import { SemanticMaskBuffer, exportRegionMaskPngBase64 } from './semanticMask.js';
+
+export const DEFAULT_CANVAS_WIDTH = 512;
+export const DEFAULT_CANVAS_HEIGHT = 512;
+export const MAX_LAYERS = 10;
+
+function defaultCreateCanvas(width, height) {
+  if (typeof document === 'undefined') {
+    throw new Error('No document available; provide a custom createCanvas factory for headless use.');
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  return canvas;
+}
+
+export function stripPngDataUrlPrefix(dataUrl) {
+  const prefix = 'data:image/png;base64,';
+  return dataUrl.startsWith(prefix) ? dataUrl.slice(prefix.length) : dataUrl;
+}
+
+/**
+ * Decode a raw Base64 (or data:image/png;base64,...) PNG string into an HTMLImageElement.
+ * Shared helper for #10/#12/#13 preview and commit flows.
+ */
+export function decodePngBase64(pngBase64) {
+  return new Promise((resolve, reject) => {
+    if (typeof Image === 'undefined') {
+      reject(new Error('Image constructor is not available in this environment.'));
+      return;
+    }
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('Failed to decode PNG base64 image.'));
+    img.src = pngBase64.startsWith('data:')
+      ? pngBase64
+      : `data:image/png;base64,${pngBase64}`;
+  });
+}
+
+function getSourceDimensions(source) {
+  if (!source) return null;
+  const width = Number(source.naturalWidth || source.videoWidth || source.width);
+  const height = Number(source.naturalHeight || source.videoHeight || source.height);
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
+    return null;
+  }
+  return { width, height };
+}
+
+function writeSourceToContext(ctx, source, width, height) {
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = 1.0;
+  ctx.clearRect(0, 0, width, height);
+  if (typeof ImageData !== 'undefined' && source instanceof ImageData) {
+    ctx.putImageData(source, 0, 0);
+  } else {
+    ctx.drawImage(source, 0, 0, width, height);
+  }
+  ctx.restore();
+}
+
+export class LayerStore {
+  constructor({
+    width = DEFAULT_CANVAS_WIDTH,
+    height = DEFAULT_CANVAS_HEIGHT,
+    maxLayers = MAX_LAYERS,
+    createCanvas = defaultCreateCanvas,
+  } = {}) {
+    this.maxLayers = Math.max(1, maxLayers);
+    this._createCanvas = createCanvas;
+    this._listeners = new Set();
+    this._layerSeq = 0;
+    this.documentEpoch = 0;
+    this.paletteStore = null;
+    this.width = DEFAULT_CANVAS_WIDTH;
+    this.height = DEFAULT_CANVAS_HEIGHT;
+    this.layers = [];
+    this.activeLayerId = null;
+
+    this.resetDocument(width, height);
+  }
+
+  setPaletteStore(paletteStore) {
+    this.paletteStore = paletteStore || null;
+  }
+
+  /**
+   * Create a brand-new transparent RGBA document with exact integer pixel dimensions.
+   * Increments documentEpoch so #12 can reject in-flight responses from before reset.
+   */
+  resetDocument(width, height) {
+    const dims = validateCanvasDimensions(width, height);
+    this.documentEpoch += 1;
+    this.width = dims.width;
+    this.height = dims.height;
+    this._layerSeq = 0;
+    this.layers = [];
+
+    const initialLayer = this._createLayerRecord('レイヤー 1');
+    this.layers.push(initialLayer);
+    this.activeLayerId = initialLayer.id;
+    this._emit('document:reset', {
+      width: this.width,
+      height: this.height,
+      layerId: initialLayer.id,
+      documentEpoch: this.documentEpoch,
+    });
+    return initialLayer;
+  }
+
+  _createLayerRecord(name) {
+    this._layerSeq += 1;
+    const id = `layer_${String(this._layerSeq).padStart(2, '0')}`;
+
+    const drawingCanvas = this._createCanvas(this.width, this.height);
+    const drawingCtx = drawingCanvas.getContext('2d', { willReadFrequently: true });
+    drawingCtx.clearRect(0, 0, this.width, this.height);
+
+    const committedCanvas = this._createCanvas(this.width, this.height);
+    const committedCtx = committedCanvas.getContext('2d', { willReadFrequently: true });
+    committedCtx.clearRect(0, 0, this.width, this.height);
+
+    const compositeCanvas = this._createCanvas(this.width, this.height);
+    const compositeCtx = compositeCanvas.getContext('2d', { willReadFrequently: true });
+    compositeCtx.clearRect(0, 0, this.width, this.height);
+
+    return {
+      id,
+      name: name || `レイヤー ${this._layerSeq}`,
+      visible: true,
+      opacity: 1.0,
+      editRevision: 0,
+      autoPreviewEnabled: true,
+      drawingCanvas,
+      drawingCtx,
+      committedCanvas,
+      committedCtx,
+      compositeCanvas,
+      compositeCtx,
+      // Display-only preview overlay (never included in generation input or undo history).
+      previewCanvas: null,
+      previewCtx: null,
+      previewRevision: null,
+      previewRequestId: null,
+      previewVisible: true,
+      // Per-layer semantic material index map (Issue #6), exact (width, height).
+      semanticMask: new SemanticMaskBuffer(this.width, this.height),
+    };
+  }
+
+  getLayerSemanticMask(layerId = this.activeLayerId) {
+    const layer = this.getLayer(layerId);
+    if (!layer) throw new Error(`Unknown layerId: ${layerId}`);
+    return layer.semanticMask;
+  }
+
+  getLayers() {
+    return this.layers;
+  }
+
+  getLayer(layerId) {
+    return this.layers.find((layer) => layer.id === layerId) || null;
+  }
+
+  getLayerIndex(layerId) {
+    return this.layers.findIndex((layer) => layer.id === layerId);
+  }
+
+  getActiveLayer() {
+    return this.getLayer(this.activeLayerId) || this.layers[0] || null;
+  }
+
+  setActiveLayer(layerId) {
+    const layer = this.getLayer(layerId);
+    if (!layer) {
+      return { ok: false, reason: 'not_found', layerId };
+    }
+    const prevActiveLayerId = this.activeLayerId;
+    if (prevActiveLayerId === layer.id) {
+      return { ok: true, layerId: layer.id, prevActiveLayerId, changed: false };
+    }
+    this.activeLayerId = layer.id;
+    this._emit('layer:active', { layerId: layer.id, prevActiveLayerId });
+    return { ok: true, layerId: layer.id, prevActiveLayerId, changed: true };
+  }
+
+  /**
+   * Add a new transparent layer (up to maxLayers = 10).
+   * Attempting to add beyond maxLayers returns { ok: false, reason: 'max_layers_reached' }
+   * without touching any existing layer.
+   */
+  addLayer({ name, insertAboveActive = true, index = null } = {}) {
+    if (this.layers.length >= this.maxLayers) {
+      return {
+        ok: false,
+        reason: 'max_layers_reached',
+        maxLayers: this.maxLayers,
+        count: this.layers.length,
+      };
+    }
+
+    const prevActiveLayerId = this.activeLayerId;
+    const layer = this._createLayerRecord(name);
+
+    let insertIndex;
+    if (Number.isInteger(index)) {
+      insertIndex = clamp(index, 0, this.layers.length);
+    } else if (insertAboveActive) {
+      const activeIdx = this.getLayerIndex(this.activeLayerId);
+      insertIndex = activeIdx >= 0 ? activeIdx + 1 : this.layers.length;
+    } else {
+      insertIndex = this.layers.length;
+    }
+
+    this.layers.splice(insertIndex, 0, layer);
+    this.activeLayerId = layer.id;
+    this._emit('layers:change', {
+      action: 'add',
+      layerId: layer.id,
+      index: insertIndex,
+      count: this.layers.length,
+    });
+    return {
+      ok: true,
+      layer,
+      index: insertIndex,
+      prevActiveLayerId,
+    };
+  }
+
+  /**
+   * Remove a layer by immutable layerId (keeps at least 1 layer in the document).
+   * Preserves the LayerRecord's backing canvases so Undo can restore it bit-for-bit.
+   */
+  deleteLayer(layerId) {
+    if (this.layers.length <= 1) {
+      return { ok: false, reason: 'min_layers_reached', count: this.layers.length };
+    }
+    const idx = this.getLayerIndex(layerId);
+    if (idx < 0) {
+      return { ok: false, reason: 'not_found', layerId };
+    }
+
+    const prevActiveLayerId = this.activeLayerId;
+    const [removedLayer] = this.layers.splice(idx, 1);
+
+    if (this.activeLayerId === removedLayer.id) {
+      const nextIdx = Math.min(idx, this.layers.length - 1);
+      this.activeLayerId = this.layers[nextIdx].id;
+    }
+
+    this._emit('layers:change', {
+      action: 'delete',
+      layerId: removedLayer.id,
+      removedIndex: idx,
+      activeLayerId: this.activeLayerId,
+      count: this.layers.length,
+    });
+    return {
+      ok: true,
+      removedLayer,
+      removedIndex: idx,
+      prevActiveLayerId,
+      nextActiveLayerId: this.activeLayerId,
+    };
+  }
+
+  /**
+   * Re-insert an existing LayerRecord (used by Undo of deleteLayer / Redo of addLayer).
+   * Clears any stale preview and bumps editRevision when requested so pre-delete in-flight
+   * responses cannot attach to the restored layer.
+   */
+  restoreLayer(layerRecord, index, nextActiveLayerId = null, { bumpRevision = true } = {}) {
+    if (!layerRecord) {
+      return { ok: false, reason: 'invalid_layer' };
+    }
+    if (this.getLayer(layerRecord.id)) {
+      return { ok: false, reason: 'already_exists', layerId: layerRecord.id };
+    }
+    if (this.layers.length >= this.maxLayers) {
+      return { ok: false, reason: 'max_layers_reached', maxLayers: this.maxLayers };
+    }
+
+    const insertIndex = clamp(Number.isInteger(index) ? index : this.layers.length, 0, this.layers.length);
+    layerRecord.previewCanvas = null;
+    layerRecord.previewCtx = null;
+    layerRecord.previewRevision = null;
+    layerRecord.previewRequestId = null;
+    if (bumpRevision) {
+      layerRecord.editRevision += 1;
+    }
+
+    this.layers.splice(insertIndex, 0, layerRecord);
+    if (nextActiveLayerId && this.getLayer(nextActiveLayerId)) {
+      this.activeLayerId = nextActiveLayerId;
+    } else {
+      this.activeLayerId = layerRecord.id;
+    }
+
+    this._emit('layers:change', {
+      action: 'restore',
+      layerId: layerRecord.id,
+      index: insertIndex,
+      activeLayerId: this.activeLayerId,
+      count: this.layers.length,
+    });
+    return { ok: true, layer: layerRecord, index: insertIndex };
+  }
+
+  /**
+   * Reorder a layer by immutable layerId to target z-order index (0 = bottom, length-1 = top).
+   * Never mutates layer.id, editRevision, or pixel buffers.
+   */
+  moveLayer(layerId, toIndex) {
+    const fromIndex = this.getLayerIndex(layerId);
+    if (fromIndex < 0) {
+      return { ok: false, reason: 'not_found', layerId };
+    }
+    const targetIndex = clamp(Math.trunc(Number(toIndex)), 0, this.layers.length - 1);
+    if (fromIndex === targetIndex) {
+      return { ok: false, reason: 'no_change', layerId, fromIndex, toIndex: targetIndex };
+    }
+
+    const [layer] = this.layers.splice(fromIndex, 1);
+    this.layers.splice(targetIndex, 0, layer);
+    this._emit('layers:change', {
+      action: 'reorder',
+      layerId: layer.id,
+      fromIndex,
+      toIndex: targetIndex,
+    });
+    return { ok: true, layerId: layer.id, fromIndex, toIndex: targetIndex };
+  }
+
+  moveLayerUp(layerId) {
+    const idx = this.getLayerIndex(layerId);
+    if (idx < 0) return { ok: false, reason: 'not_found', layerId };
+    return this.moveLayer(layerId, idx + 1);
+  }
+
+  moveLayerDown(layerId) {
+    const idx = this.getLayerIndex(layerId);
+    if (idx < 0) return { ok: false, reason: 'not_found', layerId };
+    return this.moveLayer(layerId, idx - 1);
+  }
+
+  setLayerVisible(layerId, visible) {
+    const layer = this.getLayer(layerId);
+    if (!layer) return { ok: false, reason: 'not_found', layerId };
+    const next = Boolean(visible);
+    if (layer.visible === next) return { ok: true, layerId: layer.id, visible: next, changed: false };
+    layer.visible = next;
+    this._emit('layer:visibility', { layerId: layer.id, visible: next });
+    return { ok: true, layerId: layer.id, visible: next, changed: true };
+  }
+
+  setLayerAutoPreview(layerId, enabled) {
+    const layer = this.getLayer(layerId);
+    if (!layer) return { ok: false, reason: 'not_found', layerId };
+    const next = Boolean(enabled);
+    if (layer.autoPreviewEnabled === next) {
+      return { ok: true, layerId: layer.id, autoPreviewEnabled: next, changed: false };
+    }
+    layer.autoPreviewEnabled = next;
+    this._emit('layer:autoPreview', { layerId: layer.id, autoPreviewEnabled: next });
+    return { ok: true, layerId: layer.id, autoPreviewEnabled: next, changed: true };
+  }
+
+  setLayerPreviewVisible(layerId, visible) {
+    const layer = this.getLayer(layerId);
+    if (!layer) return { ok: false, reason: 'not_found', layerId };
+    const next = Boolean(visible);
+    if (layer.previewVisible === next) {
+      return { ok: true, layerId: layer.id, previewVisible: next, changed: false };
+    }
+    layer.previewVisible = next;
+    this._emit('layer:preview', { layerId: layer.id, previewVisible: next });
+    return { ok: true, layerId: layer.id, previewVisible: next, changed: true };
+  }
+
+  renameLayer(layerId, name) {
+    const layer = this.getLayer(layerId);
+    if (!layer) return { ok: false, reason: 'not_found', layerId };
+    const trimmed = String(name || '').trim();
+    if (!trimmed) return { ok: false, reason: 'empty_name', layerId };
+    if (layer.name === trimmed) return { ok: true, layerId: layer.id, name: trimmed, changed: false };
+    layer.name = trimmed;
+    this._emit('layer:rename', { layerId: layer.id, name: trimmed });
+    return { ok: true, layerId: layer.id, name: trimmed, changed: true };
+  }
+
+  /**
+   * Increment editRevision for a committed change on layerId and discard any now-stale
+   * temporary preview for that layer. Preview display/clear must NEVER call this.
+   */
+  incrementEditRevision(layerId) {
+    const layer = this.getLayer(layerId);
+    if (!layer) return -1;
+    layer.editRevision += 1;
+    layer.previewCanvas = null;
+    layer.previewCtx = null;
+    layer.previewRevision = null;
+    layer.previewRequestId = null;
+    this._emit('layer:revision', { layerId: layer.id, editRevision: layer.editRevision });
+    return layer.editRevision;
+  }
+
+  // --- Separate drawing & committed pixel accessors ---
+
+  getLayerDrawingImageData(layerId, rect = null) {
+    const layer = this.getLayer(layerId);
+    if (!layer) throw new Error(`Unknown layerId: ${layerId}`);
+    if (rect) {
+      return layer.drawingCtx.getImageData(rect.x, rect.y, rect.width, rect.height);
+    }
+    return layer.drawingCtx.getImageData(0, 0, this.width, this.height);
+  }
+
+  putLayerDrawingImageData(layerId, imageData, x = 0, y = 0) {
+    const layer = this.getLayer(layerId);
+    if (!layer) throw new Error(`Unknown layerId: ${layerId}`);
+    layer.drawingCtx.putImageData(imageData, x, y);
+  }
+
+  getLayerCommittedImageData(layerId, rect = null) {
+    const layer = this.getLayer(layerId);
+    if (!layer) throw new Error(`Unknown layerId: ${layerId}`);
+    if (rect) {
+      return layer.committedCtx.getImageData(rect.x, rect.y, rect.width, rect.height);
+    }
+    return layer.committedCtx.getImageData(0, 0, this.width, this.height);
+  }
+
+  putLayerCommittedImageData(layerId, imageData, x = 0, y = 0) {
+    const layer = this.getLayer(layerId);
+    if (!layer) throw new Error(`Unknown layerId: ${layerId}`);
+    layer.committedCtx.putImageData(imageData, x, y);
+  }
+
+  /**
+   * Composite committedCanvas + drawingCanvas into compositeCanvas (NEVER includes previewCanvas).
+   * This is the canonical image passed to next generation (#12/#13) and PNG export (#15).
+   */
+  getLayerCompositeCanvas(layerId = this.activeLayerId) {
+    const layer = this.getLayer(layerId);
+    if (!layer) throw new Error(`Unknown layerId: ${layerId}`);
+    const ctx = layer.compositeCtx;
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1.0;
+    ctx.clearRect(0, 0, this.width, this.height);
+    ctx.drawImage(layer.committedCanvas, 0, 0);
+    ctx.drawImage(layer.drawingCanvas, 0, 0);
+    ctx.restore();
+    return layer.compositeCanvas;
+  }
+
+  getLayerCompositeImageData(layerId = this.activeLayerId, rect = null) {
+    const canvas = this.getLayerCompositeCanvas(layerId);
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (rect) {
+      return ctx.getImageData(rect.x, rect.y, rect.width, rect.height);
+    }
+    return ctx.getImageData(0, 0, this.width, this.height);
+  }
+
+  // Backward-compatible #3 aliases
+  getLayerImageData(layerId, rect = null) {
+    return this.getLayerCompositeImageData(layerId, rect);
+  }
+
+  putLayerImageData(layerId, imageData, x = 0, y = 0) {
+    this.putLayerDrawingImageData(layerId, imageData, x, y);
+  }
+
+  // --- Display-only Preview API (with strict stale-response rejection) ---
+
+  /**
+   * Attach a temporary preview image to layerId ONLY if:
+   * 1. layerId still exists (rejects deleted layers)
+   * 2. expectedEditRevision === layer.editRevision (rejects stale/out-of-order responses)
+   * 3. source dimensions match exact (width, height)
+   *
+   * Never mutates drawingCanvas, committedCanvas, editRevision, or undo history.
+   */
+  applyPreview(layerId, expectedEditRevision, source, meta = {}) {
+    if (meta && meta.documentEpoch !== undefined && meta.documentEpoch !== this.documentEpoch) {
+      return {
+        accepted: false,
+        reason: 'stale_document_epoch',
+        layerId,
+        expectedDocumentEpoch: meta.documentEpoch,
+        currentDocumentEpoch: this.documentEpoch,
+      };
+    }
+
+    const layer = this.getLayer(layerId);
+    if (!layer) {
+      return {
+        accepted: false,
+        reason: 'layer_deleted',
+        layerId,
+        expectedRevision: expectedEditRevision,
+      };
+    }
+
+    if (!Number.isInteger(expectedEditRevision) || expectedEditRevision !== layer.editRevision) {
+      return {
+        accepted: false,
+        reason: 'stale_revision',
+        layerId: layer.id,
+        expectedRevision: expectedEditRevision,
+        currentRevision: layer.editRevision,
+      };
+    }
+
+    const dims = getSourceDimensions(source);
+    if (!dims || dims.width !== this.width || dims.height !== this.height) {
+      return {
+        accepted: false,
+        reason: 'dimension_mismatch',
+        layerId: layer.id,
+        expectedWidth: this.width,
+        expectedHeight: this.height,
+        actualWidth: dims ? dims.width : null,
+        actualHeight: dims ? dims.height : null,
+      };
+    }
+
+    if (!layer.previewCanvas) {
+      layer.previewCanvas = this._createCanvas(this.width, this.height);
+      layer.previewCtx = layer.previewCanvas.getContext('2d', { willReadFrequently: true });
+    }
+    writeSourceToContext(layer.previewCtx, source, this.width, this.height);
+    layer.previewRevision = expectedEditRevision;
+    layer.previewRequestId = meta?.requestId ?? null;
+
+    this._emit('layer:preview', {
+      action: 'apply',
+      layerId: layer.id,
+      editRevision: layer.editRevision,
+      requestId: layer.previewRequestId,
+    });
+    return {
+      accepted: true,
+      layerId: layer.id,
+      editRevision: layer.editRevision,
+      requestId: layer.previewRequestId,
+    };
+  }
+
+  clearPreview(layerId) {
+    const layer = this.getLayer(layerId);
+    if (!layer) return false;
+    if (!layer.previewCanvas && layer.previewRevision === null) {
+      return false;
+    }
+    layer.previewCanvas = null;
+    layer.previewCtx = null;
+    layer.previewRevision = null;
+    layer.previewRequestId = null;
+    this._emit('layer:preview', { action: 'clear', layerId: layer.id });
+    return true;
+  }
+
+  clearAllPreviews() {
+    let cleared = 0;
+    for (const layer of this.layers) {
+      if (layer.previewCanvas || layer.previewRevision !== null) {
+        layer.previewCanvas = null;
+        layer.previewCtx = null;
+        layer.previewRevision = null;
+        layer.previewRequestId = null;
+        cleared += 1;
+      }
+    }
+    if (cleared > 0) {
+      this._emit('layer:preview', { action: 'clear_all', count: cleared });
+    }
+    return cleared;
+  }
+
+  hasFreshPreview(layerId) {
+    const layer = this.getLayer(layerId);
+    return Boolean(layer && layer.previewCanvas && layer.previewRevision === layer.editRevision);
+  }
+
+  // --- Export & API Contract Helpers (#4, #12, #13, #15) ---
+
+  /**
+   * Export committed + drawing composite as raw standard Base64 8-bit straight-alpha RGBA PNG
+   * matching the shared #4 API contract (no data: URI prefix, never includes preview).
+   */
+  exportLayerPngBase64(layerId = this.activeLayerId) {
+    const composite = this.getLayerCompositeCanvas(layerId);
+    return stripPngDataUrlPrefix(composite.toDataURL('image/png'));
+  }
+
+  /**
+   * Export committed + drawing composite as an 8-bit RGBA PNG Blob (never includes preview).
+   */
+  exportLayerPngBlob(layerId = this.activeLayerId) {
+    let composite;
+    try {
+      composite = this.getLayerCompositeCanvas(layerId);
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    return new Promise((resolve, reject) => {
+      if (typeof composite.toBlob !== 'function') {
+        reject(new Error('HTMLCanvasElement.toBlob is not available in this environment.'));
+        return;
+      }
+      composite.toBlob((blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error('Failed to encode layer PNG blob.'));
+      }, 'image/png');
+    });
+  }
+
+  /**
+   * Export per-layer disjoint binary material masks matching docs/api/spec.md `materials[]`.
+   * Each mask is an exact (width, height) 8-bit RGBA PNG with inside=(255,255,255,255)
+   * and outside=(0,0,0,0), strictly separate from `region_mask_png_base64`.
+   */
+  exportLayerMaterials(
+    layerId = this.activeLayerId,
+    paletteStore = this.paletteStore,
+    { includeEmpty = false } = {}
+  ) {
+    const layer = this.getLayer(layerId);
+    if (!layer) {
+      throw new Error(`Unknown layerId: ${layerId}`);
+    }
+    if (!paletteStore) {
+      return [];
+    }
+    const present = layer.semanticMask.getPresentMaskIndices();
+    const out = [];
+    for (const mat of paletteStore.getMaterials()) {
+      if (!includeEmpty && !present.has(mat.maskIndex)) {
+        continue;
+      }
+      out.push({
+        id: mat.id,
+        name: mat.name,
+        prompt: mat.prompt,
+        color: mat.color,
+        palette_colors: mat.paletteColors.slice(),
+        opacity: mat.opacity,
+        mask_png_base64: layer.semanticMask.exportMaterialMaskPngBase64(
+          mat.maskIndex,
+          this._createCanvas
+        ),
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Produce the core layer payload fields matching the #4 POST /generate contract.
+   * Always uses committed + drawing composite (excludes previews), includes global &
+   * material prompts/masks, and keeps optional lasso `region_mask_png_base64` separate.
+   */
+  exportLayerApiInput(layerId = this.activeLayerId, options = {}) {
+    const layer = this.getLayer(layerId);
+    if (!layer) {
+      throw new Error(`Unknown layerId: ${layerId}`);
+    }
+    const ps = options.paletteStore || this.paletteStore;
+    return {
+      layer_id: layer.id,
+      edit_revision: layer.editRevision,
+      document_epoch: this.documentEpoch,
+      width: this.width,
+      height: this.height,
+      auto_preview_enabled: layer.autoPreviewEnabled,
+      image_png_base64: this.exportLayerPngBase64(layer.id),
+      global_prompt: ps ? ps.globalPrompt : '',
+      negative_prompt: ps ? ps.negativePrompt : '',
+      materials: ps
+        ? this.exportLayerMaterials(layer.id, ps, {
+            includeEmpty: Boolean(options.includeEmptyMaterials),
+          })
+        : [],
+      region_mask_png_base64: options.regionMaskCanvas
+        ? exportRegionMaskPngBase64(options.regionMaskCanvas, this.width, this.height)
+        : null,
+      reference_image: ps && ps.referenceImage ? { ...ps.referenceImage } : null,
+    };
+  }
+
+  /**
+   * Return lightweight metadata snapshot of all layers (bottom-to-top).
+   */
+  getLayerSummaries() {
+    return this.layers.map((layer, index) => ({
+      id: layer.id,
+      name: layer.name,
+      index,
+      visible: layer.visible,
+      opacity: layer.opacity,
+      editRevision: layer.editRevision,
+      autoPreviewEnabled: layer.autoPreviewEnabled,
+      previewVisible: layer.previewVisible,
+      hasPreview: Boolean(layer.previewCanvas && layer.previewRevision === layer.editRevision),
+      previewRequestId: layer.previewRequestId,
+      isActive: layer.id === this.activeLayerId,
+    }));
+  }
+
+  subscribe(listener) {
+    this._listeners.add(listener);
+    return () => {
+      this._listeners.delete(listener);
+    };
+  }
+
+  _emit(type, detail) {
+    for (const listener of this._listeners) {
+      listener({ type, detail });
+    }
+  }
+}
