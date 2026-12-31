@@ -27,6 +27,11 @@ import {
   compareLayerToExportedPng,
   initStorage,
 } from '../src/storage/index.js';
+import {
+  makePointerEvent,
+  createOffscreenSandbox,
+  enqueueTestSuite,
+} from './pointerTestHelper.js';
 
 function assert(condition, message) {
   if (!condition) {
@@ -229,21 +234,6 @@ async function waitFor(predicate, { timeoutMs = 2000, intervalMs = 10, label = '
   throw new Error(`Timed out waiting for ${label} after ${timeoutMs} ms`);
 }
 
-function makePointerEvent(type, { clientX, clientY, pointerId = 1, pointerType = 'pen', pressure = 0.5 } = {}) {
-  return new PointerEvent(type, {
-    bubbles: true,
-    cancelable: true,
-    pointerId,
-    pointerType,
-    isPrimary: true,
-    clientX,
-    clientY,
-    pressure,
-    button: 0,
-    buttons: type === 'pointerup' ? 0 : 1,
-  });
-}
-
 function dispatchCanvasStroke(engine, displayCanvas, canvasPoints, { pointerType = 'pen', pointerId = 81 } = {}) {
   const first = engine.canvasToScreen(canvasPoints[0][0], canvasPoints[0][1]);
   displayCanvas.dispatchEvent(
@@ -271,13 +261,7 @@ function dispatchCanvasStroke(engine, displayCanvas, canvasPoints, { pointerType
 }
 
 function createExportHarness({ width = 64, height = 64, fetchImpl = null, initialDpr = 1 } = {}) {
-  let sandbox = document.getElementById('export-test-sandbox');
-  if (!sandbox) {
-    sandbox = document.createElement('div');
-    sandbox.id = 'export-test-sandbox';
-    sandbox.style.cssText = 'position:fixed;left:-9999px;top:0;width:480px;height:360px;overflow:hidden;';
-    document.body.appendChild(sandbox);
-  }
+  const sandbox = createOffscreenSandbox('export-test-sandbox', { width: 480, height: 360 });
   sandbox.innerHTML = '';
 
   const viewportElement = document.createElement('div');
@@ -1031,4 +1015,4 @@ async function runExportTests() {
   window.__ASSETINK_EXPORT_TEST_RESULTS__ = report;
 }
 
-runExportTests();
+enqueueTestSuite(runExportTests);

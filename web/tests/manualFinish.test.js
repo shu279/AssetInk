@@ -19,6 +19,11 @@ import {
   createBeforeAfterCommitSample,
 } from '../src/editor/manualFinishController.js';
 import { mountEditorPanels } from '../src/editor/connectionPanel.js';
+import {
+  makePointerEvent,
+  createOffscreenSandbox,
+  enqueueTestSuite,
+} from './pointerTestHelper.js';
 
 function assert(condition, message) {
   if (!condition) {
@@ -194,21 +199,6 @@ function makeFinishSuccess(reqPayload, pngBase64, { width = 64, height = 64 } = 
   };
 }
 
-function makePointerEvent(type, { clientX, clientY, pointerId = 1, pointerType = 'pen', pressure = 0.5 } = {}) {
-  return new PointerEvent(type, {
-    bubbles: true,
-    cancelable: true,
-    pointerId,
-    pointerType,
-    isPrimary: true,
-    clientX,
-    clientY,
-    pressure,
-    button: 0,
-    buttons: type === 'pointerup' ? 0 : 1,
-  });
-}
-
 function dispatchCanvasPath(engine, displayCanvas, canvasPoints, { pointerType = 'pen', pointerId = 51 } = {}) {
   const first = engine.canvasToScreen(canvasPoints[0][0], canvasPoints[0][1]);
   displayCanvas.dispatchEvent(
@@ -246,18 +236,7 @@ function createDeferred() {
 }
 
 function createManualFinishHarness({ width = 64, height = 64, fetchImpl = null, initialDpr = 2 } = {}) {
-  let sandbox = document.getElementById('manual-finish-test-sandbox');
-  if (!sandbox) {
-    sandbox = document.createElement('div');
-    sandbox.id = 'manual-finish-test-sandbox';
-    sandbox.style.position = 'fixed';
-    sandbox.style.left = '-9999px';
-    sandbox.style.top = '0';
-    sandbox.style.width = '480px';
-    sandbox.style.height = '400px';
-    sandbox.style.overflow = 'hidden';
-    document.body.appendChild(sandbox);
-  }
+  const sandbox = createOffscreenSandbox('manual-finish-test-sandbox', { width: 480, height: 400 });
 
   const host = document.createElement('div');
   const vpEl = document.createElement('div');
@@ -1130,4 +1109,4 @@ async function runManualFinishTests() {
   window.__ASSETINK_MANUAL_FINISH_LIVE_TEST_RESULTS__ = { ...liveReport, skipped: 0, liveUrl };
 }
 
-runManualFinishTests();
+enqueueTestSuite(runManualFinishTests);

@@ -16,6 +16,11 @@ import {
   DEFAULT_INTERVAL_MS,
 } from '../src/editor/autoPreviewScheduler.js';
 import { mountEditorPanels } from '../src/editor/connectionPanel.js';
+import {
+  makePointerEvent,
+  createOffscreenSandbox,
+  enqueueTestSuite,
+} from './pointerTestHelper.js';
 
 function assert(condition, message) {
   if (!condition) {
@@ -236,21 +241,6 @@ function makeGenerateResponse(reqPayload, pngBase64, { width = 96, height = 96, 
   };
 }
 
-function makePointerEvent(type, { clientX, clientY, pointerId = 1, pointerType = 'pen', pressure = 0.5 } = {}) {
-  return new PointerEvent(type, {
-    bubbles: true,
-    cancelable: true,
-    pointerId,
-    pointerType,
-    isPrimary: true,
-    clientX,
-    clientY,
-    pressure,
-    button: 0,
-    buttons: type === 'pointerup' ? 0 : 1,
-  });
-}
-
 function drawCanvasStroke(engine, displayCanvas, canvasPoints, { pointerType = 'pen', pointerId = 31 } = {}) {
   const first = engine.canvasToScreen(canvasPoints[0][0], canvasPoints[0][1]);
   displayCanvas.dispatchEvent(
@@ -308,18 +298,7 @@ function createAutoPreviewHarness({
   decodePng = undefined,
   mockOptionsProvider = null,
 } = {}) {
-  let sandbox = document.getElementById('autopreview-test-sandbox');
-  if (!sandbox) {
-    sandbox = document.createElement('div');
-    sandbox.id = 'autopreview-test-sandbox';
-    sandbox.style.position = 'fixed';
-    sandbox.style.left = '-9999px';
-    sandbox.style.top = '0';
-    sandbox.style.width = '480px';
-    sandbox.style.height = '400px';
-    sandbox.style.overflow = 'hidden';
-    document.body.appendChild(sandbox);
-  }
+  const sandbox = createOffscreenSandbox('autopreview-test-sandbox', { width: 480, height: 400 });
 
   const host = document.createElement('div');
   const vpEl = document.createElement('div');
@@ -1252,4 +1231,4 @@ async function runAutoPreviewTests() {
   window.__ASSETINK_AUTOPREVIEW_LIVE_TEST_RESULTS__ = { ...liveReport, skipped: 0, liveUrl };
 }
 
-runAutoPreviewTests();
+enqueueTestSuite(runAutoPreviewTests);

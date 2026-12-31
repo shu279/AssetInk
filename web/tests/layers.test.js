@@ -6,6 +6,7 @@
 
 import { CanvasEngine, TOOLS } from '../src/canvas/engine.js';
 import { createLayersPanel } from '../src/canvas/layersPanel.js';
+import { makePointerEvent } from './pointerTestHelper.js';
 
 function assert(condition, message) {
   if (!condition) throw new Error(message || 'Assertion failed');
@@ -90,12 +91,9 @@ function createLayerTestEngine({ width = 120, height = 120 } = {}) {
 function drawLine(engine, points, pointerId = 1) {
   const first = engine.canvasToScreen(points[0].x, points[0].y);
   engine.displayCanvas.dispatchEvent(
-    new PointerEvent('pointerdown', {
-      bubbles: true,
-      cancelable: true,
+    makePointerEvent('pointerdown', {
       pointerId,
       pointerType: 'pen',
-      isPrimary: true,
       clientX: first.clientX,
       clientY: first.clientY,
       pressure: 0.5,
@@ -106,12 +104,9 @@ function drawLine(engine, points, pointerId = 1) {
   for (let i = 1; i < points.length; i += 1) {
     const scr = engine.canvasToScreen(points[i].x, points[i].y);
     engine.displayCanvas.dispatchEvent(
-      new PointerEvent('pointermove', {
-        bubbles: true,
-        cancelable: true,
+      makePointerEvent('pointermove', {
         pointerId,
         pointerType: 'pen',
-        isPrimary: true,
         clientX: scr.clientX,
         clientY: scr.clientY,
         pressure: 0.5,
@@ -122,12 +117,9 @@ function drawLine(engine, points, pointerId = 1) {
   }
   const last = engine.canvasToScreen(points[points.length - 1].x, points[points.length - 1].y);
   engine.displayCanvas.dispatchEvent(
-    new PointerEvent('pointerup', {
-      bubbles: true,
-      cancelable: true,
+    makePointerEvent('pointerup', {
       pointerId,
       pointerType: 'pen',
-      isPrimary: true,
       clientX: last.clientX,
       clientY: last.clientY,
       pressure: 0,

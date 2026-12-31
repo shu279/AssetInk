@@ -27,6 +27,11 @@ import {
   loadProjectIntoApp,
   initStorage,
 } from '../src/storage/index.js';
+import {
+  makePointerEvent,
+  createOffscreenSandbox,
+  enqueueTestSuite,
+} from './pointerTestHelper.js';
 
 function assert(condition, message) {
   if (!condition) {
@@ -192,21 +197,6 @@ function makeCapabilitiesBody() {
   };
 }
 
-function makePointerEvent(type, { clientX, clientY, pointerId = 1, pointerType = 'pen', pressure = 0.5 } = {}) {
-  return new PointerEvent(type, {
-    bubbles: true,
-    cancelable: true,
-    pointerId,
-    pointerType,
-    isPrimary: true,
-    clientX,
-    clientY,
-    pressure,
-    button: 0,
-    buttons: type === 'pointerup' ? 0 : 1,
-  });
-}
-
 function dispatchCanvasStroke(engine, displayCanvas, canvasPoints, { pointerType = 'pen', pointerId = 71 } = {}) {
   const first = engine.canvasToScreen(canvasPoints[0][0], canvasPoints[0][1]);
   displayCanvas.dispatchEvent(
@@ -313,13 +303,7 @@ function assertFullDocumentSnapshotEqual(actual, expected, label = 'snapshot') {
 }
 
 function createStorageHarness({ width = 64, height = 64, fetchImpl = null, initialDpr = 2 } = {}) {
-  let sandbox = document.getElementById('storage-test-sandbox');
-  if (!sandbox) {
-    sandbox = document.createElement('div');
-    sandbox.id = 'storage-test-sandbox';
-    sandbox.style.cssText = 'position:fixed;left:-9999px;top:0;width:480px;height:360px;overflow:hidden;';
-    document.body.appendChild(sandbox);
-  }
+  const sandbox = createOffscreenSandbox('storage-test-sandbox', { width: 480, height: 360 });
   sandbox.innerHTML = '';
 
   const viewportElement = document.createElement('div');
@@ -1117,4 +1101,4 @@ async function runStorageTests() {
   window.__ASSETINK_STORAGE_TEST_RESULTS__ = report;
 }
 
-runStorageTests();
+enqueueTestSuite(runStorageTests);

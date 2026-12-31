@@ -30,6 +30,11 @@ import { PointerDiagnosticsTracker } from '../src/canvas/diagnostics.js';
 import { CanvasEngine, TOOLS } from '../src/canvas/engine.js';
 import { registerLayerTests } from './layers.test.js';
 import { registerMaterialTests } from './materials.test.js';
+import {
+  makePointerEvent,
+  installPointerCaptureMock,
+  enqueueTestSuite,
+} from './pointerTestHelper.js';
 
 function assert(condition, message) {
   if (!condition) {
@@ -127,41 +132,6 @@ function createTestEngine({ width = 160, height = 160, viewportWidth = 400, view
       vpEl.remove();
     },
   };
-}
-
-function makePointerEvent(type, {
-  clientX,
-  clientY,
-  pointerId = 1,
-  pointerType = 'pen',
-  pressure = 0.5,
-  tiltX = 0,
-  tiltY = 0,
-  button = 0,
-  buttons = 1,
-  coalesced = null,
-} = {}) {
-  const ev = new PointerEvent(type, {
-    bubbles: true,
-    cancelable: true,
-    pointerId,
-    pointerType,
-    isPrimary: true,
-    clientX,
-    clientY,
-    pressure,
-    tiltX,
-    tiltY,
-    button,
-    buttons,
-  });
-  if (Array.isArray(coalesced)) {
-    Object.defineProperty(ev, 'getCoalescedEvents', {
-      value: () => coalesced,
-      configurable: true,
-    });
-  }
-  return ev;
 }
 
 function dispatchStroke(engine, points, options = {}) {
@@ -593,6 +563,71 @@ test('5. PointerEvent pen + getCoalescedEvents + Sidecar-as-mouse + Diagnostics 
   }
 });
 
+test('5b. Pressure-size dual check (pressureAffectsSize=true): Chrome-style pen modulates width & Safari-style Sidecar mouse keeps fixed width', () => {
+  const ctx = createTestEngine({ width: 160, height: 160 });
+  try {
+    const { engine } = ctx;
+    engine.setTool(TOOLS.BRUSH);
+    engine.setBrushColor('#2563EB');
+    engine.setBrushSize(24);
+    engine.setBrushOpacity(1.0);
+    engine.setPressureAffectsSize(true);
+
+    // (a) Chrome-style Apple Pencil pen input with varying pressure (0.1 -> 0.55 -> 1.0) & tilt
+    // At baseSize=24:
+    // - pressure=0.1 => effective diameter 24 * (0.25 + 0.75 * 0.1) = 7.8px (radius 3.9px)
+    // - pressure=1.0 => effective diameter 24px (radius 12px)
+    dispatchStroke(
+      engine,
+      [
+        { x: 24, y: 40, pressure: 0.1, tiltX: 41, tiltY: -9 },
+        { x: 80, y: 40, pressure: 0.55, tiltX: 54, tiltY: 18 },
+        { x: 136, y: 40, pressure: 1.0, tiltX: 66, tiltY: 47 },
+      ],
+      { pointerId: 21, pointerType: 'pen' }
+    );
+
+    // (b) Safari-style Sidecar mouse input (pointerType='mouse', constant 0.5 down/move -> 0 up)
+    // Even with pressureAffectsSize=true, mouse MUST retain exact fixed 24px width (radius 12px)!
+    dispatchStroke(
+      engine,
+      [
+        { x: 24, y: 112, pressure: 0.5, tiltX: 0, tiltY: 0 },
+        { x: 80, y: 112, pressure: 0.5, tiltX: 0, tiltY: 0 },
+        { x: 136, y: 112, pressure: 0.5, tiltX: 0, tiltY: 0 },
+      ],
+      { pointerId: 22, pointerType: 'mouse', pressure: 0.5, tiltX: 0, tiltY: 0 }
+    );
+
+    const img = engine.getActiveLayerImageData();
+
+    // Chrome-style pen: light start (24, 40) is thin (9px offset transparent), heavy end (136, 40) is full 24px wide
+    assertEqual(getPixel(img, 24, 40)[3], 255, 'pen light start center painted');
+    assertEqual(getPixel(img, 24, 49)[3], 0, 'pen light start stays narrow (9px offset transparent)');
+    assertEqual(getPixel(img, 136, 40)[3], 255, 'pen heavy end center painted');
+    assertEqual(getPixel(img, 136, 49)[3], 255, 'pen heavy end reaches full 24px width (9px offset painted)');
+
+    // Safari-style Sidecar mouse: full 24px fixed width across start, middle, and end (9px offset painted everywhere)
+    for (const x of [24, 80, 136]) {
+      assertEqual(getPixel(img, x, 112)[3], 255, `mouse fixed-width center painted at x=${x}`);
+      assertEqual(getPixel(img, x, 121)[3], 255, `mouse keeps exact 24px width (9px offset painted) at x=${x}`);
+    }
+
+    // Diagnostics tracks both Chrome pen variation and Safari Sidecar constant mouse accurately
+    const snap = engine.diagnostics.getSnapshot();
+    assert(snap.pointerStats.pen && snap.pointerStats.pen.pressure.varies === true, 'pen pressure varies=true');
+    assert(snap.pointerStats.pen.tiltX.varies === true && snap.pointerStats.pen.tiltY.varies === true, 'pen tilt varies=true');
+    assert(snap.pointerStats.mouse, 'mouse stats recorded');
+    assertNear(snap.pointerStats.mouse.pressure.min, 0.5, 1e-6, 'Safari mouse pressure min=0.5');
+    assertNear(snap.pointerStats.mouse.pressure.max, 0.5, 1e-6, 'Safari mouse pressure max=0.5');
+    assertEqual(snap.pointerStats.mouse.pressure.varies, false, 'Safari mouse pressure varies=false');
+    assertEqual(snap.pointerStats.mouse.tiltX.varies, false, 'Safari mouse tiltX varies=false');
+    assertEqual(snap.pointerStats.mouse.tiltY.varies, false, 'Safari mouse tiltY varies=false');
+  } finally {
+    ctx.cleanup();
+  }
+});
+
 test('6. Zoom, pan, resize, and DPR transitions hit exact pen-tip coordinates without altering image dimensions', () => {
   const ctx = createTestEngine({ width: 200, height: 150, viewportWidth: 400, viewportHeight: 300, initialDpr: 2 });
   try {
@@ -841,22 +876,29 @@ test('11. Light pen pointerup (pressure=0) avoids full-size tail blob & sync los
     engine.setBrushSize(24);
     engine.setPressureAffectsSize(true);
 
-    // Simulate a browser that dispatches lostpointercapture synchronously inside releasePointerCapture
+    // Simulate a browser (such as Safari/WebKit) that rejects setPointerCapture on synthetic
+    // pointerIds with NotFoundError and dispatches lostpointercapture synchronously inside releasePointerCapture.
     let captureReleased = false;
-    displayCanvas.hasPointerCapture = () => true;
-    displayCanvas.releasePointerCapture = (pid) => {
-      captureReleased = true;
-      displayCanvas.dispatchEvent(
-        makePointerEvent('lostpointercapture', {
-          clientX: 0,
-          clientY: 0,
-          pointerId: pid,
-          pointerType: 'pen',
-          pressure: 0,
-          buttons: 0,
-        })
-      );
-    };
+    const restoreCapture = installPointerCaptureMock(displayCanvas, {
+      setPointerCapture: () => {
+        throw new DOMException('No active pointer with the given id is found.', 'NotFoundError');
+      },
+      hasPointerCapture: () => true,
+      releasePointerCapture: (pid) => {
+        captureReleased = true;
+        displayCanvas.dispatchEvent(
+          makePointerEvent('lostpointercapture', {
+            clientX: 0,
+            clientY: 0,
+            pointerId: pid,
+            pointerType: 'pen',
+            pressure: 0,
+            buttons: 0,
+          })
+        );
+      },
+    });
+    try {
 
     const p0 = engine.canvasToScreen(30, 60);
     const p1 = engine.canvasToScreen(90, 60);
@@ -900,6 +942,9 @@ test('11. Light pen pointerup (pressure=0) avoids full-size tail blob & sync los
     // Synchronous lostpointercapture during normal release must NOT record an interruption
     assert(captureReleased, 'releasePointerCapture called');
     assertEqual(engine.diagnostics.getSnapshot().interruptions.length, 0, 'normal pointerup must not log interruption');
+    } finally {
+      restoreCapture();
+    }
   } finally {
     ctx.cleanup();
   }
@@ -946,4 +991,4 @@ async function runAll() {
   window.__ASSETINK_TEST_RESULTS__ = report;
 }
 
-runAll();
+enqueueTestSuite(runAll);

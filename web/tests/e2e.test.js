@@ -35,6 +35,11 @@ import {
   compareLayerToExportedPng,
   assertProjectContainsNoSecretsOrTransient,
 } from '../src/storage/index.js';
+import {
+  makePointerEvent,
+  createOffscreenSandbox,
+  enqueueTestSuite,
+} from './pointerTestHelper.js';
 
 function assert(condition, message) {
   if (!condition) throw new Error(message || 'Assertion failed');
@@ -251,21 +256,6 @@ function makeGenResp(payload, pngB64, { width = 64, height = 64, gpuMs = 24.0 } 
   };
 }
 
-function makePointerEvent(type, { clientX, clientY, pointerId = 91, pointerType = 'pen', pressure = 0.5 } = {}) {
-  return new PointerEvent(type, {
-    bubbles: true,
-    cancelable: true,
-    pointerId,
-    pointerType,
-    isPrimary: true,
-    clientX,
-    clientY,
-    pressure,
-    button: 0,
-    buttons: type === 'pointerup' ? 0 : 1,
-  });
-}
-
 function strokePath(engine, displayCanvas, points, { pointerType = 'pen', pointerId = 91, pressure = 0.5 } = {}) {
   const p0 = engine.canvasToScreen(points[0][0], points[0][1]);
   displayCanvas.dispatchEvent(
@@ -297,13 +287,7 @@ function createIntegratedAppHarness({
   autoStart = false,
   initialDpr = 1,
 } = {}) {
-  let sandbox = document.getElementById('e2e-test-sandbox');
-  if (!sandbox) {
-    sandbox = document.createElement('div');
-    sandbox.id = 'e2e-test-sandbox';
-    sandbox.style.cssText = 'position:fixed;left:-9999px;top:0;width:520px;height:400px;overflow:hidden;';
-    document.body.appendChild(sandbox);
-  }
+  const sandbox = createOffscreenSandbox('e2e-test-sandbox', { width: 520, height: 400 });
   sandbox.innerHTML = '';
 
   const vpEl = document.createElement('div');
@@ -857,4 +841,4 @@ async function runE2eSuite() {
   window.__ASSETINK_E2E_LIVE_TEST_RESULTS__ = { ...liveReport, skipped: 0, liveUrl };
 }
 
-runE2eSuite();
+enqueueTestSuite(runE2eSuite);

@@ -23,6 +23,11 @@ import {
   CONNECTION_STATES,
 } from '../src/editor/connectionManager.js';
 import { mountEditorPanels } from '../src/editor/connectionPanel.js';
+import {
+  makePointerEvent,
+  createOffscreenSandbox,
+  enqueueTestSuite,
+} from './pointerTestHelper.js';
 
 function assert(condition, message) {
   if (!condition) {
@@ -228,21 +233,6 @@ function makeGenerateSuccessBody(reqPayload, outputBase64, { width = 96, height 
   };
 }
 
-function makePointerEvent(type, { clientX, clientY, pointerId = 1, pointerType = 'pen', pressure = 0.5 } = {}) {
-  return new PointerEvent(type, {
-    bubbles: true,
-    cancelable: true,
-    pointerId,
-    pointerType,
-    isPrimary: true,
-    clientX,
-    clientY,
-    pressure,
-    button: 0,
-    buttons: type === 'pointerup' ? 0 : 1,
-  });
-}
-
 function drawCanvasStroke(engine, displayCanvas, canvasPoints, { pointerType = 'pen', pointerId = 11 } = {}) {
   assert(canvasPoints.length >= 2, 'drawCanvasStroke requires at least 2 points');
   const first = engine.canvasToScreen(canvasPoints[0][0], canvasPoints[0][1]);
@@ -281,18 +271,7 @@ function drawCanvasStroke(engine, displayCanvas, canvasPoints, { pointerType = '
 }
 
 function createEditorTestHarness({ width = 96, height = 96, fetchImpl, storage = createMemoryStorage() } = {}) {
-  let sandbox = document.getElementById('editor-test-sandbox');
-  if (!sandbox) {
-    sandbox = document.createElement('div');
-    sandbox.id = 'editor-test-sandbox';
-    sandbox.style.position = 'fixed';
-    sandbox.style.left = '-9999px';
-    sandbox.style.top = '0';
-    sandbox.style.width = '480px';
-    sandbox.style.height = '400px';
-    sandbox.style.overflow = 'hidden';
-    document.body.appendChild(sandbox);
-  }
+  const sandbox = createOffscreenSandbox('editor-test-sandbox', { width: 480, height: 400 });
 
   const host = document.createElement('div');
   const vpEl = document.createElement('div');
@@ -1418,4 +1397,4 @@ async function runEditorTests() {
   await runLiveSuite();
 }
 
-runEditorTests();
+enqueueTestSuite(runEditorTests);
