@@ -5,7 +5,7 @@
 - 作業を始める前に毎回 [manage-git-workflow](.agents/skills/manage-git-workflow/SKILL.md) を読む。
 
 # GitHub Issue
-- 作業の着手・再開時は [manage-github-issues](.agents/skills/manage-github-issues/SKILL.md) を読む。作業の分割、進展・失敗・中断の記録、引き継ぎや完了報告の前、Issue の作成・更新・クローズにも使う。実験の提案、仮説、比較条件、実行計画は担当 Issue に書く。
+- 作業の開始・再開時や、次に取り組む課題を選ぶときは [manage-github-issues](.agents/skills/manage-github-issues/SKILL.md) を使う。作業の分割、進展・失敗・中断の記録、引き継ぎや完了報告の前、Issue の作成・更新・クローズにも使う。実験の提案、仮説、比較条件、実行計画は担当 Issue に書く。
 
 # Subagents
 - サブエージェントに作業を任せるときは [select-subagent-model](.agents/skills/select-subagent-model/SKILL.md) を使う。
