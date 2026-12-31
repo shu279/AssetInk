@@ -951,7 +951,9 @@ class DiffusersStyleComparisonBackend:
                 )
 
             pipe.scheduler = self._build_scheduler(diffusers_mod, pipe, config.scheduler)
-            pipe = pipe.to(config.device)
+            # Explicitly cast all components (e.g. text_encoder_2 loaded from fp16 variant) to torch_dtype.
+            pipe = pipe.to(device=config.device, dtype=torch_dtype)
+            self._torch_dtype = torch_dtype
             if hasattr(pipe, "set_progress_bar_config"):
                 pipe.set_progress_bar_config(disable=True)
             if config.device == "cuda":
@@ -1037,6 +1039,8 @@ class DiffusersStyleComparisonBackend:
                     if config.ip_adapter_revision:
                         ip_kwargs["revision"] = config.ip_adapter_revision
                     pipe.load_ip_adapter(config.ip_adapter_repo, **ip_kwargs)
+                    pipe = pipe.to(device=self._device, dtype=self._torch_dtype)
+                    self._pipe = pipe
                     self._ip_adapter_loaded = True
 
                 if condition == "ip_adapter":

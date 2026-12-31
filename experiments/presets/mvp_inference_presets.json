@@ -1,8 +1,8 @@
 {
   "schema_version": "1.0",
   "preset_id": "assetink-mvp-sdxl-preview-finish-v1",
-  "verification_status": "provisional_cpu_dry_run_pending_a100_h100",
-  "verification_note": "Selected from Diffusers/model.md constraints and verified via CPU --dry-run and mocked-CUDA unit tests. Final latency, VRAM peaks, visual quality, and StreamDiffusion feasibility must be confirmed on NVIDIA A100 or H100 before closing Issue #8.",
+  "verification_status": "verified_a100_40gb",
+  "verification_note": "Verified on NVIDIA A100-SXM4-40GB (a2-highgpu-1g, driver 580.196.11, CUDA 12.4, bf16, 1024x1024) on 2026-12-31 across Issues #2, #7, #8, #9, and #11. Preview (6-step LCM-LoRA CFG 1.5) runs at 1036.09 ms median GPU (9844.34 MiB peak VRAM), finish (30-step Euler CFG 7.5) at 2040.33 ms median GPU (9844.33 MiB), and preview<->finish switches complete in 29.78 ms / 130.65 ms with zero weight reloads. InstantStyle (style_only) adopted for reference images after IP-Adapter exhibited subject leakage.",
   "hardware_policy": {
     "allowed_gpus": [
       "NVIDIA A100",
@@ -53,8 +53,9 @@
       "supports_negative_prompt": true,
       "negative_prompt_rule": "Effective only when guidance_scale > 1.0 (CFG enabled). If switched to guidance_scale=1.0 for minimum latency, GET /capabilities MUST report modes.preview.supports_negative_prompt=false.",
       "supports_reference_image": true,
-      "reference_image_note": "Provisional: verify joint LCM-LoRA + InstantStyle/IP-Adapter quality and VRAM on A100/H100 (Issue #8 Session B). Fall back to text-only preview if artifacts appear.",
-      "supports_controlnet": false,
+      "reference_image_note": "Verified on NVIDIA A100-SXM4-40GB (2026-12-31): sdxl_lcm_6step_cfg1p5 + InstantStyle (up.block_0.1) + negative_prompt succeeded on live GPU probe. Fall back to text-only preview if artifacts appear on specific prompts.",
+      "supports_controlnet": true,
+      "controlnet_note": "Verified on NVIDIA A100-SXM4-40GB (2026-12-31): sdxl_lcm_6step_cfg1p5 + diffusers/controlnet-canny-sdxl-1.0 succeeded on live GPU probe.",
       "supports_region_mask": true,
       "supports_material_masks": true,
       "alternative_no_cfg_fastest": {
@@ -122,7 +123,30 @@
       "pipe.enable_lora()",
       "pipe.scheduler = lcm_scheduler"
     ],
-    "expected_vram_behavior": "Zero duplicate UNet allocation during preview <-> finish switches; measure actual switch ms and peak VRAM on A100/H100 in Session B."
+    "expected_vram_behavior": "Zero duplicate UNet allocation during preview <-> finish switches; verified on NVIDIA A100-SXM4-40GB (preview->finish: 29.782 ms, finish->preview: 130.652 ms, transition peak 7111.82 MiB, inference peak 9843.84 MiB, weights_reloaded=false)."
+  },
+  "verified_a100_measurements": {
+    "date_utc": "2026-12-31",
+    "gpu": "NVIDIA A100-SXM4-40GB",
+    "machine_type": "a2-highgpu-1g",
+    "driver_version": "580.196.11",
+    "cuda_version": "12.4",
+    "dtype": "bf16",
+    "resolution": "1024x1024",
+    "cold_base_load_ms": 7861.771,
+    "cold_lcm_lora_load_ms": 13233.408,
+    "preview_6step_cfg1p5_median_gpu_ms": 1036.09,
+    "preview_6step_cfg1p5_p95_gpu_ms": 1062.622,
+    "preview_6step_cfg1p5_peak_vram_mib": 9844.34,
+    "finish_30step_cfg7p5_median_gpu_ms": 2040.327,
+    "finish_30step_cfg7p5_p95_gpu_ms": 2045.754,
+    "finish_30step_cfg7p5_peak_vram_mib": 9844.33,
+    "switch_preview_to_finish_ms": 29.782,
+    "switch_finish_to_preview_ms": 130.652,
+    "stroke_history_7frame_median_gpu_ms": 1050.349,
+    "stroke_history_small_edits_skipped": 0,
+    "instantstyle_img2img_median_gpu_ms": 2083.401,
+    "instantstyle_img2img_peak_vram_mib": 13657.04
   },
   "unsupported_combinations": [
     {

@@ -64,7 +64,7 @@ class TestStrokeHistoryAndPresets(unittest.TestCase):
         presets_path = Path(DEFAULT_PRESETS_PATH)
         self.assertTrue(presets_path.is_file(), f"Missing presets JSON: {presets_path}")
         presets = json.loads(presets_path.read_text(encoding="utf-8"))
-        self.assertEqual(presets["verification_status"], "provisional_cpu_dry_run_pending_a100_h100")
+        self.assertEqual(presets["verification_status"], "verified_a100_40gb")
         self.assertEqual(presets["hardware_policy"]["allowed_gpus"], ["NVIDIA A100", "NVIDIA H100"])
 
         # Preview & Finish structures align with docs/api/spec.md GET /capabilities
@@ -327,7 +327,8 @@ class TestMockedCudaPreviewFinishDiffusersBackend(unittest.TestCase):
             def from_pretrained(cls, model_id: str, **kwargs: object) -> "FakePipeline":
                 return cls()
 
-            def to(self, device: str) -> "FakePipeline":
+            def to(self, device: str | None = None, dtype: Any = None) -> "FakePipeline":
+                self.last_to = (device, dtype)
                 return self
 
             def set_progress_bar_config(self, disable: bool = True) -> None:
@@ -369,7 +370,8 @@ class TestMockedCudaPreviewFinishDiffusersBackend(unittest.TestCase):
             def from_pretrained(cls, model_id: str, **kwargs: object) -> "FakeControlNet":
                 return cls()
 
-            def to(self, device: str) -> "FakeControlNet":
+            def to(self, device: str | None = None, dtype: Any = None) -> "FakeControlNet":
+                self.last_to = (device, dtype)
                 return self
 
         class FakeControlNetPipeline:

@@ -196,7 +196,8 @@ def _build_full_mock_cuda_stack(
             state["from_pretrained_calls"] += 1
             return cls()
 
-        def to(self, device: str) -> "FakeFullSDXLPipeline":
+        def to(self, device: str | None = None, dtype: Any = None) -> "FakeFullSDXLPipeline":
+            self.last_to = (device, dtype)
             return self
 
         def set_progress_bar_config(self, disable: bool = True) -> None:
@@ -326,7 +327,7 @@ class TestPresetsAndCapabilities(unittest.TestCase):
             st, _, caps = _http_request(url, "GET", "/capabilities")
             self.assertEqual(st, 200)
             self.assertEqual(caps["preset_id"], "assetink-mvp-sdxl-preview-finish-v1")
-            self.assertEqual(caps["preset_verification_status"], "provisional_cpu_dry_run_pending_a100_h100")
+            self.assertEqual(caps["preset_verification_status"], "verified_a100_40gb")
             self.assertTrue(caps["modes"]["preview"]["supports_negative_prompt"])
             self.assertTrue(caps["modes"]["preview"]["lcm_lora_enabled"])
             self.assertEqual(caps["modes"]["preview"]["scheduler"], "lcm")

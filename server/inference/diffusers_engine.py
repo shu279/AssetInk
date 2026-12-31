@@ -298,7 +298,9 @@ class DiffusersInferenceEngine:
                 "preview": self._build_scheduler(diffusers_mod, base_sched_cfg, preview_sched_name),
             }
             pipe.scheduler = self._schedulers["finish"]
-            pipe = pipe.to("cuda")
+            # Explicitly cast all components (e.g. text_encoder_2 loaded from fp16 variant) to torch_dtype.
+            pipe = pipe.to(device="cuda", dtype=torch_dtype)
+            self._torch_dtype = torch_dtype
             if hasattr(pipe, "set_progress_bar_config"):
                 pipe.set_progress_bar_config(disable=True)
 
@@ -313,6 +315,8 @@ class DiffusersInferenceEngine:
                     "adapter_name": self._presets.preview.lcm_lora_adapter_name,
                     "local_files_only": self._config.local_files_only,
                 }
+                if self._config.local_files_only:
+                    lora_kwargs["weight_name"] = "pytorch_lora_weights.safetensors"
                 pipe.load_lora_weights(self._presets.preview.lcm_lora_repo, **lora_kwargs)
                 if hasattr(pipe, "disable_lora"):
                     pipe.disable_lora()
@@ -563,13 +567,15 @@ class DiffusersInferenceEngine:
                     weight_name=self._presets.reference_style.ip_adapter_weight,
                     local_files_only=self._config.local_files_only,
                 )
+                ip_adapter_active = True
+                pipe = pipe.to(device="cuda", dtype=self._torch_dtype)
+                self._pipe = pipe
                 if hasattr(pipe, "set_ip_adapter_scale"):
                     weight_val = float(req.reference_image.weight)  # type: ignore[union-attr]
                     if self._presets.reference_style.method == "instantstyle":
                         pipe.set_ip_adapter_scale({"up": {"block_0": [0.0, weight_val, 0.0]}})
                     else:
                         pipe.set_ip_adapter_scale(weight_val)
-                ip_adapter_active = True
                 ref_applied = True
 
             if plan.strategy == "regional_multidiffusion":
