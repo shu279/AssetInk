@@ -1,0 +1,400 @@
+# AssetInk 画像生成 API 仕様 (`v0.1.0`)
+
+AssetInk のブラウザ描画画面（`web/`）と画像生成サーバー（テスト用サーバー `#4`、実機 GPU サーバー `#9`・`#11`）が共通で使う HTTP JSON API の仕様を定義する。
+
+## 座標系・画像形式・マスクの共通規約
+
+キャンバス側（`#3`・`#5`・`#6`）と API 側（`#4`・`#9`・`#11`）で次の規約を共有する。
+
+- 座標系: 左上を原点 `(0, 0)` とし、右方向に `+x`（`0 <= x < width`）、下方向に `+y`（`0 <= y < height`）を取る。画素 `(x, y)` の中心座標は `(x + 0.5, y + 0.5)` とする。
+- 寸法: `width` と `height` は正の整数ピクセル値とする。画面のズーム、パン、CSS 表示サイズ、`devicePixelRatio` は表示変換のみに使い、送受信する画像の寸法は変更しない。受け付け可能な最小・最大寸法は `GET /capabilities` の `resolution` で通知する（テスト用サーバーの既定値は `64x64`〜`2048x2048`）。
+- 画像形式と透過: 8 bit/ch の RGBA PNG（color type 6、bit depth 8、sRGB）とし、アルファ値はストレートアルファ（非乗算、0〜255）とする。`*_png_base64` フィールドには `data:image/png;base64,` 接頭辞を含めない生の標準 Base64 文字列を入れる。
+- 透明・半透明画素の扱い: 完全透明画素（`A == 0`）は背景とみなし `(0, 0, 0, 0)` に正規化する。半透明画素（`1 <= A <= 254`）は元のアルファ値を維持し、生成応答は入力と同じ `(width, height)` とアルファ値を返す。
+- マスク PNG: `materials[].mask_png_base64` と `region_mask_png_base64` は、入力画像 `image_png_base64` と縦横ピクセル数が完全一致していなければならない。標準形式は 8 bit RGBA PNG で、対象内を `(255, 255, 255, 255)`、対象外を `(0, 0, 0, 0)` とする（半透明境界 `(255, 255, 255, m)` および 8 bit グレースケール PNG も受理する）。サーバーは各画素の重み（0〜255）を `round(((R + G + B) / 3) * A / 255)` で算出する。
+- ID と版管理: `layer_id` はレイヤー固有の不変文字列（例: `layer_01`）、`edit_revision` はレイヤーごとの 0 以上の整数版番号（線描画・消去・取り消し・やり直し・手動確定など確定した編集のたびに増加し、プレビュー表示では増やさない）、`request_id` はリクエストごとに一意な ASCII 文字列（`^[A-Za-z0-9._:-]{1,128}$`）とする。
+
+## 通信規約と CORS
+
+- 文字コードと Content-Type: リクエストと応答は UTF-8 の `application/json; charset=utf-8` を使う。
+- バージョン: 正常応答とエラー応答に `"api_version": "0.1.0"` を含める。
+- CORS ポリシー: Mac の Chrome と Safari でブラウザの保護機能を無効にせず別オリジン（例: `http://127.0.0.1:4173` から `http://127.0.0.1:18000`）へ接続できるよう、`OPTIONS` プリフライトおよび全応答（`4xx`・`5xx` を含む）に CORS ヘッダーを返す。
+- 許可オリジン: 既定でループバックオリジン（`http://127.0.0.1:*`、`http://localhost:*`、`http://[::1]:*`）を許可し、必要に応じて起動引数 `--allow-origin` で追加する。許可外の `Origin` は反射せず、`OPTIONS` プリフライトに対して `403 ORIGIN_NOT_ALLOWED` を返す。
+- プリフライト応答ヘッダー: `Access-Control-Allow-Origin`（一致したオリジン）、`Access-Control-Allow-Methods: GET, POST, OPTIONS`、`Access-Control-Allow-Headers: Content-Type, X-AssetInk-Client, X-AssetInk-Mock-Delay-Ms, X-AssetInk-Mock-Queue-Delay-Ms, X-AssetInk-Mock-Fault`、`Access-Control-Max-Age: 600`、`Access-Control-Allow-Private-Network: true`、`Vary: Origin`。
+
+## エンドポイント一覧
+
+| メソッド | パス | 役割 | 実装範囲 |
+| --- | --- | --- | --- |
+| `GET` | `/health` | サーバー起動状態・処理状態・GPU 情報の取得 | 共通（`#4`・`#9`） |
+| `GET` | `/capabilities` | 対応モード・設定上限・解像度制限・機能フラグの照会 | 共通（`#4`・`#9`） |
+| `POST` | `/generate` | プレビューまたは仕上げの画像を生成する | 共通（`#4`・`#9`・`#11`） |
+| `POST` | `/jobs/{request_id}/cancel` | 待機中または実行中の生成を `request_id` 指定で停止する | 共通（`#4`・`#9`） |
+| `GET` | `/_mock/state` | テスト用サーバーの現在設定と直近ジョブ一覧を取得する | テスト用のみ（`#4`） |
+| `POST` | `/_mock/config` | テスト用サーバーの既定遅延・同時実行数・ヘルス状態を変更する | テスト用のみ（`#4`） |
+| `POST` | `/_mock/reset` | テスト用サーバーの設定を初期化し実行中ジョブを停止する | テスト用のみ（`#4`） |
+
+## `GET /health`
+
+サーバーの状態を `starting`・`ready`・`busy`・`error` の 4 値で区別する。`ready` と `busy` は HTTP `200`、`starting` と `error` は HTTP `503` を返し、いずれの状態でも同一スキーマの JSON 本文を返す。
+
+### 応答例（`200 OK`、`ready`）
+
+```json
+{
+  "api_version": "0.1.0",
+  "status": "ready",
+  "server_kind": "mock",
+  "server_name": "assetink-mock-server",
+  "model_loaded": true,
+  "active_jobs": 0,
+  "queued_jobs": 0,
+  "gpu": {
+    "available": false,
+    "device_name": "CPU (mock)",
+    "vram_total_mb": null,
+    "vram_used_mb": null
+  },
+  "uptime_ms": 1240.5,
+  "error": null
+}
+```
+
+### 応答例（`503 Service Unavailable`、`starting`）
+
+```json
+{
+  "api_version": "0.1.0",
+  "status": "starting",
+  "server_kind": "gpu",
+  "server_name": "assetink-gpu-server",
+  "model_loaded": false,
+  "active_jobs": 0,
+  "queued_jobs": 0,
+  "gpu": {
+    "available": true,
+    "device_name": "NVIDIA A100-SXM4-40GB",
+    "vram_total_mb": 40960,
+    "vram_used_mb": 8192
+  },
+  "uptime_ms": 4200.0,
+  "error": null
+}
+```
+
+## `GET /capabilities`
+
+サーバーが対応する生成モード（`preview`・`finish`）とパラメータの既定値・許容範囲を返す。あわせて、解像度制限やネガティブプロンプト・参考画像・マスクの対応状況も通知する。`preview` で高速化モデル（LCM や SD-Turbo など）を使いネガティブプロンプトを反映できない場合、サーバーは `modes.preview.supports_negative_prompt` を `false` に設定する。クライアント画面はその値を見て利用者へ通知できる。
+
+### 応答例（`200 OK`）
+
+```json
+{
+  "api_version": "0.1.0",
+  "server_kind": "mock",
+  "coordinate_system": {
+    "origin": "top_left",
+    "pixel_center_offset": 0.5,
+    "alpha_mode": "straight",
+    "image_format": "png_rgba_8bit",
+    "mask_format": "png_rgba_white_alpha_or_gray_8bit"
+  },
+  "resolution": {
+    "min_width": 64,
+    "min_height": 64,
+    "max_width": 2048,
+    "max_height": 2048,
+    "recommended_multiple": 8
+  },
+  "modes": {
+    "preview": {
+      "supported": true,
+      "supports_negative_prompt": true,
+      "supports_reference_image": true,
+      "supports_region_mask": true,
+      "supports_material_masks": true,
+      "defaults": {
+        "steps": 4,
+        "strength": 0.55,
+        "guidance_scale": 1.5,
+        "seed": 42
+      },
+      "limits": {
+        "steps": { "min": 1, "max": 20 },
+        "strength": { "min": 0.05, "max": 1.0 },
+        "guidance_scale": { "min": 0.0, "max": 15.0 }
+      }
+    },
+    "finish": {
+      "supported": true,
+      "supports_negative_prompt": true,
+      "supports_reference_image": true,
+      "supports_region_mask": true,
+      "supports_material_masks": true,
+      "defaults": {
+        "steps": 24,
+        "strength": 0.65,
+        "guidance_scale": 7.0,
+        "seed": 42
+      },
+      "limits": {
+        "steps": { "min": 1, "max": 60 },
+        "strength": { "min": 0.05, "max": 1.0 },
+        "guidance_scale": { "min": 0.0, "max": 20.0 }
+      }
+    }
+  },
+  "reference_image": {
+    "supported": true,
+    "modes": ["style"],
+    "weight_min": 0.0,
+    "weight_max": 1.0,
+    "default_weight": 0.6
+  },
+  "materials": {
+    "supported": true,
+    "max_materials": 16
+  },
+  "limits": {
+    "max_layers_recommended": 10,
+    "max_request_bytes": 33554432
+  },
+  "features": {
+    "cancellation": true,
+    "stage_timings": true,
+    "mock_fault_injection": true
+  }
+}
+```
+
+## `POST /generate`
+
+レイヤーの現在画像（描画と確定済み結果を合成した RGBA PNG）と各種プロンプトを受け取り、生成した RGBA PNG と実行時間内訳を返す。素材ごとのマスク、投げ縄の生成範囲マスク、参考画像は必要に応じて追加する。
+
+### リクエストフィールド
+
+| フィールド | 型 | 必須 | 説明 |
+| --- | --- | --- | --- |
+| `request_id` | string | 必須 | リクエスト単位の一意 ID。応答とキャンセル API に引き継ぐ |
+| `layer_id` | string | 必須 | 対象レイヤーの ID（例: `layer_01`） |
+| `edit_revision` | integer | 必須 | レイヤーの編集版番号（0 以上の整数）。応答へそのまま返す |
+| `mode` | string | 必須 | `"preview"` または `"finish"` |
+| `image_png_base64` | string | 必須 | 入力画像の 8 bit RGBA PNG（生の Base64 文字列） |
+| `global_prompt` | string | 任意 | 全体に適用する画風・雰囲気プロンプト（既定 `""`） |
+| `negative_prompt` | string | 任意 | 全体で避けたい要素のプロンプト（既定 `""`） |
+| `materials` | array | 任意 | 素材配列。各要素は `id`, `name`, `prompt`, `color`（`#RRGGBB`）, `palette_colors`（任意）, `opacity`（`0.0..1.0`）, `mask_png_base64` |
+| `region_mask_png_base64` | string \| null | 任意 | 投げ縄など生成範囲のマスク PNG。省略または `null` でキャンバス全体を対象とする。範囲外の画素は入力と完全一致させる |
+| `reference_image` | object \| null | 任意 | 参考画像オブジェクト `{ image_png_base64, mode, weight }`。省略または `null` で文章のみ生成 |
+| `settings` | object | 任意 | `steps`, `strength`, `guidance_scale`, `seed`。省略した項目は `/capabilities` のモード別既定値を使う |
+| `mock` | object \| null | 任意 | テスト用サーバー専用 `{ delay_ms, queue_delay_ms, fault }`。実機 GPU サーバー（`mock_fault_injection: false`）へ送ると `422 UNSUPPORTED_SETTING` |
+
+### リクエスト例（共通サンプル `fixtures/api/request_full_with_ref.json` 抜粋）
+
+```json
+{
+  "request_id": "req-fixture-full-001",
+  "layer_id": "layer_01",
+  "edit_revision": 1,
+  "mode": "finish",
+  "image_png_base64": "<64x64 RGBA PNG raw base64>",
+  "global_prompt": "pop dark illustration, clean vector shading, game prop asset",
+  "negative_prompt": "photorealistic, blurry, watermark, text, lowres",
+  "materials": [
+    {
+      "id": "mat_wood",
+      "name": "木の柄",
+      "prompt": "warm carved cedar wood handle, matte grain, crisp edges",
+      "color": "#8B5A2B",
+      "palette_colors": ["#8B5A2B", "#C19A6B", "#5C3A1E"],
+      "opacity": 1.0,
+      "mask_png_base64": "<64x64 mask PNG raw base64>"
+    },
+    {
+      "id": "mat_metal",
+      "name": "金属の飾り",
+      "prompt": "brushed silver metal ornament, clean cel-shaded specular highlights",
+      "color": "#B0B8C1",
+      "palette_colors": ["#B0B8C1", "#6D7682", "#E6ECF2"],
+      "opacity": 1.0,
+      "mask_png_base64": "<64x64 mask PNG raw base64>"
+    }
+  ],
+  "region_mask_png_base64": "<64x64 lasso mask PNG raw base64>",
+  "reference_image": {
+    "image_png_base64": "<64x64 reference PNG raw base64>",
+    "mode": "style",
+    "weight": 0.6
+  },
+  "settings": {
+    "steps": 24,
+    "strength": 0.65,
+    "guidance_scale": 7.0,
+    "seed": 42
+  }
+}
+```
+
+### 応答例（`200 OK`）
+
+サーバー側の各段階の所要時間（`queue_ms`、`preprocess_ms`、`gpu_ms`、`encode_ms`、`total_ms`）は、すべてサーバー単一の単調時計（`time.perf_counter()`、GPU 推論時は CUDA イベント同期）でミリ秒単位に計測する。
+
+```json
+{
+  "api_version": "0.1.0",
+  "request_id": "req-fixture-full-001",
+  "layer_id": "layer_01",
+  "edit_revision": 1,
+  "mode": "finish",
+  "status": "completed",
+  "width": 64,
+  "height": 64,
+  "image_png_base64": "<64x64 stylized RGBA PNG raw base64>",
+  "applied_settings": {
+    "mode": "finish",
+    "steps": 24,
+    "strength": 0.65,
+    "guidance_scale": 7.0,
+    "seed": 42,
+    "negative_prompt_applied": true,
+    "reference_image_applied": true,
+    "region_mask_applied": true,
+    "material_ids_applied": ["mat_wood", "mat_metal"],
+    "model_id": "mock-stylizer-v1"
+  },
+  "timings": {
+    "queue_ms": 0.12,
+    "preprocess_ms": 1.45,
+    "gpu_ms": 4.82,
+    "encode_ms": 0.63,
+    "total_ms": 7.02
+  },
+  "warnings": []
+}
+```
+
+## `POST /jobs/{request_id}/cancel`
+
+指定した `request_id` のジョブが待機中（`queued`）または実行中（`running`）であれば直ちに停止し、元の `POST /generate` 呼び出し側へ HTTP `409`（`error_code: "JOB_CANCELLED"`）を返す。停止後もサーバーは正常な状態を維持し、後続の生成を受け付ける。
+
+### 応答例（`200 OK`、停止成功）
+
+```json
+{
+  "api_version": "0.1.0",
+  "request_id": "req-cancel-001",
+  "status": "cancelled",
+  "previous_state": "running",
+  "cancelled": true
+}
+```
+
+すでに停止済みのジョブに対する再実行は冪等に HTTP `200`（`previous_state: "cancelled"`）を返す。すでに完了または失敗したジョブには `409 JOB_ALREADY_FINISHED`、存在しない ID には `404 JOB_NOT_FOUND` を返す。
+
+## エラー応答スキーマと具体例
+
+すべての `4xx`・`5xx` 応答は次の共通 JSON 形式で返す。
+
+```json
+{
+  "api_version": "0.1.0",
+  "error_code": "<MACHINE_READABLE_CODE>",
+  "message": "<人間向けの説明文>",
+  "retryable": false,
+  "request_id": "<送信された request_id（取得できた場合）>",
+  "details": {}
+}
+```
+
+### エラーコード一覧
+
+| HTTP | `error_code` | `retryable` | 発生条件 |
+| --- | --- | --- | --- |
+| `400` | `INVALID_JSON` | `false` | JSON 構文不正、非オブジェクト本文、Content-Length 不備 |
+| `400` | `MISSING_FIELD` | `false` | 必須フィールド欠落 |
+| `400` | `INVALID_FIELD_TYPE` / `INVALID_FIELD_VALUE` | `false` | 型不一致、`edit_revision` に負数や真偽値、不正な `request_id` 文字 |
+| `400` | `INVALID_BASE64` | `false` | 不正な Base64 文字列、または `data:image/png;base64,` 接頭辞の混入 |
+| `400` | `INVALID_PNG` | `false` | PNG シグネチャ不正、CRC 不一致、途中切断、壊れた zlib ストリーム |
+| `403` | `ORIGIN_NOT_ALLOWED` | `false` | 許可外オリジンからの CORS プリフライト |
+| `404` | `NOT_FOUND` / `JOB_NOT_FOUND` | `false` | 未定義パス、または未知の `request_id` へのキャンセル要求 |
+| `409` | `DUPLICATE_REQUEST_ID` | `false` | 待機中または実行中のジョブと同じ `request_id` を再送した |
+| `409` | `JOB_CANCELLED` | `false` | キャンセルにより中断された `POST /generate` の応答 |
+| `409` | `JOB_ALREADY_FINISHED` | `false` | 完了・失敗済みジョブへのキャンセル要求 |
+| `413` | `PAYLOAD_TOO_LARGE` | `false` | リクエスト本体が `max_request_bytes` を超えた |
+| `422` | `UNSUPPORTED_MODE` | `false` | 未対応の `mode` |
+| `422` | `UNSUPPORTED_SETTING` | `false` | 未定義の設定キー、範囲外の `steps`/`strength`/`guidance_scale`/`seed`、不正な色や不透明度 |
+| `422` | `UNSUPPORTED_RESOLUTION` | `false` | 画像寸法が `/capabilities` の `min`/`max` の範囲外 |
+| `422` | `MASK_DIMENSION_MISMATCH` | `false` | 素材マスクまたは範囲マスクの寸法が入力画像と一致しない |
+| `500` | `INTERNAL_ERROR` | `true` | サーバー内部エラー（テスト用 `fault: "server_error"` を含む） |
+| `503` | `SERVER_STARTING` | `true` | モデル読み込み中で生成受付前 |
+| `503` | `SERVER_UNAVAILABLE` | `true` | サーバー障害状態（テスト用 `fault: "service_unavailable"` を含む） |
+| `503` | `GPU_OUT_OF_MEMORY` | `true` | GPU メモリ不足（テスト用 `fault: "oom"` を含む） |
+
+### 具体例 1: 使えない設定（`422 Unprocessable Entity`）
+
+```json
+{
+  "api_version": "0.1.0",
+  "error_code": "UNSUPPORTED_SETTING",
+  "message": "Setting 'steps' must be an integer between 1 and 20",
+  "retryable": false,
+  "request_id": "req-bad-steps-001",
+  "details": {
+    "field": "settings.steps",
+    "value": 999,
+    "min": 1,
+    "max": 20
+  }
+}
+```
+
+### 具体例 2: 壊れた PNG（`400 Bad Request`）
+
+```json
+{
+  "api_version": "0.1.0",
+  "error_code": "INVALID_PNG",
+  "message": "Field 'image_png_base64' is not a valid PNG image: Invalid PNG signature",
+  "retryable": false,
+  "request_id": "req-bad-png-001",
+  "details": {
+    "field": "image_png_base64"
+  }
+}
+```
+
+### 具体例 3: 寸法の合わないマスク（`422 Unprocessable Entity`）
+
+```json
+{
+  "api_version": "0.1.0",
+  "error_code": "MASK_DIMENSION_MISMATCH",
+  "message": "Material 'mat_wood' mask dimensions (32x32) do not match image dimensions (64x64)",
+  "retryable": false,
+  "request_id": "req-bad-mask-001",
+  "details": {
+    "field": "materials[0].mask_png_base64",
+    "material_id": "mat_wood",
+    "expected_width": 64,
+    "expected_height": 64,
+    "actual_width": 32,
+    "actual_height": 32
+  }
+}
+```
+
+### 具体例 4: キャンセルによる中断（`409 Conflict`）
+
+```json
+{
+  "api_version": "0.1.0",
+  "error_code": "JOB_CANCELLED",
+  "message": "Generation job 'req-cancel-001' was cancelled while running",
+  "retryable": false,
+  "request_id": "req-cancel-001",
+  "details": {
+    "status": "cancelled",
+    "cancelled_from": "running",
+    "layer_id": "layer_01",
+    "edit_revision": 1
+  }
+}
+```

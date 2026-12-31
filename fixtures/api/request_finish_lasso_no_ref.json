@@ -1,0 +1,44 @@
+{
+  "request_id": "req-fixture-lasso-001",
+  "layer_id": "layer_01",
+  "edit_revision": 2,
+  "mode": "finish",
+  "image_png_base64": "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAAXNSR0IArs4c6QAAAOFJREFUeJztl7ENg1AMBZkkC7ABo0RsgNJSR2nZgCojpKRlGSqqLPAhBRKi5T9kx3eSi4jKF+QTRQEAAAAAAAAAcKC7l8910jZj36T977PPHu0rfYZRNe+sAnIv70qAYvnfMxcCVMu7eQPq6pZU40KA4p93dwNUJTgKmObvqZELUGfQtIArMmhSQPgjGD6DquVdCyCDogyaFBD+CF6ZQbMC+Bokg4EzyBGMnkHV8u4EkMGoGeQIRs+gavlNgGpkAnJn0JUARQbNC1AfQfMC1Bk0L0D9NWhaAAAAAAAAAAD8HQsnMDUuSFnjFQAAAABJRU5ErkJggg==",
+  "global_prompt": "pop dark illustration, clean vector shading, game prop asset",
+  "negative_prompt": "photorealistic, blurry, watermark, text",
+  "materials": [
+    {
+      "id": "mat_wood",
+      "name": "木の柄",
+      "prompt": "warm carved cedar wood handle, matte grain, crisp edges",
+      "color": "#8B5A2B",
+      "palette_colors": [
+        "#8B5A2B",
+        "#C19A6B",
+        "#5C3A1E"
+      ],
+      "opacity": 1.0,
+      "mask_png_base64": "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAAXNSR0IArs4c6QAAAFJJREFUeJzt0LENADAIwDD+fxr2Lp0QEtgfJBEAAAAAj2w23fdlgAEGGGCAAQYYYIABBhhggAEGGGCAAQYYYIABBhhggAEGGGCAAQcGAAAAAOsUIx30phs2rbwAAAAASUVORK5CYII="
+    },
+    {
+      "id": "mat_metal",
+      "name": "金属の飾り",
+      "prompt": "brushed silver metal ornament, clean cel-shaded specular highlights",
+      "color": "#B0B8C1",
+      "palette_colors": [
+        "#B0B8C1",
+        "#6D7682",
+        "#E6ECF2"
+      ],
+      "opacity": 1.0,
+      "mask_png_base64": "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAAXNSR0IArs4c6QAAAFBJREFUeJzt0LEBAAAEwDD/P80JJgySD9oIAAAAgGU57LqvZYABBhhggAEGGGCAAQYYYIABBhhggAEGGGCAAQYYYIABBhhggAEPBgAAAADrCl/Z9KZ4wLzdAAAAAElFTkSuQmCC"
+    }
+  ],
+  "region_mask_png_base64": "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAAXNSR0IArs4c6QAAAFBJREFUeJzt0LEBAAAEwDD/P80JJgySD9oIAAAAgGU57LqvZYABBhhggAEGGGCAAQYYYIABBhhggAEGGGCAAQYYYIABBhhggAEPBgAAAADrCl/Z9KZ4wLzdAAAAAElFTkSuQmCC",
+  "settings": {
+    "steps": 24,
+    "strength": 0.65,
+    "guidance_scale": 7.0,
+    "seed": 42
+  }
+}

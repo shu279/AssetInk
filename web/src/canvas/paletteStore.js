@@ -1,0 +1,512 @@
+/**
+ * Object Palette, HSV/RGB Color Conversion, and Global Prompt Settings Store (Issue #6).
+ *
+ * Key design guarantees:
+ * - Each material has an immutable string `id` (e.g. "mat_wood") and a strictly monotonic,
+ *   never-reused positive Uint16 `maskIndex` (1..65535) used by per-layer SemanticMaskBuffer.
+ * - Multiple materials may share the exact same #RRGGBB color (e.g. brown "木" vs brown "金属")
+ *   because masks track `maskIndex` / `id`, never RGB color matching.
+ * - Editing a material's `name` or `prompt` mutates only that material's metadata without
+ *   altering `id`, `maskIndex`, or any unrelated region's semantic mask.
+ * - Global style prompt (`globalPrompt`) and negative prompt (`negativePrompt`) are managed
+ *   separately from per-material prompts and shared across all layers.
+ */
+
+import { clamp } from './coordinates.js';
+
+export const MAX_MATERIALS = 16;
+
+export function normalizeHexColor(hex, fallback = '#8B5A2B') {
+  if (typeof hex !== 'string') return fallback;
+  const trimmed = hex.trim();
+  const shortMatch = /^#([0-9a-fA-F]{3})$/.exec(trimmed);
+  if (shortMatch) {
+    const [r, g, b] = shortMatch[1].toUpperCase().split('');
+    return `#${r}${r}${g}${g}${b}${b}`;
+  }
+  const fullMatch = /^#([0-9a-fA-F]{6})$/.exec(trimmed);
+  if (fullMatch) {
+    return `#${fullMatch[1].toUpperCase()}`;
+  }
+  return fallback;
+}
+
+export function hexToRgb(hex) {
+  const norm = normalizeHexColor(hex, '#000000');
+  return {
+    r: parseInt(norm.slice(1, 3), 16),
+    g: parseInt(norm.slice(3, 5), 16),
+    b: parseInt(norm.slice(5, 7), 16),
+  };
+}
+
+export function rgbToHex(r, g, b) {
+  const toByte = (v) => clamp(Math.round(Number(v) || 0), 0, 255).toString(16).padStart(2, '0').toUpperCase();
+  return `#${toByte(r)}${toByte(g)}${toByte(b)}`;
+}
+
+/**
+ * Convert HSV (h: 0..360, s: 0..1, v: 0..1) to sRGB (0..255 integers).
+ */
+export function hsvToRgb(h, s, v) {
+  const hue = ((Number(h) % 360) + 360) % 360;
+  const sat = clamp(Number(s), 0, 1);
+  const val = clamp(Number(v), 0, 1);
+
+  const c = val * sat;
+  const x = c * (1 - Math.abs(((hue / 60) % 2) - 1));
+  const m = val - c;
+
+  let r1 = 0;
+  let g1 = 0;
+  let b1 = 0;
+  if (hue < 60) [r1, g1, b1] = [c, x, 0];
+  else if (hue < 120) [r1, g1, b1] = [x, c, 0];
+  else if (hue < 180) [r1, g1, b1] = [0, c, x];
+  else if (hue < 240) [r1, g1, b1] = [0, x, c];
+  else if (hue < 300) [r1, g1, b1] = [x, 0, c];
+  else [r1, g1, b1] = [c, 0, x];
+
+  return {
+    r: Math.round((r1 + m) * 255),
+    g: Math.round((g1 + m) * 255),
+    b: Math.round((b1 + m) * 255),
+  };
+}
+
+export function hsvToHex(h, s, v) {
+  const { r, g, b } = hsvToRgb(h, s, v);
+  return rgbToHex(r, g, b);
+}
+
+/**
+ * Convert sRGB (0..255) to HSV (h: 0..360, s: 0..1, v: 0..1).
+ */
+export function rgbToHsv(r, g, b) {
+  const rn = clamp(Number(r) || 0, 0, 255) / 255;
+  const gn = clamp(Number(g) || 0, 0, 255) / 255;
+  const bn = clamp(Number(b) || 0, 0, 255) / 255;
+
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const d = max - min;
+
+  let h = 0;
+  if (d > 1e-9) {
+    if (max === rn) h = 60 * (((gn - bn) / d) % 6);
+    else if (max === gn) h = 60 * ((bn - rn) / d + 2);
+    else h = 60 * ((rn - gn) / d + 4);
+  }
+  if (h < 0) h += 360;
+
+  const s = max === 0 ? 0 : d / max;
+  const v = max;
+  return { h, s, v };
+}
+
+export function hexToHsv(hex) {
+  const { r, g, b } = hexToRgb(hex);
+  return rgbToHsv(r, g, b);
+}
+
+function dedupeHexList(colors, requiredColor) {
+  const out = [];
+  const seen = new Set();
+  const push = (c) => {
+    const norm = normalizeHexColor(c, '');
+    if (norm && !seen.has(norm)) {
+      seen.add(norm);
+      out.push(norm);
+    }
+  };
+  if (requiredColor) push(requiredColor);
+  if (Array.isArray(colors)) {
+    for (const c of colors) push(c);
+  }
+  return out;
+}
+
+export class PaletteStore {
+  constructor({ maxMaterials = MAX_MATERIALS, initialMaterials = null } = {}) {
+    this.maxMaterials = Math.max(1, maxMaterials);
+    this._listeners = new Set();
+    this._idSeq = 0;
+    this._maskIndexSeq = 0;
+
+    this.globalPrompt = '';
+    this.negativePrompt = '';
+    this.referenceImage = null; // Optional slot: { image_png_base64, mode: 'style', weight: 0.6 }
+    this.materials = [];
+    this.activeMaterialId = null;
+
+    if (Array.isArray(initialMaterials)) {
+      for (const m of initialMaterials) {
+        this.addMaterial(m, { select: false });
+      }
+      if (this.materials.length > 0) {
+        this.activeMaterialId = this.materials[0].id;
+      }
+    } else {
+      this._loadDefaultMaterials();
+    }
+  }
+
+  _loadDefaultMaterials() {
+    this.addMaterial(
+      {
+        id: 'mat_wood',
+        name: '木の柄',
+        prompt: 'warm carved cedar wood handle, matte grain, crisp edges',
+        color: '#8B5A2B',
+        paletteColors: ['#8B5A2B', '#C19A6B', '#5C3A1E'],
+        opacity: 1.0,
+      },
+      { select: true }
+    );
+    this.addMaterial(
+      {
+        id: 'mat_metal',
+        name: '金属の飾り',
+        prompt: 'brushed silver metal ornament, clean cel-shaded specular highlights',
+        color: '#B0B8C1',
+        paletteColors: ['#B0B8C1', '#6D7682', '#E6ECF2'],
+        opacity: 1.0,
+      },
+      { select: false }
+    );
+  }
+
+  getMaterials() {
+    return this.materials;
+  }
+
+  getMaterial(id) {
+    return this.materials.find((m) => m.id === id) || null;
+  }
+
+  getMaterialByMaskIndex(maskIndex) {
+    return this.materials.find((m) => m.maskIndex === maskIndex) || null;
+  }
+
+  getActiveMaterial() {
+    return this.getMaterial(this.activeMaterialId) || this.materials[0] || null;
+  }
+
+  setActiveMaterial(id) {
+    const mat = this.getMaterial(id);
+    if (!mat) {
+      return { ok: false, reason: 'not_found', id };
+    }
+    const prevId = this.activeMaterialId;
+    this.activeMaterialId = mat.id;
+    this._emit('material:active', { id: mat.id, prevId, material: this._cloneMaterial(mat) });
+    return { ok: true, id: mat.id, material: this._cloneMaterial(mat) };
+  }
+
+  /**
+   * Register a new object material. Allows duplicate colors/names; assigns an immutable `id`
+   * and strictly monotonic `maskIndex` (never reused after deletion).
+   */
+  addMaterial(
+    { id = null, maskIndex = null, name = '', prompt = '', color = '#8B5A2B', paletteColors = null, opacity = 1.0 } = {},
+    { select = true } = {}
+  ) {
+    if (this.materials.length >= this.maxMaterials) {
+      return { ok: false, reason: 'max_materials_reached', maxMaterials: this.maxMaterials };
+    }
+
+    let finalId = typeof id === 'string' && id.trim() ? id.trim() : null;
+    if (finalId && this.getMaterial(finalId)) {
+      return { ok: false, reason: 'duplicate_id', id: finalId };
+    }
+    if (!finalId) {
+      do {
+        this._idSeq += 1;
+        finalId = `mat_${String(this._idSeq).padStart(2, '0')}`;
+      } while (this.getMaterial(finalId));
+    }
+
+    let finalMaskIndex;
+    if (Number.isInteger(maskIndex) && maskIndex >= 1 && maskIndex <= 65535 && !this.getMaterialByMaskIndex(maskIndex)) {
+      finalMaskIndex = maskIndex;
+      if (maskIndex > this._maskIndexSeq) {
+        this._maskIndexSeq = maskIndex;
+      }
+    } else {
+      this._maskIndexSeq += 1;
+      if (this._maskIndexSeq > 65535) {
+        return { ok: false, reason: 'mask_index_exhausted' };
+      }
+      finalMaskIndex = this._maskIndexSeq;
+    }
+
+    const normColor = normalizeHexColor(color, '#8B5A2B');
+    const normPalette = dedupeHexList(paletteColors, normColor);
+    const normOpacity = clamp(Number.isFinite(Number(opacity)) ? Number(opacity) : 1.0, 0.01, 1.0);
+    const finalName = String(name || '').trim() || `素材 ${this.materials.length + 1}`;
+
+    const record = {
+      id: finalId,
+      maskIndex: finalMaskIndex,
+      name: finalName,
+      prompt: String(prompt ?? ''),
+      color: normColor,
+      paletteColors: normPalette,
+      opacity: normOpacity,
+    };
+
+    this.materials.push(record);
+    if (select || !this.activeMaterialId) {
+      this.activeMaterialId = record.id;
+    }
+    this._emit('material:add', { material: this._cloneMaterial(record) });
+    return { ok: true, material: this._cloneMaterial(record) };
+  }
+
+  /**
+   * Update material metadata (name, prompt, color, paletteColors, opacity).
+   * Immutable `id` and `maskIndex` are NEVER modified so semantic masks stay intact.
+   */
+  updateMaterial(id, patch = {}) {
+    const mat = this.getMaterial(id);
+    if (!mat) {
+      return { ok: false, reason: 'not_found', id };
+    }
+
+    let changed = false;
+    if (patch.name !== undefined) {
+      const nextName = String(patch.name).trim();
+      if (nextName && nextName !== mat.name) {
+        mat.name = nextName;
+        changed = true;
+      }
+    }
+    if (patch.prompt !== undefined) {
+      const nextPrompt = String(patch.prompt);
+      if (nextPrompt !== mat.prompt) {
+        mat.prompt = nextPrompt;
+        changed = true;
+      }
+    }
+    if (patch.color !== undefined) {
+      const nextColor = normalizeHexColor(patch.color, mat.color);
+      if (nextColor !== mat.color) {
+        const oldColor = mat.color;
+        mat.color = nextColor;
+        // Replace old active color in paletteColors if it was present at slot 0, or ensure included
+        const idx = mat.paletteColors.indexOf(oldColor);
+        if (idx === 0 && !mat.paletteColors.includes(nextColor)) {
+          mat.paletteColors[0] = nextColor;
+        } else if (!mat.paletteColors.includes(nextColor)) {
+          mat.paletteColors.unshift(nextColor);
+        }
+        changed = true;
+      }
+    }
+    if (Array.isArray(patch.paletteColors)) {
+      const nextPalette = dedupeHexList(patch.paletteColors, mat.color);
+      mat.paletteColors = nextPalette;
+      changed = true;
+    }
+    if (patch.opacity !== undefined) {
+      const nextOpacity = clamp(Number(patch.opacity), 0.01, 1.0);
+      if (Number.isFinite(nextOpacity) && Math.abs(nextOpacity - mat.opacity) > 1e-6) {
+        mat.opacity = nextOpacity;
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      this._emit('material:update', { id: mat.id, material: this._cloneMaterial(mat) });
+    }
+    return { ok: true, changed, material: this._cloneMaterial(mat) };
+  }
+
+  addPaletteColor(id, hex) {
+    const mat = this.getMaterial(id);
+    if (!mat) return { ok: false, reason: 'not_found', id };
+    const norm = normalizeHexColor(hex, '');
+    if (!norm) return { ok: false, reason: 'invalid_color', hex };
+    if (!mat.paletteColors.includes(norm)) {
+      mat.paletteColors.push(norm);
+    }
+    mat.color = norm;
+    this._emit('material:update', { id: mat.id, material: this._cloneMaterial(mat) });
+    return { ok: true, material: this._cloneMaterial(mat) };
+  }
+
+  selectPaletteColor(id, hex) {
+    const mat = this.getMaterial(id);
+    if (!mat) return { ok: false, reason: 'not_found', id };
+    const norm = normalizeHexColor(hex, '');
+    if (!norm) return { ok: false, reason: 'invalid_color', hex };
+    if (!mat.paletteColors.includes(norm)) {
+      mat.paletteColors.push(norm);
+    }
+    mat.color = norm;
+    this._emit('material:update', { id: mat.id, material: this._cloneMaterial(mat) });
+    return { ok: true, material: this._cloneMaterial(mat) };
+  }
+
+  removePaletteColor(id, hex) {
+    const mat = this.getMaterial(id);
+    if (!mat) return { ok: false, reason: 'not_found', id };
+    if (mat.paletteColors.length <= 1) {
+      return { ok: false, reason: 'min_colors_reached', id };
+    }
+    const norm = normalizeHexColor(hex, '');
+    const idx = mat.paletteColors.indexOf(norm);
+    if (idx < 0) return { ok: false, reason: 'color_not_found', hex };
+    mat.paletteColors.splice(idx, 1);
+    if (mat.color === norm) {
+      mat.color = mat.paletteColors[0];
+    }
+    this._emit('material:update', { id: mat.id, material: this._cloneMaterial(mat) });
+    return { ok: true, material: this._cloneMaterial(mat) };
+  }
+
+  deleteMaterial(id) {
+    if (this.materials.length <= 1) {
+      return { ok: false, reason: 'min_materials_reached', id };
+    }
+    const idx = this.materials.findIndex((m) => m.id === id);
+    if (idx < 0) return { ok: false, reason: 'not_found', id };
+    const [removed] = this.materials.splice(idx, 1);
+    if (this.activeMaterialId === removed.id) {
+      const nextIdx = Math.min(idx, this.materials.length - 1);
+      this.activeMaterialId = this.materials[nextIdx].id;
+    }
+    this._emit('material:delete', {
+      id: removed.id,
+      maskIndex: removed.maskIndex,
+      activeMaterialId: this.activeMaterialId,
+    });
+    return { ok: true, removed: this._cloneMaterial(removed), activeMaterialId: this.activeMaterialId };
+  }
+
+  setGlobalPrompt(text) {
+    const next = String(text ?? '');
+    if (this.globalPrompt === next) return;
+    this.globalPrompt = next;
+    this._emit('global:prompt', { globalPrompt: this.globalPrompt });
+  }
+
+  setNegativePrompt(text) {
+    const next = String(text ?? '');
+    if (this.negativePrompt === next) return;
+    this.negativePrompt = next;
+    this._emit('global:negative', { negativePrompt: this.negativePrompt });
+  }
+
+  setReferenceImage(refObj) {
+    if (!refObj) {
+      this.referenceImage = null;
+    } else {
+      this.referenceImage = {
+        image_png_base64: String(refObj.image_png_base64 || ''),
+        mode: String(refObj.mode || 'style'),
+        weight: clamp(Number.isFinite(Number(refObj.weight)) ? Number(refObj.weight) : 0.6, 0, 1),
+      };
+    }
+    this._emit('global:reference', { referenceImage: this.referenceImage });
+  }
+
+  getState() {
+    return {
+      globalPrompt: this.globalPrompt,
+      negativePrompt: this.negativePrompt,
+      referenceImage: this.referenceImage ? { ...this.referenceImage } : null,
+      activeMaterialId: this.activeMaterialId,
+      maxMaterials: this.maxMaterials,
+      materials: this.materials.map((m) => this._cloneMaterial(m)),
+    };
+  }
+
+  /**
+   * Lossless JSON serialization for Issue #14 project save/reload.
+   */
+  serialize() {
+    return {
+      version: 1,
+      idSeq: this._idSeq,
+      maskIndexSeq: this._maskIndexSeq,
+      globalPrompt: this.globalPrompt,
+      negativePrompt: this.negativePrompt,
+      referenceImage: this.referenceImage ? { ...this.referenceImage } : null,
+      activeMaterialId: this.activeMaterialId,
+      materials: this.materials.map((m) => this._cloneMaterial(m)),
+    };
+  }
+
+  /**
+   * Restore exact palette state (including immutable ids and maskIndices) from serialized JSON.
+   */
+  deserialize(data) {
+    if (!data || !Array.isArray(data.materials)) {
+      throw new TypeError('Invalid serialized palette data.');
+    }
+    this.materials = [];
+    this._idSeq = Number.isInteger(data.idSeq) ? data.idSeq : 0;
+    this._maskIndexSeq = Number.isInteger(data.maskIndexSeq) ? data.maskIndexSeq : 0;
+    this.globalPrompt = String(data.globalPrompt ?? '');
+    this.negativePrompt = String(data.negativePrompt ?? '');
+    this.referenceImage = data.referenceImage
+      ? {
+          image_png_base64: String(data.referenceImage.image_png_base64 || ''),
+          mode: String(data.referenceImage.mode || 'style'),
+          weight: clamp(Number(data.referenceImage.weight ?? 0.6), 0, 1),
+        }
+      : null;
+
+    for (const m of data.materials) {
+      this.addMaterial(
+        {
+          id: m.id,
+          maskIndex: m.maskIndex,
+          name: m.name,
+          prompt: m.prompt,
+          color: m.color,
+          paletteColors: m.paletteColors || m.palette_colors || [m.color],
+          opacity: m.opacity,
+        },
+        { select: false }
+      );
+    }
+
+    if (data.activeMaterialId && this.getMaterial(data.activeMaterialId)) {
+      this.activeMaterialId = data.activeMaterialId;
+    } else if (this.materials.length > 0) {
+      this.activeMaterialId = this.materials[0].id;
+    } else {
+      this.activeMaterialId = null;
+    }
+
+    this._emit('palette:restore', this.getState());
+    return this.getState();
+  }
+
+  _cloneMaterial(m) {
+    return {
+      id: m.id,
+      maskIndex: m.maskIndex,
+      name: m.name,
+      prompt: m.prompt,
+      color: m.color,
+      paletteColors: m.paletteColors.slice(),
+      opacity: m.opacity,
+    };
+  }
+
+  subscribe(listener) {
+    this._listeners.add(listener);
+    return () => {
+      this._listeners.delete(listener);
+    };
+  }
+
+  _emit(type, detail) {
+    for (const listener of this._listeners) {
+      listener({ type, detail });
+    }
+  }
+}

@@ -1,0 +1,526 @@
+/**
+ * Self-contained Object Palette, SV+Hue Color Picker, and Global Style Prompt UI (Issue #6).
+ *
+ * Mounted cleanly into the `palette` extension slot without modifying `web/index.html`.
+ * Uses PointerEvent on the SV color canvas so Apple Pencil over Sidecar and Mac trackpad/mouse
+ * can smoothly pick Saturation & Value alongside the Hue slider.
+ */
+
+import { clamp } from './coordinates.js';
+import { hexToHsv, hsvToHex } from './paletteStore.js';
+
+export function createPalettePanel(engine) {
+  const paletteStore = engine.paletteStore;
+
+  const wrapper = document.createElement('div');
+  wrapper.className = 'palette-stack';
+
+  // --- Section 1: Global Style & Negative Prompts (shared across all layers) ---
+  const globalSection = document.createElement('section');
+  globalSection.className = 'panel palette-global-panel';
+  globalSection.id = 'global-prompt-panel';
+  globalSection.setAttribute('aria-label', '全体の画風設定');
+
+  const globalTitle = document.createElement('h2');
+  globalTitle.className = 'panel-title';
+  globalTitle.textContent = '全体の画風・共通プロンプト';
+
+  const globalPromptWrap = document.createElement('label');
+  globalPromptWrap.className = 'palette-field';
+  const globalPromptLabel = document.createElement('span');
+  globalPromptLabel.textContent = '全体プロンプト（全レイヤー共通）';
+  const globalPromptInput = document.createElement('textarea');
+  globalPromptInput.id = 'input-global-prompt';
+  globalPromptInput.className = 'palette-textarea';
+  globalPromptInput.rows = 2;
+  globalPromptInput.placeholder = '例: ポップでダークな雰囲気。ベクターイラスト風のシンプルな質感';
+  globalPromptWrap.appendChild(globalPromptLabel);
+  globalPromptWrap.appendChild(globalPromptInput);
+
+  const negPromptWrap = document.createElement('label');
+  negPromptWrap.className = 'palette-field';
+  const negPromptLabel = document.createElement('span');
+  negPromptLabel.textContent = '全体ネガティブプロンプト（避けたい要素）';
+  const negPromptInput = document.createElement('textarea');
+  negPromptInput.id = 'input-negative-prompt';
+  negPromptInput.className = 'palette-textarea';
+  negPromptInput.rows = 2;
+  negPromptInput.placeholder = '例: blurry, watermark, text, photorealistic';
+  negPromptWrap.appendChild(negPromptLabel);
+  negPromptWrap.appendChild(negPromptInput);
+
+  globalSection.appendChild(globalTitle);
+  globalSection.appendChild(globalPromptWrap);
+  globalSection.appendChild(negPromptWrap);
+
+  // --- Section 2: Object Palette & SV+Hue Color Picker ---
+  const section = document.createElement('section');
+  section.className = 'panel palette-panel';
+  section.id = 'object-palette-panel';
+  section.setAttribute('aria-label', 'オブジェクトパレット');
+
+  const header = document.createElement('div');
+  header.className = 'panel-header-row';
+
+  const title = document.createElement('h2');
+  title.className = 'panel-title';
+  title.textContent = 'オブジェクトパレット (2 / 16)';
+
+  const headerActions = document.createElement('div');
+  headerActions.className = 'palette-header-actions';
+
+  const overlayLabel = document.createElement('label');
+  overlayLabel.className = 'palette-overlay-toggle';
+  overlayLabel.title = '現在レイヤーの素材マスクを色分け表示';
+  const overlayCb = document.createElement('input');
+  overlayCb.type = 'checkbox';
+  overlayCb.id = 'input-show-semantic-overlay';
+  overlayCb.checked = engine.showSemanticOverlay;
+  const overlayText = document.createElement('span');
+  overlayText.textContent = 'マスク表示';
+  overlayLabel.appendChild(overlayCb);
+  overlayLabel.appendChild(overlayText);
+
+  const addBtn = document.createElement('button');
+  addBtn.type = 'button';
+  addBtn.className = 'btn btn-xs btn-primary';
+  addBtn.id = 'btn-material-add';
+  addBtn.textContent = '+ 素材追加';
+
+  headerActions.appendChild(overlayLabel);
+  headerActions.appendChild(addBtn);
+  header.appendChild(title);
+  header.appendChild(headerActions);
+
+  const feedbackEl = document.createElement('div');
+  feedbackEl.className = 'layers-feedback';
+  feedbackEl.id = 'palette-feedback';
+  feedbackEl.setAttribute('role', 'status');
+
+  const listEl = document.createElement('ul');
+  listEl.className = 'material-list';
+  listEl.id = 'material-list';
+
+  // Active Material Editor
+  const editor = document.createElement('div');
+  editor.className = 'material-editor';
+
+  const nameField = document.createElement('label');
+  nameField.className = 'palette-field';
+  const nameLabel = document.createElement('span');
+  nameLabel.textContent = '選択中の素材名（名前変更しても他領域のマスクは維持）';
+  const nameInput = document.createElement('input');
+  nameInput.type = 'text';
+  nameInput.id = 'input-material-name';
+  nameInput.className = 'palette-text-input';
+  nameField.appendChild(nameLabel);
+  nameField.appendChild(nameInput);
+
+  const promptField = document.createElement('label');
+  promptField.className = 'palette-field';
+  const promptLabel = document.createElement('span');
+  promptLabel.textContent = '素材の説明（オブジェクトプロンプト）';
+  const promptInput = document.createElement('textarea');
+  promptInput.id = 'input-material-prompt';
+  promptInput.className = 'palette-textarea';
+  promptInput.rows = 2;
+  promptField.appendChild(promptLabel);
+  promptField.appendChild(promptInput);
+
+  // Interactive SV Panel + Hue Slider
+  const pickerBlock = document.createElement('div');
+  pickerBlock.className = 'hsv-picker';
+
+  const svWrap = document.createElement('div');
+  svWrap.className = 'sv-canvas-wrap';
+  const svCanvas = document.createElement('canvas');
+  svCanvas.id = 'sv-picker-canvas';
+  svCanvas.className = 'sv-canvas';
+  svCanvas.width = 220;
+  svCanvas.height = 110;
+  svWrap.appendChild(svCanvas);
+
+  const hueRow = document.createElement('div');
+  hueRow.className = 'hue-row';
+  const hueLabel = document.createElement('label');
+  hueLabel.htmlFor = 'input-hue-slider';
+  hueLabel.textContent = '色相';
+  const hueSlider = document.createElement('input');
+  hueSlider.type = 'range';
+  hueSlider.id = 'input-hue-slider';
+  hueSlider.className = 'hue-slider';
+  hueSlider.min = '0';
+  hueSlider.max = '359';
+  hueSlider.step = '1';
+  hueSlider.value = '28';
+  hueRow.appendChild(hueLabel);
+  hueRow.appendChild(hueSlider);
+
+  const colorInfoRow = document.createElement('div');
+  colorInfoRow.className = 'hsv-info-row';
+  const colorChip = document.createElement('span');
+  colorChip.className = 'hsv-color-chip';
+  const hsvReadout = document.createElement('code');
+  hsvReadout.id = 'hsv-hex-readout';
+  hsvReadout.textContent = '#8B5A2B';
+  const addSwatchBtn = document.createElement('button');
+  addSwatchBtn.type = 'button';
+  addSwatchBtn.id = 'btn-add-material-color';
+  addSwatchBtn.className = 'btn btn-xs';
+  addSwatchBtn.textContent = '+ 色を保存';
+  colorInfoRow.appendChild(colorChip);
+  colorInfoRow.appendChild(hsvReadout);
+  colorInfoRow.appendChild(addSwatchBtn);
+
+  const matSwatches = document.createElement('div');
+  matSwatches.className = 'material-swatches';
+  matSwatches.id = 'material-swatches';
+
+  pickerBlock.appendChild(svWrap);
+  pickerBlock.appendChild(hueRow);
+  pickerBlock.appendChild(colorInfoRow);
+  pickerBlock.appendChild(matSwatches);
+
+  // Material Opacity slider
+  const opacityBlock = document.createElement('div');
+  opacityBlock.className = 'control-block';
+  const opacityHead = document.createElement('div');
+  opacityHead.className = 'control-header';
+  const opacityLabel = document.createElement('label');
+  opacityLabel.htmlFor = 'input-material-opacity';
+  opacityLabel.textContent = '素材の不透明度 (%)';
+  const opacityNum = document.createElement('input');
+  opacityNum.type = 'number';
+  opacityNum.id = 'input-material-opacity-num';
+  opacityNum.className = 'num-input';
+  opacityNum.min = '1';
+  opacityNum.max = '100';
+  opacityNum.value = '100';
+  opacityHead.appendChild(opacityLabel);
+  opacityHead.appendChild(opacityNum);
+
+  const opacitySlider = document.createElement('input');
+  opacitySlider.type = 'range';
+  opacitySlider.id = 'input-material-opacity';
+  opacitySlider.min = '1';
+  opacitySlider.max = '100';
+  opacitySlider.step = '1';
+  opacitySlider.value = '100';
+  opacityBlock.appendChild(opacityHead);
+  opacityBlock.appendChild(opacitySlider);
+
+  editor.appendChild(nameField);
+  editor.appendChild(promptField);
+  editor.appendChild(pickerBlock);
+  editor.appendChild(opacityBlock);
+
+  section.appendChild(header);
+  section.appendChild(feedbackEl);
+  section.appendChild(listEl);
+  section.appendChild(editor);
+
+  wrapper.appendChild(globalSection);
+  wrapper.appendChild(section);
+
+  // Local HSV state (preserves Hue cleanly when S=0 or V=0!)
+  let currentHsv = { h: 28, s: 0.69, v: 0.55 };
+  let lastMaterialId = null;
+  let lastColorHex = null;
+  let svDraggingPointerId = null;
+
+  const svCtx = svCanvas.getContext('2d');
+
+  function drawSvCanvas() {
+    const w = svCanvas.width;
+    const h = svCanvas.height;
+    svCtx.clearRect(0, 0, w, h);
+
+    // Base hue fill
+    svCtx.fillStyle = hsvToHex(currentHsv.h, 1, 1);
+    svCtx.fillRect(0, 0, w, h);
+
+    // Horizontal white -> transparent saturation gradient
+    const satGrad = svCtx.createLinearGradient(0, 0, w, 0);
+    satGrad.addColorStop(0, 'rgba(255,255,255,1)');
+    satGrad.addColorStop(1, 'rgba(255,255,255,0)');
+    svCtx.fillStyle = satGrad;
+    svCtx.fillRect(0, 0, w, h);
+
+    // Vertical transparent -> black value gradient
+    const valGrad = svCtx.createLinearGradient(0, 0, 0, h);
+    valGrad.addColorStop(0, 'rgba(0,0,0,0)');
+    valGrad.addColorStop(1, 'rgba(0,0,0,1)');
+    svCtx.fillStyle = valGrad;
+    svCtx.fillRect(0, 0, w, h);
+
+    // Indicator circle
+    const cx = clamp(currentHsv.s, 0, 1) * w;
+    const cy = (1 - clamp(currentHsv.v, 0, 1)) * h;
+    svCtx.save();
+    svCtx.beginPath();
+    svCtx.arc(cx, cy, 6, 0, Math.PI * 2);
+    svCtx.strokeStyle = '#000000';
+    svCtx.lineWidth = 2.5;
+    svCtx.stroke();
+    svCtx.beginPath();
+    svCtx.arc(cx, cy, 6, 0, Math.PI * 2);
+    svCtx.strokeStyle = '#ffffff';
+    svCtx.lineWidth = 1.5;
+    svCtx.stroke();
+    svCtx.restore();
+  }
+
+  function applyHsvToActiveMaterial() {
+    const active = paletteStore.getActiveMaterial();
+    if (!active) return;
+    const hex = hsvToHex(currentHsv.h, currentHsv.s, currentHsv.v);
+    lastColorHex = hex;
+    engine.updateMaterial(active.id, { color: hex });
+  }
+
+  function updateSvFromPointerEvent(e) {
+    const rect = svCanvas.getBoundingClientRect();
+    const width = Math.max(1, rect.width || svCanvas.width);
+    const height = Math.max(1, rect.height || svCanvas.height);
+    const s = clamp((e.clientX - rect.left) / width, 0, 1);
+    const v = clamp(1 - (e.clientY - rect.top) / height, 0, 1);
+    currentHsv = { h: currentHsv.h, s, v };
+    drawSvCanvas();
+    applyHsvToActiveMaterial();
+  }
+
+  svCanvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    svDraggingPointerId = e.pointerId;
+    if (typeof svCanvas.setPointerCapture === 'function') {
+      try {
+        svCanvas.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore on synthetic events.
+      }
+    }
+    updateSvFromPointerEvent(e);
+  });
+
+  svCanvas.addEventListener('pointermove', (e) => {
+    if (svDraggingPointerId !== e.pointerId) return;
+    e.preventDefault();
+    updateSvFromPointerEvent(e);
+  });
+
+  const endSvDrag = (e) => {
+    if (svDraggingPointerId !== e.pointerId) return;
+    svDraggingPointerId = null;
+    if (typeof svCanvas.releasePointerCapture === 'function') {
+      try {
+        svCanvas.releasePointerCapture(e.pointerId);
+      } catch {
+        // Ignore.
+      }
+    }
+  };
+  svCanvas.addEventListener('pointerup', endSvDrag);
+  svCanvas.addEventListener('pointercancel', endSvDrag);
+
+  hueSlider.addEventListener('input', () => {
+    currentHsv = { ...currentHsv, h: clamp(Number(hueSlider.value) || 0, 0, 359) };
+    drawSvCanvas();
+    applyHsvToActiveMaterial();
+  });
+
+  addSwatchBtn.addEventListener('click', () => {
+    const active = paletteStore.getActiveMaterial();
+    if (!active) return;
+    const hex = hsvToHex(currentHsv.h, currentHsv.s, currentHsv.v);
+    engine.addMaterialPaletteColor(active.id, hex);
+  });
+
+  // Global prompts wiring
+  globalPromptInput.addEventListener('input', () => {
+    paletteStore.setGlobalPrompt(globalPromptInput.value);
+  });
+  negPromptInput.addEventListener('input', () => {
+    paletteStore.setNegativePrompt(negPromptInput.value);
+  });
+
+  // Material metadata wiring
+  nameInput.addEventListener('input', () => {
+    const active = paletteStore.getActiveMaterial();
+    if (active && nameInput.value.trim()) {
+      engine.updateMaterial(active.id, { name: nameInput.value });
+    }
+  });
+  promptInput.addEventListener('input', () => {
+    const active = paletteStore.getActiveMaterial();
+    if (active) {
+      engine.updateMaterial(active.id, { prompt: promptInput.value });
+    }
+  });
+
+  opacitySlider.addEventListener('input', () => {
+    const active = paletteStore.getActiveMaterial();
+    if (active) {
+      engine.updateMaterial(active.id, { opacity: Number(opacitySlider.value) / 100 });
+    }
+  });
+  opacityNum.addEventListener('change', () => {
+    const active = paletteStore.getActiveMaterial();
+    if (active) {
+      engine.updateMaterial(active.id, { opacity: clamp(Number(opacityNum.value), 1, 100) / 100 });
+    }
+  });
+
+  overlayCb.addEventListener('change', () => {
+    engine.setShowSemanticOverlay(overlayCb.checked);
+  });
+
+  let feedbackTimer = null;
+  function showFeedback(msg, isError = false) {
+    feedbackEl.textContent = msg;
+    feedbackEl.classList.toggle('is-error', isError);
+    if (feedbackTimer) clearTimeout(feedbackTimer);
+    if (msg) {
+      feedbackTimer = setTimeout(() => {
+        feedbackEl.textContent = '';
+        feedbackEl.classList.remove('is-error');
+      }, 4000);
+    }
+  }
+
+  addBtn.addEventListener('click', () => {
+    const hex = hsvToHex(currentHsv.h, currentHsv.s, currentHsv.v);
+    const res = engine.addMaterial({
+      name: `素材 ${paletteStore.getMaterials().length + 1}`,
+      prompt: '',
+      color: hex,
+      opacity: 1.0,
+    });
+    if (!res.ok && res.reason === 'max_materials_reached') {
+      showFeedback(`素材は最大 ${res.maxMaterials} 個まで登録できます。`, true);
+    } else if (res.ok) {
+      showFeedback('');
+    }
+  });
+
+  function render() {
+    const state = paletteStore.getState();
+    title.textContent = `オブジェクトパレット (${state.materials.length} / ${state.maxMaterials})`;
+    overlayCb.checked = engine.showSemanticOverlay;
+
+    if (globalPromptInput.value !== state.globalPrompt) {
+      globalPromptInput.value = state.globalPrompt;
+    }
+    if (negPromptInput.value !== state.negativePrompt) {
+      negPromptInput.value = state.negativePrompt;
+    }
+
+    // Material list
+    listEl.innerHTML = '';
+    for (const mat of state.materials) {
+      const li = document.createElement('li');
+      li.className = 'material-item';
+      li.dataset.materialId = mat.id;
+      if (mat.id === state.activeMaterialId) li.classList.add('is-active');
+
+      const dot = document.createElement('span');
+      dot.className = 'material-color-dot';
+      dot.style.backgroundColor = mat.color;
+      dot.style.opacity = String(mat.opacity);
+
+      const info = document.createElement('div');
+      info.className = 'material-info';
+      const mName = document.createElement('span');
+      mName.className = 'material-name';
+      mName.textContent = mat.name;
+      const mMeta = document.createElement('span');
+      mMeta.className = 'material-meta';
+      mMeta.textContent = `${mat.id} · ${mat.color} · ${Math.round(mat.opacity * 100)}%`;
+      info.appendChild(mName);
+      info.appendChild(mMeta);
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn btn-xs layer-del-btn';
+      delBtn.textContent = '×';
+      delBtn.title = 'この素材を削除';
+      delBtn.disabled = state.materials.length <= 1;
+      delBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        engine.deleteMaterial(mat.id);
+      });
+
+      li.appendChild(dot);
+      li.appendChild(info);
+      li.appendChild(delBtn);
+      li.addEventListener('click', () => {
+        engine.selectMaterial(mat.id);
+      });
+      listEl.appendChild(li);
+    }
+
+    const active = paletteStore.getActiveMaterial();
+    if (!active) return;
+
+    if (document.activeElement !== nameInput && nameInput.value !== active.name) {
+      nameInput.value = active.name;
+    }
+    if (document.activeElement !== promptInput && promptInput.value !== active.prompt) {
+      promptInput.value = active.prompt;
+    }
+
+    if (active.id !== lastMaterialId || active.color !== lastColorHex) {
+      const hsv = hexToHsv(active.color);
+      // Preserve hue when dragging in grayscale unless switching materials
+      if (active.id !== lastMaterialId || hsv.s > 1e-4) {
+        currentHsv = hsv;
+      } else {
+        currentHsv = { h: currentHsv.h, s: hsv.s, v: hsv.v };
+      }
+      lastMaterialId = active.id;
+      lastColorHex = active.color;
+    }
+
+    hueSlider.value = String(Math.round(currentHsv.h) % 360);
+    colorChip.style.backgroundColor = active.color;
+    hsvReadout.textContent = `${active.color} (H:${Math.round(currentHsv.h)} S:${Math.round(currentHsv.s * 100)} V:${Math.round(currentHsv.v * 100)})`;
+    drawSvCanvas();
+
+    const opPct = Math.round(active.opacity * 100);
+    opacitySlider.value = String(opPct);
+    opacityNum.value = String(opPct);
+
+    // Multi-color swatches for the active object
+    matSwatches.innerHTML = '';
+    for (const hex of active.paletteColors) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'material-swatch-btn';
+      if (hex === active.color) btn.classList.add('is-selected');
+      btn.style.backgroundColor = hex;
+      btn.title = `${hex} を選択（右クリックで削除）`;
+      btn.addEventListener('click', () => {
+        engine.selectMaterialPaletteColor(active.id, hex);
+      });
+      btn.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        engine.removeMaterialPaletteColor(active.id, hex);
+      });
+      matSwatches.appendChild(btn);
+    }
+  }
+
+  const unsubPalette = paletteStore.subscribe(render);
+  const unsubEngine = engine.on('state', () => {
+    overlayCb.checked = engine.showSemanticOverlay;
+  });
+  render();
+
+  return {
+    element: wrapper,
+    destroy() {
+      if (feedbackTimer) clearTimeout(feedbackTimer);
+      unsubPalette();
+      unsubEngine();
+    },
+  };
+}

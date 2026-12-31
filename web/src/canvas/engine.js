@@ -1,0 +1,1628 @@
+/**
+ * CanvasEngine: orchestrates pointer input, coordinate transforms, smooth strokes,
+ * multi-layer (up to 10) rendering, simultaneous drawing+committed erasing, separate
+ * display-only preview overlays, interruption resilience, undo/redo history, ResizeObserver
+ * + DPR tracking, and modular extension hooks for #5, #6, #10, #12, #13, #14, #15.
+ */
+
+import {
+  clamp,
+  createViewportState,
+  fitCanvasInViewport,
+  getDisplayBackingSize,
+  panViewport,
+  resizeViewport,
+  screenToCanvas,
+  canvasToScreen,
+  setViewportZoom,
+  zoomAtPoint,
+} from './coordinates.js';
+import {
+  StrokeSession,
+  clampBoundsToCanvas,
+  MIN_BRUSH_SIZE,
+  MAX_BRUSH_SIZE,
+} from './stroke.js';
+import { HistoryManager, createPixelPatchCommand } from './history.js';
+import { PointerDiagnosticsTracker } from './diagnostics.js';
+import {
+  LayerStore,
+  DEFAULT_CANVAS_WIDTH,
+  DEFAULT_CANVAS_HEIGHT,
+  decodePngBase64,
+} from './layerStore.js';
+import { PaletteStore } from './paletteStore.js';
+import { SemanticMaskBuffer } from './semanticMask.js';
+
+export const TOOLS = Object.freeze({
+  BRUSH: 'brush',
+  ERASER: 'eraser',
+  PAN: 'pan',
+});
+
+function createOffscreenCanvas(width, height) {
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  return canvas;
+}
+
+function createCheckerboardTile(tileSize = 8) {
+  const tile = createOffscreenCanvas(tileSize * 2, tileSize * 2);
+  const ctx = tile.getContext('2d');
+  ctx.fillStyle = '#eef1f5';
+  ctx.fillRect(0, 0, tileSize * 2, tileSize * 2);
+  ctx.fillStyle = '#d3dae3';
+  ctx.fillRect(tileSize, 0, tileSize, tileSize);
+  ctx.fillRect(0, tileSize, tileSize, tileSize);
+  return tile;
+}
+
+function extractCoalescedEvents(pointerEvent) {
+  if (typeof pointerEvent.getCoalescedEvents === 'function') {
+    try {
+      const list = pointerEvent.getCoalescedEvents();
+      if (Array.isArray(list) && list.length > 0) {
+        return list;
+      }
+    } catch {
+      // Fall back to the top-level PointerEvent.
+    }
+  }
+  return [pointerEvent];
+}
+
+function hasAnyVisiblePixel(imageData) {
+  const data = imageData.data;
+  for (let i = 3; i < data.length; i += 4) {
+    if (data[i] !== 0) return true;
+  }
+  return false;
+}
+
+function getSourceSize(source) {
+  if (!source) return null;
+  const width = Number(source.naturalWidth || source.videoWidth || source.width);
+  const height = Number(source.naturalHeight || source.videoHeight || source.height);
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
+    return null;
+  }
+  return { width, height };
+}
+
+function drawSource(ctx, source, width, height) {
+  if (typeof ImageData !== 'undefined' && source instanceof ImageData) {
+    const tmp = createOffscreenCanvas(width, height);
+    tmp.getContext('2d').putImageData(source, 0, 0);
+    ctx.drawImage(tmp, 0, 0);
+  } else {
+    ctx.drawImage(source, 0, 0, width, height);
+  }
+}
+
+export class CanvasEngine {
+  constructor({
+    displayCanvas,
+    viewportElement,
+    width = DEFAULT_CANVAS_WIDTH,
+    height = DEFAULT_CANVAS_HEIGHT,
+    maxHistory = 100,
+    dprProvider = () => (typeof window !== 'undefined' && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1),
+  }) {
+    if (!displayCanvas || !viewportElement) {
+      throw new Error('CanvasEngine requires displayCanvas and viewportElement.');
+    }
+
+    this.displayCanvas = displayCanvas;
+    this.displayCtx = displayCanvas.getContext('2d');
+    this.viewportElement = viewportElement;
+    this._getDpr = dprProvider;
+
+    this.layerStore = new LayerStore({ width, height });
+    this.paletteStore = new PaletteStore();
+    this.layerStore.setPaletteStore(this.paletteStore);
+    this.history = new HistoryManager({ maxEntries: maxHistory });
+    this.diagnostics = new PointerDiagnosticsTracker();
+
+    // Tool configuration (synced with initial active material)
+    const initMat = this.paletteStore.getActiveMaterial();
+    this.tool = TOOLS.BRUSH;
+    this.brushColor = initMat ? initMat.color : '#2B6CB0';
+    this.brushSize = 12;
+    this.brushOpacity = initMat ? initMat.opacity : 1.0;
+    this.pressureAffectsSize = false;
+    this.showCursorPreview = true;
+    this.showPreviews = true;
+    this.showSemanticOverlay = false;
+
+    // Active interaction state
+    this._activeStroke = null;
+    this._activePointerId = null;
+    this._panState = null;
+    this._spacePressed = false;
+    this._hoverCanvasPos = null;
+    this._renderScheduled = false;
+    this._destroyed = false;
+
+    // Extension hooks for #5, #6, #12, #13
+    this._listeners = new Map();
+    this._overlayRenderers = new Map();
+    this._strokeCommitHooks = new Set();
+
+    // Scratch canvases sized strictly to (canvasWidth, canvasHeight)
+    this._initScratchCanvases(this.layerStore.width, this.layerStore.height);
+    this._checkerTile = createCheckerboardTile(8);
+    this._checkerPattern = this.displayCtx.createPattern(this._checkerTile, 'repeat');
+
+    // Initialize viewport from current container size + DPR
+    const initialRect = this._measureViewportElement();
+    const initialDpr = this._getDpr();
+    this.viewport = createViewportState({
+      canvasWidth: this.layerStore.width,
+      canvasHeight: this.layerStore.height,
+      viewportWidth: initialRect.width,
+      viewportHeight: initialRect.height,
+      dpr: initialDpr,
+    });
+    this._syncDisplayCanvasBackingStore();
+    this.diagnostics.recordDprChange(
+      this.viewport.dpr,
+      this.viewport.viewportWidth,
+      this.viewport.viewportHeight,
+      'init'
+    );
+
+    // Subscribe to sub-store changes
+    this._unsubHistory = this.history.subscribe((event) => {
+      this._emit('history', event);
+      this._emit('state', this.getState());
+    });
+    this._unsubDiagnostics = this.diagnostics.subscribe(() => {
+      this._emit('diagnostics', this.diagnostics.getSnapshot());
+    });
+    this._unsubLayers = this.layerStore.subscribe((event) => {
+      this._emit('layers', event);
+      this._emit('state', this.getState());
+    });
+    this._unsubPalette = this.paletteStore.subscribe((event) => {
+      this._emit('palette', event);
+      this._emit('state', this.getState());
+    });
+
+    this._bindEvents();
+    this._setupResizeAndDprWatchers();
+    this.render();
+  }
+
+  _initScratchCanvases(width, height) {
+    this.strokeCanvas = createOffscreenCanvas(width, height);
+    this.strokeCtx = this.strokeCanvas.getContext('2d', { willReadFrequently: true });
+    this.preStrokeCanvas = createOffscreenCanvas(width, height);
+    this.preStrokeCtx = this.preStrokeCanvas.getContext('2d', { willReadFrequently: true });
+    this.preStrokeCommittedCanvas = createOffscreenCanvas(width, height);
+    this.preStrokeCommittedCtx = this.preStrokeCommittedCanvas.getContext('2d', {
+      willReadFrequently: true,
+    });
+    this.scratchCompositeCanvas = createOffscreenCanvas(width, height);
+    this.scratchCompositeCtx = this.scratchCompositeCanvas.getContext('2d');
+    this.semanticOverlayCanvas = createOffscreenCanvas(width, height);
+  }
+
+  _measureViewportElement() {
+    const rect = this.viewportElement.getBoundingClientRect();
+    return {
+      left: rect.left || 0,
+      top: rect.top || 0,
+      width: Math.max(1, rect.width || this.viewportElement.clientWidth || 800),
+      height: Math.max(1, rect.height || this.viewportElement.clientHeight || 600),
+    };
+  }
+
+  _syncDisplayCanvasBackingStore() {
+    const backing = getDisplayBackingSize(this.viewport);
+    if (this.displayCanvas.width !== backing.width || this.displayCanvas.height !== backing.height) {
+      this.displayCanvas.width = backing.width;
+      this.displayCanvas.height = backing.height;
+    }
+  }
+
+  _bindEvents() {
+    this._onPointerDown = (e) => this._handlePointerDown(e);
+    this._onPointerMove = (e) => this._handlePointerMove(e);
+    this._onPointerUp = (e) => this._handlePointerUp(e);
+    this._onPointerCancel = (e) => this._handlePointerCancel(e);
+    this._onLostPointerCapture = (e) => this._handleLostPointerCapture(e);
+    this._onPointerLeave = () => this._handlePointerLeave();
+    this._onWheel = (e) => this._handleWheel(e);
+    this._onGesture = (e) => e.preventDefault();
+    this._onContextMenu = (e) => e.preventDefault();
+    this._onWindowBlur = () => this._handleInterruption('window-blur');
+    this._onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        this._handleInterruption('visibilitychange');
+      }
+    };
+    this._onWindowResize = () => this.syncViewportSize('window-resize');
+
+    this.displayCanvas.addEventListener('pointerdown', this._onPointerDown);
+    this.displayCanvas.addEventListener('pointermove', this._onPointerMove);
+    this.displayCanvas.addEventListener('pointerup', this._onPointerUp);
+    this.displayCanvas.addEventListener('pointercancel', this._onPointerCancel);
+    this.displayCanvas.addEventListener('lostpointercapture', this._onLostPointerCapture);
+    this.displayCanvas.addEventListener('pointerleave', this._onPointerLeave);
+    this.displayCanvas.addEventListener('wheel', this._onWheel, { passive: false });
+    this.displayCanvas.addEventListener('gesturestart', this._onGesture, { passive: false });
+    this.displayCanvas.addEventListener('gesturechange', this._onGesture, { passive: false });
+    this.displayCanvas.addEventListener('contextmenu', this._onContextMenu);
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pointerup', this._onPointerUp);
+      window.addEventListener('pointercancel', this._onPointerCancel);
+      window.addEventListener('blur', this._onWindowBlur);
+      window.addEventListener('resize', this._onWindowResize);
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this._onVisibilityChange);
+    }
+  }
+
+  _setupResizeAndDprWatchers() {
+    if (typeof ResizeObserver !== 'undefined') {
+      this._resizeObserver = new ResizeObserver(() => {
+        this.syncViewportSize('resize-observer');
+      });
+      this._resizeObserver.observe(this.viewportElement);
+    }
+
+    this._dprMediaQuery = null;
+    this._onDprMediaChange = () => {
+      this.syncViewportSize('dpr-media-change');
+      this._watchCurrentDpr();
+    };
+    this._watchCurrentDpr();
+  }
+
+  _watchCurrentDpr() {
+    if (this._dprMediaQuery) {
+      if (typeof this._dprMediaQuery.removeEventListener === 'function') {
+        this._dprMediaQuery.removeEventListener('change', this._onDprMediaChange);
+      } else if (typeof this._dprMediaQuery.removeListener === 'function') {
+        this._dprMediaQuery.removeListener(this._onDprMediaChange);
+      }
+      this._dprMediaQuery = null;
+    }
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+    const dpr = this._getDpr();
+    const mql = window.matchMedia(`(resolution: ${dpr}dppx)`);
+    if (typeof mql.addEventListener === 'function') {
+      mql.addEventListener('change', this._onDprMediaChange);
+    } else if (typeof mql.addListener === 'function') {
+      mql.addListener(this._onDprMediaChange);
+    }
+    this._dprMediaQuery = mql;
+  }
+
+  /**
+   * Synchronize viewport CSS size and devicePixelRatio without altering canvas pixel dimensions.
+   */
+  syncViewportSize(reason = 'sync', overrides = null) {
+    if (this._destroyed) return;
+    const measured = this._measureViewportElement();
+    const nextWidth = overrides?.viewportWidth ?? measured.width;
+    const nextHeight = overrides?.viewportHeight ?? measured.height;
+    const nextDpr = overrides?.dpr ?? this._getDpr();
+
+    const changed =
+      Math.abs(nextWidth - this.viewport.viewportWidth) > 0.25 ||
+      Math.abs(nextHeight - this.viewport.viewportHeight) > 0.25 ||
+      Math.abs(nextDpr - this.viewport.dpr) > 1e-4;
+
+    if (!changed) return;
+
+    this.viewport = resizeViewport(this.viewport, nextWidth, nextHeight, nextDpr);
+    this._syncDisplayCanvasBackingStore();
+    this.diagnostics.recordDprChange(
+      this.viewport.dpr,
+      this.viewport.viewportWidth,
+      this.viewport.viewportHeight,
+      reason
+    );
+    this._emit('viewport', { ...this.viewport });
+    this._emit('state', this.getState());
+    this.render();
+  }
+
+  /**
+   * Create a new transparent RGBA canvas with user-specified integer pixel dimensions.
+   */
+  newDocument(width, height) {
+    this.interruptActiveStroke('new-document');
+    this._panState = null;
+
+    const layer = this.layerStore.resetDocument(width, height);
+    this.history.clear();
+    this._initScratchCanvases(this.layerStore.width, this.layerStore.height);
+
+    const measured = this._measureViewportElement();
+    this.viewport = createViewportState({
+      canvasWidth: this.layerStore.width,
+      canvasHeight: this.layerStore.height,
+      viewportWidth: measured.width,
+      viewportHeight: measured.height,
+      dpr: this._getDpr(),
+    });
+    this._syncDisplayCanvasBackingStore();
+
+    this._emit('document', {
+      width: this.layerStore.width,
+      height: this.layerStore.height,
+      activeLayerId: layer.id,
+    });
+    this._emit('viewport', { ...this.viewport });
+    this._emit('state', this.getState());
+    this.render();
+    return { width: this.layerStore.width, height: this.layerStore.height, layerId: layer.id };
+  }
+
+  // --- Multi-Layer Operations (Issue #5) ---
+
+  addLayer(options = {}) {
+    this.interruptActiveStroke('layer-add');
+    const res = this.layerStore.addLayer(options);
+    if (!res.ok) {
+      return res;
+    }
+
+    const { layer, index, prevActiveLayerId } = res;
+    this.history.push({
+      type: 'layer:add',
+      label: `レイヤー追加 (${layer.name})`,
+      layerId: layer.id,
+      undo: () => {
+        if (this.layerStore.getLayer(layer.id)) {
+          this.layerStore.deleteLayer(layer.id);
+          if (prevActiveLayerId && this.layerStore.getLayer(prevActiveLayerId)) {
+            this.layerStore.setActiveLayer(prevActiveLayerId);
+          }
+        }
+        this.scheduleRender();
+      },
+      redo: () => {
+        this.layerStore.restoreLayer(layer, index, layer.id, { bumpRevision: true });
+        this.scheduleRender();
+      },
+    });
+
+    this.render();
+    return res;
+  }
+
+  deleteLayer(layerId = this.layerStore.activeLayerId) {
+    this.interruptActiveStroke('layer-delete');
+    const res = this.layerStore.deleteLayer(layerId);
+    if (!res.ok) {
+      return res;
+    }
+
+    const { removedLayer, removedIndex, prevActiveLayerId } = res;
+    this.history.push({
+      type: 'layer:delete',
+      label: `レイヤー削除 (${removedLayer.name})`,
+      layerId: removedLayer.id,
+      undo: () => {
+        this.layerStore.restoreLayer(removedLayer, removedIndex, prevActiveLayerId, {
+          bumpRevision: true,
+        });
+        this.scheduleRender();
+      },
+      redo: () => {
+        if (this.layerStore.getLayer(removedLayer.id)) {
+          this.layerStore.deleteLayer(removedLayer.id);
+        }
+        this.scheduleRender();
+      },
+    });
+
+    this.render();
+    return res;
+  }
+
+  moveLayer(layerId, toIndex) {
+    this.interruptActiveStroke('layer-reorder');
+    const res = this.layerStore.moveLayer(layerId, toIndex);
+    if (!res.ok) {
+      return res;
+    }
+
+    const { fromIndex, toIndex: appliedIndex } = res;
+    const layer = this.layerStore.getLayer(layerId);
+    this.history.push({
+      type: 'layer:reorder',
+      label: `レイヤー移動 (${layer ? layer.name : layerId})`,
+      layerId,
+      undo: () => {
+        this.layerStore.moveLayer(layerId, fromIndex);
+        this.scheduleRender();
+      },
+      redo: () => {
+        this.layerStore.moveLayer(layerId, appliedIndex);
+        this.scheduleRender();
+      },
+    });
+
+    this.render();
+    return res;
+  }
+
+  moveLayerUp(layerId) {
+    const idx = this.layerStore.getLayerIndex(layerId);
+    if (idx < 0) return { ok: false, reason: 'not_found', layerId };
+    return this.moveLayer(layerId, idx + 1);
+  }
+
+  moveLayerDown(layerId) {
+    const idx = this.layerStore.getLayerIndex(layerId);
+    if (idx < 0) return { ok: false, reason: 'not_found', layerId };
+    return this.moveLayer(layerId, idx - 1);
+  }
+
+  setActiveLayer(layerId) {
+    this.interruptActiveStroke('layer-select');
+    const res = this.layerStore.setActiveLayer(layerId);
+    if (res.ok) {
+      this.render();
+    }
+    return res;
+  }
+
+  setLayerVisible(layerId, visible) {
+    const res = this.layerStore.setLayerVisible(layerId, visible);
+    if (res.ok) {
+      this.render();
+    }
+    return res;
+  }
+
+  setLayerAutoPreview(layerId, enabled) {
+    return this.layerStore.setLayerAutoPreview(layerId, enabled);
+  }
+
+  renameLayer(layerId, name) {
+    return this.layerStore.renameLayer(layerId, name);
+  }
+
+  setShowPreviews(visible) {
+    const next = Boolean(visible);
+    if (this.showPreviews === next) return;
+    this.showPreviews = next;
+    this._emit('state', this.getState());
+    this.render();
+  }
+
+  setLayerPreviewVisible(layerId, visible) {
+    const res = this.layerStore.setLayerPreviewVisible(layerId, visible);
+    if (res.ok) {
+      this.render();
+    }
+    return res;
+  }
+
+  /**
+   * Apply a display-only preview image to layerId (rejecting deleted layers or stale editRevision).
+   * Never modifies committed pixels, generation input, editRevision, or undo history.
+   */
+  applyLayerPreview(layerId, expectedEditRevision, source, meta = {}) {
+    const res = this.layerStore.applyPreview(layerId, expectedEditRevision, source, meta);
+    if (res.accepted) {
+      this.render();
+    }
+    return res;
+  }
+
+  /**
+   * Async helper for #10/#12: decodes a raw Base64 PNG and re-validates layerId and
+   * expectedEditRevision AFTER decode completes so edits/deletes during decode never leak.
+   */
+  async applyLayerPreviewFromBase64(layerId, expectedEditRevision, pngBase64, meta = {}) {
+    const img = await decodePngBase64(pngBase64);
+    if (this._destroyed) {
+      return { accepted: false, reason: 'engine_destroyed', layerId };
+    }
+    return this.applyLayerPreview(layerId, expectedEditRevision, img, meta);
+  }
+
+  clearLayerPreview(layerId) {
+    const cleared = this.layerStore.clearPreview(layerId);
+    if (cleared) {
+      this.render();
+    }
+    return cleared;
+  }
+
+  clearAllPreviews() {
+    const count = this.layerStore.clearAllPreviews();
+    if (count > 0) {
+      this.render();
+    }
+    return count;
+  }
+
+  /**
+   * Commit a confirmed AI generation result into layer.committedCanvas as an undoable operation.
+   * - Whole-canvas commit (no regionMaskCanvas): replaces committedCanvas and clears drawingCanvas.
+   * - Masked/lasso commit (regionMaskCanvas provided): replaces only the masked region on
+   *   committedCanvas and clears the same masked region on drawingCanvas, leaving pixels outside
+   *   the mask byte-identical.
+   */
+  commitLayerGeneration(layerId, source, { regionMaskCanvas = null, label = '生成結果を確定' } = {}) {
+    this.interruptActiveStroke('commit-generation');
+    const layer = this.layerStore.getLayer(layerId);
+    if (!layer) {
+      return { ok: false, reason: 'layer_deleted', layerId };
+    }
+
+    const dims = getSourceSize(source);
+    if (!dims || dims.width !== this.layerStore.width || dims.height !== this.layerStore.height) {
+      return { ok: false, reason: 'dimension_mismatch', layerId };
+    }
+
+    const w = this.layerStore.width;
+    const h = this.layerStore.height;
+    const rect = { x: 0, y: 0, width: w, height: h };
+
+    const beforeDrawing = this.layerStore.getLayerDrawingImageData(layer.id, rect);
+    const beforeCommitted = this.layerStore.getLayerCommittedImageData(layer.id, rect);
+
+    if (regionMaskCanvas) {
+      // Clear masked area on both committed and drawing canvases.
+      layer.drawingCtx.save();
+      layer.drawingCtx.globalCompositeOperation = 'destination-out';
+      layer.drawingCtx.globalAlpha = 1.0;
+      layer.drawingCtx.drawImage(regionMaskCanvas, 0, 0, w, h);
+      layer.drawingCtx.restore();
+
+      layer.committedCtx.save();
+      layer.committedCtx.globalCompositeOperation = 'destination-out';
+      layer.committedCtx.globalAlpha = 1.0;
+      layer.committedCtx.drawImage(regionMaskCanvas, 0, 0, w, h);
+      layer.committedCtx.restore();
+
+      // Clip source image to regionMaskCanvas and composite into committedCanvas.
+      const masked = createOffscreenCanvas(w, h);
+      const mctx = masked.getContext('2d');
+      drawSource(mctx, source, w, h);
+      mctx.globalCompositeOperation = 'destination-in';
+      mctx.drawImage(regionMaskCanvas, 0, 0, w, h);
+
+      layer.committedCtx.save();
+      layer.committedCtx.globalCompositeOperation = 'source-over';
+      layer.committedCtx.globalAlpha = 1.0;
+      layer.committedCtx.drawImage(masked, 0, 0);
+      layer.committedCtx.restore();
+    } else {
+      layer.committedCtx.clearRect(0, 0, w, h);
+      drawSource(layer.committedCtx, source, w, h);
+      layer.drawingCtx.clearRect(0, 0, w, h);
+    }
+
+    const afterDrawing = this.layerStore.getLayerDrawingImageData(layer.id, rect);
+    const afterCommitted = this.layerStore.getLayerCommittedImageData(layer.id, rect);
+    const editRevision = this.layerStore.incrementEditRevision(layer.id);
+
+    this.history.push({
+      type: 'commit',
+      label,
+      layerId: layer.id,
+      meta: { masked: Boolean(regionMaskCanvas), rect },
+      undo: () => {
+        if (!this.layerStore.getLayer(layer.id)) return;
+        this.layerStore.putLayerDrawingImageData(layer.id, beforeDrawing, 0, 0);
+        this.layerStore.putLayerCommittedImageData(layer.id, beforeCommitted, 0, 0);
+        this.layerStore.incrementEditRevision(layer.id);
+        this.scheduleRender();
+      },
+      redo: () => {
+        if (!this.layerStore.getLayer(layer.id)) return;
+        this.layerStore.putLayerDrawingImageData(layer.id, afterDrawing, 0, 0);
+        this.layerStore.putLayerCommittedImageData(layer.id, afterCommitted, 0, 0);
+        this.layerStore.incrementEditRevision(layer.id);
+        this.scheduleRender();
+      },
+    });
+
+    this._emit('layer:commit', { layerId: layer.id, editRevision, masked: Boolean(regionMaskCanvas) });
+    this.render();
+    return { ok: true, layerId: layer.id, editRevision };
+  }
+
+  // --- Object Palette & Semantic Mask Controls (Issue #6) ---
+
+  _syncBrushFromActiveMaterial() {
+    const mat = this.paletteStore.getActiveMaterial();
+    if (!mat) return;
+    this.brushColor = mat.color;
+    this.brushOpacity = mat.opacity;
+  }
+
+  selectMaterial(materialId, { switchToBrush = true } = {}) {
+    this.interruptActiveStroke('material-select');
+    const res = this.paletteStore.setActiveMaterial(materialId);
+    if (!res.ok) return res;
+    this._syncBrushFromActiveMaterial();
+    if (switchToBrush && this.tool !== TOOLS.BRUSH) {
+      this.tool = TOOLS.BRUSH;
+    }
+    this._emit('state', this.getState());
+    this.scheduleRender();
+    return res;
+  }
+
+  addMaterial(spec, options = {}) {
+    const res = this.paletteStore.addMaterial(spec, options);
+    if (res.ok && this.paletteStore.activeMaterialId === res.material.id) {
+      this._syncBrushFromActiveMaterial();
+      this._emit('state', this.getState());
+    }
+    return res;
+  }
+
+  updateMaterial(materialId, patch) {
+    const res = this.paletteStore.updateMaterial(materialId, patch);
+    if (res.ok && materialId === this.paletteStore.activeMaterialId) {
+      this._syncBrushFromActiveMaterial();
+      this._emit('state', this.getState());
+    }
+    return res;
+  }
+
+  addMaterialPaletteColor(materialId, hex) {
+    const res = this.paletteStore.addPaletteColor(materialId, hex);
+    if (res.ok && materialId === this.paletteStore.activeMaterialId) {
+      this._syncBrushFromActiveMaterial();
+      this._emit('state', this.getState());
+    }
+    return res;
+  }
+
+  selectMaterialPaletteColor(materialId, hex) {
+    const res = this.paletteStore.selectPaletteColor(materialId, hex);
+    if (res.ok && materialId === this.paletteStore.activeMaterialId) {
+      this._syncBrushFromActiveMaterial();
+      this._emit('state', this.getState());
+    }
+    return res;
+  }
+
+  removeMaterialPaletteColor(materialId, hex) {
+    const res = this.paletteStore.removePaletteColor(materialId, hex);
+    if (res.ok && materialId === this.paletteStore.activeMaterialId) {
+      this._syncBrushFromActiveMaterial();
+      this._emit('state', this.getState());
+    }
+    return res;
+  }
+
+  deleteMaterial(materialId) {
+    const res = this.paletteStore.deleteMaterial(materialId);
+    if (res.ok) {
+      this._syncBrushFromActiveMaterial();
+      this._emit('state', this.getState());
+    }
+    return res;
+  }
+
+  setShowSemanticOverlay(enabled) {
+    const next = Boolean(enabled);
+    if (this.showSemanticOverlay === next) return;
+    this.showSemanticOverlay = next;
+    this._emit('state', this.getState());
+    this.render();
+  }
+
+  /**
+   * Export palette metadata and all per-layer semantic masks for #14 project save/reload.
+   */
+  exportPaletteAndMasks() {
+    return {
+      version: 1,
+      width: this.layerStore.width,
+      height: this.layerStore.height,
+      palette: this.paletteStore.serialize(),
+      layerMasks: this.layerStore.getLayers().map((layer) => ({
+        layerId: layer.id,
+        maskBase64: layer.semanticMask.toBase64(),
+      })),
+    };
+  }
+
+  /**
+   * Restore palette metadata and per-layer semantic masks from a saved #14 snapshot.
+   */
+  importPaletteAndMasks(snapshot) {
+    if (!snapshot || !snapshot.palette) {
+      throw new TypeError('Invalid palette/masks snapshot.');
+    }
+    if (
+      snapshot.width !== this.layerStore.width ||
+      snapshot.height !== this.layerStore.height
+    ) {
+      throw new RangeError(
+        `Snapshot dimensions (${snapshot.width}x${snapshot.height}) do not match document (${this.layerStore.width}x${this.layerStore.height}).`
+      );
+    }
+    this.paletteStore.deserialize(snapshot.palette);
+    this._syncBrushFromActiveMaterial();
+    if (Array.isArray(snapshot.layerMasks)) {
+      for (const entry of snapshot.layerMasks) {
+        const layer = this.layerStore.getLayer(entry.layerId);
+        if (layer && typeof entry.maskBase64 === 'string') {
+          layer.semanticMask = SemanticMaskBuffer.fromBase64(
+            entry.maskBase64,
+            this.layerStore.width,
+            this.layerStore.height
+          );
+        }
+      }
+    }
+    this._emit('state', this.getState());
+    this.render();
+    return true;
+  }
+
+  // --- Tool & Viewport Controls ---
+
+  setTool(tool) {
+    if (!Object.values(TOOLS).includes(tool)) {
+      throw new Error(`Unsupported tool: ${tool}`);
+    }
+    if (this.tool === tool) return;
+    this.interruptActiveStroke('tool-change');
+    this.tool = tool;
+    this._emit('state', this.getState());
+    this.scheduleRender();
+  }
+
+  setBrushColor(color) {
+    if (typeof color !== 'string' || !color.trim()) return;
+    this.brushColor = color.trim();
+    this._emit('state', this.getState());
+  }
+
+  setBrushSize(size) {
+    this.brushSize = clamp(Number(size) || this.brushSize, MIN_BRUSH_SIZE, MAX_BRUSH_SIZE);
+    this._emit('state', this.getState());
+    this.scheduleRender();
+  }
+
+  setBrushOpacity(opacity) {
+    this.brushOpacity = clamp(Number(opacity), 0.01, 1.0);
+    this._emit('state', this.getState());
+  }
+
+  setPressureAffectsSize(enabled) {
+    this.pressureAffectsSize = Boolean(enabled);
+    this._emit('state', this.getState());
+  }
+
+  setSpacePan(pressed) {
+    const next = Boolean(pressed);
+    if (this._spacePressed === next) return;
+    this._spacePressed = next;
+    this._emit('state', this.getState());
+  }
+
+  setZoom(nextZoom, anchorLocalX, anchorLocalY) {
+    this.viewport = setViewportZoom(this.viewport, nextZoom, anchorLocalX, anchorLocalY);
+    this._emit('viewport', { ...this.viewport });
+    this._emit('state', this.getState());
+    this.scheduleRender();
+  }
+
+  zoomBy(factor, anchorLocalX, anchorLocalY) {
+    this.viewport = zoomAtPoint(this.viewport, factor, anchorLocalX, anchorLocalY);
+    this._emit('viewport', { ...this.viewport });
+    this._emit('state', this.getState());
+    this.scheduleRender();
+  }
+
+  zoomIn() {
+    this.zoomBy(1.25);
+  }
+
+  zoomOut() {
+    this.zoomBy(0.8);
+  }
+
+  resetZoom100() {
+    this.setZoom(1.0);
+  }
+
+  fitToViewport(padding = 32) {
+    this.viewport = fitCanvasInViewport(this.viewport, { padding });
+    this._emit('viewport', { ...this.viewport });
+    this._emit('state', this.getState());
+    this.scheduleRender();
+  }
+
+  panBy(deltaCssX, deltaCssY) {
+    this.viewport = panViewport(this.viewport, deltaCssX, deltaCssY);
+    this._emit('viewport', { ...this.viewport });
+    this._emit('state', this.getState());
+    this.scheduleRender();
+  }
+
+  screenToCanvas(clientX, clientY) {
+    const rect = this.displayCanvas.getBoundingClientRect();
+    return screenToCanvas(clientX, clientY, rect, this.viewport);
+  }
+
+  canvasToScreen(canvasX, canvasY) {
+    const rect = this.displayCanvas.getBoundingClientRect();
+    return canvasToScreen(canvasX, canvasY, rect, this.viewport);
+  }
+
+  getActiveLayerImageData(rect = null) {
+    const layer = this.layerStore.getActiveLayer();
+    return this.layerStore.getLayerCompositeImageData(layer.id, rect);
+  }
+
+  exportActiveLayerPngBase64() {
+    return this.layerStore.exportLayerPngBase64();
+  }
+
+  exportActiveLayerPngBlob() {
+    return this.layerStore.exportLayerPngBlob();
+  }
+
+  /**
+   * Clear both drawing and committed pixels on the active layer as an undoable step.
+   */
+  clearActiveLayer() {
+    this.interruptActiveStroke('clear-layer');
+    const layer = this.layerStore.getActiveLayer();
+    if (!layer) return false;
+
+    const rect = { x: 0, y: 0, width: this.layerStore.width, height: this.layerStore.height };
+    const beforeDrawing = this.layerStore.getLayerDrawingImageData(layer.id, rect);
+    const beforeCommitted = this.layerStore.getLayerCommittedImageData(layer.id, rect);
+    const beforeMask = layer.semanticMask.cloneData();
+    if (
+      !hasAnyVisiblePixel(beforeDrawing) &&
+      !hasAnyVisiblePixel(beforeCommitted) &&
+      !layer.semanticMask.hasAnyAssigned()
+    ) {
+      return false;
+    }
+
+    layer.drawingCtx.clearRect(0, 0, rect.width, rect.height);
+    layer.committedCtx.clearRect(0, 0, rect.width, rect.height);
+    layer.semanticMask.clear();
+    const afterDrawing = this.layerStore.getLayerDrawingImageData(layer.id, rect);
+    const afterCommitted = this.layerStore.getLayerCommittedImageData(layer.id, rect);
+    const afterMask = layer.semanticMask.cloneData();
+    this.layerStore.incrementEditRevision(layer.id);
+
+    this.history.push({
+      type: 'clear',
+      label: 'レイヤークリア',
+      layerId: layer.id,
+      meta: { rect },
+      undo: () => {
+        const target = this.layerStore.getLayer(layer.id);
+        if (!target) return;
+        this.layerStore.putLayerDrawingImageData(layer.id, beforeDrawing, 0, 0);
+        this.layerStore.putLayerCommittedImageData(layer.id, beforeCommitted, 0, 0);
+        target.semanticMask.restoreData(beforeMask);
+        this.layerStore.incrementEditRevision(layer.id);
+        this.scheduleRender();
+      },
+      redo: () => {
+        const target = this.layerStore.getLayer(layer.id);
+        if (!target) return;
+        this.layerStore.putLayerDrawingImageData(layer.id, afterDrawing, 0, 0);
+        this.layerStore.putLayerCommittedImageData(layer.id, afterCommitted, 0, 0);
+        target.semanticMask.restoreData(afterMask);
+        this.layerStore.incrementEditRevision(layer.id);
+        this.scheduleRender();
+      },
+    });
+
+    this._emit('state', this.getState());
+    this.scheduleRender();
+    return true;
+  }
+
+  undo() {
+    this.interruptActiveStroke('undo');
+    const entry = this.history.undo();
+    if (entry) {
+      this._emit('state', this.getState());
+      this.render();
+    }
+    return entry;
+  }
+
+  redo() {
+    this.interruptActiveStroke('redo');
+    const entry = this.history.redo();
+    if (entry) {
+      this._emit('state', this.getState());
+      this.render();
+    }
+    return entry;
+  }
+
+  /**
+   * Public interruption handler: safely commits/finalizes any active stroke before releasing
+   * pointer capture so the next stroke never connects to the previous stroke.
+   */
+  interruptActiveStroke(reason = 'interrupt') {
+    if (!this._activeStroke) {
+      return false;
+    }
+    const pointerId = this._activePointerId;
+    this.diagnostics.recordInterruption(reason, { pointerId });
+    this._finalizeActiveStroke(reason);
+    this._releasePointerCaptureSafe(pointerId);
+    return true;
+  }
+
+  _handleInterruption(reason) {
+    this._spacePressed = false;
+    this._panState = null;
+    this.interruptActiveStroke(reason);
+  }
+
+  _setPointerCaptureSafe(pointerId) {
+    if (typeof this.displayCanvas.setPointerCapture === 'function' && Number.isFinite(pointerId)) {
+      try {
+        this.displayCanvas.setPointerCapture(pointerId);
+      } catch {
+        // Synthetic events or certain Safari sequences may reject capture.
+      }
+    }
+  }
+
+  _releasePointerCaptureSafe(pointerId) {
+    if (typeof this.displayCanvas.releasePointerCapture === 'function' && Number.isFinite(pointerId)) {
+      try {
+        if (
+          typeof this.displayCanvas.hasPointerCapture !== 'function' ||
+          this.displayCanvas.hasPointerCapture(pointerId)
+        ) {
+          this.displayCanvas.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // Ignore if capture was already lost.
+      }
+    }
+  }
+
+  _handlePointerDown(e) {
+    if (Math.abs(this._getDpr() - this.viewport.dpr) > 1e-4) {
+      this.syncViewportSize('pointerdown-dpr-check');
+    }
+
+    const canvasPos = this.screenToCanvas(e.clientX, e.clientY);
+    this._hoverCanvasPos = canvasPos;
+
+    const shouldPan = this.tool === TOOLS.PAN || this._spacePressed || e.button === 1;
+    if (shouldPan) {
+      e.preventDefault();
+      this._setPointerCaptureSafe(e.pointerId);
+      this._panState = {
+        pointerId: e.pointerId,
+        lastClientX: e.clientX,
+        lastClientY: e.clientY,
+      };
+      this.diagnostics.recordPointerEvent('pointerdown', e, canvasPos, { isDrawing: false });
+      return;
+    }
+
+    if (e.pointerType === 'mouse' && e.button !== 0) {
+      return;
+    }
+
+    if (this._activeStroke) {
+      if (this._activePointerId === e.pointerId) {
+        this._finalizeActiveStroke('reentrant-down');
+      } else {
+        return;
+      }
+    }
+
+    e.preventDefault();
+    this._setPointerCaptureSafe(e.pointerId);
+
+    const layer = this.layerStore.getActiveLayer();
+    if (!layer) return;
+
+    // Capture exact pre-stroke snapshots once per stroke for bit-exact dirty-rect undo.
+    this.preStrokeCtx.clearRect(0, 0, this.layerStore.width, this.layerStore.height);
+    this.preStrokeCtx.drawImage(layer.drawingCanvas, 0, 0);
+    if (this.tool === TOOLS.ERASER) {
+      this.preStrokeCommittedCtx.clearRect(0, 0, this.layerStore.width, this.layerStore.height);
+      this.preStrokeCommittedCtx.drawImage(layer.committedCanvas, 0, 0);
+    }
+    this.strokeCtx.clearRect(0, 0, this.layerStore.width, this.layerStore.height);
+
+    this._activePointerId = e.pointerId;
+    this._activeStroke = new StrokeSession({
+      tool: this.tool,
+      color: this.brushColor,
+      opacity: this.brushOpacity,
+      baseSize: this.brushSize,
+      pressureAffectsSize: this.pressureAffectsSize,
+      pointerId: e.pointerId,
+      pointerType: e.pointerType || 'mouse',
+    });
+
+    this._activeStroke.addPoint(this.strokeCtx, {
+      x: canvasPos.x,
+      y: canvasPos.y,
+      pressure: e.pressure,
+      pointerType: e.pointerType || 'mouse',
+    });
+
+    this.diagnostics.recordPointerEvent('pointerdown', e, canvasPos, {
+      isDrawing: true,
+      coalescedCount: 1,
+    });
+    this._emit('stroke:start', {
+      layerId: layer.id,
+      tool: this.tool,
+      pointerType: e.pointerType || 'mouse',
+      point: canvasPos,
+    });
+    this.scheduleRender();
+  }
+
+  _handlePointerMove(e) {
+    const topCanvasPos = this.screenToCanvas(e.clientX, e.clientY);
+    this._hoverCanvasPos = topCanvasPos;
+
+    if (this._panState && e.pointerId === this._panState.pointerId) {
+      e.preventDefault();
+      const dx = e.clientX - this._panState.lastClientX;
+      const dy = e.clientY - this._panState.lastClientY;
+      this._panState.lastClientX = e.clientX;
+      this._panState.lastClientY = e.clientY;
+      this.panBy(dx, dy);
+      return;
+    }
+
+    if (!this._activeStroke || e.pointerId !== this._activePointerId) {
+      this.diagnostics.recordPointerEvent('pointermove', e, topCanvasPos, { isDrawing: false });
+      if (this.showCursorPreview) {
+        this.scheduleRender();
+      }
+      return;
+    }
+
+    e.preventDefault();
+    const samples = extractCoalescedEvents(e);
+    let lastPos = topCanvasPos;
+    for (const sample of samples) {
+      lastPos = this.screenToCanvas(sample.clientX, sample.clientY);
+      this._activeStroke.addPoint(this.strokeCtx, {
+        x: lastPos.x,
+        y: lastPos.y,
+        pressure: sample.pressure,
+        pointerType: sample.pointerType || e.pointerType || 'mouse',
+      });
+    }
+    this._hoverCanvasPos = lastPos;
+    this.diagnostics.recordPointerEvent('pointermove', e, lastPos, {
+      isDrawing: true,
+      coalescedCount: samples.length,
+      coalescedSamples: samples,
+    });
+    this.scheduleRender();
+  }
+
+  _handlePointerUp(e) {
+    if (this._panState && e.pointerId === this._panState.pointerId) {
+      const pid = e.pointerId;
+      this._panState = null;
+      this._releasePointerCaptureSafe(pid);
+      return;
+    }
+
+    if (!this._activeStroke || e.pointerId !== this._activePointerId) {
+      return;
+    }
+
+    const canvasPos = this.screenToCanvas(e.clientX, e.clientY);
+    this._hoverCanvasPos = canvasPos;
+    this._activeStroke.addPoint(this.strokeCtx, {
+      x: canvasPos.x,
+      y: canvasPos.y,
+      pressure: e.pressure,
+      pointerType: e.pointerType || 'mouse',
+      isLift: true,
+    });
+
+    const pointerId = e.pointerId;
+    this.diagnostics.recordPointerEvent('pointerup', e, canvasPos, { isDrawing: false });
+    this._finalizeActiveStroke('pointerup');
+    this._releasePointerCaptureSafe(pointerId);
+  }
+
+  _handlePointerCancel(e) {
+    if (this._panState && e.pointerId === this._panState.pointerId) {
+      const pid = e.pointerId;
+      this._panState = null;
+      this._releasePointerCaptureSafe(pid);
+    }
+    if (!this._activeStroke || e.pointerId !== this._activePointerId) {
+      return;
+    }
+    const canvasPos = this.screenToCanvas(e.clientX, e.clientY);
+    this.diagnostics.recordPointerEvent('pointercancel', e, canvasPos, { isDrawing: false });
+    this.interruptActiveStroke('pointercancel');
+  }
+
+  _handleLostPointerCapture(e) {
+    if (this._panState && e.pointerId === this._panState.pointerId) {
+      this._panState = null;
+    }
+    if (!this._activeStroke || e.pointerId !== this._activePointerId) {
+      return;
+    }
+    const canvasPos = this.screenToCanvas(e.clientX, e.clientY);
+    this.diagnostics.recordPointerEvent('lostpointercapture', e, canvasPos, { isDrawing: false });
+    this.interruptActiveStroke('lostpointercapture');
+  }
+
+  _handlePointerLeave() {
+    this._hoverCanvasPos = null;
+    this.scheduleRender();
+  }
+
+  _handleWheel(e) {
+    e.preventDefault();
+    const rect = this.displayCanvas.getBoundingClientRect();
+    const localX = e.clientX - rect.left;
+    const localY = e.clientY - rect.top;
+
+    const deltaScale = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 120 : 1;
+    const dy = clamp(e.deltaY * deltaScale, -240, 240);
+    const factor = Math.exp(-dy * (e.ctrlKey ? 0.008 : 0.0022));
+    this.zoomBy(factor, localX, localY);
+  }
+
+  _finalizeActiveStroke(reason) {
+    const stroke = this._activeStroke;
+    this._activeStroke = null;
+    this._activePointerId = null;
+
+    if (!stroke) return;
+
+    const layer = this.layerStore.getActiveLayer();
+    if (!layer) {
+      this.strokeCtx.clearRect(0, 0, this.layerStore.width, this.layerStore.height);
+      return;
+    }
+
+    stroke.finish(this.strokeCtx);
+
+    const pad = Math.ceil(stroke.bounds.maxSize / 2) + 4;
+    const rect = clampBoundsToCanvas(
+      stroke.bounds,
+      this.layerStore.width,
+      this.layerStore.height,
+      pad
+    );
+
+    if (rect) {
+      const beforeDrawing = this.preStrokeCtx.getImageData(rect.x, rect.y, rect.width, rect.height);
+      const isEraser = stroke.tool === TOOLS.ERASER;
+      const beforeCommitted = isEraser
+        ? this.preStrokeCommittedCtx.getImageData(rect.x, rect.y, rect.width, rect.height)
+        : null;
+      const beforeMask = layer.semanticMask.readRect(rect);
+
+      // Apply finished stroke to the active layer ONLY.
+      // Eraser removes both user drawing AND committed AI pixels simultaneously (#5 AC #2).
+      const dctx = layer.drawingCtx;
+      dctx.save();
+      if (isEraser) {
+        dctx.globalCompositeOperation = 'destination-out';
+        dctx.globalAlpha = 1.0;
+      } else {
+        dctx.globalCompositeOperation = 'source-over';
+        dctx.globalAlpha = stroke.opacity;
+      }
+      dctx.drawImage(this.strokeCanvas, 0, 0);
+      dctx.restore();
+
+      if (isEraser) {
+        const cctx = layer.committedCtx;
+        cctx.save();
+        cctx.globalCompositeOperation = 'destination-out';
+        cctx.globalAlpha = 1.0;
+        cctx.drawImage(this.strokeCanvas, 0, 0);
+        cctx.restore();
+      }
+
+      const afterDrawing = layer.drawingCtx.getImageData(rect.x, rect.y, rect.width, rect.height);
+      const afterCommitted = isEraser
+        ? layer.committedCtx.getImageData(rect.x, rect.y, rect.width, rect.height)
+        : null;
+
+      // Sync active layer's per-pixel semantic material mask atomically in canvas pixel space (#6).
+      const activeMat = this.paletteStore.getActiveMaterial();
+      const postCompositeRect = this.layerStore.getLayerCompositeImageData(layer.id, rect);
+      if (isEraser) {
+        layer.semanticMask.applyEraseComposite(rect, postCompositeRect);
+      } else if (activeMat) {
+        const strokeRectImg = this.strokeCtx.getImageData(rect.x, rect.y, rect.width, rect.height);
+        layer.semanticMask.applyBrushFootprint(rect, strokeRectImg, activeMat.maskIndex, postCompositeRect);
+      }
+      const afterMask = layer.semanticMask.readRect(rect);
+
+      // Allow external hooks to record atomic companion undo/redo actions.
+      const extraUndoFns = [];
+      const extraRedoFns = [];
+      for (const hook of this._strokeCommitHooks) {
+        const res = hook({
+          layerId: layer.id,
+          tool: stroke.tool,
+          rect,
+          strokeCanvas: this.strokeCanvas,
+          strokeCtx: this.strokeCtx,
+          stroke,
+          materialId: activeMat ? activeMat.id : null,
+          reason,
+        });
+        if (res && typeof res.undo === 'function') extraUndoFns.push(res.undo);
+        if (res && typeof res.redo === 'function') extraRedoFns.push(res.redo);
+      }
+
+      const editRevision = this.layerStore.incrementEditRevision(layer.id);
+
+      const commandMeta = {
+        tool: stroke.tool,
+        color: stroke.color,
+        opacity: stroke.opacity,
+        baseSize: stroke.baseSize,
+        materialId: activeMat ? activeMat.id : null,
+        pointerType: stroke.pointerType,
+        pointCount: stroke.points.length,
+        finalizeReason: reason,
+      };
+
+      if (isEraser) {
+        this.history.push({
+          type: 'erase',
+          label: '消しゴム',
+          layerId: layer.id,
+          meta: { ...commandMeta, rect: { ...rect } },
+          undo: () => {
+            const target = this.layerStore.getLayer(layer.id);
+            if (!target) return;
+            this.layerStore.putLayerDrawingImageData(layer.id, beforeDrawing, rect.x, rect.y);
+            this.layerStore.putLayerCommittedImageData(layer.id, beforeCommitted, rect.x, rect.y);
+            target.semanticMask.writeRect(rect, beforeMask);
+            this.layerStore.incrementEditRevision(layer.id);
+            for (const fn of extraUndoFns) fn();
+            this.scheduleRender();
+          },
+          redo: () => {
+            const target = this.layerStore.getLayer(layer.id);
+            if (!target) return;
+            this.layerStore.putLayerDrawingImageData(layer.id, afterDrawing, rect.x, rect.y);
+            this.layerStore.putLayerCommittedImageData(layer.id, afterCommitted, rect.x, rect.y);
+            target.semanticMask.writeRect(rect, afterMask);
+            this.layerStore.incrementEditRevision(layer.id);
+            for (const fn of extraRedoFns) fn();
+            this.scheduleRender();
+          },
+        });
+      } else {
+        this.history.push(
+          createPixelPatchCommand({
+            type: 'stroke',
+            label: activeMat ? `ブラシ (${activeMat.name})` : 'ブラシ',
+            layerId: layer.id,
+            rect,
+            beforeData: beforeDrawing,
+            afterData: afterDrawing,
+            applyPatch: (targetLayerId, imgData, patchRect) => {
+              if (!this.layerStore.getLayer(targetLayerId)) return;
+              this.layerStore.putLayerDrawingImageData(targetLayerId, imgData, patchRect.x, patchRect.y);
+              this.layerStore.incrementEditRevision(targetLayerId);
+              this.scheduleRender();
+            },
+            onUndoExtra: () => {
+              const target = this.layerStore.getLayer(layer.id);
+              if (target) target.semanticMask.writeRect(rect, beforeMask);
+              for (const fn of extraUndoFns) fn();
+            },
+            onRedoExtra: () => {
+              const target = this.layerStore.getLayer(layer.id);
+              if (target) target.semanticMask.writeRect(rect, afterMask);
+              for (const fn of extraRedoFns) fn();
+            },
+            meta: commandMeta,
+          })
+        );
+      }
+
+      this._emit('stroke:commit', {
+        layerId: layer.id,
+        editRevision,
+        tool: stroke.tool,
+        rect,
+        reason,
+      });
+    }
+
+    this.strokeCtx.clearRect(0, 0, this.layerStore.width, this.layerStore.height);
+    this._emit('state', this.getState());
+    this.render();
+  }
+
+  scheduleRender() {
+    if (this._destroyed || this._renderScheduled) return;
+    this._renderScheduled = true;
+    const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (fn) => setTimeout(fn, 0);
+    raf(() => {
+      this._renderScheduled = false;
+      if (!this._destroyed) {
+        this.render();
+      }
+    });
+  }
+
+  /**
+   * Render workspace background, transparency checkerboard, visible layers (bottom-to-top),
+   * active stroke or display-only fresh previews, optional extension overlays, and cursor outline.
+   */
+  render() {
+    if (this._destroyed) return;
+    const ctx = this.displayCtx;
+    const vp = this.viewport;
+
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, this.displayCanvas.width, this.displayCanvas.height);
+
+    ctx.setTransform(vp.dpr, 0, 0, vp.dpr, 0, 0);
+
+    ctx.fillStyle = '#15181e';
+    ctx.fillRect(0, 0, vp.viewportWidth, vp.viewportHeight);
+
+    const drawX = vp.panX;
+    const drawY = vp.panY;
+    const drawW = vp.canvasWidth * vp.zoom;
+    const drawH = vp.canvasHeight * vp.zoom;
+
+    ctx.save();
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
+    ctx.shadowBlur = 18;
+    ctx.shadowOffsetY = 6;
+    ctx.fillStyle = '#eef1f5';
+    ctx.fillRect(drawX, drawY, drawW, drawH);
+    ctx.restore();
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(drawX, drawY, drawW, drawH);
+    ctx.clip();
+
+    if (this._checkerPattern) {
+      ctx.fillStyle = this._checkerPattern;
+      ctx.fillRect(drawX, drawY, drawW, drawH);
+    }
+
+    ctx.save();
+    ctx.translate(drawX, drawY);
+    ctx.scale(vp.zoom, vp.zoom);
+    ctx.imageSmoothingEnabled = vp.zoom < 2;
+
+    const activeLayer = this.layerStore.getActiveLayer();
+    for (const layer of this.layerStore.getLayers()) {
+      if (!layer.visible) continue;
+      const isActiveDrawing = Boolean(this._activeStroke && activeLayer && layer.id === activeLayer.id);
+      const hasFreshPreview =
+        this.showPreviews &&
+        layer.previewVisible &&
+        Boolean(layer.previewCanvas) &&
+        layer.previewRevision === layer.editRevision;
+
+      ctx.save();
+      ctx.globalAlpha = layer.opacity;
+
+      if (hasFreshPreview && !isActiveDrawing) {
+        // Display-only preview replaces visual presentation without mutating committed/drawing data.
+        ctx.drawImage(layer.previewCanvas, 0, 0);
+      } else if (isActiveDrawing && this._activeStroke.tool === TOOLS.BRUSH) {
+        ctx.drawImage(layer.committedCanvas, 0, 0);
+        ctx.drawImage(layer.drawingCanvas, 0, 0);
+        ctx.save();
+        ctx.globalAlpha = layer.opacity * this._activeStroke.opacity;
+        ctx.drawImage(this.strokeCanvas, 0, 0);
+        ctx.restore();
+      } else if (isActiveDrawing && this._activeStroke.tool === TOOLS.ERASER) {
+        const sctx = this.scratchCompositeCtx;
+        sctx.setTransform(1, 0, 0, 1, 0, 0);
+        sctx.globalCompositeOperation = 'source-over';
+        sctx.globalAlpha = 1.0;
+        sctx.clearRect(0, 0, this.layerStore.width, this.layerStore.height);
+        sctx.drawImage(layer.committedCanvas, 0, 0);
+        sctx.drawImage(layer.drawingCanvas, 0, 0);
+        sctx.globalCompositeOperation = 'destination-out';
+        sctx.drawImage(this.strokeCanvas, 0, 0);
+        sctx.globalCompositeOperation = 'source-over';
+        ctx.drawImage(this.scratchCompositeCanvas, 0, 0);
+      } else {
+        ctx.drawImage(layer.committedCanvas, 0, 0);
+        ctx.drawImage(layer.drawingCanvas, 0, 0);
+      }
+
+      ctx.restore();
+    }
+
+    // Optional display-only semantic material mask diagnostic overlay (#6)
+    if (this.showSemanticOverlay && activeLayer && activeLayer.visible && activeLayer.semanticMask) {
+      activeLayer.semanticMask.renderDiagnosticOverlay(this.semanticOverlayCanvas, 115);
+      ctx.drawImage(this.semanticOverlayCanvas, 0, 0);
+    }
+
+    for (const renderer of this._overlayRenderers.values()) {
+      ctx.save();
+      renderer(ctx, { viewport: vp, engine: this });
+      ctx.restore();
+    }
+
+    ctx.restore();
+    ctx.restore();
+
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(drawX + 0.5, drawY + 0.5, Math.max(0, drawW - 1), Math.max(0, drawH - 1));
+
+    if (
+      this.showCursorPreview &&
+      this._hoverCanvasPos &&
+      !this._panState &&
+      !this._spacePressed &&
+      (this.tool === TOOLS.BRUSH || this.tool === TOOLS.ERASER)
+    ) {
+      const localX = this._hoverCanvasPos.x * vp.zoom + vp.panX;
+      const localY = this._hoverCanvasPos.y * vp.zoom + vp.panY;
+      const radius = Math.max(2, (this.brushSize * vp.zoom) / 2);
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(localX, localY, radius, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.7)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(localX, localY, radius, 0, Math.PI * 2);
+      ctx.strokeStyle = this.tool === TOOLS.ERASER ? '#f87171' : '#ffffff';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  /**
+   * Extension hook for #5/#12/#13 canvas-space overlays.
+   */
+  setOverlayRenderer(id, rendererFn) {
+    if (rendererFn) {
+      this._overlayRenderers.set(id, rendererFn);
+    } else {
+      this._overlayRenderers.delete(id);
+    }
+    this.scheduleRender();
+  }
+
+  /**
+   * Extension hook for #6 semantic material mask atomic sync on stroke commit.
+   */
+  registerStrokeCommitHook(hookFn) {
+    this._strokeCommitHooks.add(hookFn);
+    return () => {
+      this._strokeCommitHooks.delete(hookFn);
+    };
+  }
+
+  getState() {
+    const activeLayer = this.layerStore.getActiveLayer();
+    return {
+      tool: this.tool,
+      spacePan: this._spacePressed,
+      brushColor: this.brushColor,
+      brushSize: this.brushSize,
+      brushOpacity: this.brushOpacity,
+      pressureAffectsSize: this.pressureAffectsSize,
+      showPreviews: this.showPreviews,
+      showSemanticOverlay: this.showSemanticOverlay,
+      documentEpoch: this.layerStore.documentEpoch,
+      activeMaterialId: this.paletteStore.activeMaterialId,
+      canvasWidth: this.layerStore.width,
+      canvasHeight: this.layerStore.height,
+      activeLayerId: activeLayer ? activeLayer.id : null,
+      activeLayerName: activeLayer ? activeLayer.name : null,
+      activeLayerVisible: activeLayer ? activeLayer.visible : true,
+      activeEditRevision: activeLayer ? activeLayer.editRevision : 0,
+      layerCount: this.layerStore.layers.length,
+      maxLayers: this.layerStore.maxLayers,
+      layers: this.layerStore.getLayerSummaries(),
+      viewport: { ...this.viewport },
+      history: this.history.getState(),
+      isDrawing: Boolean(this._activeStroke),
+    };
+  }
+
+  on(eventName, listener) {
+    if (!this._listeners.has(eventName)) {
+      this._listeners.set(eventName, new Set());
+    }
+    this._listeners.get(eventName).add(listener);
+    return () => this.off(eventName, listener);
+  }
+
+  off(eventName, listener) {
+    const set = this._listeners.get(eventName);
+    if (set) set.delete(listener);
+  }
+
+  _emit(eventName, payload) {
+    const set = this._listeners.get(eventName);
+    if (!set) return;
+    for (const listener of set) {
+      listener(payload);
+    }
+  }
+
+  destroy() {
+    if (this._destroyed) return;
+    this._destroyed = true;
+    this.interruptActiveStroke('destroy');
+
+    this.displayCanvas.removeEventListener('pointerdown', this._onPointerDown);
+    this.displayCanvas.removeEventListener('pointermove', this._onPointerMove);
+    this.displayCanvas.removeEventListener('pointerup', this._onPointerUp);
+    this.displayCanvas.removeEventListener('pointercancel', this._onPointerCancel);
+    this.displayCanvas.removeEventListener('lostpointercapture', this._onLostPointerCapture);
+    this.displayCanvas.removeEventListener('pointerleave', this._onPointerLeave);
+    this.displayCanvas.removeEventListener('wheel', this._onWheel);
+    this.displayCanvas.removeEventListener('gesturestart', this._onGesture);
+    this.displayCanvas.removeEventListener('gesturechange', this._onGesture);
+    this.displayCanvas.removeEventListener('contextmenu', this._onContextMenu);
+
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('pointerup', this._onPointerUp);
+      window.removeEventListener('pointercancel', this._onPointerCancel);
+      window.removeEventListener('blur', this._onWindowBlur);
+      window.removeEventListener('resize', this._onWindowResize);
+    }
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this._onVisibilityChange);
+    }
+    if (this._resizeObserver) {
+      this._resizeObserver.disconnect();
+      this._resizeObserver = null;
+    }
+    if (this._dprMediaQuery) {
+      if (typeof this._dprMediaQuery.removeEventListener === 'function') {
+        this._dprMediaQuery.removeEventListener('change', this._onDprMediaChange);
+      } else if (typeof this._dprMediaQuery.removeListener === 'function') {
+        this._dprMediaQuery.removeListener(this._onDprMediaChange);
+      }
+      this._dprMediaQuery = null;
+    }
+    if (this._unsubHistory) this._unsubHistory();
+    if (this._unsubDiagnostics) this._unsubDiagnostics();
+    if (this._unsubLayers) this._unsubLayers();
+    if (this._unsubPalette) this._unsubPalette();
+    this._listeners.clear();
+  }
+}

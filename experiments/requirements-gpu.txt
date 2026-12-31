@@ -1,0 +1,23 @@
+# GPU inference dependencies for AssetInk Issues #2, #7, and #8 (SDXL + IP-Adapter / InstantStyle / ControlNet / LCM-LoRA)
+# Target hardware: NVIDIA A100 40GB (a2-highgpu-1g) or NVIDIA H100 80GB (a3-highgpu-1g)
+# Target OS / Python: Ubuntu 24.04 LTS, Python 3.12, CUDA 12.4
+#
+# Install PyTorch CUDA wheel FIRST in a dedicated venv:
+#   python3 -m venv .venv-gpu
+#   .venv-gpu/bin/pip install --upgrade pip
+#   .venv-gpu/bin/pip install --index-url https://download.pytorch.org/whl/cu124 \
+#     "torch>=2.5.0,<2.7.0" "torchvision>=0.20.0,<0.22.0"
+#   .venv-gpu/bin/pip install -r experiments/requirements-gpu.txt
+#
+# Optional StreamDiffusion probe for Issue #8 (install separately if testing upstream StreamDiffusion):
+#   .venv-gpu/bin/pip install "git+https://github.com/cumulo-autumn/StreamDiffusion.git@main"
+
+diffusers>=0.31.0,<0.34.0
+transformers>=4.46.0,<4.50.0
+accelerate>=1.1.0,<1.5.0
+peft>=0.13.0,<1.0.0
+safetensors>=0.4.5,<0.6.0
+huggingface-hub>=0.26.0,<0.30.0
+einops>=0.7.0,<1.0.0
+Pillow>=10.4.0,<12.0.0
+numpy>=1.26.0,<3.0.0

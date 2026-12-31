@@ -1,0 +1,100 @@
+{
+  "dataset_id": "assetink-stroke-history-wood-metal-7frames",
+  "license": "CC0-1.0 (programmatically generated synthetic stroke history; no external copyrighted material)",
+  "generator": "experiments/generate_test_assets.py",
+  "render_command": "python3 experiments/generate_test_assets.py --asset stroke-history --frames-dir experiments/runs/stroke_history_frames --size 1024",
+  "default_size": 1024,
+  "layer_id": "layer_01",
+  "frame_count": 7,
+  "small_incremental_frame_indices": [
+    6,
+    7
+  ],
+  "baseline_equivalent_frame_index": 6,
+  "frames": [
+    {
+      "frame_index": 1,
+      "step_id": "01_wooden_grip_base",
+      "edit_revision": 1,
+      "delta_category": "large_block",
+      "description": "Draw initial wooden handle silhouette, outline, and base shading",
+      "is_small_incremental_edit": false,
+      "raw_rgba_sha256": "9de1dcd5c5cf807e678d648ee2738c0e70de2f28460336480686c3473af90e56",
+      "cosine_similarity_vs_prev": null,
+      "changed_pixel_ratio_vs_prev": null,
+      "png_path": null
+    },
+    {
+      "frame_index": 2,
+      "step_id": "02_wood_grain_and_wraps",
+      "edit_revision": 2,
+      "delta_category": "medium_detail",
+      "description": "Add fine wood grain lines and diagonal grip wrap strokes",
+      "is_small_incremental_edit": false,
+      "raw_rgba_sha256": "01a00120174add7f142965e6758ab6fa4ef4e53179766b1d345f8870125ff2f5",
+      "cosine_similarity_vs_prev": 0.999898,
+      "changed_pixel_ratio_vs_prev": 0.013519,
+      "png_path": null
+    },
+    {
+      "frame_index": 3,
+      "step_id": "03_metal_pommel_cap",
+      "edit_revision": 3,
+      "delta_category": "medium_shape",
+      "description": "Add lower steel pommel cap and gold finial ring",
+      "is_small_incremental_edit": false,
+      "raw_rgba_sha256": "4f731be18a38e4db7aca696f5fc04be14a1cf48530e64a18f106049271eb7918",
+      "cosine_similarity_vs_prev": 0.998118,
+      "changed_pixel_ratio_vs_prev": 0.015268,
+      "png_path": null
+    },
+    {
+      "frame_index": 4,
+      "step_id": "04_metal_guard_and_collar",
+      "edit_revision": 4,
+      "delta_category": "large_shape",
+      "description": "Add curved brushed-steel guard wings and central gold collar",
+      "is_small_incremental_edit": false,
+      "raw_rgba_sha256": "f17979b41543adadad9b3e66adae9a835ae60a2f591ce3d9f64070859d28f626",
+      "cosine_similarity_vs_prev": 0.995269,
+      "changed_pixel_ratio_vs_prev": 0.039039,
+      "png_path": null
+    },
+    {
+      "frame_index": 5,
+      "step_id": "05_metal_crest_and_emblem",
+      "edit_revision": 5,
+      "delta_category": "large_shape",
+      "description": "Add upper metal crest silhouette, specular ridge, and turquoise emblem",
+      "is_small_incremental_edit": false,
+      "raw_rgba_sha256": "6adf87d8c9a4fbcfcd5bf48f7745adb89d29b51952aa151adf23786f24d3c131",
+      "cosine_similarity_vs_prev": 0.996519,
+      "changed_pixel_ratio_vs_prev": 0.029709,
+      "png_path": null
+    },
+    {
+      "frame_index": 6,
+      "step_id": "06_small_filigree_fine_lines",
+      "edit_revision": 6,
+      "delta_category": "small_fine_line_addition",
+      "description": "Add two delicate engraved thin filigree lines inside upper metal crest (small-stroke skip probe)",
+      "is_small_incremental_edit": true,
+      "raw_rgba_sha256": "ece00bf8bb7dbc6f6d0e9a52203351c639fcafabc715aef253ad9728fea0c878",
+      "cosine_similarity_vs_prev": 0.999905,
+      "changed_pixel_ratio_vs_prev": 0.002569,
+      "png_path": null
+    },
+    {
+      "frame_index": 7,
+      "step_id": "07_tiny_guard_highlight",
+      "edit_revision": 7,
+      "delta_category": "tiny_accent_addition",
+      "description": "Add a single tiny specular accent stroke on upper guard wing (fine-stroke skip probe)",
+      "is_small_incremental_edit": true,
+      "raw_rgba_sha256": "8b20c9fbc79050209602bf1419c3fbb5e775966be5934131bfe613ba68ca786e",
+      "cosine_similarity_vs_prev": 0.999942,
+      "changed_pixel_ratio_vs_prev": 0.000846,
+      "png_path": null
+    }
+  ]
+}

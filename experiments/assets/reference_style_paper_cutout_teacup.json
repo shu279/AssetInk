@@ -1,0 +1,33 @@
+{
+  "asset_id": "assetink-ref-paper-cutout-teacup",
+  "license": "CC0-1.0 (programmatically generated synthetic reference image; no external copyrighted material)",
+  "generator": "experiments/generate_test_assets.py",
+  "output_png": "experiments/assets/reference_style_paper_cutout_teacup.png",
+  "width": 1024,
+  "height": 1024,
+  "color_type": "RGBA",
+  "bit_depth": 8,
+  "alpha_mode": "straight",
+  "sha256": "645886d3d7ca49dfe397446e66a5cc55c9037a3e39b79ddc678a3626c80ff8f3",
+  "style_description": "layered paper cutout craft illustration with rough handmade cotton paper fibers, woven linen cross-hatch grain, soft paper drop shadows, and warm ochre/terracotta/indigo matte palette",
+  "intentional_unrelated_subject": "a ceramic teacup on a saucer with rising steam clouds and a botanical leaf",
+  "subject_leakage_cues": [
+    "teacup bowl or curved cup handle loop",
+    "horizontal saucer ellipse",
+    "rising rounded steam clouds",
+    "green botanical leaf or orange sun disc"
+  ],
+  "recommended_style_comparison_params": {
+    "prompt": "stylized game asset illustration of a carved dark wooden handle with an ornate brushed steel and gold metal guard ornament, paper cutout craft style, rough textured handmade cotton paper and woven linen fabric layers, soft layered drop shadows, warm ochre terracotta and indigo matte palette, clean silhouette, isolated object",
+    "negative_prompt": "text, watermark, signature, photographic, blurry, lowres, deformed, cropped, busy background",
+    "content_prompt_for_instantstyle_subtraction": "a ceramic teacup on a saucer with rising steam clouds and a botanical leaf",
+    "strength": 0.55,
+    "seed": 42,
+    "num_inference_steps": 30,
+    "guidance_scale": 7.5,
+    "scheduler": "euler",
+    "ip_adapter_scale": 0.6,
+    "instantstyle_scale": 0.8,
+    "controlnet_scale": 0.5
+  }
+}

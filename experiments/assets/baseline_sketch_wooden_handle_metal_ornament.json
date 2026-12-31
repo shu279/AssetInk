@@ -1,0 +1,33 @@
+{
+  "asset_id": "assetink-baseline-wooden-handle-metal-ornament",
+  "license": "CC0-1.0 (programmatically generated synthetic sketch; no external copyrighted material)",
+  "generator": "experiments/generate_test_assets.py",
+  "output_png": "experiments/assets/baseline_sketch_wooden_handle_metal_ornament.png",
+  "width": 1024,
+  "height": 1024,
+  "color_type": "RGBA",
+  "bit_depth": 8,
+  "alpha_mode": "straight",
+  "sha256": "b53498313c9d5f460955e5971697856294b5b14dfb2e23b3080f741f6a796dad",
+  "pixel_stats": {
+    "total": 1048576,
+    "transparent": 921937,
+    "semi_transparent": 33107,
+    "opaque": 93532
+  },
+  "motif": "wooden handle (#8B5A2B) with ornate brushed metal guard & pommel ornament (#B0B8C1 / gold)",
+  "recommended_baseline_params": {
+    "prompt": "stylized game asset illustration of a carved dark wooden handle with an ornate brushed steel and gold metal guard ornament, crisp painterly anime shading, clean silhouette, studio lighting, isolated object",
+    "negative_prompt": "text, watermark, signature, photographic, blurry, lowres, deformed, cropped, busy background",
+    "strengths": [
+      0.35,
+      0.55,
+      0.75
+    ],
+    "seed": 42,
+    "num_inference_steps": 30,
+    "guidance_scale": 7.5,
+    "scheduler": "euler",
+    "model_id": "stabilityai/stable-diffusion-xl-base-1.0"
+  }
+}

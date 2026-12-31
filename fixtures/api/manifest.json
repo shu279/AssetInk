@@ -1,0 +1,62 @@
+{
+  "contract_version": "0.1.0",
+  "coordinate_system": {
+    "origin": "top_left",
+    "pixel_center_offset": 0.5,
+    "alpha_mode": "straight",
+    "image_format": "png_rgba_8bit",
+    "mask_format": "png_rgba_white_alpha_binary"
+  },
+  "dimensions": {
+    "width": 64,
+    "height": 64
+  },
+  "sample_pixels": {
+    "transparent_bg_0_0": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "wood_semitransparent_8_20": [
+      139,
+      90,
+      43,
+      128
+    ],
+    "wood_opaque_16_24": [
+      139,
+      90,
+      43,
+      255
+    ],
+    "metal_opaque_40_24": [
+      230,
+      236,
+      242,
+      255
+    ],
+    "metal_semitransparent_55_20": [
+      176,
+      184,
+      193,
+      160
+    ]
+  },
+  "pixel_counts": {
+    "total": 4096,
+    "transparent_bg": 2560,
+    "opaque_or_translucent": 1536,
+    "mat_wood_mask": 768,
+    "mat_metal_mask": 768,
+    "material_overlap": 0,
+    "region_metal_lasso_mask": 768
+  },
+  "sha256": {
+    "wood_metal_sketch.png": "0436921e9cd464be97da7087dd8a223669be6463910e30de33cbfdcb6435e07f",
+    "mat_wood_mask.png": "643cbbf5d52c7e3cb677695564ab9ac0b3701c4b421ce675d0f4651644cf2a02",
+    "mat_metal_mask.png": "d1d20739286da2fac157b3bf23581909ceda7ea9a5e16d44d1fc5e0b389a77bd",
+    "region_metal_lasso_mask.png": "d1d20739286da2fac157b3bf23581909ceda7ea9a5e16d44d1fc5e0b389a77bd",
+    "reference_style.png": "83dedb6a5bf77c4b17733c85a2bccd6fcd8ee64ad991a1fb926f2e2eb90285e9"
+  }
+}
