@@ -1,6 +1,6 @@
 ---
 name: manage-gpu-resources
-description: AssetInk の画像生成に使う GPU を選ぶとき、空きや費用を調べるとき、GCE で一時 VM を作成して推論サーバーに接続し、結果を回収して終了するときに使う。見積もりや接続先の確認だけなら VM は起動しない。
+description: AssetInk の画像生成に使う A100 または H100 を選ぶとき、空きや費用を調べるとき、GCE で一時 VM を作成して推論サーバーに接続し、結果を回収して終了するときに使う。見積もりや接続先の確認だけなら VM は起動しない。
 ---
 
 # 画像生成用の GPU を用意する
@@ -9,10 +9,17 @@ description: AssetInk の画像生成に使う GPU を選ぶとき、空きや�
 
 ## 実行先を選ぶ
 
-- 手元や既存の GPU で試せる場合は、利用できるデバイス、空きメモリ、実行環境を確認する。共有サーバーでは割り当てを守り、ほかの人の処理を終了しない。
-- [README](../../../README.md) の「A100・VRAM 24GB」は GCE では別の条件になる。24 GB の機器で動くかを試すなら L4 1 枚（`g2-standard-8`）、A100 で測るなら 40 GB 1 枚（`a2-highgpu-1g`）が候補。どちらを使うかは検証の目的と予算で決める。[GPU の仕様](https://docs.cloud.google.com/compute/docs/gpus)
+[AssetInk の画像生成](../../../README.md) には NVIDIA A100 または H100 を使う。どちらも確保できないときは、別の GPU に切り替えず、利用できるゾーンや時間帯を調べる。既存のサーバーでも GPU の型、空きメモリ、割り当てを確認する。ほかの人の処理を終了しない。
+
+一時 VM の作成スクリプトでは、[GCE の仕様](https://docs.cloud.google.com/compute/docs/accelerator-optimized-machines) に合わせて次の 2 機種を扱う。
+
+| GPU 1 枚 | マシンタイプ | GPU の指定 | 起動方式（`--provisioning`） |
+| --- | --- | --- | --- |
+| A100 40 GB | `a2-highgpu-1g` | `--gpu a100` | `standard`、`flex-start`、`spot` |
+| H100 80 GB | `a3-highgpu-1g` | `--gpu h100` | `flex-start`、`spot` |
+
 - [モデルの候補](../../../model.md) から、解像度、精度、同時に読み込む重みを確認する。プレビューと仕上げを切り替える瞬間も VRAM を測る。モデルを常駐させた状態での遅延と、読み込みを含む初回の遅延を分ける。
-- 描画中の対話や遅延の測定には、利用者に近いゾーンの通常 VM が候補。中断後に再開できる一括比較には Spot も使える。中断時に通常料金へ自動で切り替えない。
+- 描画中の遅延を測るときは、利用者に近いゾーンを選ぶ。すぐに試したいときは A100 の通常 VM、起動を待てる場合は [Flex-start](https://docs.cloud.google.com/compute/docs/instances/create-flex-start-vm) が候補。Spot は中断後に再開できる比較に使い、通常料金へ自動で切り替えない。
 
 ## 一時 VM の起動前
 
@@ -21,17 +28,19 @@ description: AssetInk の画像生成に使う GPU を選ぶとき、空きや�
 ```sh
 gcloud auth list --filter=status:ACTIVE
 PROJECT="$(gcloud config get-value project)"
-ZONE=asia-northeast1-a
+ZONE=asia-northeast1-c
 VM="assetink-gpu-$(date -u +%Y%m%d-%H%M%S)"
 gcloud compute instances list --project="$PROJECT" --filter='labels.app=assetink'
-gcloud compute machine-types describe g2-standard-8 --project="$PROJECT" --zone="$ZONE"
+gcloud compute machine-types describe a2-highgpu-1g --project="$PROJECT" --zone="$ZONE"
 gcloud compute regions describe "${ZONE%-*}" --project="$PROJECT" --format='yaml(quotas)'
 python3 .agents/skills/manage-gpu-resources/scripts/plan_gpu_vm.py \
   --project "$PROJECT" --zone "$ZONE" --name "$VM" \
-  --gpu l4 --provisioning standard --minutes 90 --disk-gb 100
+  --gpu a100 --provisioning standard --minutes 90 --disk-gb 100
 ```
 
-A100 では機種の照会に `a2-highgpu-1g`、コマンド生成に `--gpu a100` を使う。起動中の VM も数え、該当する GPU の割り当て上限と使用量、[料金](https://cloud.google.com/products/calculator)を確認する。一覧に機種があっても、その時点で確保できるとは限らない。
+H100 で試す場合は、上の機種を `a3-highgpu-1g`、引数を `--gpu h100 --provisioning flex-start` に替える。H100 にはスクリプトが gVNIC を指定する。Flex-start では起動を最大 90 秒待つ。稼働時間は 10 分から 7 日の範囲で指定する。
+
+起動待ちの VM も数え、該当する機種と起動方式の割り当て上限、使用量、[料金](https://cloud.google.com/products/calculator)を確認する。リージョンの一覧に上限が出ない場合は Google Cloud の割り当て画面で確認する。一覧に機種があっても、その時点で確保できるとは限らない。
 
 [スクリプト](scripts/plan_gpu_vm.py) は作成コマンドを表示するだけ。標準の Ubuntu 24.04 に GPU を 1 枚付け、サービスアカウントを割り当てずに起動する構成を出す。サブネットは `--subnet` で指定できる。外部 IP を使わない環境では `--no-address` を付ける。SSH の経路と、パッケージや重みの取得に必要な外向き通信を先に確かめる。
 
