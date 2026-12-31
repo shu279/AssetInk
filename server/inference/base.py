@@ -80,7 +80,7 @@ class InferenceEngineConfig:
     model_revision: str | None = None
     variant: str | None = "fp16"
     vae_id: str | None = None
-    scheduler: str = "euler"
+    scheduler: str | None = "euler"
     dtype: str = "bf16"
     device: str = "cuda"
     local_files_only: bool = False
@@ -91,6 +91,11 @@ class InferenceEngineConfig:
     preview_no_cfg: bool = False
     reference_image_mode: str | None = None  # "instantstyle" | "ip_adapter" | "disabled"
     regional_feather_radius_px: int = 1
+    use_prompt_cache: bool = True
+    use_preview_tiny_vae: bool = True
+    preview_tiny_vae_repo: str = "madebyollin/taesdxl"
+    regional_strategy: str = "latent_multidiffusion"  # "latent_multidiffusion" | "pixel"
+    latent_feather_px: int = 1
 
 
 @dataclass(frozen=True)
@@ -540,6 +545,7 @@ def compose_output_rgba(
                 f"{original.width}x{original.height} ({expected_mask_len})"
             )
 
-    if _NP is not None:
-        return _compose_output_rgba_numpy(original, generated_rgb, region_mask_weights)
+    # Benchmarked on A100 VM (Issue #46): stdlib byte-slicing/bitmask path is ~2x
+    # faster than NumPy for 1024x1024 RGBA output composition (14.3 ms vs 28.2 ms)
+    # while remaining bit-for-bit identical.
     return _compose_output_rgba_stdlib(original, generated_rgb, region_mask_weights)

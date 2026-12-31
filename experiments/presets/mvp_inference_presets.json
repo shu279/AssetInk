@@ -2,7 +2,7 @@
   "schema_version": "1.0",
   "preset_id": "assetink-mvp-sdxl-preview-finish-v1",
   "verification_status": "verified_a100_40gb",
-  "verification_note": "Verified on NVIDIA A100-SXM4-40GB (a2-highgpu-1g, driver 580.196.11, CUDA 12.4, bf16, 1024x1024) on 2026-12-31 across Issues #2, #7, #8, #9, and #11. Preview (6-step LCM-LoRA CFG 1.5) runs at 1036.09 ms median GPU (9844.34 MiB peak VRAM), finish (30-step Euler CFG 7.5) at 2040.33 ms median GPU (9844.33 MiB), and preview<->finish switches complete in 29.78 ms / 130.65 ms with zero weight reloads. InstantStyle (style_only) adopted for reference images after IP-Adapter exhibited subject leakage.",
+  "verification_note": "Verified and optimized on NVIDIA A100-SXM4-40GB (a2-highgpu-1g, driver 580.196.11, CUDA 12.4, bf16, 1024x1024) across Issues #2, #7, #8, #9, #11, and #45-#49. Preview uses SDXL + LCM-LoRA + TAESDXL tiny VAE + PromptEmbedCache (673.9 ms GPU / 477.6 ms at 4-step CFG 1.5 / 417.6 ms compiled; 7515 MiB peak VRAM). Finish uses 25-step DPM++ 2M Karras (1715.8 ms GPU, Edge IoU 0.873 vs Euler 30-step 2017.6 ms / 0.828). Multi-material regional conditioning defaults to Latent-Space MultiDiffusion (seam discontinuity 0.4 L1 vs pixel 3.6 L1; 3602 ms vs 4033 ms).",
   "hardware_policy": {
     "allowed_gpus": [
       "NVIDIA A100",
@@ -16,6 +16,7 @@
   },
   "base_model": {
     "model_id": "stabilityai/stable-diffusion-xl-base-1.0",
+    "model_revision": "462165984030d82259a11f4367a4eed129e94a7b",
     "variant": "fp16",
     "dtype": "bf16",
     "add_watermarker": false,
@@ -23,11 +24,21 @@
   },
   "modes": {
     "preview": {
-      "label": "SDXL + LCM-LoRA (6-step CFG-on preview, single-UNet adapter toggle)",
+      "label": "SDXL + LCM-LoRA + TAESDXL + PromptEmbedCache (6-step CFG-on preview, single-UNet swap)",
       "engine": "diffusers_sdxl_lcm_lora",
       "supported": true,
       "scheduler": "lcm",
       "scheduler_class": "LCMScheduler",
+      "tiny_vae": {
+        "enabled": true,
+        "repo": "madebyollin/taesdxl",
+        "reason": "Verified on A100 (Issue #47): cuts 1024x1024 preview GPU latency 1.52x (1027 -> 674 ms) and peak VRAM by 2.33 GiB (9844 -> 7515 MiB) while improving thin-line recall (0.851 -> 0.896)."
+      },
+      "prompt_embed_cache": {
+        "enabled": true,
+        "maxsize": 32,
+        "reason": "Exact bit-for-bit match (L1=0.0) while skipping repeated CLIP dual-encoder passes (-45 ms)."
+      },
       "lcm_lora": {
         "enabled": true,
         "repo": "latent-consistency/lcm-lora-sdxl",
@@ -58,6 +69,14 @@
       "controlnet_note": "Verified on NVIDIA A100-SXM4-40GB (2026-12-31): sdxl_lcm_6step_cfg1p5 + diffusers/controlnet-canny-sdxl-1.0 succeeded on live GPU probe.",
       "supports_region_mask": true,
       "supports_material_masks": true,
+      "alternative_fast_cfg_enabled": {
+        "steps": 4,
+        "strength": 0.55,
+        "effective_steps": 2,
+        "guidance_scale": 1.5,
+        "supports_negative_prompt": true,
+        "verified_a100_gpu_ms": 477.57
+      },
       "alternative_no_cfg_fastest": {
         "steps": 4,
         "strength": 0.55,
@@ -67,18 +86,21 @@
       }
     },
     "finish": {
-      "label": "SDXL Standard (30-step Euler CFG 7.5 high-quality finish)",
+      "label": "SDXL Standard (25-step DPM++ 2M Karras CFG 7.5 high-quality finish)",
       "engine": "diffusers_sdxl",
       "supported": true,
-      "scheduler": "euler",
-      "scheduler_class": "EulerDiscreteScheduler",
+      "scheduler": "dpmpp_2m_karras",
+      "scheduler_class": "DPMSolverMultistepScheduler",
       "lcm_lora": {
         "enabled": false
       },
+      "regional_strategy_default": "latent_multidiffusion",
+      "controlnet_recommended_scale": 0.25,
       "reference_style_default": {
         "candidate_primary": {
           "method": "instantstyle",
           "instantstyle_mode": "style_only",
+          "instantstyle_content_sub_supported": true,
           "ip_adapter_repo": "h94/IP-Adapter",
           "ip_adapter_subfolder": "sdxl_models",
           "ip_adapter_weight": "ip-adapter_sdxl.bin",
@@ -87,13 +109,13 @@
         },
         "candidate_fallback": {
           "method": "text_only",
-          "reason": "Use text-only fallback if Issue #7 A100/H100 visual evaluation finds unacceptable subject leakage or no style benefit from reference image."
+          "reason": "Use text-only fallback if user disables reference image."
         }
       },
       "defaults": {
-        "steps": 30,
+        "steps": 25,
         "strength": 0.55,
-        "effective_steps": 16,
+        "effective_steps": 13,
         "guidance_scale": 7.5,
         "seed": 42
       },
@@ -146,7 +168,17 @@
     "stroke_history_7frame_median_gpu_ms": 1050.349,
     "stroke_history_small_edits_skipped": 0,
     "instantstyle_img2img_median_gpu_ms": 2083.401,
-    "instantstyle_img2img_peak_vram_mib": 13657.04
+    "instantstyle_img2img_peak_vram_mib": 13657.04,
+    "preview_taesdxl_cache_6step_gpu_ms": 673.92,
+    "preview_taesdxl_cache_6step_peak_vram_mib": 7515.29,
+    "preview_taesdxl_cache_4step_cfg1p5_gpu_ms": 477.57,
+    "preview_taesdxl_compiled_6step_gpu_ms": 417.6,
+    "finish_dpmpp_2m_karras_25step_gpu_ms": 1715.783,
+    "finish_dpmpp_2m_karras_25step_edge_iou": 0.873,
+    "latent_multidiffusion_2mat_gpu_ms": 3602.321,
+    "latent_multidiffusion_same_color_seam_l1": 0.4,
+    "pixel_compositing_2mat_gpu_ms": 4033.031,
+    "pixel_compositing_same_color_seam_l1": 3.6
   },
   "unsupported_combinations": [
     {
