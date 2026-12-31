@@ -17,8 +17,8 @@
 ## 作業日誌
 - 作業日誌（`log.md`）の作成・追記・整理には [write-daily-progress-log](.agents/skills/write-daily-progress-log/SKILL.md) を使う。
 
-## 拡散モデルの実験
-- 実験の提案・設計・実行・評価には [plan-and-run-diffusion-experiments](.agents/skills/plan-and-run-diffusion-experiments/SKILL.md) を使う。自動プレビューと手動生成の画質・応答時間を比べるときや、結果を再現するときも使う。
+## Experiment
+- 実験の提案・設計・実行・評価、実験環境や再現性の確認、検証結果の解釈には [plan-and-run-experiments](.agents/skills/plan-and-run-experiments/SKILL.md) を使う。
 
 ## W&B
 - 設計前と実行直前に [track-experiments-in-wandb](.agents/skills/track-experiments-in-wandb/SKILL.md) で同じ条件の実験を探す。照会だけなら Run は作らない。

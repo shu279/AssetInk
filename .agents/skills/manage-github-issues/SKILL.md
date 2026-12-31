@@ -19,7 +19,7 @@ description: Issue 操作の指定がなくても、作業の着手・再開か�
 
 新規作成時は[本文のひな形](assets/development.md)を使う。タイトルと冒頭の要約は日本語で書き、完了条件をチェックリストにする。不要な欄や記入用のコメントを省き、不明な値や未検証の結果を推測で埋めない。
 
-実験では、担当 Issue の[提案と計画](assets/development.md#実験の提案と計画)を実行前に書く。[推論の比較手順](../plan-and-run-diffusion-experiments/SKILL.md)に沿って、実行中の進捗を随時記録する。評価後は[実験結果と判断](assets/development.md#実験結果と判断)に主な数値、判断の理由、測定記録へのリンクを残す。
+実験では、担当 Issue の[提案と計画](assets/development.md#実験の提案と計画)を実行前に書く。[推論の比較手順](../plan-and-run-experiments/SKILL.md)に沿って、実行中の進捗を随時記録する。評価後は[実験結果と判断](assets/development.md#実験結果と判断)に主な数値、判断の理由、測定記録へのリンクを残す。
 
 ## 作業中の更新
 
