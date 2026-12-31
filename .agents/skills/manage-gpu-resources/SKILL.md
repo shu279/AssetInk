@@ -39,11 +39,11 @@ python3 .agents/skills/manage-gpu-resources/scripts/plan_gpu_vm.py \
 1. プロジェクト、VM 名と ID、ゾーン、ラベル、GPU、終了予定、結果の回収先を[担当 Issue](../manage-github-issues/SKILL.md#作業中の更新)に記録する。認証情報はコード、引数、ログに残さない。
 2. [ドライバーの導入手順](../../../experiments/gpu_plan.md)に沿って `nvidia-smi` で機種と空きメモリを確認し、[実験環境](../../../experiments/README.md)で PyTorch が GPU を認識するか確かめる。
 3. ブラウザで試すときは[推論サーバーの起動手順](../../../docs/api/gpu-server.md)に従う。GPU 側のループバックで `--backend diffusers` を起動し、Mac から SSH で転送する。`/health` が `ready` になったら `/capabilities` を確認し、画像1枚の往復、停止、再接続を試す。
-4. [推論の比較](../plan-and-run-diffusion-experiments/SKILL.md)では進捗、GPU 使用量、残り時間を監視する。長い処理では途中結果と再開位置を定期的に永続ストレージへ退避する。
+4. [推論の比較](../plan-and-run-experiments/SKILL.md)では進捗、GPU 使用量、残り時間を監視する。長い処理では途中結果と再開位置を定期的に永続ストレージへ退避する。
 
 ## 結果を回収して終了する
 
-成否や中断にかかわらず、期限前に `experiments/runs/` の実行記録とログを永続ストレージに移す。許可された画像や再開に必要な設定も含め、転送後に読み戻す。[W&B の同期状況](../track-experiments-in-wandb/SKILL.md#wb-に同期する)を確認し、未同期のデータも回収する。
+成否や中断にかかわらず、期限前に `experiments/runs/` の実行記録とログを永続ストレージに移す。許可された画像や再開に必要な設定も含め、転送後に読み戻す。[実験記録](../plan-and-run-experiments/references/project.md#実験記録)の同期状況を確認し、未同期のデータも回収する。
 
 1. トンネルと自分の推論プロセスを終了する。共有・常設 VM は明示的な指示なしに停止・削除しない。
 2. 今回作成した一時 VM のプロジェクト、ゾーン、名前、ID、ラベルを作成時の記録と照合する。回収と他の担当者の利用終了を確認してから[削除手順](../../../experiments/gpu_plan.md)に従う。
