@@ -43,7 +43,7 @@ python3 .agents/skills/manage-gpu-resources/scripts/plan_gpu_vm.py \
 
 ## 結果を回収して終了する
 
-成否や中断にかかわらず、期限前に `experiments/runs/` の実行記録とログを永続ストレージに移す。許可された画像や再開に必要な設定も含め、転送後に読み戻す。[実験記録](../plan-and-run-experiments/references/project.md#実験記録)の同期状況を確認し、未同期のデータも回収する。
+成否や中断にかかわらず、期限前に[実験記録](../plan-and-run-experiments/references/project.md#実験記録)とログを手元か永続ストレージに回収する。許可された画像と再開用の設定も含め、転送後に読み戻す。
 
 1. トンネルと自分の推論プロセスを終了する。共有・常設 VM は明示的な指示なしに停止・削除しない。
 2. 今回作成した一時 VM のプロジェクト、ゾーン、名前、ID、ラベルを作成時の記録と照合する。回収と他の担当者の利用終了を確認してから[削除手順](../../../experiments/gpu_plan.md)に従う。
