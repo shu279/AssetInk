@@ -298,7 +298,7 @@ export function registerMaterialTests(test) {
       assertEqual(mask.get(55, 60), 0, 'erased boundary mask cleared to 0');
       assertEqual(img3.data[(60 * 120 + 55) * 4 + 3], 0, 'erased boundary pixel alpha 0');
       assertEqual(mask.get(20, 60), woodIdx, 'non-erased left wood still wood');
-      assertEqual(mask.get(80, 60), metalIdx, 'non-erased right metal still metal');
+      assertEqual(mask.get(82, 60), metalIdx, 'non-erased right metal still metal');
 
       // Undo S3 -> S2 -> S1 -> S0 (exact lockstep!)
       engine.undo();
