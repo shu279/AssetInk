@@ -900,7 +900,8 @@ class DiffusersSDXLBackend:
                 config.model_id, **load_kwargs
             )
             pipe.scheduler = self._build_scheduler(diffusers_mod, pipe, config.scheduler)
-            pipe = pipe.to(config.device)
+            # Explicitly cast all components (e.g. text_encoder_2 loaded from fp16 variant) to torch_dtype.
+            pipe = pipe.to(device=config.device, dtype=torch_dtype)
             if hasattr(pipe, "set_progress_bar_config"):
                 pipe.set_progress_bar_config(disable=True)
             if config.device == "cuda":

@@ -748,7 +748,9 @@ class DiffusersPreviewFinishBackend:
                 "lcm": diffusers_mod.LCMScheduler.from_config(base_sched_cfg),
             }
             pipe.scheduler = self._schedulers["euler"]
-            pipe = pipe.to(config.device)
+            # Explicitly cast all components (e.g. text_encoder_2 loaded from fp16 variant) to torch_dtype.
+            pipe = pipe.to(device=config.device, dtype=torch_dtype)
+            self._torch_dtype = torch_dtype
             if hasattr(pipe, "set_progress_bar_config"):
                 pipe.set_progress_bar_config(disable=True)
             if config.device == "cuda":
@@ -778,6 +780,8 @@ class DiffusersPreviewFinishBackend:
                 "adapter_name": "lcm",
                 "local_files_only": config.local_files_only,
             }
+            if config.local_files_only:
+                lora_kwargs["weight_name"] = "pytorch_lora_weights.safetensors"
             if config.lcm_lora_revision:
                 lora_kwargs["revision"] = config.lcm_lora_revision
             pipe.load_lora_weights(config.lcm_lora_repo, **lora_kwargs)
@@ -1044,6 +1048,8 @@ class DiffusersPreviewFinishBackend:
                     local_files_only=config.local_files_only,
                 )
                 ip_loaded = True
+                pipe = pipe.to(device=self._device, dtype=self._torch_dtype)
+                self._pipe = pipe
                 pipe.set_ip_adapter_scale({"up": {"block_0": [0.0, 0.8, 0.0]}})
                 assert self._pil_image is not None
                 pil_sk = self._pil_image.frombytes("RGB", (width, height), sketch_rgb)
@@ -1108,7 +1114,7 @@ class DiffusersPreviewFinishBackend:
                     config.controlnet_id,
                     torch_dtype=torch_dtype,
                     local_files_only=config.local_files_only,
-                ).to(self._device)
+                ).to(device=self._device, dtype=torch_dtype)
                 cn_pipe = self._diffusers.StableDiffusionXLControlNetImg2ImgPipeline.from_pipe(
                     pipe, controlnet=controlnet
                 )

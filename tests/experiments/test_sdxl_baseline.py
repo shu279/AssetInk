@@ -629,7 +629,8 @@ class TestGpuPolicyAndMockedCudaDiffusersBackend(unittest.TestCase):
             def from_pretrained(cls, model_id: str, **kwargs: object) -> "FakePipeline":
                 return cls()
 
-            def to(self, device: str) -> "FakePipeline":
+            def to(self, device: str | None = None, dtype: Any = None) -> "FakePipeline":
+                self.last_to = (device, dtype)
                 return self
 
             def set_progress_bar_config(self, disable: bool = True) -> None:

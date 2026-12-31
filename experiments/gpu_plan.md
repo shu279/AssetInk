@@ -157,6 +157,21 @@ gcloud compute ssh "$VM" --project="$PROJECT" --zone="$ZONE"
 
 ### 5.2 NVIDIA ドライバー導入（未導入時のみ）
 
+Ubuntu 24.04（カーネル `7.0.0-1022-gcp`）の A100（`a2-highgpu-1g`）実機では、`cuda_installer.pyz --installation-branch=prod` が導入する `nvidia-driver-open`（620 系）で CUDA 初期化時に `nvidia_uvm` が停止する事象を確認した。回避策として Canonical の署名済みパッケージ（580-server 系）を導入する。
+
+```sh
+sudo apt-get update
+sudo apt-get install -y \
+  "linux-modules-nvidia-580-server-$(uname -r)" \
+  nvidia-headless-no-dkms-580-server \
+  nvidia-utils-580-server
+sudo depmod -a
+sudo modprobe nvidia nvidia_uvm
+nvidia-smi --query-gpu=name,memory.total,memory.free,driver_version --format=csv
+```
+
+従来の `cuda_installer.pyz` を使う場合は、導入後に `torch.zeros(4, device="cuda")` が完了することを確認する。
+
 ```sh
 curl -fsSL https://storage.googleapis.com/compute-gpu-installation-us/installer/latest/cuda_installer.pyz -o cuda_installer.pyz
 sudo python3 cuda_installer.pyz install_driver --installation-branch=prod

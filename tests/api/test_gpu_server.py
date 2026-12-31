@@ -202,7 +202,8 @@ def _build_fake_cuda_stack(
             state["load_kwargs"].append({"model_id": model_id, **kwargs})
             return cls()
 
-        def to(self, device: str) -> "FakeSDXLPipeline":
+        def to(self, device: str | None = None, dtype: Any = None) -> "FakeSDXLPipeline":
+            self.last_to = (device, dtype)
             return self
 
         def set_progress_bar_config(self, disable: bool = True) -> None:
