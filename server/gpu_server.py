@@ -456,7 +456,8 @@ class GpuServerRuntime:
                     raise JobCancelledError("Cancelled before encoding response")
 
                 t_encode = time.perf_counter()
-                encoded_b64 = output.image.to_base64()
+                encode_level = 1 if job.req.mode == "preview" else 6
+                encoded_b64 = output.image.to_base64(compress_level=encode_level)
                 encode_ms = (time.perf_counter() - t_encode) * 1000.0
                 total_ms = (time.perf_counter() - job.t_request_start) * 1000.0
 
@@ -778,8 +779,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--scheduler",
         choices=VALID_SCHEDULERS,
-        default="euler",
-        help="SDXL scheduler (default: euler)",
+        default=None,
+        help="Optional finish SDXL scheduler override (default: preset finish scheduler, e.g. dpmpp_2m_karras)",
     )
     parser.add_argument(
         "--dtype",
@@ -821,6 +822,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Soft feathering radius in pixels between adjacent material regions (default: 1)",
     )
     parser.add_argument(
+        "--regional-strategy",
+        choices=("latent_multidiffusion", "pixel"),
+        default="latent_multidiffusion",
+        help="Multi-material regional conditioning strategy (default: latent_multidiffusion, Issue #48)",
+    )
+    parser.add_argument(
+        "--disable-preview-tiny-vae",
+        action="store_true",
+        help="Disable TAESDXL tiny VAE swap in preview mode and use full SDXL AutoencoderKL",
+    )
+    parser.add_argument(
+        "--disable-prompt-cache",
+        action="store_true",
+        help="Disable SDXL prompt embedding LRU cache",
+    )
+    parser.add_argument(
         "--allow-origin",
         action="append",
         default=[],
@@ -852,6 +869,9 @@ def main(argv: list[str] | None = None) -> int:
         preview_no_cfg=args.preview_no_cfg,
         reference_image_mode=args.reference_image_mode,
         regional_feather_radius_px=max(0, min(4, args.regional_feather_radius)),
+        use_prompt_cache=not args.disable_prompt_cache,
+        use_preview_tiny_vae=not args.disable_preview_tiny_vae,
+        regional_strategy=args.regional_strategy,
     )
     engine = create_engine_from_config(engine_cfg)
     runtime = GpuServerRuntime(

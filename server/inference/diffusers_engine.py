@@ -27,6 +27,7 @@ import threading
 import time
 from typing import Any
 
+from experiments.hf_revision import resolve_hf_commit_hash
 from server.inference.base import (
     VALID_DTYPES,
     VALID_SCHEDULERS,
@@ -44,7 +45,16 @@ from server.inference.base import (
     crop_rgb,
     pad_rgb_to_multiple,
 )
+from server.inference.latent_multidiffusion import (
+    LatentRegionSpec,
+    run_latent_multidiffusion_img2img,
+)
 from server.inference.presets import LoadedPresets, load_inference_presets
+from server.inference.preview_accel import (
+    PromptEmbedCache,
+    TinyVaePreviewManager,
+    prompt_kwargs_for_pipe,
+)
 from server.inference.regional import (
     build_regional_conditioning_plan,
     composite_regional_rgb,
@@ -108,7 +118,7 @@ class DiffusersInferenceEngine:
         pil_image_module: Any | None = None,
     ) -> None:
         self._config = config or InferenceEngineConfig(backend="diffusers", device="cuda")
-        if self._config.scheduler not in VALID_SCHEDULERS:
+        if self._config.scheduler is not None and self._config.scheduler not in VALID_SCHEDULERS:
             raise EngineLoadError(f"Unsupported scheduler '{self._config.scheduler}'")
         if self._config.dtype not in VALID_DTYPES:
             raise EngineLoadError(f"Unsupported dtype '{self._config.dtype}'")
@@ -133,6 +143,10 @@ class DiffusersInferenceEngine:
         self._active_mode: str | None = None
         self._load_count = 0
         self._metadata: ModelMetadata | None = None
+        self._prompt_cache: PromptEmbedCache | None = None
+        self._tiny_vae_mgr: TinyVaePreviewManager | None = None
+        self._tiny_vae_loaded = False
+        self._active_vae: str = "full"
 
     @property
     def presets(self) -> LoadedPresets:
@@ -323,6 +337,36 @@ class DiffusersInferenceEngine:
                 self._lcm_lora_loaded = True
                 self._lora_load_count = 1
 
+            # Optional preview TAESDXL tiny VAE swapper (Issue #47): keep full VAE resident for finish
+            self._tiny_vae_loaded = False
+            self._tiny_vae_mgr = None
+            self._active_vae = "full"
+            if (
+                self._config.use_preview_tiny_vae
+                and hasattr(diffusers_mod, "AutoencoderTiny")
+                and hasattr(pipe, "vae")
+            ):
+                try:
+                    mgr = TinyVaePreviewManager(
+                        taesdxl_repo=self._config.preview_tiny_vae_repo,
+                        local_files_only=self._config.local_files_only,
+                        torch_module=torch_mod,
+                        diffusers_module=diffusers_mod,
+                    )
+                    mgr.load_tiny_vae(pipe, device="cuda", torch_dtype=torch_dtype)
+                    self._tiny_vae_mgr = mgr
+                    self._tiny_vae_loaded = True
+                except Exception:
+                    # Gracefully keep full SDXL VAE if offline cache lacks TAESDXL
+                    self._tiny_vae_mgr = None
+                    self._tiny_vae_loaded = False
+
+            self._prompt_cache = (
+                PromptEmbedCache(maxsize=32, torch_module=torch_mod)
+                if self._config.use_prompt_cache
+                else None
+            )
+
             torch_mod.cuda.synchronize(0)
         except BaseException as exc:
             if self._is_oom(torch_mod, exc):
@@ -340,7 +384,11 @@ class DiffusersInferenceEngine:
         self._pipe = pipe
         self._active_mode = None
         self._load_count += 1
-        resolved_revision = getattr(pipe, "_commit_hash", None) or self._config.model_revision
+        resolved_revision = resolve_hf_commit_hash(
+            self._config.model_id,
+            self._config.model_revision,
+            pipe,
+        )
 
         self._metadata = ModelMetadata(
             backend="diffusers",
@@ -397,12 +445,18 @@ class DiffusersInferenceEngine:
                         adapter_weights=[self._presets.preview.lcm_lora_scale],
                     )
                 lora_active = True
+            if self._tiny_vae_loaded and self._tiny_vae_mgr is not None:
+                self._tiny_vae_mgr.use_preview_vae(pipe, device="cuda", torch_dtype=self._torch_dtype)
+                self._active_vae = "tiny"
         else:
             if self._lcm_lora_loaded and hasattr(pipe, "disable_lora"):
                 pipe.disable_lora()
             pipe.scheduler = self._schedulers["finish"]
             sched_name = self._config.scheduler or self._presets.finish.scheduler
             lora_active = False
+            if self._tiny_vae_loaded and self._tiny_vae_mgr is not None:
+                self._tiny_vae_mgr.use_finish_vae(pipe)
+                self._active_vae = "full"
 
         self._active_mode = mode
         switch_ms = round((time.perf_counter() - t_sw) * 1000.0, 3)
@@ -497,6 +551,12 @@ class DiffusersInferenceEngine:
                     "Pipeline does not expose load_ip_adapter; applied stateless reference color-tone fallback"
                 )
 
+        supports_prompt_embeds = (
+            self._prompt_cache is not None
+            and self._pipe_accepts_kwarg(pipe, "prompt_embeds")
+            and callable(getattr(pipe, "encode_prompt", None))
+        )
+
         def _run_single_pass(prompt_text: str) -> tuple[bytes, float, int]:
             if cancel_event.is_set():
                 raise JobCancelledError("Cancelled before Diffusers pass")
@@ -520,15 +580,38 @@ class DiffusersInferenceEngine:
                     )
                 return callback_kwargs
 
+            do_cfg = req.settings.guidance_scale > 1.0
             call_kwargs: dict[str, Any] = {
-                "prompt": prompt_text,
-                "negative_prompt": effective_neg,
                 "image": pil_input,
                 "strength": req.settings.strength,
                 "num_inference_steps": req.settings.steps,
                 "guidance_scale": req.settings.guidance_scale,
                 "generator": generator,
             }
+            if supports_prompt_embeds and self._prompt_cache is not None:
+                embeds = self._prompt_cache.get_or_encode(
+                    pipe,
+                    prompt=prompt_text,
+                    negative_prompt=effective_neg,
+                    guidance_scale=req.settings.guidance_scale,
+                    do_cfg=do_cfg,
+                    model_id=self._config.model_id,
+                    device="cuda",
+                    dtype=self._config.dtype,
+                    torch_dtype=self._torch_dtype,
+                )
+                call_kwargs.update(
+                    prompt_kwargs_for_pipe(
+                        embeds,
+                        prompt=prompt_text,
+                        negative_prompt=effective_neg,
+                        do_cfg=do_cfg,
+                    )
+                )
+            else:
+                call_kwargs["prompt"] = prompt_text
+                call_kwargs["negative_prompt"] = effective_neg
+
             if supports_step_cb:
                 call_kwargs["callback_on_step_end"] = _on_step_end
             if pil_ref is not None and ip_adapter_active:
@@ -555,6 +638,7 @@ class DiffusersInferenceEngine:
         total_steps_executed = 0
         material_prompts_applied: dict[str, str] = {}
         pass_count = 0
+        applied_regional_strategy = plan.strategy
 
         try:
             torch_mod.cuda.synchronize(0)
@@ -579,30 +663,82 @@ class DiffusersInferenceEngine:
                 ref_applied = True
 
             if plan.strategy == "regional_multidiffusion":
-                regional_passes: list[tuple[bytes, bytes]] = []
-                for region in plan.regions:
-                    reg_rgb, pass_ms, pass_steps = _run_single_pass(region.combined_prompt)
-                    total_gpu_ms += pass_ms
-                    total_steps_executed += pass_steps
-                    regional_passes.append((region.mask_weights, reg_rgb))
-                    material_prompts_applied[region.material_id] = region.combined_prompt
-
-                fallback_rgb = rgb_in
-                if plan.unassigned_mask_weights is not None and plan.unassigned_pixel_count > 0:
-                    base_rgb, pass_ms, pass_steps = _run_single_pass(plan.global_prompt)
-                    total_gpu_ms += pass_ms
-                    total_steps_executed += pass_steps
-                    fallback_rgb = base_rgb
-                    regional_passes.append((plan.unassigned_mask_weights, base_rgb))
-
-                pass_count = len(regional_passes)
-                cropped_rgb = composite_regional_rgb(
-                    req.image.width,
-                    req.image.height,
-                    regional_passes,
-                    fallback_rgb=fallback_rgb,
-                    feather_radius=self._config.regional_feather_radius_px,
+                can_run_latent_md = (
+                    self._config.regional_strategy == "latent_multidiffusion"
+                    and pil_ref is None
+                    and all(hasattr(pipe, attr) for attr in ("vae", "unet", "encode_prompt"))
+                    and callable(getattr(pipe, "encode_prompt", None))
                 )
+                if can_run_latent_md:
+                    latent_regions: list[LatentRegionSpec] = []
+                    for region in plan.regions:
+                        latent_regions.append(
+                            LatentRegionSpec(
+                                region_id=region.material_id,
+                                prompt=region.material_prompt,
+                                mask_weights=region.mask_weights,
+                                is_fallback=False,
+                            )
+                        )
+                        material_prompts_applied[region.material_id] = region.combined_prompt
+                    if plan.unassigned_mask_weights is not None and plan.unassigned_pixel_count > 0:
+                        latent_regions.append(
+                            LatentRegionSpec(
+                                region_id="unassigned",
+                                prompt="",
+                                mask_weights=plan.unassigned_mask_weights,
+                                is_fallback=True,
+                            )
+                        )
+                    md_res = run_latent_multidiffusion_img2img(
+                        pipe,
+                        rgb_bytes=rgb_in,
+                        width=req.image.width,
+                        height=req.image.height,
+                        regions=latent_regions,
+                        global_prompt=plan.global_prompt,
+                        negative_prompt=effective_neg or "",
+                        strength=req.settings.strength,
+                        num_inference_steps=req.settings.steps,
+                        guidance_scale=req.settings.guidance_scale,
+                        seed=req.settings.seed,
+                        latent_feather_px=self._config.latent_feather_px,
+                        device="cuda",
+                        torch_dtype=self._torch_dtype,
+                        cancel_event=cancel_event,
+                        torch_module=torch_mod,
+                        pil_image_module=pil_mod,
+                    )
+                    cropped_rgb = md_res.rgb_bytes
+                    total_gpu_ms = md_res.gpu_ms
+                    total_steps_executed = md_res.steps_executed
+                    pass_count = 1
+                    applied_regional_strategy = "latent_multidiffusion"
+                else:
+                    regional_passes: list[tuple[bytes, bytes]] = []
+                    for region in plan.regions:
+                        reg_rgb, pass_ms, pass_steps = _run_single_pass(region.combined_prompt)
+                        total_gpu_ms += pass_ms
+                        total_steps_executed += pass_steps
+                        regional_passes.append((region.mask_weights, reg_rgb))
+                        material_prompts_applied[region.material_id] = region.combined_prompt
+
+                    fallback_rgb = rgb_in
+                    if plan.unassigned_mask_weights is not None and plan.unassigned_pixel_count > 0:
+                        base_rgb, pass_ms, pass_steps = _run_single_pass(plan.global_prompt)
+                        total_gpu_ms += pass_ms
+                        total_steps_executed += pass_steps
+                        fallback_rgb = base_rgb
+                        regional_passes.append((plan.unassigned_mask_weights, base_rgb))
+
+                    pass_count = len(regional_passes)
+                    cropped_rgb = composite_regional_rgb(
+                        req.image.width,
+                        req.image.height,
+                        regional_passes,
+                        fallback_rgb=fallback_rgb,
+                        feather_radius=self._config.regional_feather_radius_px,
+                    )
             else:
                 if len(plan.regions) == 1:
                     material_prompts_applied[plan.regions[0].material_id] = plan.regions[0].combined_prompt
@@ -686,10 +822,14 @@ class DiffusersInferenceEngine:
             "material_ids_applied": [m.id for m in req.materials],
             "active_material_ids": list(plan.active_material_ids),
             "unassigned_pixel_count": plan.unassigned_pixel_count,
-            "regional_conditioning_strategy": plan.strategy,
+            "regional_conditioning_strategy": applied_regional_strategy,
             "regional_pass_count": pass_count,
             "regional_feather_radius_px": self._config.regional_feather_radius_px,
             "material_prompts_applied": material_prompts_applied,
+            "active_vae": self._active_vae,
+            "preview_tiny_vae_active": self._active_vae == "tiny",
+            "prompt_cache_enabled": self._prompt_cache is not None,
+            "prompt_cache_stats": self._prompt_cache.stats() if self._prompt_cache is not None else None,
             "peak_vram_allocated_mb": peak_alloc_mb,
             "peak_vram_reserved_mb": peak_reserved_mb,
         }

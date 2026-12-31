@@ -318,7 +318,7 @@ class TestPresetsAndCapabilities(unittest.TestCase):
         self.assertEqual(presets.preset_id, "assetink-mvp-sdxl-preview-finish-v1")
         self.assertEqual(presets.preview.scheduler, "lcm")
         self.assertTrue(presets.preview.lcm_lora_enabled)
-        self.assertEqual(presets.finish.scheduler, "euler")
+        self.assertEqual(presets.finish.scheduler, "dpmpp_2m_karras")
         self.assertFalse(presets.finish.lcm_lora_enabled)
 
         # 1) Default presets reflected in GET /capabilities
@@ -331,7 +331,7 @@ class TestPresetsAndCapabilities(unittest.TestCase):
             self.assertTrue(caps["modes"]["preview"]["supports_negative_prompt"])
             self.assertTrue(caps["modes"]["preview"]["lcm_lora_enabled"])
             self.assertEqual(caps["modes"]["preview"]["scheduler"], "lcm")
-            self.assertEqual(caps["modes"]["finish"]["scheduler"], "euler")
+            self.assertEqual(caps["modes"]["finish"]["scheduler"], "dpmpp_2m_karras")
             self.assertTrue(caps["features"]["regional_materials"])
             self.assertTrue(caps["features"]["lasso_region_mask"])
             self.assertTrue(caps["features"]["reference_image"])

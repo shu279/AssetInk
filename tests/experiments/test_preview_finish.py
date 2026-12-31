@@ -80,7 +80,7 @@ class TestStrokeHistoryAndPresets(unittest.TestCase):
 
         self.assertTrue(finish["supported"])
         self.assertFalse(finish["lcm_lora"]["enabled"])
-        self.assertEqual(finish["scheduler"], "euler")
+        self.assertEqual(finish["scheduler"], "dpmpp_2m_karras")
         self.assertTrue(finish["supports_negative_prompt"])
         self.assertFalse(presets["switch_strategy"]["reloads_base_weights"])
         self.assertFalse(presets["switch_strategy"]["reloads_lora_weights"])
