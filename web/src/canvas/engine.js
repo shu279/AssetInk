@@ -138,7 +138,13 @@ export class CanvasEngine {
     // Active interaction state
     this._activeStroke = null;
     this._activePointerId = null;
+    this._activeStrokeSawButtons = false;
+    this._activeStrokeId = 0;
+    this._currentStrokeMeta = null;
     this._panState = null;
+    this._panSawButtons = false;
+    this._trackedPointers = new Map();
+    this._handledPointerEvents = new WeakSet();
     this._spacePressed = false;
     this._hoverCanvasPos = null;
     this._renderScheduled = false;
@@ -339,7 +345,12 @@ export class CanvasEngine {
    */
   newDocument(width, height) {
     this.interruptActiveStroke('new-document');
-    this._panState = null;
+    if (this._panState) {
+      this._releasePointerCaptureSafe(this._panState.pointerId);
+      this._panState = null;
+      this._panSawButtons = false;
+    }
+    this._trackedPointers.clear();
 
     const layer = this.layerStore.resetDocument(width, height);
     this.history.clear();
@@ -954,6 +965,33 @@ export class CanvasEngine {
     return entry;
   }
 
+  _pruneTrackedPointers() {
+    if (this._trackedPointers.size <= 32) return;
+    for (const [pid, entry] of this._trackedPointers) {
+      if (!entry.active) {
+        this._trackedPointers.delete(pid);
+        if (this._trackedPointers.size <= 24) break;
+      }
+    }
+  }
+
+  _markTrackedPointerEnded(pointerId, reason, { keepForTrailingUp = false } = {}) {
+    if (pointerId === null || pointerId === undefined) return;
+    if (!keepForTrailingUp) {
+      this._trackedPointers.delete(pointerId);
+      return;
+    }
+    const existing = this._trackedPointers.get(pointerId);
+    if (existing) {
+      this._trackedPointers.set(pointerId, {
+        ...existing,
+        active: false,
+        endReason: reason,
+      });
+      this._pruneTrackedPointers();
+    }
+  }
+
   /**
    * Public interruption handler: safely commits/finalizes any active stroke before releasing
    * pointer capture so the next stroke never connects to the previous stroke.
@@ -963,15 +1001,28 @@ export class CanvasEngine {
       return false;
     }
     const pointerId = this._activePointerId;
-    this.diagnostics.recordInterruption(reason, { pointerId });
-    this._finalizeActiveStroke(reason);
+    const strokeMeta = this._currentStrokeMeta;
+    this.diagnostics.recordInterruption(reason, {
+      pointerId,
+      pointerType: strokeMeta ? strokeMeta.pointerType : this._activeStroke.pointerType,
+      strokeId: strokeMeta ? strokeMeta.strokeId : null,
+    });
+    this._finalizeActiveStroke(reason, { interrupted: true });
+    const keepForTrailingUp = reason !== 'pointercancel' && reason !== 'destroy';
+    this._markTrackedPointerEnded(pointerId, reason, { keepForTrailingUp });
     this._releasePointerCaptureSafe(pointerId);
     return true;
   }
 
   _handleInterruption(reason) {
     this._spacePressed = false;
-    this._panState = null;
+    if (this._panState) {
+      const pid = this._panState.pointerId;
+      this._panState = null;
+      this._panSawButtons = false;
+      this._markTrackedPointerEnded(pid, reason, { keepForTrailingUp: true });
+      this._releasePointerCaptureSafe(pid);
+    }
     this.interruptActiveStroke(reason);
   }
 
@@ -1001,43 +1052,105 @@ export class CanvasEngine {
   }
 
   _handlePointerDown(e) {
+    if (this._handledPointerEvents.has(e)) return;
+    this._handledPointerEvents.add(e);
+
     if (Math.abs(this._getDpr() - this.viewport.dpr) > 1e-4) {
       this.syncViewportSize('pointerdown-dpr-check');
     }
 
     const canvasPos = this.screenToCanvas(e.clientX, e.clientY);
     this._hoverCanvasPos = canvasPos;
+    const incomingType = e.pointerType || 'mouse';
+
+    // Reject explicit non-primary pointers (secondary multi-touch / palm) so they never
+    // hijack an active stroke or skew down/up diagnostics.
+    if (e.isPrimary === false) {
+      this.diagnostics.recordIgnoredPointerDown(e, canvasPos, 'non-primary');
+      return;
+    }
+
+    // Reject right-click / barrel / side buttons (anything other than primary=0 or middle=1)
+    // before pan or drawing so context-menu clicks never start pan or skew down/up counts.
+    if (typeof e.button === 'number' && e.button !== 0 && e.button !== 1) {
+      this.diagnostics.recordIgnoredPointerDown(e, canvasPos, `button-${e.button}`);
+      return;
+    }
 
     const shouldPan = this.tool === TOOLS.PAN || this._spacePressed || e.button === 1;
     if (shouldPan) {
+      if (this._activeStroke) {
+        this.interruptActiveStroke('pan-start');
+      }
+      if (this._panState && this._panState.pointerId !== e.pointerId) {
+        this._releasePointerCaptureSafe(this._panState.pointerId);
+        this._markTrackedPointerEnded(this._panState.pointerId, 'reentrant-pan', {
+          keepForTrailingUp: true,
+        });
+      }
       e.preventDefault();
       this._setPointerCaptureSafe(e.pointerId);
       this._panState = {
         pointerId: e.pointerId,
+        pointerType: incomingType,
         lastClientX: e.clientX,
         lastClientY: e.clientY,
       };
-      this.diagnostics.recordPointerEvent('pointerdown', e, canvasPos, { isDrawing: false });
+      this._panSawButtons = typeof e.buttons === 'number' && e.buttons > 0;
+      this._trackedPointers.set(e.pointerId, {
+        role: 'pan',
+        pointerType: incomingType,
+        strokeId: null,
+        active: true,
+        endReason: null,
+      });
+      this._pruneTrackedPointers();
+      this.diagnostics.recordPointerEvent('pointerdown', e, canvasPos, {
+        isDrawing: false,
+        role: 'pan',
+      });
       return;
     }
 
-    if (e.pointerType === 'mouse' && e.button !== 0) {
+    // Only primary contact/button (button === 0) starts drawing strokes; ignore right-click
+    // and pen barrel secondary buttons cleanly without skewing down/up counts.
+    if (typeof e.button === 'number' && e.button !== 0) {
+      this.diagnostics.recordIgnoredPointerDown(e, canvasPos, `button-${e.button}`);
       return;
+    }
+
+    // Clear any stale pan state (e.g. missed pointerup during pan) before starting a stroke.
+    if (this._panState) {
+      const stalePanId = this._panState.pointerId;
+      this._panState = null;
+      this._panSawButtons = false;
+      this._releasePointerCaptureSafe(stalePanId);
+      this._markTrackedPointerEnded(stalePanId, 'superseded-by-stroke', {
+        keepForTrailingUp: true,
+      });
     }
 
     if (this._activeStroke) {
       if (this._activePointerId === e.pointerId) {
-        this._finalizeActiveStroke('reentrant-down');
-      } else {
+        // Previous stroke on same pointerId missed pointerup; finalize cleanly before new stroke.
+        this.interruptActiveStroke('reentrant-down');
+      } else if (this._activeStroke.pointerType === 'pen' && incomingType === 'touch') {
+        // Palm / finger touch while Apple Pencil is actively drawing: ignore without breaking stroke.
+        this.diagnostics.recordIgnoredPointerDown(e, canvasPos, 'palm-rejected');
         return;
+      } else {
+        // Different primary pointerId (e.g. Chrome/Sidecar assigned a new pen pointerId after
+        // dropping the prior pointerup, or user switched between pen and Mac mouse): finalize
+        // the stale stroke so the engine never locks up and strokes never connect.
+        this.interruptActiveStroke('reentrant-down-new-pointer');
       }
     }
 
-    e.preventDefault();
-    this._setPointerCaptureSafe(e.pointerId);
-
     const layer = this.layerStore.getActiveLayer();
     if (!layer) return;
+
+    e.preventDefault();
+    this._setPointerCaptureSafe(e.pointerId);
 
     // Capture exact pre-stroke snapshots once per stroke for bit-exact dirty-rect undo.
     this.preStrokeCtx.clearRect(0, 0, this.layerStore.width, this.layerStore.height);
@@ -1048,7 +1161,26 @@ export class CanvasEngine {
     }
     this.strokeCtx.clearRect(0, 0, this.layerStore.width, this.layerStore.height);
 
+    this._activeStrokeId += 1;
+    const strokeId = this._activeStrokeId;
     this._activePointerId = e.pointerId;
+    this._activeStrokeSawButtons = typeof e.buttons === 'number' && e.buttons > 0;
+    this._currentStrokeMeta = {
+      strokeId,
+      pointerId: e.pointerId,
+      pointerType: incomingType,
+      tool: this.tool,
+      layerId: layer.id,
+    };
+    this._trackedPointers.set(e.pointerId, {
+      role: 'stroke',
+      pointerType: incomingType,
+      strokeId,
+      active: true,
+      endReason: null,
+    });
+    this._pruneTrackedPointers();
+
     this._activeStroke = new StrokeSession({
       tool: this.tool,
       color: this.brushColor,
@@ -1056,24 +1188,33 @@ export class CanvasEngine {
       baseSize: this.brushSize,
       pressureAffectsSize: this.pressureAffectsSize,
       pointerId: e.pointerId,
-      pointerType: e.pointerType || 'mouse',
+      pointerType: incomingType,
     });
 
     this._activeStroke.addPoint(this.strokeCtx, {
       x: canvasPos.x,
       y: canvasPos.y,
       pressure: e.pressure,
-      pointerType: e.pointerType || 'mouse',
+      pointerType: incomingType,
     });
 
+    this.diagnostics.recordStrokeStart({
+      strokeId,
+      pointerId: e.pointerId,
+      pointerType: incomingType,
+      tool: this.tool,
+    });
     this.diagnostics.recordPointerEvent('pointerdown', e, canvasPos, {
       isDrawing: true,
       coalescedCount: 1,
+      role: 'stroke',
+      strokeId,
     });
     this._emit('stroke:start', {
       layerId: layer.id,
+      strokeId,
       tool: this.tool,
-      pointerType: e.pointerType || 'mouse',
+      pointerType: incomingType,
       point: canvasPos,
     });
     this.scheduleRender();
@@ -1084,6 +1225,18 @@ export class CanvasEngine {
     this._hoverCanvasPos = topCanvasPos;
 
     if (this._panState && e.pointerId === this._panState.pointerId) {
+      if (this._panSawButtons && typeof e.buttons === 'number' && e.buttons === 0) {
+        const pid = this._panState.pointerId;
+        this._panState = null;
+        this._panSawButtons = false;
+        this._markTrackedPointerEnded(pid, 'buttons-zero-lift', { keepForTrailingUp: true });
+        this._releasePointerCaptureSafe(pid);
+        this.diagnostics.recordPointerEvent('pointermove', e, topCanvasPos, { isDrawing: false });
+        return;
+      }
+      if (typeof e.buttons === 'number' && e.buttons > 0) {
+        this._panSawButtons = true;
+      }
       e.preventDefault();
       const dx = e.clientX - this._panState.lastClientX;
       const dy = e.clientY - this._panState.lastClientY;
@@ -1099,6 +1252,49 @@ export class CanvasEngine {
         this.scheduleRender();
       }
       return;
+    }
+
+    // Detect missed pointerup (e.g. Sidecar/Chrome transitioning straight to pen hover):
+    // once contact buttons > 0 were observed on this stroke, a top-level buttons === 0
+    // pointermove proves contact ended. Flush any leading buttons > 0 coalesced samples
+    // and finalize cleanly WITHOUT connecting to the hover coordinate.
+    if (this._activeStrokeSawButtons && typeof e.buttons === 'number' && e.buttons === 0) {
+      const samples = extractCoalescedEvents(e);
+      const contactSamples = [];
+      let lastContactPos = null;
+      for (const sample of samples) {
+        if (typeof sample.buttons === 'number' && sample.buttons > 0) {
+          lastContactPos = this.screenToCanvas(sample.clientX, sample.clientY);
+          this._activeStroke.addPoint(this.strokeCtx, {
+            x: lastContactPos.x,
+            y: lastContactPos.y,
+            pressure: sample.pressure,
+            pointerType: sample.pointerType || e.pointerType || 'mouse',
+          });
+          contactSamples.push(sample);
+        } else {
+          break;
+        }
+      }
+      if (contactSamples.length > 0 && lastContactPos) {
+        this.diagnostics.recordPointerEvent('pointermove', e, lastContactPos, {
+          isDrawing: true,
+          coalescedCount: contactSamples.length,
+          coalescedSamples: contactSamples,
+          role: 'stroke',
+          strokeId: this._currentStrokeMeta ? this._currentStrokeMeta.strokeId : null,
+        });
+      }
+      this.interruptActiveStroke('buttons-zero-lift');
+      this.diagnostics.recordPointerEvent('pointermove', e, topCanvasPos, { isDrawing: false });
+      if (this.showCursorPreview) {
+        this.scheduleRender();
+      }
+      return;
+    }
+
+    if (typeof e.buttons === 'number' && e.buttons > 0) {
+      this._activeStrokeSawButtons = true;
     }
 
     e.preventDefault();
@@ -1118,19 +1314,45 @@ export class CanvasEngine {
       isDrawing: true,
       coalescedCount: samples.length,
       coalescedSamples: samples,
+      role: 'stroke',
+      strokeId: this._currentStrokeMeta ? this._currentStrokeMeta.strokeId : null,
     });
     this.scheduleRender();
   }
 
   _handlePointerUp(e) {
+    if (this._handledPointerEvents.has(e)) return;
+    this._handledPointerEvents.add(e);
+
     if (this._panState && e.pointerId === this._panState.pointerId) {
       const pid = e.pointerId;
+      const canvasPos = this.screenToCanvas(e.clientX, e.clientY);
       this._panState = null;
+      this._panSawButtons = false;
+      this._trackedPointers.delete(pid);
+      this.diagnostics.recordPointerEvent('pointerup', e, canvasPos, {
+        isDrawing: false,
+        role: 'pan',
+      });
       this._releasePointerCaptureSafe(pid);
       return;
     }
 
     if (!this._activeStroke || e.pointerId !== this._activePointerId) {
+      // If this pointerId started on canvas and was interrupted before pointerup (e.g.,
+      // lostpointercapture, window-blur, or buttons-zero-lift), still record the trailing
+      // pointerup so raw down/up counts stay accurate without double-finalizing the stroke.
+      const tracked = this._trackedPointers.get(e.pointerId);
+      if (tracked && !tracked.active) {
+        const canvasPos = this.screenToCanvas(e.clientX, e.clientY);
+        this._trackedPointers.delete(e.pointerId);
+        this.diagnostics.recordPointerEvent('pointerup', e, canvasPos, {
+          isDrawing: false,
+          role: tracked.role,
+          afterInterruption: tracked.endReason,
+          strokeId: tracked.strokeId,
+        });
+      }
       return;
     }
 
@@ -1145,34 +1367,88 @@ export class CanvasEngine {
     });
 
     const pointerId = e.pointerId;
-    this.diagnostics.recordPointerEvent('pointerup', e, canvasPos, { isDrawing: false });
-    this._finalizeActiveStroke('pointerup');
+    const strokeId = this._currentStrokeMeta ? this._currentStrokeMeta.strokeId : null;
+    this.diagnostics.recordPointerEvent('pointerup', e, canvasPos, {
+      isDrawing: false,
+      role: 'stroke',
+      strokeId,
+    });
+    this._finalizeActiveStroke('pointerup', { interrupted: false });
+    this._trackedPointers.delete(pointerId);
     this._releasePointerCaptureSafe(pointerId);
   }
 
   _handlePointerCancel(e) {
+    if (this._handledPointerEvents.has(e)) return;
+    this._handledPointerEvents.add(e);
+
     if (this._panState && e.pointerId === this._panState.pointerId) {
       const pid = e.pointerId;
+      const canvasPos = this.screenToCanvas(e.clientX, e.clientY);
       this._panState = null;
+      this._panSawButtons = false;
+      this._trackedPointers.delete(pid);
+      this.diagnostics.recordPointerEvent('pointercancel', e, canvasPos, {
+        isDrawing: false,
+        role: 'pan',
+      });
       this._releasePointerCaptureSafe(pid);
-    }
-    if (!this._activeStroke || e.pointerId !== this._activePointerId) {
       return;
     }
+
+    if (!this._activeStroke || e.pointerId !== this._activePointerId) {
+      const tracked = this._trackedPointers.get(e.pointerId);
+      if (tracked && !tracked.active) {
+        const canvasPos = this.screenToCanvas(e.clientX, e.clientY);
+        this._trackedPointers.delete(e.pointerId);
+        this.diagnostics.recordPointerEvent('pointercancel', e, canvasPos, {
+          isDrawing: false,
+          role: tracked.role,
+          afterInterruption: tracked.endReason,
+          strokeId: tracked.strokeId,
+        });
+      }
+      return;
+    }
+
     const canvasPos = this.screenToCanvas(e.clientX, e.clientY);
-    this.diagnostics.recordPointerEvent('pointercancel', e, canvasPos, { isDrawing: false });
+    const strokeId = this._currentStrokeMeta ? this._currentStrokeMeta.strokeId : null;
+    this.diagnostics.recordPointerEvent('pointercancel', e, canvasPos, {
+      isDrawing: false,
+      role: 'stroke',
+      strokeId,
+    });
     this.interruptActiveStroke('pointercancel');
   }
 
   _handleLostPointerCapture(e) {
+    if (this._handledPointerEvents.has(e)) return;
+    this._handledPointerEvents.add(e);
+
     if (this._panState && e.pointerId === this._panState.pointerId) {
+      const pid = e.pointerId;
+      const canvasPos = this.screenToCanvas(e.clientX, e.clientY);
       this._panState = null;
+      this._panSawButtons = false;
+      this._markTrackedPointerEnded(pid, 'lostpointercapture', { keepForTrailingUp: true });
+      this.diagnostics.recordPointerEvent('lostpointercapture', e, canvasPos, {
+        isDrawing: false,
+        role: 'pan',
+      });
+      return;
     }
+
     if (!this._activeStroke || e.pointerId !== this._activePointerId) {
       return;
     }
+
     const canvasPos = this.screenToCanvas(e.clientX, e.clientY);
-    this.diagnostics.recordPointerEvent('lostpointercapture', e, canvasPos, { isDrawing: false });
+    const strokeId = this._currentStrokeMeta ? this._currentStrokeMeta.strokeId : null;
+    this.diagnostics.recordPointerEvent('lostpointercapture', e, canvasPos, {
+      isDrawing: false,
+      role: 'stroke',
+      strokeId,
+    });
     this.interruptActiveStroke('lostpointercapture');
   }
 
@@ -1193,12 +1469,24 @@ export class CanvasEngine {
     this.zoomBy(factor, localX, localY);
   }
 
-  _finalizeActiveStroke(reason) {
+  _finalizeActiveStroke(reason, { interrupted = false } = {}) {
     const stroke = this._activeStroke;
+    const meta = this._currentStrokeMeta;
     this._activeStroke = null;
     this._activePointerId = null;
+    this._activeStrokeSawButtons = false;
+    this._currentStrokeMeta = null;
 
     if (!stroke) return;
+
+    this.diagnostics.recordStrokeEnd({
+      strokeId: meta ? meta.strokeId : null,
+      pointerId: stroke.pointerId,
+      pointerType: stroke.pointerType,
+      reason,
+      interrupted,
+      pointCount: stroke.points.length,
+    });
 
     const layer = this.layerStore.getActiveLayer();
     if (!layer) {
@@ -1586,6 +1874,9 @@ export class CanvasEngine {
     if (this._destroyed) return;
     this._destroyed = true;
     this.interruptActiveStroke('destroy');
+    this._panState = null;
+    this._panSawButtons = false;
+    this._trackedPointers.clear();
 
     this.displayCanvas.removeEventListener('pointerdown', this._onPointerDown);
     this.displayCanvas.removeEventListener('pointermove', this._onPointerMove);

@@ -162,6 +162,9 @@ export class StrokeSession {
    * Append a new canvas-space point and render the incremental stroke segment onto ctx.
    */
   addPoint(ctx, { x, y, pressure = 0.5, pointerType = this.pointerType, isLift = false }) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      return null;
+    }
     const keepPrevSizeOnLift =
       isLift && this.lastSize !== null && (!Number.isFinite(pressure) || pressure <= 0);
     const size = keepPrevSizeOnLift
@@ -193,6 +196,10 @@ export class StrokeSession {
     const prev = this.points[prevCount - 1];
     const dist = Math.hypot(pt.x - prev.x, pt.y - prev.y);
     if (dist < 0.01) {
+      // Stationary pressure ramp (e.g. pressing Apple Pencil harder in place) still expands dab.
+      if (pt.size > prev.size + 0.25) {
+        drawDab(ctx, pt.x, pt.y, pt.size, this.color);
+      }
       ctx.restore();
       return pt;
     }
