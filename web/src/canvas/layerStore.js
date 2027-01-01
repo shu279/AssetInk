@@ -25,6 +25,169 @@ export const DEFAULT_CANVAS_WIDTH = 512;
 export const DEFAULT_CANVAS_HEIGHT = 512;
 export const MAX_LAYERS = 10;
 
+export function isMaskDataEmpty(data) {
+  if (!data || data.length === 0) return true;
+  const byteOffset = data.byteOffset;
+  const byteLength = data.byteLength;
+  const u32Len = (byteLength / 4) | 0;
+
+  if ((byteOffset & 3) === 0) {
+    const u32 = new Uint32Array(data.buffer, byteOffset, u32Len);
+    for (let i = 0; i < u32Len; i += 1) {
+      if (u32[i] !== 0) return false;
+    }
+    if ((data.length & 1) !== 0) {
+      if (data[data.length - 1] !== 0) return false;
+    }
+  } else {
+    for (let i = 0; i < data.length; i += 1) {
+      if (data[i] !== 0) return false;
+    }
+  }
+  return true;
+}
+
+export function computeNonZeroIndicesFromData(data) {
+  const present = new Set();
+  if (!data || data.length === 0) return present;
+  const byteOffset = data.byteOffset;
+  const byteLength = data.byteLength;
+  const u32Len = (byteLength / 4) | 0;
+
+  if ((byteOffset & 3) === 0) {
+    const u32 = new Uint32Array(data.buffer, byteOffset, u32Len);
+    for (let i = 0; i < u32Len; i += 1) {
+      if (u32[i] !== 0) {
+        const v0 = data[i * 2];
+        const v1 = data[i * 2 + 1];
+        if (v0 !== 0) present.add(v0);
+        if (v1 !== 0) present.add(v1);
+      }
+    }
+    if ((data.length & 1) !== 0) {
+      const v = data[data.length - 1];
+      if (v !== 0) present.add(v);
+    }
+  } else {
+    for (let i = 0; i < data.length; i += 1) {
+      const v = data[i];
+      if (v !== 0) present.add(v);
+    }
+  }
+  return present;
+}
+
+export function computeMaskDataBounds(data, width, height, targetMaskIndex = null) {
+  if (!data || width <= 0 || height <= 0 || data.length === 0) {
+    return { empty: true, bounds: null, pixelCount: 0 };
+  }
+
+  const byteOffset = data.byteOffset;
+  const isAligned32 = (byteOffset & 3) === 0;
+
+  let minX = width;
+  let minY = height;
+  let maxX = -1;
+  let maxY = -1;
+  let count = 0;
+
+  if (targetMaskIndex === null || targetMaskIndex === undefined) {
+    for (let y = 0; y < height; y += 1) {
+      const rowOffset = y * width;
+      let rowHasNonZero = false;
+
+      if (isAligned32 && width >= 4) {
+        const rowByteStart = byteOffset + rowOffset * 2;
+        if ((rowByteStart & 3) === 0) {
+          const rowU32Len = (width / 2) | 0;
+          const rowU32 = new Uint32Array(data.buffer, rowByteStart, rowU32Len);
+          for (let k = 0; k < rowU32Len; k += 1) {
+            if (rowU32[k] !== 0) {
+              rowHasNonZero = true;
+              break;
+            }
+          }
+          if (!rowHasNonZero && (width & 1) !== 0) {
+            if (data[rowOffset + width - 1] !== 0) {
+              rowHasNonZero = true;
+            }
+          }
+        } else {
+          for (let x = 0; x < width; x += 1) {
+            if (data[rowOffset + x] !== 0) {
+              rowHasNonZero = true;
+              break;
+            }
+          }
+        }
+      } else {
+        for (let x = 0; x < width; x += 1) {
+          if (data[rowOffset + x] !== 0) {
+            rowHasNonZero = true;
+            break;
+          }
+        }
+      }
+
+      if (!rowHasNonZero) continue;
+
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+
+      for (let x = 0; x < width; x += 1) {
+        const v = data[rowOffset + x];
+        if (v !== 0) {
+          count += 1;
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+        }
+      }
+    }
+  } else {
+    const target = targetMaskIndex & 0xffff;
+    if (target === 0) {
+      return { empty: true, bounds: null, pixelCount: 0 };
+    }
+    for (let y = 0; y < height; y += 1) {
+      const rowOffset = y * width;
+      let rowHasTarget = false;
+      for (let x = 0; x < width; x += 1) {
+        if (data[rowOffset + x] === target) {
+          rowHasTarget = true;
+          break;
+        }
+      }
+      if (!rowHasTarget) continue;
+
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+
+      for (let x = 0; x < width; x += 1) {
+        if (data[rowOffset + x] === target) {
+          count += 1;
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+        }
+      }
+    }
+  }
+
+  if (count === 0 || maxX < 0) {
+    return { empty: true, bounds: null, pixelCount: 0 };
+  }
+
+  return {
+    empty: false,
+    pixelCount: count,
+    bounds: {
+      x: minX,
+      y: minY,
+      width: maxX - minX + 1,
+      height: maxY - minY + 1,
+    },
+  };
+}
+
 function discardPreview(layer) {
   layer.previewCanvas = null;
   layer.previewCtx = null;
@@ -185,6 +348,78 @@ export class LayerStore {
     const layer = this.getLayer(layerId);
     if (!layer) throw new Error(`Unknown layerId: ${layerId}`);
     return layer.semanticMask;
+  }
+
+  /**
+   * Fast 4-byte-at-a-time (Uint32Array) inspection to check if a layer's semanticMask
+   * is completely empty (all 0), with safe handling of odd buffer lengths.
+   */
+  isLayerMaskEmpty(layerId = this.activeLayerId) {
+    const layer = this.getLayer(layerId);
+    if (!layer) throw new Error(`Unknown layerId: ${layerId}`);
+    return isMaskDataEmpty(layer.semanticMask.data);
+  }
+
+  /**
+   * Fast Uint32Array-accelerated scan to compute the Set of non-zero material mask indices
+   * present on a layer's semanticMask, avoiding per-pixel overhead on large zero-runs.
+   */
+  computeNonZeroMaskIndices(layerId = this.activeLayerId) {
+    const layer = this.getLayer(layerId);
+    if (!layer) throw new Error(`Unknown layerId: ${layerId}`);
+    return computeNonZeroIndicesFromData(layer.semanticMask.data);
+  }
+
+  /**
+   * Fast bounding box and pixel count computation for a layer's semanticMask.
+   * If targetMaskIndex is specified, bounds are computed for that specific maskIndex;
+   * otherwise, bounds cover all non-zero pixels.
+   */
+  getLayerMaskBounds(layerId = this.activeLayerId, targetMaskIndex = null) {
+    const layer = this.getLayer(layerId);
+    if (!layer) throw new Error(`Unknown layerId: ${layerId}`);
+    const mask = layer.semanticMask;
+    return computeMaskDataBounds(mask.data, mask.width, mask.height, targetMaskIndex);
+  }
+
+  /**
+   * Fast clone of layer's semanticMask data buffer using typed array slice.
+   */
+  cloneLayerSemanticMaskData(layerId = this.activeLayerId) {
+    const layer = this.getLayer(layerId);
+    if (!layer) throw new Error(`Unknown layerId: ${layerId}`);
+    return layer.semanticMask.data.slice();
+  }
+
+  /**
+   * Fast dirty-rect patch application to layer's semanticMask, with row-span
+   * and contiguous-block optimizations.
+   */
+  patchLayerSemanticMask(layerId = this.activeLayerId, rect, patch) {
+    const layer = this.getLayer(layerId);
+    if (!layer) throw new Error(`Unknown layerId: ${layerId}`);
+    const mask = layer.semanticMask;
+    if (!(patch instanceof Uint16Array) || patch.length !== rect.width * rect.height) {
+      throw new RangeError('patchLayerSemanticMask: patch size mismatch.');
+    }
+    const rw = rect.width;
+    const rh = rect.height;
+    const rx = rect.x;
+    const ry = rect.y;
+    const mw = mask.width;
+    const data = mask.data;
+
+    // Fast contiguous full-width row span
+    if (rx === 0 && rw === mw) {
+      data.set(patch, ry * mw);
+      return;
+    }
+
+    for (let row = 0; row < rh; row += 1) {
+      const dstStart = (ry + row) * mw + rx;
+      const srcStart = row * rw;
+      data.set(patch.subarray(srcStart, srcStart + rw), dstStart);
+    }
   }
 
   getLayers() {
@@ -671,7 +906,9 @@ export class LayerStore {
       return [];
     }
     const mask = semanticMask || layer.semanticMask;
-    const present = mask.getPresentMaskIndices();
+    const present = mask && typeof mask.getPresentMaskIndices === 'function'
+      ? (mask.data ? computeNonZeroIndicesFromData(mask.data) : mask.getPresentMaskIndices())
+      : new Set();
     const out = [];
     for (const mat of paletteStore.getMaterials()) {
       if (!includeEmpty && !present.has(mat.maskIndex)) {
