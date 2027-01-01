@@ -54,6 +54,24 @@ def archive(target):
                     tar.add(path, arcname=str(path.relative_to(ROOT)), recursive=False)
 
 
+def _max_run_seconds(vm):
+    if not isinstance(vm, dict):
+        return None
+    scheduling = vm.get("scheduling")
+    if not isinstance(scheduling, dict):
+        return None
+    duration = scheduling.get("maxRunDuration")
+    if not isinstance(duration, dict):
+        return None
+    seconds = duration.get("seconds")
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, str)):
+        return None
+    try:
+        return int(seconds)
+    except ValueError:
+        return None
+
+
 class Compute:
     def __init__(self, project, owner, minutes):
         if not re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", project):
@@ -88,19 +106,32 @@ class Compute:
             "--format=json(name,zone,machineType,status,labels,id,scheduling,disks,guestAccelerators)"))
 
     def check(self, vm, vm_id):
-        labels = vm.get("labels", {})
-        disks = vm.get("disks", [])
-        cards = vm.get("guestAccelerators", [])
-        if not (vm.get("name") == NAME and vm.get("zone", "").endswith("/" + ZONE)
-                and vm.get("machineType", "").endswith("/" + MACHINE)
+        if not isinstance(vm, dict):
+            raise StudioError("VM identity or safety settings differ. Check Compute Engine.")
+        labels = vm.get("labels")
+        disks = vm.get("disks")
+        cards = vm.get("guestAccelerators")
+        scheduling = vm.get("scheduling")
+        zone = vm.get("zone")
+        machine_type = vm.get("machineType")
+        disk = disks[0] if isinstance(disks, list) and len(disks) == 1 and isinstance(disks[0], dict) else None
+        card = cards[0] if isinstance(cards, list) and len(cards) == 1 and isinstance(cards[0], dict) else None
+        disk_source = disk.get("source") if disk else None
+        card_type = card.get("acceleratorType") if card else None
+        card_count = card.get("acceleratorCount") if card else None
+        if not (vm.get("name") == NAME
+                and isinstance(zone, str) and zone.endswith("/" + ZONE)
+                and isinstance(machine_type, str) and machine_type.endswith("/" + MACHINE)
+                and isinstance(labels, dict)
                 and labels.get("app") == "assetink" and labels.get("role") == "diffusion"
                 and labels.get("temporary") == "false" and labels.get("studio") == self.owner
-                and vm.get("id") and (not vm_id or vm["id"] == vm_id)
-                and len(cards) == 1 and cards[0]["acceleratorCount"] == 1
-                and cards[0]["acceleratorType"].endswith("/nvidia-tesla-a100")
-                and len(disks) == 1 and disks[0]["boot"] and disks[0]["autoDelete"]
-                and disks[0]["source"].endswith("/disks/" + NAME)
-                and vm["scheduling"].get("instanceTerminationAction") == "STOP"):
+                and isinstance(vm.get("id"), str) and vm["id"] and (not vm_id or vm["id"] == vm_id)
+                and card is not None and not isinstance(card_count, bool) and card_count == 1
+                and isinstance(card_type, str) and card_type.endswith("/nvidia-tesla-a100")
+                and disk is not None and disk.get("boot") is True and disk.get("autoDelete") is True
+                and isinstance(disk_source, str) and disk_source.endswith("/disks/" + NAME)
+                and isinstance(scheduling, dict)
+                and scheduling.get("instanceTerminationAction") == "STOP"):
             raise StudioError("VM identity or safety settings differ. Check Compute Engine.")
         return vm
 
@@ -111,10 +142,12 @@ class Compute:
 
     def preflight(self, vm_id):
         machines = self.inventory()
-        if len(machines) > 1 or any(vm["name"] != NAME for vm in machines):
+        if not isinstance(machines, list):
+            raise StudioError("Unexpected Compute Engine response. No VM started.")
+        if len(machines) > 1 or any(not isinstance(vm, dict) or vm.get("name") != NAME for vm in machines):
             raise StudioError("Another AssetInk GPU VM exists. No VM started.")
         vm = self.check(machines[0], vm_id) if machines else None
-        if vm and vm["status"] != "TERMINATED":
+        if vm and vm.get("status") != "TERMINATED":
             raise StudioError("VM already running or changing state. Check Compute Engine.")
         if not vm and vm_id:
             raise StudioError("Saved VM missing. Check the project before resetting Studio.")
@@ -122,9 +155,16 @@ class Compute:
                                       "--format=json(billingEnabled,projectId)"))
         if billing != {"billingEnabled": True, "projectId": self.project}:
             raise StudioError("Billing is not enabled for this project.")
-        quota = json.loads(self.run("compute", "regions", "describe", ZONE[:-2], self.flags[0],
-                                    "--format=json(quotas)"))["quotas"]
-        if not any(q["metric"] == "NVIDIA_A100_GPUS" and q["limit"] - q["usage"] >= 1 for q in quota):
+        region = json.loads(self.run("compute", "regions", "describe", ZONE[:-2], self.flags[0],
+                                     "--format=json(quotas)"))
+        quota = region.get("quotas") if isinstance(region, dict) else None
+        if not isinstance(quota, list) or not any(
+            isinstance(q, dict) and q.get("metric") == "NVIDIA_A100_GPUS"
+            and isinstance(q.get("limit"), (int, float)) and not isinstance(q.get("limit"), bool)
+            and isinstance(q.get("usage"), (int, float)) and not isinstance(q.get("usage"), bool)
+            and q["limit"] - q["usage"] >= 1
+            for q in quota
+        ):
             raise StudioError("No available A100 quota in Tokyo.")
         with socket.socket() as sock:
             try:
@@ -135,7 +175,7 @@ class Compute:
 
     def power_on(self, vm):
         if vm:
-            if int(vm["scheduling"]["maxRunDuration"]["seconds"]) != self.minutes * 60:
+            if _max_run_seconds(vm) != self.minutes * 60:
                 self.run("compute", "instances", "set-scheduling", NAME, *self.flags,
                          f"--max-run-duration={self.minutes}m", "--instance-termination-action=STOP")
             self.run("compute", "instances", "start", NAME, *self.flags, timeout=180)
@@ -144,14 +184,21 @@ class Compute:
 
     def power_off(self, vm_id):
         # Never touch a namesake or another user's VM, even on error recovery.
-        matches = [v for v in self.inventory() if v["name"] == NAME and v["zone"].endswith("/" + ZONE)]
+        machines = self.inventory()
+        if not isinstance(machines, list):
+            raise StudioError("Waiting for Compute Engine to confirm shutdown.")
+        matches = [
+            v for v in machines
+            if isinstance(v, dict) and v.get("name") == NAME
+            and isinstance(v.get("zone"), str) and v["zone"].endswith("/" + ZONE)
+        ]
         if not matches:
             return None
         vm = self.check(matches[0], vm_id)
-        if vm["status"] == "RUNNING":
+        if vm.get("status") == "RUNNING":
             self.run("compute", "instances", "stop", NAME, *self.flags, timeout=180)
             vm = self.owned(vm["id"])
-        if vm["status"] != "TERMINATED":
+        if vm.get("status") != "TERMINATED":
             raise StudioError("Waiting for Compute Engine to confirm shutdown.")
         return vm["id"]
 
@@ -223,15 +270,28 @@ class Compute:
                     URL + "/health", timeout=4) as response:
                 data = json.load(response)
         except urllib.error.HTTPError as exc:
-            if exc.code == 503 and json.load(exc).get("status") == "starting":
-                return False
-            raise StudioError("Model loading failed. Check ~/studio-server.log.") from exc
+            try:
+                if exc.code == 503:
+                    try:
+                        body = json.load(exc)
+                    except (ValueError, UnicodeDecodeError, OSError):
+                        body = None
+                    if isinstance(body, dict) and body.get("status") == "starting":
+                        return False
+                raise StudioError("Model loading failed. Check ~/studio-server.log.") from exc
+            finally:
+                exc.close()
         except OSError:
             return False
-        if not (data.get("server_kind") == "gpu" and data.get("gpu", {}).get("available")
-                and "A100" in data["gpu"]["device_name"]):
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise StudioError("The endpoint is not an A100 inference server.") from exc
+        gpu = data.get("gpu") if isinstance(data, dict) else None
+        device = gpu.get("device_name") if isinstance(gpu, dict) else None
+        if not (isinstance(data, dict) and data.get("server_kind") == "gpu"
+                and isinstance(gpu, dict) and gpu.get("available") is True
+                and isinstance(device, str) and "A100" in device):
             raise StudioError("The endpoint is not an A100 inference server.")
-        return data["status"] in ("ready", "busy") and data["model_loaded"]
+        return data.get("status") in ("ready", "busy") and bool(data.get("model_loaded"))
 
     def close(self):
         proc, self.tunnel = self.tunnel, None

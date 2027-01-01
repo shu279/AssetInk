@@ -1,5 +1,6 @@
 """No cloud access. Exercise a controllable clock and the actual local HTTP boundary."""
 import http.client
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -8,9 +9,10 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import Mock
+import urllib.error
+from unittest.mock import Mock, patch
 
-from server.studio.gce import Compute, MACHINE, NAME, PLANNER, StudioError, ZONE, create_args
+from server.studio.gce import Compute, MACHINE, NAME, PLANNER, StudioError, URL, ZONE, create_args
 from server.studio.session import Session
 from server.web_server import AssetInkWebHandler, AssetInkWebServer
 
@@ -60,9 +62,110 @@ class Safety(unittest.TestCase):
                 cloud.preflight(None)
         cloud.run.assert_not_called()
 
+    def test_check_rejects_malformed_json_fields_with_studio_error(self):
+        cloud = Compute(PROJECT, OWNER, 120)
+        missing_scheduling = machine()
+        del missing_scheduling["scheduling"]
+        malformed_vms = [
+            None,
+            [],
+            {},
+            missing_scheduling,
+            dict(machine(), scheduling=None),
+            dict(machine(), scheduling=[]),
+            dict(machine(), scheduling="STOP"),
+            dict(machine(), labels=None),
+            dict(machine(), labels=[]),
+            dict(machine(), zone=None),
+            dict(machine(), machineType=None),
+            dict(machine(), id=None),
+            dict(machine(), disks=None),
+            dict(machine(), disks=[{}]),
+            dict(machine(), disks=[None]),
+            dict(machine(), disks=[{"boot": True, "autoDelete": True, "source": None}]),
+            dict(machine(), guestAccelerators=None),
+            dict(machine(), guestAccelerators=[{}]),
+            dict(machine(), guestAccelerators=[None]),
+            dict(machine(), guestAccelerators=[{"acceleratorCount": 1, "acceleratorType": None}]),
+            dict(machine(), guestAccelerators=[{"acceleratorCount": True, "acceleratorType": "card/nvidia-tesla-a100"}]),
+        ]
+        for bad_vm in malformed_vms:
+            with self.assertRaises(StudioError):
+                cloud.check(bad_vm, None)
+
+        # Stopped VM missing maxRunDuration safely re-applies set-scheduling before start.
+        cloud.run = Mock()
+        stopped_without_limit = dict(machine(), scheduling={"instanceTerminationAction": "STOP"})
+        cloud.power_on(stopped_without_limit)
+        self.assertEqual(cloud.run.call_count, 2)
+        self.assertEqual(cloud.run.call_args_list[0].args[:3], ("compute", "instances", "set-scheduling"))
+        self.assertEqual(cloud.run.call_args_list[1].args[:3], ("compute", "instances", "start"))
+
+    def test_ready_handles_malformed_503_and_200_json_with_studio_error(self):
+        cloud = Compute(PROJECT, OWNER, 120)
+        tunnel = Mock()
+        tunnel.poll.return_value = None
+        cloud.tunnel = tunnel
+
+        opener = Mock()
+        with patch("server.studio.gce.urllib.request.build_opener", return_value=opener):
+            # Valid 503 starting payload keeps polling.
+            opener.open.side_effect = urllib.error.HTTPError(
+                URL + "/health", 503, "Service Unavailable", hdrs={}, fp=io.BytesIO(b'{"status": "starting"}')
+            )
+            self.assertFalse(cloud.ready())
+
+            # Malformed, empty, non-UTF8, non-dict, or non-starting 503 bodies raise StudioError.
+            for payload in (
+                b"<html>503 Service Unavailable</html>",
+                b"",
+                b'{"status":',
+                b"\xff\xfe",
+                b'["starting"]',
+                b"null",
+                b'"starting"',
+                b'{"status": "failed"}',
+            ):
+                opener.open.side_effect = urllib.error.HTTPError(
+                    URL + "/health", 503, "Service Unavailable", hdrs={}, fp=io.BytesIO(payload)
+                )
+                with self.assertRaisesRegex(StudioError, "Model loading failed"):
+                    cloud.ready()
+
+            # Malformed or schema-invalid 200 bodies raise StudioError instead of raw decode/type errors.
+            class _Response:
+                def __init__(self, raw: bytes):
+                    self._buf = io.BytesIO(raw)
+
+                def read(self, *args):
+                    return self._buf.read(*args)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    self._buf.close()
+                    return False
+
+            opener.open.side_effect = None
+            for payload in (
+                b"not json",
+                b"[]",
+                b'{"server_kind": "gpu", "gpu": null}',
+                b'{"server_kind": "gpu", "gpu": {"available": true, "device_name": null}}',
+            ):
+                opener.open.return_value = _Response(payload)
+                with self.assertRaisesRegex(StudioError, "not an A100 inference server"):
+                    cloud.ready()
+
 
 class Lifecycle(unittest.TestCase):
+    def _assert_no_lingering_workers(self):
+        alive = [t for t in threading.enumerate() if t.name == "studio-gpu" and t.is_alive()]
+        self.assertEqual(alive, [])
+
     def setUp(self):
+        self.addCleanup(self._assert_no_lingering_workers)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.now = 10000
@@ -167,6 +270,180 @@ class Lifecycle(unittest.TestCase):
     def test_lock(self):
         with self.assertRaises(StudioError):
             Session(PROJECT, directory=Path(self.tmp.name))
+
+    def test_stop_between_preflight_and_lock_never_clobbers_state_or_calls_power_off(self):
+        for preflight_vm in (None, machine()):
+            tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(tmp.cleanup)
+            in_preflight = threading.Event()
+            release_preflight = threading.Event()
+            self.addCleanup(release_preflight.set)
+            cloud = Mock()
+
+            def _preflight(_id, vm=preflight_vm, entered=in_preflight, release=release_preflight):
+                entered.set()
+                release.wait(timeout=2.0)
+                return vm
+
+            cloud.preflight.side_effect = _preflight
+            session = Session(PROJECT, 120, directory=Path(tmp.name),
+                              factory=lambda *_: cloud, clock=lambda: self.now)
+            self.addCleanup(session.close)
+            save_snapshots = []
+            orig_save = session._save
+
+            def _record_save(orig=orig_save, sess=session, out=save_snapshots):
+                out.append((sess.state, sess.record["active"]))
+                orig()
+
+            session._save = _record_save
+            self.assertTrue(session.action("start", None))
+            self.assertTrue(in_preflight.wait(timeout=2.0))
+            ticket = session.snapshot()["session"]
+
+            # Hold session.lock across preflight return so worker blocks directly on `with self.lock:`.
+            with session.lock:
+                release_preflight.set()
+                time.sleep(0.03)
+                self.assertTrue(session.action("stop", ticket))
+                self.assertEqual(session.state, "stopping")
+
+            session.worker.join(timeout=2.0)
+            self.assertFalse(session.worker.is_alive())
+            self.assertEqual(session.snapshot()["state"], "off")
+            self.assertFalse(session.record["active"])
+            self.assertEqual(save_snapshots, [])
+            self.assertFalse(session.path.exists())
+            cloud.power_on.assert_not_called()
+            cloud.power_off.assert_not_called()
+
+    def test_shutdown_locks_state_mutations_without_holding_lock_across_io(self):
+        close_entered = threading.Event()
+        release_close = threading.Event()
+        off1_entered = threading.Event()
+        release_off1 = threading.Event()
+        off2_entered = threading.Event()
+        release_off2 = threading.Event()
+        for ev in (release_close, release_off1, release_off2):
+            self.addCleanup(ev.set)
+
+        attempts = 0
+
+        def _blocking_close():
+            close_entered.set()
+            release_close.wait(timeout=2.0)
+
+        def _flaky_power_off(vm_id):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                off1_entered.set()
+                release_off1.wait(timeout=2.0)
+                raise StudioError("Waiting for Compute Engine to confirm shutdown.")
+            off2_entered.set()
+            release_off2.wait(timeout=2.0)
+            return vm_id
+
+        self.cloud.close.side_effect = _blocking_close
+        self.cloud.power_off.side_effect = _flaky_power_off
+
+        real_sleep = time.sleep
+        with patch("server.studio.session.time.sleep",
+                   side_effect=lambda s: None if s == 12 else real_sleep(s)):
+            self.session.action("start", None)
+            ticket = self.wait("ready")["session"]
+            self.assertTrue(self.session.action("stop", ticket))
+
+            # Lock must NOT be held during cloud.close().
+            self.assertTrue(close_entered.wait(timeout=2.0))
+            acquired = self.session.lock.acquire(blocking=False)
+            self.assertTrue(acquired)
+            self.session.lock.release()
+            self.assertEqual(self.session.snapshot()["state"], "stopping")
+            release_close.set()
+
+            # Lock must NOT be held during cloud.power_off(), and unconfirmed writes wait on lock.
+            self.assertTrue(off1_entered.wait(timeout=2.0))
+            acquired = self.session.lock.acquire(blocking=False)
+            self.assertTrue(acquired)
+            self.session.lock.release()
+
+            with self.session.lock:
+                release_off1.set()
+                time.sleep(0.03)
+                self.assertEqual(self.session.state, "stopping")
+                self.assertEqual(self.session.error, "")
+
+            self.assertTrue(off2_entered.wait(timeout=2.0))
+            snap = self.session.snapshot()
+            self.assertEqual(snap["state"], "unconfirmed")
+            self.assertIn("Stop not confirmed", snap["message"])
+
+            # Final record/state update in _shutdown() also waits for session.lock.
+            with self.session.lock:
+                release_off2.set()
+                time.sleep(0.03)
+                self.assertEqual(self.session.state, "unconfirmed")
+                self.assertTrue(self.session.record["active"])
+
+            self.session.worker.join(timeout=2.0)
+            self.assertFalse(self.session.worker.is_alive())
+            final = self.session.snapshot()
+            self.assertEqual(final["state"], "off")
+            self.assertEqual(final["message"], "")
+            self.assertFalse(self.session.record["active"])
+
+    def test_close_retains_lockfile_while_worker_is_alive_and_releases_on_exit(self):
+        in_retry = threading.Event()
+        release_power_off = threading.Event()
+        self.addCleanup(release_power_off.set)
+        attempts = 0
+
+        def _stuck_power_off(vm_id):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise StudioError("Waiting for Compute Engine to confirm shutdown.")
+            in_retry.set()
+            release_power_off.wait(timeout=2.0)
+            return vm_id
+
+        self.cloud.power_off.side_effect = _stuck_power_off
+        real_sleep = time.sleep
+        with patch("server.studio.session.time.sleep",
+                   side_effect=lambda s: None if s == 12 else real_sleep(s)):
+            self.session.action("start", None)
+            ticket = self.wait("ready")["session"]
+            self.assertTrue(self.session.action("stop", ticket))
+            self.assertTrue(in_retry.wait(timeout=2.0))
+            self.assertEqual(self.session.snapshot()["state"], "unconfirmed")
+
+            # close() timing out while worker is still alive must NOT release lockfile.
+            self.session.close(timeout=0.05)
+            self.assertTrue(self.session.worker.is_alive())
+            self.assertFalse(self.session.lockfile.closed)
+            self.assertFalse(self.session.action("start", None))
+            with self.assertRaisesRegex(StudioError, "Another Studio controller is already running"):
+                Session(PROJECT, directory=Path(self.tmp.name), factory=lambda *_: Mock())
+
+            # Once worker confirms shutdown and finishes, lockfile is released cleanly.
+            release_power_off.set()
+            self.session.worker.join(timeout=2.0)
+            self.assertFalse(self.session.worker.is_alive())
+            self.assertTrue(self.session.lockfile.closed)
+            self.assertEqual(self.session.snapshot()["state"], "off")
+            self.assertFalse(self.session.record["active"])
+
+            reopened = Session(PROJECT, directory=Path(self.tmp.name), factory=lambda *_: Mock())
+            self.addCleanup(reopened.close)
+            self.assertEqual(reopened.snapshot()["state"], "off")
+
+    def test_missing_cloud_run_limit_in_owned_vm_fails_cleanly(self):
+        self.cloud.owned.return_value = dict(machine(), scheduling={"instanceTerminationAction": "STOP"})
+        self.session.action("start", None)
+        err = self.wait("error")
+        self.assertEqual(err["message"], "Cloud run limit does not match the approved session.")
+        self.cloud.power_off.assert_called_once_with("1234")
 
     def test_local_http(self):
         class Quiet(AssetInkWebHandler):
