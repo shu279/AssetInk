@@ -302,6 +302,7 @@ export class ManualFinishController {
   async generateFinish({
     layerId = null,
     scope = this.scope,
+    previewOnly = false,
     regionMaskCanvas = null,
     globalPrompt = null,
     negativePrompt = null,
@@ -467,6 +468,12 @@ export class ManualFinishController {
       return { status: 'error', requestId, error: res.error };
     }
 
+    if (previewOnly && (res.data.request_id !== requestId || res.data.layer_id !== layer.id ||
+        res.data.edit_revision !== apiInput.edit_revision || res.data.mode !== 'finish')) {
+      this._emitState();
+      return { status: 'error', requestId, reason: 'unexpected_response' };
+    }
+
     // Decode generated PNG asynchronously without mutating drawing/committed canvases
     let img;
     try {
@@ -505,6 +512,22 @@ export class ManualFinishController {
     }
 
     const isStale = Boolean(staleReason);
+    // Toolbar retries replace the layer preview, never the separate export candidate.
+    if (previewOnly) {
+      this._emitState();
+      if (isStale || !layer.previewCanvas) return { status: 'stale', requestId, reason: staleReason };
+      if (maskedPreviewCanvas) {
+        // Knock out the selection before inserting new pixels, including transparent ones.
+        cctx.clearRect(0, 0, w, h);
+        cctx.drawImage(layer.previewCanvas, 0, 0);
+        cctx.globalCompositeOperation = 'destination-out';
+        cctx.drawImage(snapshotMaskCanvas, 0, 0);
+        cctx.globalCompositeOperation = 'source-over';
+        cctx.drawImage(maskedPreviewCanvas, 0, 0);
+      }
+      return { status: 'ready', requestId, previewCanvas: candidateCanvas };
+    }
+
     this.candidate = {
       requestId: res.data.request_id,
       layerId: reqEntry.layerId,

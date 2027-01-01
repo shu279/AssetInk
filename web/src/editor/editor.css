@@ -524,7 +524,7 @@
   -webkit-user-select: text;
 }
 
-/* Lasso tool rail & Manual Finish / Reference Image UI (Issue #13) */
+/* Lasso tool rail and reference image */
 .editor-lasso-rail-wrap {
   display: flex;
   flex-direction: column;
@@ -534,23 +534,6 @@
   padding-top: 6px;
   border-top: 1px solid var(--border);
   flex-shrink: 0;
-}
-
-.editor-scope-row {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 5px;
-  min-width: 0;
-}
-
-.editor-scope-row .btn {
-  min-width: 0;
-  white-space: normal;
-  text-align: center;
-}
-
-.editor-btn-grow {
-  flex: 1 1 auto;
 }
 
 .editor-ref-thumb {

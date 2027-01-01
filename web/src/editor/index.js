@@ -537,8 +537,6 @@ export function initEditorConnection(app, options = {}) {
     manager,
     autoPreview,
     streamPreview,
-    lassoTool,
-    manualFinish,
     paletteStore,
     generationSettings,
     promptSuggestions,

@@ -615,6 +615,27 @@ test('3. 投げ縄部分確定で範囲外画素・透明部分・別レイヤ�
     h.engine.setActiveLayer(l1.id);
     h.lassoTool.setPolygon([[32, 16], [56, 16], [56, 48], [32, 48]]);
 
+    // Regenerate must preserve the visible preview outside the mask, even if the
+    // server paints the whole image. A newly transparent pixel must clear the old one.
+    const previous = document.createElement('canvas');
+    previous.width = previous.height = 64;
+    const previousCtx = previous.getContext('2d');
+    previousCtx.fillStyle = '#113355';
+    previousCtx.fillRect(0, 0, 64, 64);
+    h.engine.applyLayerPreview(l1.id, l1.editRevision, previous, { requestId: 'preview' });
+    const retry = await h.manualFinish.generateFinish({
+      scope: FINISH_SCOPES.LASSO, previewOnly: true, settings: { seed: 9123 },
+    });
+    assertEqual(retry.status, 'ready', 'toolbar regeneration ready');
+    assertEqual(capturedPayload.settings.seed, 9123, 'new seed reaches server');
+    assertEqual(h.manualFinish.candidate, null, 'no second overlay candidate');
+    const pixels = retry.previewCanvas.getContext('2d').getImageData(0, 0, 64, 64);
+    assertEqual(getPixel(pixels, 16, 30)[0], 0x11, 'unchanged preview outside lasso');
+    assertEqual(getPixel(pixels, 44, 30)[0], 0xe6, 'new result inside lasso');
+    assertEqual(getPixel(pixels, 33, 30)[3], 0, 'transparent result replaces old preview');
+    assertImageDataEqual(h.engine.layerStore.getLayerCompositeImageData(l1.id), l1Before, 'retry does not commit');
+    h.engine.clearLayerPreview(l1.id);
+
     const res = await h.manualFinish.generateFinish({ scope: FINISH_SCOPES.LASSO });
     assertEqual(res.status, 'ready', 'lasso finish candidate ready');
     assert(
@@ -795,9 +816,9 @@ test('5. 生成中・確定前の元絵編集・レイヤー削除による古�
     assertEqual(slowRes.status, 'stale_candidate', 'mid-generation edit marks candidate stale');
     assertEqual(h.manualFinish.canConfirm(), false, 'stale candidate cannot be confirmed');
     assertEqual(
-      h.generationSlot.querySelector('#editor-btn-finish-confirm').disabled,
-      true,
-      'UI confirm button disabled for stale candidate'
+      h.generationSlot.querySelector('#editor-btn-finish-confirm'),
+      null,
+      'Server does not include the old Manual Finish controls'
     );
     const badConfirm = h.manualFinish.confirmCandidate();
     assertEqual(badConfirm.ok, false, 'confirmCandidate refuses stale candidate');

@@ -10,7 +10,6 @@
 
 import { ERROR_KINDS } from '../api/client.js';
 import { CONNECTION_STATES, isTestServer } from './connectionManager.js';
-import { FINISH_SCOPES, COMPARE_MODES } from './manualFinishController.js';
 import { stripPngDataUrlPrefix } from '../canvas/layerStore.js';
 import {
   ensurePromptSuggestionStyles,
@@ -318,8 +317,6 @@ export function mountEditorPanels({
   manager,
   autoPreview = null,
   streamPreview = null,
-  lassoTool = null,
-  manualFinish = null,
   paletteStore = null,
   generationSettings = null,
   promptSuggestions = null,
@@ -1104,104 +1101,6 @@ export function mountEditorPanels({
   genStrengthSection.appendChild(cropDetailWrap);
   panelEl.appendChild(genStrengthSection);
 
-  // --- Manual Finish Generation & Candidate Confirmation (Issue #13) ---
-  const finishSection = createEl(doc, 'div', {
-    id: 'editor-finish-section',
-    className: `editor-controls-stack${manualFinish ? '' : ' is-hidden'}`,
-  });
-  finishSection.appendChild(
-    createEl(doc, 'div', { className: 'editor-subhead', text: 'Manual Finish' })
-  );
-
-  const scopeRow = createEl(doc, 'div', { className: 'editor-scope-row' });
-  const btnScopeWhole = createEl(doc, 'button', {
-    id: 'editor-btn-scope-whole',
-    className: 'btn btn-xs is-active',
-    text: 'Whole Canvas',
-    attrs: { type: 'button', 'aria-pressed': 'true' },
-  });
-  const btnScopeLasso = createEl(doc, 'button', {
-    id: 'editor-btn-scope-lasso',
-    className: 'btn btn-xs',
-    text: 'Inside Lasso',
-    attrs: { type: 'button', 'aria-pressed': 'false' },
-  });
-  scopeRow.appendChild(btnScopeWhole);
-  scopeRow.appendChild(btnScopeLasso);
-  finishSection.appendChild(scopeRow);
-
-  const lassoStatusEl = createEl(doc, 'div', {
-    id: 'editor-lasso-status',
-    className: 'hint-text editor-mono',
-    text: 'Lasso: None',
-  });
-  finishSection.appendChild(lassoStatusEl);
-
-  const btnRunFinish = createEl(doc, 'button', {
-    id: 'editor-btn-run-finish',
-    className: 'btn btn-primary editor-btn-full',
-    text: 'Run Finish Generation',
-    attrs: { type: 'button', disabled: 'disabled' },
-  });
-  finishSection.appendChild(btnRunFinish);
-
-  const finishStatusEl = createEl(doc, 'div', {
-    id: 'editor-finish-status',
-    className: 'hint-text',
-    attrs: { role: 'status', 'aria-live': 'polite' },
-  });
-  finishSection.appendChild(finishStatusEl);
-
-  const finishCandidateCard = createEl(doc, 'div', {
-    id: 'editor-finish-candidate-card',
-    className: 'editor-preview-card is-hidden',
-  });
-  const finishStage = createEl(doc, 'div', { className: 'editor-preview-stage' });
-  const finishThumb = createEl(doc, 'canvas', {
-    id: 'editor-finish-thumb',
-    className: 'editor-preview-thumb',
-  });
-  finishStage.appendChild(finishThumb);
-
-  const finishMetaEl = createEl(doc, 'div', {
-    id: 'editor-finish-meta',
-    className: 'editor-preview-meta editor-mono',
-  });
-  const finishStaleBanner = createEl(doc, 'p', {
-    id: 'editor-finish-stale-banner',
-    className: 'editor-inline-note is-hidden',
-    text: 'Artwork changed — regenerate to commit.',
-  });
-  const btnFinishCompare = createEl(doc, 'button', {
-    id: 'editor-btn-finish-compare',
-    className: 'btn btn-xs editor-btn-full',
-    text: 'Compare Original',
-    attrs: { type: 'button' },
-  });
-  const finishActionRow = createEl(doc, 'div', { className: 'editor-btn-row' });
-  const btnFinishConfirm = createEl(doc, 'button', {
-    id: 'editor-btn-finish-confirm',
-    className: 'btn btn-xs btn-primary editor-btn-grow',
-    text: 'Confirm & Apply',
-    attrs: { type: 'button', disabled: 'disabled' },
-  });
-  const btnFinishCancel = createEl(doc, 'button', {
-    id: 'editor-btn-finish-cancel',
-    className: 'btn btn-xs btn-subtle',
-    text: 'Discard',
-    attrs: { type: 'button' },
-  });
-  finishActionRow.appendChild(btnFinishConfirm);
-  finishActionRow.appendChild(btnFinishCancel);
-
-  finishCandidateCard.appendChild(finishStage);
-  finishCandidateCard.appendChild(finishMetaEl);
-  finishCandidateCard.appendChild(finishStaleBanner);
-  finishCandidateCard.appendChild(btnFinishCompare);
-  finishCandidateCard.appendChild(finishActionRow);
-  finishSection.appendChild(finishCandidateCard);
-  panelEl.appendChild(finishSection);
-
   // --- 3. Dedicated Style Reference Image Panel (mounted in `reference` slot when available) ---
   const hasReferenceSlot = Boolean(app && app.slots && app.slots.reference);
   const refPanelEl = createEl(doc, 'section', {
@@ -1693,42 +1592,13 @@ export function mountEditorPanels({
     previewModeFallbackNote.classList.toggle('is-hidden', !showStreamFallback);
   }
 
-  // --- Issue #13 Manual Finish & Issue #155 Unified Style Reference Slot bindings ---
-  let lastRenderedFinishReqId = null;
+  // --- Issue #155 Unified Style Reference Slot bindings ---
   let lastRenderedRefB64 = null;
   let refLoadSeq = 0;
   let thumbRenderSeq = 0;
   let paletteRestoreSeq = 0;
   let panelDestroyed = false;
   let refErrorText = '';
-
-  btnScopeWhole.addEventListener('click', () => {
-    if (manualFinish) manualFinish.setScope(FINISH_SCOPES.WHOLE);
-  });
-
-  btnScopeLasso.addEventListener('click', () => {
-    if (manualFinish) manualFinish.setScope(FINISH_SCOPES.LASSO);
-  });
-
-  btnRunFinish.addEventListener('click', () => {
-    if (!manualFinish) return;
-    manualFinish.generateFinish({
-      globalPrompt: inputTestPrompt.value.trim(),
-      negativePrompt: inputTestNegative.value.trim(),
-    });
-  });
-
-  btnFinishCompare.addEventListener('click', () => {
-    if (manualFinish) manualFinish.toggleCompareOriginal();
-  });
-
-  btnFinishConfirm.addEventListener('click', () => {
-    if (manualFinish) manualFinish.confirmCandidate();
-  });
-
-  btnFinishCancel.addEventListener('click', () => {
-    if (manualFinish) manualFinish.cancelCandidate();
-  });
 
   function isSupportedRefImageFile(file) {
     if (!file) return false;
@@ -1973,70 +1843,6 @@ export function mountEditorPanels({
       weight,
     });
   });
-
-  function renderFinishState(fState) {
-    if (!manualFinish || !fState) return;
-    const isWhole = fState.scope === FINISH_SCOPES.WHOLE;
-    btnScopeWhole.classList.toggle('is-active', isWhole);
-    btnScopeWhole.setAttribute('aria-pressed', String(isWhole));
-    btnScopeLasso.classList.toggle('is-active', !isWhole);
-    btnScopeLasso.setAttribute('aria-pressed', String(!isWhole));
-
-    if (fState.hasLassoSelection) {
-      lassoStatusEl.textContent = `Lasso: ${fState.lassoPixelCount} px`;
-    } else {
-      lassoStatusEl.textContent = 'Lasso: None';
-    }
-
-    const needLassoMissing = !isWhole && !fState.hasLassoSelection;
-    btnRunFinish.disabled = !fState.isGeneratable || fState.isGenerating || needLassoMissing;
-    btnRunFinish.textContent = fState.isGenerating
-      ? 'Generating Finish...'
-      : isWhole
-        ? 'Finish Whole Canvas'
-        : 'Finish Inside Lasso';
-
-    finishStatusEl.textContent = fState.lastStatusMessage || '';
-
-    const cand = fState.candidate;
-    if (cand && cand.candidateCanvas) {
-      finishCandidateCard.classList.remove('is-hidden');
-      const renderSrc =
-        cand.scope === FINISH_SCOPES.LASSO && cand.maskedPreviewCanvas
-          ? cand.maskedPreviewCanvas
-          : cand.candidateCanvas;
-      if (lastRenderedFinishReqId !== cand.requestId) {
-        lastRenderedFinishReqId = cand.requestId;
-        finishThumb.width = renderSrc.width;
-        finishThumb.height = renderSrc.height;
-        const tctx = finishThumb.getContext('2d');
-        tctx.clearRect(0, 0, renderSrc.width, renderSrc.height);
-        tctx.drawImage(renderSrc, 0, 0);
-      }
-      const scopeLabel = cand.scope === FINISH_SCOPES.LASSO ? 'Lasso' : 'Whole';
-      const totalMs =
-        cand.timings && Number.isFinite(cand.timings.total_ms)
-          ? `${cand.timings.total_ms.toFixed(1)} ms`
-          : '-';
-      const appliedStrength =
-        cand.appliedSettings && Number.isFinite(cand.appliedSettings.strength)
-          ? ` · strength: ${cand.appliedSettings.strength.toFixed(2)}`
-          : '';
-      finishMetaEl.textContent = [
-        `${cand.layerId} · rev ${cand.baseEditRevision} · ${scopeLabel} · ${cand.width}×${cand.height}`,
-        `req: ${cand.requestId}${appliedStrength} · latency: ${totalMs}`,
-      ].join('\n');
-
-      finishStaleBanner.classList.toggle('is-hidden', !cand.stale);
-      btnFinishCompare.disabled = Boolean(cand.stale);
-      btnFinishCompare.textContent =
-        fState.compareMode === COMPARE_MODES.ORIGINAL ? 'Show Candidate' : 'Compare Original';
-      btnFinishConfirm.disabled = !fState.canConfirm;
-    } else {
-      lastRenderedFinishReqId = null;
-      finishCandidateCard.classList.add('is-hidden');
-    }
-  }
 
   function renderReferenceState() {
     if (!paletteStore) return;
@@ -2628,9 +2434,6 @@ export function mountEditorPanels({
       renderGenStrengthState(genSettings.getState());
     }
     renderPreviewTelemetry();
-    if (manualFinish) {
-      renderFinishState(manualFinish.getState());
-    }
     if (paletteStore) {
       renderReferenceState();
     }
@@ -2646,11 +2449,6 @@ export function mountEditorPanels({
     : null;
   const unsubAutoPreview = autoPreview ? autoPreview.subscribe(renderAutoPreviewState) : null;
   const unsubStreamPreview = streamPreview ? streamPreview.subscribe(renderStreamPreviewState) : null;
-  const unsubFinish = manualFinish ? manualFinish.subscribe(renderFinishState) : null;
-  const unsubLasso =
-    lassoTool && manualFinish
-      ? lassoTool.subscribe(() => renderFinishState(manualFinish.getState()))
-      : null;
   const unsubPaletteRef = paletteStore
     ? paletteStore.subscribe((event) => {
         const type = event && event.type;
@@ -2672,9 +2470,6 @@ export function mountEditorPanels({
     renderGenStrengthState(genSettings.getState());
   }
   renderPreviewTelemetry();
-  if (manualFinish) {
-    renderFinishState(manualFinish.getState());
-  }
   if (paletteStore) {
     renderReferenceState();
   }
@@ -3017,8 +2812,6 @@ export function mountEditorPanels({
       if (unsubGenSettings) unsubGenSettings();
       if (unsubAutoPreview) unsubAutoPreview();
       if (unsubStreamPreview) unsubStreamPreview();
-      if (unsubFinish) unsubFinish();
-      if (unsubLasso) unsubLasso();
       if (unsubPaletteRef) unsubPaletteRef();
       for (const fn of unmountFns) {
         fn();
