@@ -2071,6 +2071,11 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
 }
 
 .material-swatch-btn {
+  position: relative;
+  overflow: hidden;
+  background-image: repeating-conic-gradient(#fff 0 25%, #c5cbd6 0 50%);
+  background-size: 8px 8px;
+  background-clip: padding-box;
   flex: 0 0 26px;
   width: 26px;
   height: 26px;
@@ -2079,6 +2084,16 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   cursor: pointer;
   padding: 0;
   touch-action: manipulation;
+}
+
+/* Fade only the saved color over the checkerboard, keeping the selection ring solid. */
+.material-swatch-btn::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background-color: inherit;
+  opacity: var(--swatch-opacity, 1);
+  pointer-events: none;
 }
 
 .material-swatch-btn.is-selected {
