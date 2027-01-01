@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 import unittest
 
 from server.inference.scene_cohesion import (
     CLIP_MAX_TOKENS,
+    MAX_GLOBAL_STYLE_REFERENCE_WEIGHT,
     GlobalReferenceCue,
     SceneObjectInput,
+    apply_directional_lighting_sketch_hint,
     build_scene_cohesion_plan,
     describe_rgb_color_name,
     estimate_clip_token_count,
@@ -16,6 +19,7 @@ from server.inference.scene_cohesion import (
     fit_prompt_to_clip_budget,
     parse_object_category_profile,
     parse_scene_lighting_profile,
+    recommended_global_reference_weight,
 )
 from server.png_codec import RgbaImage
 from server.protocol import MaterialSpec, ReferenceImageSpec
@@ -518,6 +522,461 @@ class TestClipTokenBudgetHelper(unittest.TestCase):
         self.assertIn("one two three four", prompt)
         self.assertIn("five six seven eight", prompt)
         self.assertIn("nine ten eleven twelve", dropped)
+
+
+class TestContrastiveDirectionalLightingCues(unittest.TestCase):
+    """Tests for Wave 4 contrastive directional positive & negative lighting cues within CLIP <= 77."""
+
+    def _apothecary_objects(self, *, b2_prompt: str = "") -> list[SceneObjectInput]:
+        return [
+            SceneObjectInput(
+                object_id="bottle_round",
+                name="丸いガラスの薬瓶",
+                prompt="",
+                color="#3FA9A6",
+                layer_id="layer_bottle_1",
+            ),
+            SceneObjectInput(
+                object_id="bottle_tall",
+                name="細長いガラスの薬瓶",
+                prompt=b2_prompt,
+                color="#7E6BC4",
+                layer_id="layer_bottle_2",
+            ),
+            SceneObjectInput(
+                object_id="wood_shelf",
+                name="木の棚",
+                prompt="",
+                color="#9C6B3F",
+                layer_id="layer_shelf",
+            ),
+        ]
+
+    def test_warm_left_vs_cool_right_contrastive_positive_and_negative_polarity(self) -> None:
+        warm_plan = build_scene_cohesion_plan(
+            "夕暮れの薬屋。左の窓から暖かい光が差し込む。手描き風のゲーム背景",
+            self._apothecary_objects(),
+            negative_prompt="text, watermark, blurry",
+        )
+        cool_plan = build_scene_cohesion_plan(
+            "右から冷たい光が差し込む",
+            self._apothecary_objects(),
+            negative_prompt="text, watermark, blurry",
+        )
+
+        self.assertTrue(warm_plan.all_within_clip_budget)
+        self.assertTrue(cool_plan.all_within_clip_budget)
+
+        for oid in ("bottle_round", "bottle_tall", "wood_shelf"):
+            w_obj = warm_plan.objects[oid]
+            c_obj = cool_plan.objects[oid]
+
+            # Positive directional light/shadow polarity
+            w_pos = w_obj.compiled_prompt.lower()
+            c_pos = c_obj.compiled_prompt.lower()
+            self.assertIn("bright lit left edge", w_pos)
+            self.assertIn("deep shadow on right side", w_pos)
+            self.assertIn("bright lit right edge", c_pos)
+            self.assertIn("deep shadow on left side", c_pos)
+
+            # Negative prompts actively suppress opposite direction AND opposite temperature
+            w_neg = w_obj.compiled_negative_prompt.lower()
+            c_neg = c_obj.compiled_negative_prompt.lower()
+            self.assertIn("light from right", w_neg)
+            self.assertIn("right-side highlight", w_neg)
+            self.assertIn("cold blue light", w_neg)
+            self.assertNotIn("light from left", w_neg)
+            self.assertNotIn("warm amber glow", w_neg)
+
+            self.assertIn("light from left", c_neg)
+            self.assertIn("left-side highlight", c_neg)
+            self.assertIn("warm amber glow", c_neg)
+            self.assertIn("orange sunset light", c_neg)
+            self.assertNotIn("light from right", c_neg)
+            self.assertNotIn("cold blue light", c_neg)
+
+            # Strict CLIP <= 77 budget on both positive and negative prompts
+            self.assertLessEqual(w_obj.clip_token_count, CLIP_MAX_TOKENS)
+            self.assertLessEqual(w_obj.negative_clip_token_count, CLIP_MAX_TOKENS)
+            self.assertLessEqual(c_obj.clip_token_count, CLIP_MAX_TOKENS)
+            self.assertLessEqual(c_obj.negative_clip_token_count, CLIP_MAX_TOKENS)
+
+        # Global prompts also carry contrastive polarity within CLIP <= 77
+        self.assertIn("bright lit left edge", warm_plan.global_compiled_prompt.lower())
+        self.assertIn("light from right", warm_plan.global_negative_prompt.lower())
+        self.assertIn("bright lit right edge", cool_plan.global_compiled_prompt.lower())
+        self.assertIn("warm amber glow", cool_plan.global_negative_prompt.lower())
+        self.assertLessEqual(warm_plan.global_clip_token_count, CLIP_MAX_TOKENS)
+        self.assertLessEqual(warm_plan.global_negative_clip_token_count, CLIP_MAX_TOKENS)
+        self.assertLessEqual(cool_plan.global_clip_token_count, CLIP_MAX_TOKENS)
+        self.assertLessEqual(cool_plan.global_negative_clip_token_count, CLIP_MAX_TOKENS)
+
+    def test_top_left_and_top_right_contrastive_polarity_and_clip_budget(self) -> None:
+        tl_plan = build_scene_cohesion_plan(
+            "Top-left golden hour sunlight streaming across props",
+            self._apothecary_objects(),
+        )
+        tr_plan = build_scene_cohesion_plan(
+            "Top-right moonlight, cool pale glow",
+            self._apothecary_objects(),
+        )
+        self.assertTrue(tl_plan.all_within_clip_budget)
+        self.assertTrue(tr_plan.all_within_clip_budget)
+
+        for oid in ("bottle_round", "bottle_tall", "wood_shelf"):
+            tl_obj = tl_plan.objects[oid]
+            tr_obj = tr_plan.objects[oid]
+            self.assertIn("bright lit top-left edge", tl_obj.compiled_prompt.lower())
+            self.assertIn("deep shadow on bottom-right side", tl_obj.compiled_prompt.lower())
+            self.assertIn("light from right", tl_obj.compiled_negative_prompt.lower())
+            self.assertIn("cold blue light", tl_obj.compiled_negative_prompt.lower())
+            self.assertLessEqual(tl_obj.clip_token_count, CLIP_MAX_TOKENS)
+            self.assertLessEqual(tl_obj.negative_clip_token_count, CLIP_MAX_TOKENS)
+
+            self.assertIn("bright lit top-right edge", tr_obj.compiled_prompt.lower())
+            self.assertIn("deep shadow on bottom-left side", tr_obj.compiled_prompt.lower())
+            self.assertIn("light from left", tr_obj.compiled_negative_prompt.lower())
+            self.assertIn("warm amber glow", tr_obj.compiled_negative_prompt.lower())
+            self.assertLessEqual(tr_obj.clip_token_count, CLIP_MAX_TOKENS)
+            self.assertLessEqual(tr_obj.negative_clip_token_count, CLIP_MAX_TOKENS)
+
+    def test_ambient_neutral_and_soft_explicit_shadow_behave_cleanly(self) -> None:
+        ambient_plan = build_scene_cohesion_plan("", self._apothecary_objects())
+        self.assertEqual(ambient_plan.lighting.negative_lighting_cues, ())
+        for obj in ambient_plan.objects.values():
+            self.assertNotIn("bright lit", obj.compiled_prompt.lower())
+            self.assertNotIn("light from left", obj.compiled_negative_prompt.lower())
+            self.assertNotIn("light from right", obj.compiled_negative_prompt.lower())
+            self.assertNotIn("warm amber glow", obj.compiled_negative_prompt.lower())
+            self.assertNotIn("cold blue light", obj.compiled_negative_prompt.lower())
+
+        soft_plan = build_scene_cohesion_plan(
+            "Apothecary shelf, warm amber light from the left window, soft shadows",
+            self._apothecary_objects(),
+        )
+        self.assertIn("bright lit left edge", soft_plan.lighting.lighting_cue_prompt.lower())
+        self.assertIn("soft shadow on right side", soft_plan.lighting.lighting_cue_prompt.lower())
+        self.assertTrue(soft_plan.all_within_clip_budget)
+
+    def test_frosted_isolation_and_huge_negative_prompt_preserve_contrastive_cues_under_clip_77(self) -> None:
+        huge_neg = ", ".join(f"unwanted_artifact_{i}" for i in range(70))
+        plan = build_scene_cohesion_plan(
+            "右から冷たい光が差し込む",
+            self._apothecary_objects(b2_prompt="すりガラス"),
+            negative_prompt=huge_neg,
+        )
+        self.assertTrue(plan.all_within_clip_budget)
+        b1 = plan.objects["bottle_round"]
+        b2 = plan.objects["bottle_tall"]
+
+        self.assertIn("clear transparent glass", b2.compiled_negative_prompt.lower())
+        self.assertIn("light from left", b2.compiled_negative_prompt.lower())
+        self.assertIn("warm amber glow", b2.compiled_negative_prompt.lower())
+        self.assertNotIn("frosted", b1.compiled_prompt.lower())
+        self.assertIn("frosted", b2.compiled_prompt.lower())
+        self.assertLessEqual(b1.clip_token_count, CLIP_MAX_TOKENS)
+        self.assertLessEqual(b1.negative_clip_token_count, CLIP_MAX_TOKENS)
+        self.assertLessEqual(b2.clip_token_count, CLIP_MAX_TOKENS)
+        self.assertLessEqual(b2.negative_clip_token_count, CLIP_MAX_TOKENS)
+
+
+class TestDirectionalLightingSketchHint(unittest.TestCase):
+    """Tests for `apply_directional_lighting_sketch_hint` pure-stdlib directional sketch prior."""
+
+    @staticmethod
+    def _build_flat_apothecary_rgb() -> tuple[
+        bytes,
+        int,
+        int,
+        dict[str, bytes],
+        dict[str, tuple[int, int, int, int]],
+        dict[str, tuple[int, int, int]],
+    ]:
+        w, h = 96, 96
+        rgb = bytearray([255] * (w * h * 3))
+        mask_round = bytearray(w * h)
+        mask_tall = bytearray(w * h)
+        mask_shelf = bytearray(w * h)
+
+        colors = {
+            "bottle_round": (63, 169, 166),   # teal cyan
+            "bottle_tall": (126, 107, 196),   # violet purple
+            "wood_shelf": (156, 107, 63),     # warm brown
+        }
+        bboxes = {
+            "bottle_round": (12, 30, 40, 62),  # 28x32 compact round-ish bottle
+            "bottle_tall": (62, 16, 76, 62),   # 14x46 narrow vertical tall bottle
+            "wood_shelf": (8, 64, 88, 82),     # 80x18 wide flat wooden shelf
+        }
+
+        for oid, mask in (
+            ("bottle_round", mask_round),
+            ("bottle_tall", mask_tall),
+            ("wood_shelf", mask_shelf),
+        ):
+            x0, y0, x1, y1 = bboxes[oid]
+            cr, cg, cb = colors[oid]
+            for y in range(y0, y1):
+                for x in range(x0, x1):
+                    idx = y * w + x
+                    mask[idx] = 255
+                    off3 = idx * 3
+                    rgb[off3] = cr
+                    rgb[off3 + 1] = cg
+                    rgb[off3 + 2] = cb
+
+        masks = {
+            "bottle_round": bytes(mask_round),
+            "bottle_tall": bytes(mask_tall),
+            "wood_shelf": bytes(mask_shelf),
+        }
+        return bytes(rgb), w, h, masks, bboxes, colors
+
+    @staticmethod
+    def _measure_region_rgb_stats(
+        rgb: bytes,
+        width: int,
+        mask: bytes,
+        bbox: tuple[int, int, int, int],
+    ) -> dict[str, Any]:
+        x0, y0, x1, y1 = bbox
+        mid_x = 0.5 * (x0 + x1)
+        mid_y = 0.5 * (y0 + y1)
+        l_sum = r_sum = t_sum = b_sum = 0.0
+        l_n = r_n = t_n = b_n = 0
+        sum_r = sum_g = sum_b = 0.0
+        cx = cy = 0.0
+        total = 0
+
+        for y in range(y0, y1):
+            row = y * width
+            for x in range(x0, x1):
+                idx = row + x
+                if mask[idx] == 0:
+                    continue
+                off3 = idx * 3
+                rr, gg, bb = float(rgb[off3]), float(rgb[off3 + 1]), float(rgb[off3 + 2])
+                luma = 0.299 * rr + 0.587 * gg + 0.114 * bb
+                sum_r += rr
+                sum_g += gg
+                sum_b += bb
+                cx += float(x)
+                cy += float(y)
+                total += 1
+                if (x + 0.5) < mid_x:
+                    l_sum += luma
+                    l_n += 1
+                else:
+                    r_sum += luma
+                    r_n += 1
+                if (y + 0.5) < mid_y:
+                    t_sum += luma
+                    t_n += 1
+                else:
+                    b_sum += luma
+                    b_n += 1
+
+        mean_rgb = (sum_r / total, sum_g / total, sum_b / total)
+        return {
+            "left_minus_right_luma": (l_sum / l_n) - (r_sum / r_n),
+            "top_minus_bottom_luma": (t_sum / t_n) - (b_sum / b_n),
+            "mean_r_minus_b": mean_rgb[0] - mean_rgb[2],
+            "mean_rgb": mean_rgb,
+            "centroid": (cx / total, cy / total),
+        }
+
+    def test_warm_left_vs_cool_right_reverses_luma_shifts_temperature_preserves_hue_and_outside_bytes(
+        self,
+    ) -> None:
+        base_rgb, w, h, masks, bboxes, colors = self._build_flat_apothecary_rgb()
+        warm_left = parse_scene_lighting_profile(
+            "夕暮れの薬屋。左の窓から暖かい光が差し込む。手描き風のゲーム背景"
+        )
+        cool_right = parse_scene_lighting_profile("右から冷たい光が差し込む")
+
+        out_wl = apply_directional_lighting_sketch_hint(base_rgb, w, h, masks, bboxes, warm_left)
+        out_cr = apply_directional_lighting_sketch_hint(base_rgb, w, h, masks, bboxes, cool_right)
+
+        # Deterministic output across repeated invocations
+        self.assertEqual(
+            out_wl,
+            apply_directional_lighting_sketch_hint(base_rgb, w, h, masks, bboxes, warm_left),
+        )
+        self.assertEqual(
+            out_cr,
+            apply_directional_lighting_sketch_hint(base_rgb, w, h, masks, bboxes, cool_right),
+        )
+
+        # Strictly zero bytes mutated outside object masks (100% byte-identical)
+        outside_changed_wl = 0
+        outside_changed_cr = 0
+        for idx in range(w * h):
+            if any(m[idx] > 0 for m in masks.values()):
+                continue
+            off3 = idx * 3
+            if out_wl[off3 : off3 + 3] != base_rgb[off3 : off3 + 3]:
+                outside_changed_wl += 1
+            if out_cr[off3 : off3 + 3] != base_rgb[off3 : off3 + 3]:
+                outside_changed_cr += 1
+        self.assertEqual(outside_changed_wl, 0)
+        self.assertEqual(outside_changed_cr, 0)
+
+        # All 3 objects (round bottle, narrow tall bottle, wide flat shelf) reverse cleanly!
+        for oid, base_c in colors.items():
+            base_stats = self._measure_region_rgb_stats(base_rgb, w, masks[oid], bboxes[oid])
+            wl_stats = self._measure_region_rgb_stats(out_wl, w, masks[oid], bboxes[oid])
+            cr_stats = self._measure_region_rgb_stats(out_cr, w, masks[oid], bboxes[oid])
+
+            # Strong clean directional L-R luma reversal
+            self.assertGreater(wl_stats["left_minus_right_luma"], 15.0, oid)
+            self.assertLess(cr_stats["left_minus_right_luma"], -15.0, oid)
+
+            # Warmth R-B shifts warmer for warm_left and cooler for cool_right
+            self.assertGreater(wl_stats["mean_r_minus_b"], base_stats["mean_r_minus_b"] + 5.0, oid)
+            self.assertLess(cr_stats["mean_r_minus_b"], base_stats["mean_r_minus_b"] - 5.0, oid)
+            self.assertGreater(wl_stats["mean_r_minus_b"] - cr_stats["mean_r_minus_b"], 20.0, oid)
+
+            # Base hue family preserved across lighting shifts
+            expected_hue = describe_rgb_color_name(base_c)
+            wl_hue = describe_rgb_color_name(tuple(int(round(c)) for c in wl_stats["mean_rgb"]))
+            cr_hue = describe_rgb_color_name(tuple(int(round(c)) for c in cr_stats["mean_rgb"]))
+            self.assertEqual(wl_hue, expected_hue, oid)
+            self.assertEqual(cr_hue, expected_hue, oid)
+
+            # Zero centroid drift
+            self.assertEqual(wl_stats["centroid"], base_stats["centroid"])
+            self.assertEqual(cr_stats["centroid"], base_stats["centroid"])
+
+    def test_top_left_vs_top_right_and_auto_bbox_fallback(self) -> None:
+        base_rgb, w, h, masks, bboxes, _ = self._build_flat_apothecary_rgb()
+        tl = parse_scene_lighting_profile("Top-left golden hour sunlight")
+        tr = parse_scene_lighting_profile("Top-right moonlight, cool pale glow")
+
+        # Passing empty bboxes falls back cleanly to exact tight mask bbox
+        out_tl_explicit = apply_directional_lighting_sketch_hint(base_rgb, w, h, masks, bboxes, tl)
+        out_tl_auto = apply_directional_lighting_sketch_hint(base_rgb, w, h, masks, {}, tl)
+        self.assertEqual(out_tl_explicit, out_tl_auto)
+
+        out_tr = apply_directional_lighting_sketch_hint(base_rgb, w, h, masks, bboxes, tr)
+        st_tl = self._measure_region_rgb_stats(out_tl_explicit, w, masks["bottle_round"], bboxes["bottle_round"])
+        st_tr = self._measure_region_rgb_stats(out_tr, w, masks["bottle_round"], bboxes["bottle_round"])
+        self.assertGreater(st_tl["left_minus_right_luma"], 10.0)
+        self.assertLess(st_tr["left_minus_right_luma"], -10.0)
+        self.assertGreater(st_tl["top_minus_bottom_luma"], 10.0)
+        self.assertGreater(st_tr["top_minus_bottom_luma"], 10.0)
+
+    def test_ambient_neutral_non_explicit_and_zero_strength_return_unchanged(self) -> None:
+        base_rgb, w, h, masks, bboxes, _ = self._build_flat_apothecary_rgb()
+
+        # Ambient + neutral -> returns rgb_bytes unchanged
+        ambient_neutral = parse_scene_lighting_profile("")
+        self.assertEqual(
+            apply_directional_lighting_sketch_hint(base_rgb, w, h, masks, bboxes, ambient_neutral),
+            base_rgb,
+        )
+
+        # Explicit ambient + neutral -> still returns rgb_bytes unchanged
+        explicit_ambient = parse_scene_lighting_profile("ambient light, neutral daylight")
+        self.assertEqual(explicit_ambient.light_direction, "ambient")
+        self.assertEqual(explicit_ambient.light_temperature, "neutral")
+        self.assertEqual(
+            apply_directional_lighting_sketch_hint(base_rgb, w, h, masks, bboxes, explicit_ambient),
+            base_rgb,
+        )
+
+        # Non-explicit temperature inferred only from global reference -> returns unchanged
+        cool_ref = extract_global_reference_cue(
+            ReferenceImageSpec(_make_framed_rgba(32, (85, 130, 225), (240, 20, 220)), "style", 0.6)
+        )
+        ref_only = parse_scene_lighting_profile("手描き風のゲーム背景", global_reference=cool_ref)
+        self.assertFalse(ref_only.direction_explicit)
+        self.assertFalse(ref_only.temperature_explicit)
+        self.assertEqual(
+            apply_directional_lighting_sketch_hint(base_rgb, w, h, masks, bboxes, ref_only),
+            base_rgb,
+        )
+
+        # Zero strength -> returns unchanged even on explicit directional lighting
+        warm_left = parse_scene_lighting_profile("左から暖かい光")
+        self.assertEqual(
+            apply_directional_lighting_sketch_hint(base_rgb, w, h, masks, bboxes, warm_left, strength=0.0),
+            base_rgb,
+        )
+
+    def test_temperature_only_direction_only_soft_mask_and_input_validation(self) -> None:
+        base_rgb, w, h, masks, bboxes, _ = self._build_flat_apothecary_rgb()
+        warm_only = parse_scene_lighting_profile("暖かい光")
+        self.assertFalse(warm_only.direction_explicit)
+        self.assertTrue(warm_only.temperature_explicit)
+        out_warm = apply_directional_lighting_sketch_hint(base_rgb, w, h, masks, bboxes, warm_only)
+        base_st = self._measure_region_rgb_stats(base_rgb, w, masks["bottle_tall"], bboxes["bottle_tall"])
+        warm_st = self._measure_region_rgb_stats(out_warm, w, masks["bottle_tall"], bboxes["bottle_tall"])
+        self.assertAlmostEqual(warm_st["left_minus_right_luma"], 0.0, places=3)
+        self.assertGreater(warm_st["mean_r_minus_b"], base_st["mean_r_minus_b"] + 5.0)
+
+        # Explicit direction with neutral temperature applies luminance ramp without shifting R-B warmth
+        dir_only = parse_scene_lighting_profile("左から光が差し込む")
+        self.assertTrue(dir_only.direction_explicit)
+        self.assertFalse(dir_only.temperature_explicit)
+        self.assertEqual(dir_only.light_temperature, "neutral")
+        out_dir = apply_directional_lighting_sketch_hint(base_rgb, w, h, masks, bboxes, dir_only)
+        dir_st = self._measure_region_rgb_stats(out_dir, w, masks["bottle_tall"], bboxes["bottle_tall"])
+        self.assertGreater(dir_st["left_minus_right_luma"], 15.0)
+        self.assertAlmostEqual(dir_st["mean_r_minus_b"], base_st["mean_r_minus_b"], delta=1.0)
+
+        # Soft anti-aliased mask weight (128) applies half the delta of opaque weight (255)
+        half_mask = bytes(128 if b > 0 else 0 for b in masks["bottle_tall"])
+        out_half = apply_directional_lighting_sketch_hint(
+            base_rgb, w, h, {"bottle_tall": half_mask}, {"bottle_tall": bboxes["bottle_tall"]}, dir_only
+        )
+        half_st = self._measure_region_rgb_stats(
+            out_half, w, masks["bottle_tall"], bboxes["bottle_tall"]
+        )
+        self.assertGreater(half_st["left_minus_right_luma"], 5.0)
+        self.assertLess(half_st["left_minus_right_luma"], dir_st["left_minus_right_luma"] * 0.6)
+
+        with self.assertRaises(ValueError):
+            apply_directional_lighting_sketch_hint(b"\x00\x00", 2, 2, masks, bboxes, warm_only)
+        with self.assertRaises(ValueError):
+            apply_directional_lighting_sketch_hint(base_rgb, w, h, {"bad": b"\xff"}, bboxes, warm_only)
+        with self.assertRaises(ValueError):
+            apply_directional_lighting_sketch_hint(
+                base_rgb, w, h, masks, bboxes, warm_only, strength=float("nan")
+            )
+
+
+class TestRecommendedGlobalReferenceWeight(unittest.TestCase):
+    """Tests for `recommended_global_reference_weight` InstantStyle weight capping helper."""
+
+    def test_style_mode_caps_conservatively_at_042_and_preserves_lower_weights(self) -> None:
+        self.assertEqual(MAX_GLOBAL_STYLE_REFERENCE_WEIGHT, 0.42)
+        self.assertEqual(recommended_global_reference_weight(0.0), 0.0)
+        self.assertEqual(recommended_global_reference_weight(0.25), 0.25)
+        self.assertEqual(recommended_global_reference_weight(0.40), 0.40)
+        self.assertEqual(recommended_global_reference_weight(0.42), 0.42)
+        self.assertEqual(recommended_global_reference_weight(0.60), 0.42)
+        self.assertEqual(recommended_global_reference_weight(1.0), 0.42)
+        self.assertEqual(recommended_global_reference_weight(1.5), 0.42)
+        self.assertEqual(recommended_global_reference_weight(-0.3), 0.0)
+        self.assertEqual(recommended_global_reference_weight(0.75, mode=" STYLE "), 0.42)
+
+    def test_texture_pattern_and_unknown_modes_and_cue_property(self) -> None:
+        self.assertEqual(recommended_global_reference_weight(0.80, mode="texture"), 0.55)
+        self.assertEqual(recommended_global_reference_weight(0.45, mode="texture"), 0.45)
+        self.assertEqual(recommended_global_reference_weight(0.90, mode="pattern"), 0.65)
+        self.assertEqual(recommended_global_reference_weight(0.90, mode="unknown_mode"), 0.42)
+
+        with self.assertRaises(ValueError):
+            recommended_global_reference_weight(float("nan"))
+        with self.assertRaises(ValueError):
+            recommended_global_reference_weight(float("inf"))
+
+        img = _make_framed_rgba(32, (210, 150, 85), (20, 180, 40))
+        cue = extract_global_reference_cue(ReferenceImageSpec(img, "style", 0.65))
+        assert cue is not None
+        self.assertEqual(cue.weight, 0.65)
+        self.assertEqual(cue.recommended_weight, 0.42)
+        self.assertEqual(cue.to_dict()["recommended_weight"], 0.42)
 
 
 if __name__ == "__main__":
