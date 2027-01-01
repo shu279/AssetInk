@@ -945,10 +945,12 @@ console.log(JSON.stringify(out));
                 self.assertEqual(js_res["onMulti"]["fallbackReason"], "multi_material_unsupported")
                 self.assertFalse(js_res["onGlobalRef"]["supported"])
                 self.assertEqual(js_res["onGlobalRef"]["fallbackReason"], "reference_image_unsupported")
-                self.assertFalse(js_res["onMatRef"]["supported"])
-                self.assertEqual(
-                    js_res["onMatRef"]["fallbackReason"], "per_material_reference_unsupported"
-                )
+                # Issue #156 (PR #179): client-side per-material references are retired and never
+                # sent over HTTP, so legacy saved `material.reference` keeps Condition C compatible
+                # (while server-side raw `materials[].reference` still cleanly falls back).
+                self.assertTrue(js_res["onMatRef"]["supported"])
+                self.assertEqual(js_res["onMatRef"]["effectiveMode"], "stream_diffusion")
+                self.assertIsNone(js_res["onMatRef"]["fallbackReason"])
                 self.assertFalse(js_res["onLasso"]["supported"])
                 self.assertEqual(js_res["onLasso"]["fallbackReason"], "region_mask_unsupported")
                 self.assertTrue(js_res["onNegWithCfg"]["supported"])
