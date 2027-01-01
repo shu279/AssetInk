@@ -10,6 +10,7 @@ import {
   createViewportState,
   fitCanvasInViewport,
   getDisplayBackingSize,
+  normalizeSafeInsets,
   panViewport,
   resizeViewport,
   screenToCanvas,
@@ -259,6 +260,7 @@ export class CanvasEngine {
     height = DEFAULT_CANVAS_HEIGHT,
     maxHistory = 100,
     dprProvider = () => (typeof window !== 'undefined' && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1),
+    safeInsetsProvider = null,
   }) {
     if (!displayCanvas || !viewportElement) {
       throw new Error('CanvasEngine requires displayCanvas and viewportElement.');
@@ -268,6 +270,7 @@ export class CanvasEngine {
     this.displayCtx = displayCanvas.getContext('2d');
     this.viewportElement = viewportElement;
     this._getDpr = dprProvider;
+    this._safeInsetsProvider = typeof safeInsetsProvider === 'function' ? safeInsetsProvider : null;
 
     this.layerStore = new LayerStore({ width, height });
     this.paletteStore = new PaletteStore();
@@ -346,6 +349,7 @@ export class CanvasEngine {
       viewportWidth: initialRect.width,
       viewportHeight: initialRect.height,
       dpr: initialDpr,
+      safeInsets: this._measureChromeSafeInsets(),
     });
     this._syncDisplayCanvasBackingStore();
     this.diagnostics.recordDprChange(
@@ -404,6 +408,81 @@ export class CanvasEngine {
       top: rect.top || 0,
       width: Math.max(1, rect.width || this.viewportElement.clientWidth || 800),
       height: Math.max(1, rect.height || this.viewportElement.clientHeight || 600),
+    };
+  }
+
+  _measureChromeSafeInsets() {
+    if (this._safeInsetsProvider) {
+      return normalizeSafeInsets(this._safeInsetsProvider());
+    }
+    const zero = { top: 0, right: 0, bottom: 0, left: 0 };
+    if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') {
+      return zero;
+    }
+    const vpRect = this.viewportElement.getBoundingClientRect();
+    if (!vpRect || vpRect.width <= 0 || vpRect.height <= 0) {
+      return zero;
+    }
+    const shell =
+      (typeof this.viewportElement.closest === 'function' &&
+        this.viewportElement.closest('.app-shell')) ||
+      this.viewportElement.ownerDocument;
+    if (!shell || typeof shell.querySelector !== 'function') {
+      return zero;
+    }
+
+    const measureVisible = (selector, { ignoreAbsolute = false } = {}) => {
+      const el = shell.querySelector(selector);
+      if (!el || typeof el.getBoundingClientRect !== 'function') return null;
+      const cs = window.getComputedStyle(el);
+      if (!cs || cs.display === 'none' || cs.visibility === 'hidden') return null;
+      if (ignoreAbsolute && cs.position === 'absolute') return null;
+      const r = el.getBoundingClientRect();
+      if (!r || r.width <= 0 || r.height <= 0) return null;
+      return r;
+    };
+
+    const topbarRect = measureVisible('.topbar');
+    const railRect = measureVisible('.tool-rail');
+    const dockRect = measureVisible('.studio-dock-rail');
+    const sidebarRect = measureVisible('.sidebar', { ignoreAbsolute: true });
+
+    const vpRight = vpRect.left + vpRect.width;
+    const top = topbarRect
+      ? Math.max(0, Math.min(vpRect.height * 0.35, topbarRect.bottom - vpRect.top))
+      : 0;
+    const left = railRect
+      ? Math.max(0, Math.min(vpRect.width * 0.3, railRect.right - vpRect.left))
+      : 0;
+    const rightRects = [dockRect, sidebarRect].filter(Boolean);
+    const right =
+      rightRects.length > 0
+        ? Math.max(
+            0,
+            Math.min(
+              vpRect.width * 0.5,
+              vpRight - Math.min(...rightRects.map((r) => r.left))
+            )
+          )
+        : 0;
+
+    return { top, right, bottom: 0, left };
+  }
+
+  _getSafeViewportCenter() {
+    const vp = this.viewport;
+    const insets = this._measureChromeSafeInsets();
+    const usableW = vp.viewportWidth - insets.left - insets.right;
+    const usableH = vp.viewportHeight - insets.top - insets.bottom;
+    if (usableW > 120 && usableH > 120) {
+      return {
+        x: insets.left + usableW / 2,
+        y: insets.top + usableH / 2,
+      };
+    }
+    return {
+      x: vp.viewportWidth / 2,
+      y: vp.viewportHeight / 2,
     };
   }
 
@@ -550,6 +629,7 @@ export class CanvasEngine {
       viewportWidth: measured.width,
       viewportHeight: measured.height,
       dpr: this._getDpr(),
+      safeInsets: this._measureChromeSafeInsets(),
     });
     this._syncDisplayCanvasBackingStore();
 
@@ -1697,9 +1777,13 @@ export class CanvasEngine {
     const x = Math.round((width - w) / 2);
     const y = Math.round((height - h) / 2);
     const vp = this.viewport;
-    if (vp.panX + x * vp.zoom < 8 || vp.panY + y * vp.zoom < 8 ||
-        vp.panX + (x + w) * vp.zoom > vp.viewportWidth - 8 ||
-        vp.panY + (y + h) * vp.zoom > vp.viewportHeight - 8) {
+    const insets = this._measureChromeSafeInsets();
+    if (
+      vp.panX + x * vp.zoom < insets.left + 8 ||
+      vp.panY + y * vp.zoom < insets.top + 8 ||
+      vp.panX + (x + w) * vp.zoom > vp.viewportWidth - insets.right - 8 ||
+      vp.panY + (y + h) * vp.zoom > vp.viewportHeight - insets.bottom - 8
+    ) {
       this.fitToViewport();
     }
 
@@ -2883,14 +2967,28 @@ export class CanvasEngine {
   }
 
   setZoom(nextZoom, anchorLocalX, anchorLocalY) {
-    this.viewport = setViewportZoom(this.viewport, nextZoom, anchorLocalX, anchorLocalY);
+    let ax = anchorLocalX;
+    let ay = anchorLocalY;
+    if (!Number.isFinite(ax) || !Number.isFinite(ay)) {
+      const center = this._getSafeViewportCenter();
+      if (!Number.isFinite(ax)) ax = center.x;
+      if (!Number.isFinite(ay)) ay = center.y;
+    }
+    this.viewport = setViewportZoom(this.viewport, nextZoom, ax, ay);
     this._emit('viewport', { ...this.viewport });
     this._emit('state', this.getState());
     this.scheduleRender();
   }
 
   zoomBy(factor, anchorLocalX, anchorLocalY) {
-    this.viewport = zoomAtPoint(this.viewport, factor, anchorLocalX, anchorLocalY);
+    let ax = anchorLocalX;
+    let ay = anchorLocalY;
+    if (!Number.isFinite(ax) || !Number.isFinite(ay)) {
+      const center = this._getSafeViewportCenter();
+      if (!Number.isFinite(ax)) ax = center.x;
+      if (!Number.isFinite(ay)) ay = center.y;
+    }
+    this.viewport = zoomAtPoint(this.viewport, factor, ax, ay);
     this._emit('viewport', { ...this.viewport });
     this._emit('state', this.getState());
     this.scheduleRender();
@@ -2909,7 +3007,10 @@ export class CanvasEngine {
   }
 
   fitToViewport(padding = 32) {
-    this.viewport = fitCanvasInViewport(this.viewport, { padding });
+    this.viewport = fitCanvasInViewport(this.viewport, {
+      padding,
+      safeInsets: this._measureChromeSafeInsets(),
+    });
     this._emit('viewport', { ...this.viewport });
     this._emit('state', this.getState());
     this.scheduleRender();

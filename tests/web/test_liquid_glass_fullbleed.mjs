@@ -1,0 +1,450 @@
+/**
+ * Automated verification suite for Issue #323:
+ * Full-bleed canvas behind translucent Liquid Glass floating chrome.
+ *
+ * Verifies:
+ * 1. Full-bleed `.stage` (`position: fixed; inset: 0; z-index: 0`) sits behind every floating
+ *    topbar capsule, left tool rail, right inspector sidebar, and far-right studio dock rail.
+ * 2. Pointer passthrough (`pointer-events: none` on `.topbar` and `.workspace`, `pointer-events: auto`
+ *    on `.stage`, floating chrome capsules/panels, and narrow `.sidebar-backdrop`) so open margins
+ *    stay directly drawable/pannable/zoomable.
+ * 3. Liquid Glass design tokens & accessibility invariants (`-webkit-backdrop-filter`, `backdrop-filter`,
+ *    vivid `saturate(...)`, specular inset rim shadows, `.topbar-brand` glass capsule, and solid
+ *    `@media (prefers-reduced-transparency: reduce)` fallback).
+ * 4. `fitCanvasInViewport()` and `CanvasEngine` safe-inset framing keeps initial fit & `0` clear
+ *    of floating chrome while zooming/panning expands canvas pixels directly behind every tab & panel.
+ */
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  createViewportState,
+  fitCanvasInViewport,
+  normalizeSafeInsets,
+  screenToCanvas,
+  canvasToScreen,
+} from '../../web/src/canvas/coordinates.js';
+import { CanvasEngine } from '../../web/src/canvas/engine.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const REPO_ROOT = path.resolve(__dirname, '..', '..');
+const STYLES_CSS_PATH = path.join(REPO_ROOT, 'web', 'styles.css');
+
+function readText(filePath) {
+  return fs.readFileSync(filePath, 'utf8');
+}
+
+function stripCssComments(css) {
+  return css.replace(/\/\*[\s\S]*?\*\//g, '');
+}
+
+function parseCssRules(rawCss) {
+  const css = stripCssComments(rawCss);
+  const rules = [];
+
+  function parseDeclarations(body) {
+    const map = new Map();
+    for (const part of body.split(';')) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      const colon = trimmed.indexOf(':');
+      if (colon === -1) continue;
+      const prop = trimmed.slice(0, colon).trim().toLowerCase();
+      const val = trimmed.slice(colon + 1).trim();
+      if (!map.has(prop)) map.set(prop, []);
+      map.get(prop).push(val);
+    }
+    return map;
+  }
+
+  function splitTopLevelSelectors(header) {
+    const out = [];
+    let parenDepth = 0;
+    let start = 0;
+    for (let k = 0; k < header.length; k += 1) {
+      const ch = header[k];
+      if (ch === '(') parenDepth += 1;
+      else if (ch === ')') parenDepth = Math.max(0, parenDepth - 1);
+      else if (ch === ',' && parenDepth === 0) {
+        const part = header.slice(start, k).trim().replace(/\s+/g, ' ');
+        if (part) out.push(part);
+        start = k + 1;
+      }
+    }
+    const tail = header.slice(start).trim().replace(/\s+/g, ' ');
+    if (tail) out.push(tail);
+    return out;
+  }
+
+  function walkBlock(src, mediaContext) {
+    let i = 0;
+    while (i < src.length) {
+      while (i < src.length && /\s/.test(src[i])) i += 1;
+      if (i >= src.length) break;
+      const openBrace = src.indexOf('{', i);
+      if (openBrace === -1) break;
+      const header = src.slice(i, openBrace).trim();
+      let depth = 0;
+      let j = openBrace;
+      for (; j < src.length; j += 1) {
+        if (src[j] === '{') depth += 1;
+        else if (src[j] === '}') {
+          depth -= 1;
+          if (depth === 0) break;
+        }
+      }
+      assert.equal(depth, 0, `Unbalanced braces near "${header.slice(0, 50)}"`);
+      const inner = src.slice(openBrace + 1, j);
+      if (header.startsWith('@media')) {
+        const cond = header.replace(/^@media\s+/, '').trim();
+        walkBlock(inner, mediaContext ? `${mediaContext} and ${cond}` : cond);
+      } else if (!header.startsWith('@')) {
+        const declarations = parseDeclarations(inner);
+        for (const cleanSel of splitTopLevelSelectors(header)) {
+          rules.push({ media: mediaContext, selector: cleanSel, declarations });
+        }
+      }
+      i = j + 1;
+    }
+  }
+
+  walkBlock(css, null);
+  return rules;
+}
+
+function getEffectiveDeclarations(allRules, selector, mediaFilter = null) {
+  const merged = new Map();
+  for (const r of allRules) {
+    if (r.selector !== selector) continue;
+    if (r.media !== mediaFilter) continue;
+    for (const [prop, values] of r.declarations.entries()) {
+      merged.set(prop, values[values.length - 1]);
+    }
+  }
+  return merged;
+}
+
+function createFake2dContext(canvas) {
+  const noop = () => {};
+  return {
+    canvas,
+    fillStyle: '#000000',
+    strokeStyle: '#000000',
+    lineWidth: 1,
+    lineCap: 'round',
+    lineJoin: 'round',
+    globalAlpha: 1,
+    globalCompositeOperation: 'source-over',
+    imageSmoothingEnabled: true,
+    save: noop,
+    restore: noop,
+    scale: noop,
+    translate: noop,
+    setTransform: noop,
+    resetTransform: noop,
+    clearRect: noop,
+    fillRect: noop,
+    strokeRect: noop,
+    beginPath: noop,
+    closePath: noop,
+    moveTo: noop,
+    lineTo: noop,
+    rect: noop,
+    arc: noop,
+    quadraticCurveTo: noop,
+    bezierCurveTo: noop,
+    fill: noop,
+    stroke: noop,
+    clip: noop,
+    setLineDash: noop,
+    drawImage: noop,
+    createPattern: () => ({}),
+    createImageData(w, h) {
+      const width = Math.max(1, Math.floor(w || 1));
+      const height = Math.max(1, Math.floor(h || 1));
+      return { width, height, data: new Uint8ClampedArray(width * height * 4) };
+    },
+    getImageData(_x, _y, w, h) {
+      const width = Math.max(1, Math.floor(w || canvas.width || 1));
+      const height = Math.max(1, Math.floor(h || canvas.height || 1));
+      return { width, height, data: new Uint8ClampedArray(width * height * 4) };
+    },
+    putImageData: noop,
+  };
+}
+
+function createHeadlessCanvas(width, height) {
+  const canvas = {
+    width,
+    height,
+    style: {},
+    clientWidth: width,
+    clientHeight: height,
+    addEventListener() {},
+    removeEventListener() {},
+    getBoundingClientRect() {
+      return { left: 0, top: 0, width, height, right: width, bottom: height };
+    },
+    getContext(kind) {
+      if (kind !== '2d') return null;
+      if (!this._ctx) this._ctx = createFake2dContext(this);
+      return this._ctx;
+    },
+  };
+  return canvas;
+}
+
+test('CSS full-bleed stage sits at z-index 0 behind all floating Liquid Glass chrome with pointer passthrough', () => {
+  const rules = parseCssRules(readText(STYLES_CSS_PATH));
+  const base = (sel) => getEffectiveDeclarations(rules, sel, null);
+
+  // .app-shell creates the backdrop/stacking root
+  const appShell = base('.app-shell');
+  assert.equal(appShell.get('position'), 'relative');
+  assert.equal(appShell.get('isolation'), 'isolate');
+
+  // .stage fills the entire viewport behind all floating chrome
+  const stage = base('.stage');
+  assert.equal(stage.get('position'), 'fixed');
+  assert.equal(stage.get('inset'), '0');
+  assert.equal(Number(stage.get('z-index')), 0);
+  assert.equal(stage.get('pointer-events'), 'auto');
+
+  // Structural overlay wrappers pass pointer events through empty gaps to the canvas
+  assert.equal(base('.topbar').get('pointer-events'), 'none');
+  assert.equal(base('.workspace').get('pointer-events'), 'none');
+  assert.equal(base('.workspace').get('overflow'), 'visible');
+
+  // .tool-rail stays left and pushes right chrome (.sidebar + .studio-dock-rail) flush right
+  const toolRail = base('.tool-rail');
+  assert.equal(toolRail.get('margin-right'), 'auto');
+
+  // All interactive floating chrome paints above .stage (z-index > 0) and accepts pointer events
+  const zTopbar = Number(base('.topbar').get('z-index'));
+  const zRail = Number(toolRail.get('z-index'));
+  const zSidebar = Number(base('.sidebar').get('z-index'));
+  const zDock = Number(base('.studio-dock-rail').get('z-index'));
+  assert.ok(zTopbar > 0, `Expected .topbar z-index > 0, got ${zTopbar}`);
+  assert.ok(zRail > 0, `Expected .tool-rail z-index > 0, got ${zRail}`);
+  assert.ok(zSidebar > 0, `Expected .sidebar z-index > 0, got ${zSidebar}`);
+  assert.ok(zDock > zSidebar, `Expected .studio-dock-rail (${zDock}) > .sidebar (${zSidebar})`);
+
+  for (const sel of [
+    '.topbar-brand',
+    '.topbar-actions',
+    '.topbar-utilities',
+    '.topbar-transform-actions',
+    '.tool-rail',
+    '.studio-dock-rail',
+    '.sidebar',
+  ]) {
+    const decls = base(sel);
+    assert.equal(decls.get('pointer-events'), 'auto', `${sel} must accept pointer events`);
+    assert.equal(decls.get('background'), 'var(--studio-glass)', `${sel} uses Liquid Glass fill`);
+    assert.equal(decls.get('backdrop-filter'), 'var(--studio-blur)', `${sel} applies backdrop-filter`);
+    assert.equal(
+      decls.get('-webkit-backdrop-filter'),
+      'var(--studio-blur)',
+      `${sel} applies Safari -webkit-backdrop-filter`
+    );
+    assert.equal(
+      decls.get('border'),
+      '1px solid var(--studio-glass-border)',
+      `${sel} applies Liquid Glass specular rim border`
+    );
+  }
+
+  // Narrow overlay drawer backdrop must explicitly accept pointer clicks to dismiss
+  const narrowBackdrop = getEffectiveDeclarations(rules, '.sidebar-backdrop', '(max-width: 960px)');
+  assert.equal(narrowBackdrop.get('pointer-events'), 'auto');
+
+  // Zoom indicator clears the floating topbar pills cleanly
+  const zoomIndicator = base('.zoom-indicator');
+  assert.match(zoomIndicator.get('top') || '', /56px/);
+  assert.ok(Number(zoomIndicator.get('z-index')) > 0);
+});
+
+test('Liquid Glass tokens define vivid blur, specular rim highlights, and solid reduced-transparency fallback', () => {
+  const rules = parseCssRules(readText(STYLES_CSS_PATH));
+  const appShell = getEffectiveDeclarations(rules, '.app-shell', null);
+
+  const blur = appShell.get('--studio-blur') || '';
+  assert.match(blur, /blur\(\d+px\)/, '--studio-blur must apply Gaussian blur');
+  assert.match(blur, /saturate\(\d+%\)/, '--studio-blur must boost backdrop saturation for Liquid Glass');
+
+  const glass = appShell.get('--studio-glass') || '';
+  assert.match(glass, /linear-gradient\(/, '--studio-glass must use layered translucent sheen');
+  assert.match(glass, /radial-gradient\(/, '--studio-glass must include subtle top specular sheen');
+
+  const shadow = appShell.get('--studio-shadow') || '';
+  assert.match(shadow, /inset\s+0\s+1px\s+(?:0(?:\.\d+px)?)\b/, '--studio-shadow must include top specular inner rim');
+
+  const pillShadow = appShell.get('--studio-pill-shadow') || '';
+  assert.match(pillShadow, /inset\s+0\s+1px\s+(?:0(?:\.\d+px)?)\b/, '--studio-pill-shadow must include top specular inner rim');
+
+  const reduced = getEffectiveDeclarations(rules, '.app-shell', '(prefers-reduced-transparency: reduce)');
+  assert.equal(reduced.get('--studio-blur'), 'none');
+  assert.match(reduced.get('--studio-glass') || '', /^#[0-9a-f]{6}$/i);
+  assert.match(reduced.get('--studio-drawer') || '', /^#[0-9a-f]{6}$/i);
+  assert.match(reduced.get('--studio-glass-border') || '', /^#[0-9a-f]{6}$/i);
+});
+
+test('fitCanvasInViewport centers inside safe insets on initial fit and expands full-bleed behind chrome when zoomed', () => {
+  const safeInsets = { top: 56, right: 352, bottom: 0, left: 60 };
+
+  // 1. Default behavior without safeInsets stays unchanged
+  const legacy = createViewportState({
+    canvasWidth: 512,
+    canvasHeight: 512,
+    viewportWidth: 1440,
+    viewportHeight: 900,
+    dpr: 2,
+  });
+  const legacyW = legacy.canvasWidth * legacy.zoom;
+  const legacyH = legacy.canvasHeight * legacy.zoom;
+  assert.ok(Math.abs(legacy.panX - (1440 - legacyW) / 2) < 1e-6);
+  assert.ok(Math.abs(legacy.panY - (900 - legacyH) / 2) < 1e-6);
+
+  // 2. With safeInsets, initial fit centers strictly inside unobstructed clear zone
+  const fitted = createViewportState({
+    canvasWidth: 512,
+    canvasHeight: 512,
+    viewportWidth: 1440,
+    viewportHeight: 900,
+    dpr: 2,
+    safeInsets,
+  });
+  const fitW = fitted.canvasWidth * fitted.zoom;
+  const fitH = fitted.canvasHeight * fitted.zoom;
+  assert.ok(fitted.panX >= safeInsets.left + 32 - 1e-6, 'Initial fit clears left tool rail');
+  assert.ok(
+    fitted.panX + fitW <= 1440 - safeInsets.right - 32 + 1e-6,
+    'Initial fit clears right sidebar and studio dock rail'
+  );
+  assert.ok(fitted.panY >= safeInsets.top + 32 - 1e-6, 'Initial fit clears floating topbar');
+  assert.ok(fitted.panY + fitH <= 900 - 32 + 1e-6, 'Initial fit clears bottom viewport edge');
+
+  const safeCenterX = safeInsets.left + (1440 - safeInsets.left - safeInsets.right) / 2;
+  const safeCenterY = safeInsets.top + (900 - safeInsets.top - safeInsets.bottom) / 2;
+  assert.ok(Math.abs(fitted.panX + fitW / 2 - safeCenterX) < 1e-6, 'Canvas centered horizontally in safe zone');
+  assert.ok(Math.abs(fitted.panY + fitH / 2 - safeCenterY) < 1e-6, 'Canvas centered vertically in safe zone');
+
+  // 3. Degenerate oversized insets safely fall back to full viewport without NaN or zero zoom
+  const fallback = fitCanvasInViewport(
+    { canvasWidth: 512, canvasHeight: 512, viewportWidth: 400, viewportHeight: 300, dpr: 1, zoom: 1, panX: 0, panY: 0 },
+    { safeInsets: { top: 200, right: 200, bottom: 200, left: 200 } }
+  );
+  assert.ok(Number.isFinite(fallback.zoom) && fallback.zoom > 0);
+  assert.ok(Number.isFinite(fallback.panX) && Number.isFinite(fallback.panY));
+
+  assert.deepEqual(normalizeSafeInsets(null), { top: 0, right: 0, bottom: 0, left: 0 });
+  assert.deepEqual(normalizeSafeInsets({ top: -10, right: NaN, left: 48 }), {
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 48,
+  });
+});
+
+test('CanvasEngine full-bleed viewport frames inside safe insets and extends seamlessly behind chrome on zoom-in', () => {
+  const savedDoc = globalThis.document;
+  const savedImageData = globalThis.ImageData;
+  const savedRaf = globalThis.requestAnimationFrame;
+  const savedCancelRaf = globalThis.cancelAnimationFrame;
+
+  globalThis.document = {
+    hidden: false,
+    addEventListener() {},
+    removeEventListener() {},
+    createElement(tag) {
+      if (tag === 'canvas') return createHeadlessCanvas(512, 512);
+      return {};
+    },
+  };
+  globalThis.ImageData = class MockImageData {
+    constructor(dataOrW, wOrH, maybeH) {
+      if (dataOrW instanceof Uint8ClampedArray) {
+        this.data = dataOrW;
+        this.width = wOrH;
+        this.height = maybeH;
+      } else {
+        this.width = dataOrW;
+        this.height = wOrH;
+        this.data = new Uint8ClampedArray(dataOrW * wOrH * 4);
+      }
+    }
+  };
+  globalThis.requestAnimationFrame = () => 1;
+  globalThis.cancelAnimationFrame = () => {};
+
+  const safeInsets = { top: 56, right: 352, bottom: 0, left: 60 };
+  const displayCanvas = createHeadlessCanvas(1440, 900);
+  const viewportElement = createHeadlessCanvas(1440, 900);
+
+  const engine = new CanvasEngine({
+    displayCanvas,
+    viewportElement,
+    width: 512,
+    height: 512,
+    dprProvider: () => 2,
+    safeInsetsProvider: () => safeInsets,
+  });
+
+  try {
+    // Full-bleed display backing store spans entire 1440x900 @ 2x DPR
+    assert.equal(engine.viewport.viewportWidth, 1440);
+    assert.equal(engine.viewport.viewportHeight, 900);
+    assert.equal(displayCanvas.width, 2880);
+    assert.equal(displayCanvas.height, 1800);
+
+    // Initial fit clears all floating Liquid Glass chrome
+    const initVp = engine.viewport;
+    assert.ok(initVp.panX >= safeInsets.left + 32 - 1e-6);
+    assert.ok(initVp.panX + 512 * initVp.zoom <= 1440 - safeInsets.right - 32 + 1e-6);
+    assert.ok(initVp.panY >= safeInsets.top + 32 - 1e-6);
+
+    // Zoom in to fill screen -> canvas extends behind topbar, left rail, right sidebar & dock tabs!
+    engine.setZoom(3.5);
+    const zoomed = engine.viewport;
+    assert.ok(zoomed.panX < safeInsets.left, 'Zoomed canvas extends behind left tool rail');
+    assert.ok(
+      zoomed.panX + 512 * zoomed.zoom > 1440 - safeInsets.right,
+      'Zoomed canvas extends behind right sidebar and studio dock tabs'
+    );
+    assert.ok(zoomed.panY < safeInsets.top, 'Zoomed canvas extends behind floating topbar');
+    assert.ok(zoomed.panY + 512 * zoomed.zoom > 900, 'Zoomed canvas extends to bottom edge');
+
+    // Screen <-> canvas coordinate round-trip stays exact even under chrome regions (e.g. clientX=1380 behind dock)
+    const rect = displayCanvas.getBoundingClientRect();
+    for (const [cx, cy] of [
+      [24, 24],
+      [720, 450],
+      [1390, 220],
+    ]) {
+      const mapped = screenToCanvas(cx, cy, rect, zoomed);
+      const back = canvasToScreen(mapped.x, mapped.y, rect, zoomed);
+      assert.ok(Math.abs(back.clientX - cx) < 1e-6);
+      assert.ok(Math.abs(back.clientY - cy) < 1e-6);
+    }
+
+    // fitToViewport() returns cleanly to the unobstructed safe center
+    engine.fitToViewport();
+    assert.ok(Math.abs(engine.viewport.zoom - initVp.zoom) < 1e-6);
+    assert.ok(Math.abs(engine.viewport.panX - initVp.panX) < 1e-6);
+    assert.ok(Math.abs(engine.viewport.panY - initVp.panY) < 1e-6);
+  } finally {
+    engine.destroy();
+    if (savedDoc === undefined) delete globalThis.document;
+    else globalThis.document = savedDoc;
+    if (savedImageData === undefined) delete globalThis.ImageData;
+    else globalThis.ImageData = savedImageData;
+    if (savedRaf === undefined) delete globalThis.requestAnimationFrame;
+    else globalThis.requestAnimationFrame = savedRaf;
+    if (savedCancelRaf === undefined) delete globalThis.cancelAnimationFrame;
+    else globalThis.cancelAnimationFrame = savedCancelRaf;
+  }
+});
