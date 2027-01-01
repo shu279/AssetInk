@@ -110,7 +110,7 @@ export function hexToHsv(hex) {
   return rgbToHsv(r, g, b);
 }
 
-function dedupeHexList(colors, requiredColor) {
+function dedupeHexList(colors, fallbackColor) {
   const out = [];
   const seen = new Set();
   const push = (c) => {
@@ -120,10 +120,10 @@ function dedupeHexList(colors, requiredColor) {
       out.push(norm);
     }
   };
-  if (requiredColor) push(requiredColor);
   if (Array.isArray(colors)) {
     for (const c of colors) push(c);
   }
+  if (out.length === 0) push(fallbackColor);
   return out;
 }
 
@@ -294,15 +294,8 @@ export class PaletteStore {
     if (patch.color !== undefined) {
       const nextColor = normalizeHexColor(patch.color, mat.color);
       if (nextColor !== mat.color) {
-        const oldColor = mat.color;
+        // The picker sets the current paint color. Only Add Color saves a swatch.
         mat.color = nextColor;
-        // Replace old active color in paletteColors if it was present at slot 0, or ensure included
-        const idx = mat.paletteColors.indexOf(oldColor);
-        if (idx === 0 && !mat.paletteColors.includes(nextColor)) {
-          mat.paletteColors[0] = nextColor;
-        } else if (!mat.paletteColors.includes(nextColor)) {
-          mat.paletteColors.unshift(nextColor);
-        }
         changed = true;
       }
     }
@@ -339,16 +332,7 @@ export class PaletteStore {
   }
 
   selectPaletteColor(id, hex) {
-    const mat = this.getMaterial(id);
-    if (!mat) return { ok: false, reason: 'not_found', id };
-    const norm = normalizeHexColor(hex, '');
-    if (!norm) return { ok: false, reason: 'invalid_color', hex };
-    if (!mat.paletteColors.includes(norm)) {
-      mat.paletteColors.push(norm);
-    }
-    mat.color = norm;
-    this._emit('material:update', { id: mat.id, material: this._cloneMaterial(mat) });
-    return { ok: true, material: this._cloneMaterial(mat) };
+    return this.addPaletteColor(id, hex);
   }
 
   removePaletteColor(id, hex) {

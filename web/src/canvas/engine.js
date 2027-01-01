@@ -720,7 +720,9 @@ export class CanvasEngine {
   updateMaterial(materialId, patch) {
     const res = this.paletteStore.updateMaterial(materialId, patch);
     if (res.ok && materialId === this.paletteStore.activeMaterialId) {
-      this._syncBrushFromActiveMaterial();
+      // A color change within an object must preserve the current Brush & Fill opacity.
+      if (patch?.color !== undefined) this.brushColor = res.material.color;
+      if (patch?.opacity !== undefined) this.brushOpacity = res.material.opacity;
       this._emit('state', this.getState());
     }
     return res;
@@ -729,8 +731,7 @@ export class CanvasEngine {
   addMaterialPaletteColor(materialId, hex) {
     const res = this.paletteStore.addPaletteColor(materialId, hex);
     if (res.ok && materialId === this.paletteStore.activeMaterialId) {
-      this._syncBrushFromActiveMaterial();
-      this._emit('state', this.getState());
+      this.setBrushColor(res.material.color);
     }
     return res;
   }
@@ -738,8 +739,7 @@ export class CanvasEngine {
   selectMaterialPaletteColor(materialId, hex) {
     const res = this.paletteStore.selectPaletteColor(materialId, hex);
     if (res.ok && materialId === this.paletteStore.activeMaterialId) {
-      this._syncBrushFromActiveMaterial();
-      this._emit('state', this.getState());
+      this.setBrushColor(res.material.color);
     }
     return res;
   }
@@ -747,8 +747,7 @@ export class CanvasEngine {
   removeMaterialPaletteColor(materialId, hex) {
     const res = this.paletteStore.removePaletteColor(materialId, hex);
     if (res.ok && materialId === this.paletteStore.activeMaterialId) {
-      this._syncBrushFromActiveMaterial();
-      this._emit('state', this.getState());
+      this.setBrushColor(res.material.color);
     }
     return res;
   }

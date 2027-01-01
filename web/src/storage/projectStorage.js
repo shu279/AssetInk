@@ -387,24 +387,6 @@ export async function loadProjectIntoApp(
     })),
   });
 
-  // Preserve exact saved swatch ordering per material even when a non-first swatch is selected.
-  let swatchOrderAdjusted = false;
-  for (const savedMat of decoded.palette.materials) {
-    const liveMat = app.paletteStore.getMaterial(savedMat.id);
-    if (
-      liveMat &&
-      Array.isArray(savedMat.paletteColors) &&
-      savedMat.paletteColors.includes(liveMat.color) &&
-      JSON.stringify(liveMat.paletteColors) !== JSON.stringify(savedMat.paletteColors)
-    ) {
-      liveMat.paletteColors = savedMat.paletteColors.slice();
-      swatchOrderAdjusted = true;
-    }
-  }
-  if (swatchOrderAdjusted && typeof app.paletteStore._emit === 'function') {
-    app.paletteStore._emit('palette:restore', app.paletteStore.getState());
-  }
-
   // 4. Restore non-secret UI/generation settings (after palette restore so brush overrides win).
   if (decoded.settings) {
     if (decoded.settings.showPreviews !== undefined) {

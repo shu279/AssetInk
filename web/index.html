@@ -63,7 +63,7 @@
 
       <!-- Contextual Active Tool Quick Options Strip (Photoshop Options Bar style) -->
       <div class="topbar-group topbar-tool-options" aria-label="Tool quick options">
-        <button id="topbar-color-btn" class="topbar-chip topbar-color-chip" type="button" aria-label="Open brush color settings" data-tooltip-title="Brush Color" data-tooltip-desc="Open the Paint & Palette panel to pick a color" data-tooltip-placement="bottom">
+        <button id="topbar-color-btn" class="topbar-chip topbar-color-chip" type="button" aria-label="Open object colors" data-tooltip-title="Object Color" data-tooltip-desc="Choose a color in Object Palette" data-tooltip-placement="bottom">
           <span id="topbar-color-swatch" class="topbar-swatch-dot" aria-hidden="true"></span>
           <span id="topbar-tool-name" class="topbar-tool-name">Brush</span>
         </button>
@@ -210,16 +210,6 @@
 
         <section class="panel" id="brush-panel">
           <h2 class="panel-title">Brush &amp; Fill</h2>
-
-          <div class="control-row">
-            <label for="input-color">Color</label>
-            <div class="color-picker-wrap">
-              <input id="input-color" type="color" value="#2B6CB0">
-              <code id="color-hex-label">#2B6CB0</code>
-            </div>
-          </div>
-
-          <div id="color-swatches" class="swatch-grid" aria-label="Quick swatches"></div>
 
           <div class="control-block">
             <div class="control-header">

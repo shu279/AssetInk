@@ -660,6 +660,65 @@ test('The canvas has no bottom readouts and the toolbar still reflects brush set
   });
 });
 
+test('Object Palette owns brush and fill colors and adds swatches without replacing saved colors', async () => {
+  await withMockStudioApp({ width: 1069, height: 744 }, async ({ app, doc }) => {
+    const byId = (id) => doc.getElementById(id);
+    assert.equal(byId('input-color'), null);
+    assert.equal(byId('color-swatches'), null);
+    assert.ok(byId('input-size'));
+    assert.ok(byId('input-fill-tolerance'));
+    const picker = byId('input-material-color');
+    const add = byId('btn-add-material-color');
+    const swatches = () => byId('material-swatches').querySelectorAll('.material-swatch-btn');
+    const colors = () => swatches().map((btn) => btn.style.backgroundColor);
+    const initial = colors();
+    assert.equal(initial.length, 3);
+    assert.equal(add.disabled, true);
+    byId('dock-tab-layers').click();
+    byId('topbar-color-btn').click();
+    assert.equal(doc.activeElement, picker);
+    assert.equal(app.getStudioTab(), 'essentials');
+
+    app.engine.setTool('fill');
+    app.engine.setBrushOpacity(0.45);
+    const hue = byId('input-hue-slider');
+    for (const value of ['110', '150', '170']) {
+      hue.value = value;
+      hue.dispatchEvent({ type: 'input' });
+      assert.deepEqual(colors(), initial);
+    }
+    const fourth = app.engine.brushColor;
+    assert.equal(add.disabled, false);
+    add.click();
+    assert.deepEqual(colors(), [...initial, fourth]);
+    assert.equal(add.disabled, true);
+    add.click();
+    assert.deepEqual(colors(), [...initial, fourth]);
+
+    picker.value = '#128abc';
+    picker.dispatchEvent({ type: 'input' });
+    assert.equal(app.engine.brushColor, '#128ABC');
+    assert.equal(app.engine.tool, 'fill');
+    assert.equal(app.engine.brushOpacity, 0.45);
+    add.click();
+    const expected = [...initial, fourth, '#128ABC'];
+    assert.deepEqual(colors(), expected);
+    swatches()[1].click();
+    assert.equal(app.engine.brushColor, initial[1]);
+    assert.equal(app.engine.brushOpacity, 0.45);
+    assert.equal(swatches()[1].getAttribute('aria-pressed'), 'true');
+    assert.equal(byId('topbar-color-swatch').style.backgroundColor, initial[1]);
+
+    app.engine.selectMaterial('mat_metal');
+    assert.equal(colors().length, 3);
+    app.engine.selectMaterial('mat_wood');
+    assert.deepEqual(colors(), expected);
+    assert.equal(app.engine.brushColor, initial[1]);
+    swatches()[3].dispatchEvent({ type: 'contextmenu' });
+    assert.deepEqual(colors(), [...initial, '#128ABC']);
+  });
+});
+
 test('The toolbar shows only the current layer name, including after edits and renames', async () => {
   await withMockStudioApp({ width: 1069, height: 744 }, async ({ app, doc }) => {
     const badge = doc.getElementById('layer-badge');

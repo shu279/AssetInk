@@ -551,6 +551,13 @@ const storageTests = [
       const h = createStorageHarness({ width: 64, height: 64, initialDpr: 2 });
       try {
         populateRichSampleProject(h);
+        // A live picker color is independent from the saved swatches, even across reloads.
+        const wood = h.engine.paletteStore.getMaterial('mat_wood');
+        const swatches = [...wood.paletteColors, '#86423A', '#FFEFCF'];
+        h.engine.addMaterialPaletteColor(wood.id, '#86423A');
+        h.engine.addMaterialPaletteColor(wood.id, '#FFEFCF');
+        h.engine.updateMaterial(wood.id, { color: '#123456' });
+        assertDeepEqual(wood.paletteColors, swatches, 'picker preserves the five saved colors');
         const beforeSnap = captureFullDocumentSnapshot(h.app);
 
         // Verify unconfirmed preview & candidate exist BEFORE save
