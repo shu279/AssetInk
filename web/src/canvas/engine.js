@@ -921,13 +921,277 @@ export class CanvasEngine {
     return res;
   }
 
-  deleteMaterial(materialId) {
-    const res = this.paletteStore.deleteMaterial(materialId);
-    if (res.ok) {
-      this._syncBrushFromActiveMaterial();
-      this._emit('state', this.getState());
+  _extractMaterialLayerPatches(targetMaskIndex) {
+    const w = this.layerStore.width;
+    const h = this.layerStore.height;
+    const layerPatches = [];
+    let totalClearedCount = 0;
+
+    for (const layer of this.layerStore.getLayers()) {
+      const maskData = layer.semanticMask.data;
+      let minX = w;
+      let minY = h;
+      let maxX = -1;
+      let maxY = -1;
+
+      for (let y = 0; y < h; y += 1) {
+        const rowStart = y * w;
+        for (let x = 0; x < w; x += 1) {
+          if (maskData[rowStart + x] === targetMaskIndex) {
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+
+      if (maxX < minX || maxY < minY) {
+        continue;
+      }
+
+      const rect = {
+        x: minX,
+        y: minY,
+        width: maxX - minX + 1,
+        height: maxY - minY + 1,
+      };
+      const beforeDrawing = layer.drawingCtx.getImageData(
+        rect.x,
+        rect.y,
+        rect.width,
+        rect.height
+      );
+      const beforeCommitted = layer.committedCtx.getImageData(
+        rect.x,
+        rect.y,
+        rect.width,
+        rect.height
+      );
+      const beforeMask = layer.semanticMask.readRect(rect);
+
+      const nextDrawingData = new Uint8ClampedArray(beforeDrawing.data);
+      const nextCommittedData = new Uint8ClampedArray(beforeCommitted.data);
+      const afterMask = new Uint16Array(beforeMask);
+      let clearedCount = 0;
+
+      for (let i = 0; i < afterMask.length; i += 1) {
+        if (afterMask[i] !== targetMaskIndex) continue;
+        afterMask[i] = 0;
+        const p = i * 4;
+        nextDrawingData[p] = 0;
+        nextDrawingData[p + 1] = 0;
+        nextDrawingData[p + 2] = 0;
+        nextDrawingData[p + 3] = 0;
+        nextCommittedData[p] = 0;
+        nextCommittedData[p + 1] = 0;
+        nextCommittedData[p + 2] = 0;
+        nextCommittedData[p + 3] = 0;
+        clearedCount += 1;
+      }
+
+      layerPatches.push({
+        layerId: layer.id,
+        rect,
+        beforeDrawing,
+        beforeCommitted,
+        beforeMask,
+        afterDrawing: this._makeImageData(nextDrawingData, rect.width, rect.height),
+        afterCommitted: this._makeImageData(nextCommittedData, rect.width, rect.height),
+        afterMask,
+        clearedCount,
+      });
+      totalClearedCount += clearedCount;
     }
-    return res;
+
+    return { layerPatches, totalClearedCount };
+  }
+
+  _applyMaterialLayerPatches(layerPatches, mode) {
+    const isBefore = mode === 'before';
+    for (const patch of layerPatches) {
+      const target = this.layerStore.getLayer(patch.layerId);
+      if (!target) continue;
+      this.layerStore.putLayerDrawingImageData(
+        patch.layerId,
+        isBefore ? patch.beforeDrawing : patch.afterDrawing,
+        patch.rect.x,
+        patch.rect.y
+      );
+      this.layerStore.putLayerCommittedImageData(
+        patch.layerId,
+        isBefore ? patch.beforeCommitted : patch.afterCommitted,
+        patch.rect.x,
+        patch.rect.y
+      );
+      target.semanticMask.writeRect(
+        patch.rect,
+        isBefore ? patch.beforeMask : patch.afterMask
+      );
+    }
+  }
+
+  deleteMaterial(materialId) {
+    if (this.paletteStore.materials.length <= 1) {
+      return { ok: false, reason: 'min_materials_reached', id: materialId };
+    }
+    if (!this.paletteStore.getMaterial(materialId)) {
+      return { ok: false, reason: 'not_found', id: materialId };
+    }
+
+    this.interruptActiveStroke('material-delete');
+
+    if (this.paletteStore.materials.length <= 1) {
+      return { ok: false, reason: 'min_materials_reached', id: materialId };
+    }
+    const targetMat = this.paletteStore.getMaterial(materialId);
+    if (!targetMat) {
+      return { ok: false, reason: 'not_found', id: materialId };
+    }
+
+    const prevActiveMaterialId = this.paletteStore.activeMaterialId;
+    const targetMaskIndex = targetMat.maskIndex;
+    let materialReference = this.paletteStore.getMaterialReference(materialId);
+
+    const { layerPatches, totalClearedCount } =
+      this._extractMaterialLayerPatches(targetMaskIndex);
+    const affectedLayerIds = layerPatches.map((patch) => patch.layerId);
+
+    this._applyMaterialLayerPatches(layerPatches, 'after');
+    for (const patch of layerPatches) {
+      this.layerStore.incrementEditRevision(patch.layerId);
+    }
+
+    const delRes = this.paletteStore.deleteMaterial(materialId);
+    if (!delRes.ok) {
+      this._applyMaterialLayerPatches(layerPatches, 'before');
+      for (const patch of layerPatches) {
+        this.layerStore.incrementEditRevision(patch.layerId);
+      }
+      return delRes;
+    }
+
+    let materialSnapshot = delRes.removed;
+    let materialIndex = delRes.removedIndex;
+    const postDeleteActiveMaterialId = delRes.activeMaterialId;
+
+    this._syncBrushFromActiveMaterial();
+    this._displayTransformBounds = undefined;
+
+    this.history.push({
+      type: 'material:delete',
+      label: 'Delete Object',
+      layerId: affectedLayerIds.length === 1 ? affectedLayerIds[0] : null,
+      meta: {
+        materialId: materialSnapshot.id,
+        maskIndex: targetMaskIndex,
+        materialName: materialSnapshot.name,
+        removedIndex: materialIndex,
+        prevActiveMaterialId,
+        affectedLayerIds: affectedLayerIds.slice(),
+        clearedCount: totalClearedCount,
+      },
+      undo: () => {
+        if (!this.paletteStore.getMaterial(materialSnapshot.id)) {
+          const restoreRes = this.paletteStore.restoreMaterial(
+            materialSnapshot,
+            materialIndex,
+            {
+              select: false,
+              nextActiveId: prevActiveMaterialId,
+              reference: materialReference,
+            }
+          );
+          if (!restoreRes.ok) {
+            return;
+          }
+        } else if (
+          prevActiveMaterialId &&
+          this.paletteStore.getMaterial(prevActiveMaterialId) &&
+          this.paletteStore.activeMaterialId !== prevActiveMaterialId
+        ) {
+          this.paletteStore.setActiveMaterial(prevActiveMaterialId);
+        }
+
+        this._applyMaterialLayerPatches(layerPatches, 'before');
+        for (const patch of layerPatches) {
+          if (!this.layerStore.getLayer(patch.layerId)) continue;
+          this.layerStore.incrementEditRevision(patch.layerId);
+        }
+
+        this._syncBrushFromActiveMaterial();
+        this._displayTransformBounds = undefined;
+        this._emit('change', {
+          type: 'material:delete',
+          action: 'undo',
+          materialId: materialSnapshot.id,
+          maskIndex: targetMaskIndex,
+          affectedLayerIds: affectedLayerIds.slice(),
+          clearedCount: totalClearedCount,
+        });
+        this._emit('state', this.getState());
+        this.scheduleRender();
+      },
+      redo: () => {
+        const hasMat = Boolean(this.paletteStore.getMaterial(materialSnapshot.id));
+        if (hasMat && this.paletteStore.materials.length <= 1) {
+          return;
+        }
+
+        this._applyMaterialLayerPatches(layerPatches, 'after');
+        for (const patch of layerPatches) {
+          if (!this.layerStore.getLayer(patch.layerId)) continue;
+          this.layerStore.incrementEditRevision(patch.layerId);
+        }
+
+        if (hasMat) {
+          materialReference = this.paletteStore.getMaterialReference(materialSnapshot.id);
+          const redoDelRes = this.paletteStore.deleteMaterial(materialSnapshot.id, {
+            nextActiveId: postDeleteActiveMaterialId,
+          });
+          if (!redoDelRes.ok) {
+            this._applyMaterialLayerPatches(layerPatches, 'before');
+            for (const patch of layerPatches) {
+              if (!this.layerStore.getLayer(patch.layerId)) continue;
+              this.layerStore.incrementEditRevision(patch.layerId);
+            }
+            return;
+          }
+          materialSnapshot = redoDelRes.removed;
+          materialIndex = redoDelRes.removedIndex;
+        }
+
+        this._syncBrushFromActiveMaterial();
+        this._displayTransformBounds = undefined;
+        this._emit('change', {
+          type: 'material:delete',
+          action: 'redo',
+          materialId: materialSnapshot.id,
+          maskIndex: targetMaskIndex,
+          affectedLayerIds: affectedLayerIds.slice(),
+          clearedCount: totalClearedCount,
+        });
+        this._emit('state', this.getState());
+        this.scheduleRender();
+      },
+    });
+
+    this._emit('change', {
+      type: 'material:delete',
+      action: 'commit',
+      materialId: materialSnapshot.id,
+      maskIndex: targetMaskIndex,
+      affectedLayerIds: affectedLayerIds.slice(),
+      clearedCount: totalClearedCount,
+    });
+    this._emit('state', this.getState());
+    this.render();
+
+    return {
+      ...delRes,
+      affectedLayerIds: affectedLayerIds.slice(),
+      clearedCount: totalClearedCount,
+    };
   }
 
   setShowSemanticOverlay(enabled) {
@@ -3825,9 +4089,9 @@ export class CanvasEngine {
     let interrupted = false;
 
     if (this._transformSession) {
-      // Autosave/export must not accept an unfinished placement.
+      // Autosave/export/material-delete must not accept an unfinished placement.
       if (this._transformSession.placement &&
-          ['project-save', 'png-export-direct', 'png-export-all'].includes(reason)) return false;
+          ['project-save', 'png-export-direct', 'png-export-all', 'material-delete'].includes(reason)) return false;
       if (reason === 'new-document' || reason === 'destroy') {
         this.cancelTransform({ silent: true });
       } else if (
