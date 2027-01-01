@@ -649,8 +649,7 @@ button.project-title:hover {
 #inspector-sidebar[data-studio-tab="essentials"] #layers-panel-slot,
 #inspector-sidebar[data-studio-tab="essentials"] #generation-panel-slot,
 #inspector-sidebar[data-studio-tab="essentials"] #reference-panel-slot,
-#inspector-sidebar[data-studio-tab="essentials"] #render-panel-slot,
-#inspector-sidebar[data-studio-tab="essentials"] #storage-panel-slot {
+#inspector-sidebar[data-studio-tab="essentials"] #export-panel-slot {
   display: none;
 }
 
@@ -658,8 +657,7 @@ button.project-title:hover {
 #inspector-sidebar[data-studio-tab="layers"] #palette-panel-slot,
 #inspector-sidebar[data-studio-tab="layers"] #generation-panel-slot,
 #inspector-sidebar[data-studio-tab="layers"] #reference-panel-slot,
-#inspector-sidebar[data-studio-tab="layers"] #render-panel-slot,
-#inspector-sidebar[data-studio-tab="layers"] #storage-panel-slot {
+#inspector-sidebar[data-studio-tab="layers"] #export-panel-slot {
   display: none;
 }
 
@@ -667,8 +665,7 @@ button.project-title:hover {
 #inspector-sidebar[data-studio-tab="ai"] #layers-panel-slot,
 #inspector-sidebar[data-studio-tab="ai"] #palette-panel-slot,
 #inspector-sidebar[data-studio-tab="ai"] #reference-panel-slot,
-#inspector-sidebar[data-studio-tab="ai"] #render-panel-slot,
-#inspector-sidebar[data-studio-tab="ai"] #storage-panel-slot {
+#inspector-sidebar[data-studio-tab="ai"] #export-panel-slot {
   display: none;
 }
 
@@ -676,26 +673,15 @@ button.project-title:hover {
 #inspector-sidebar[data-studio-tab="reference"] #layers-panel-slot,
 #inspector-sidebar[data-studio-tab="reference"] #palette-panel-slot,
 #inspector-sidebar[data-studio-tab="reference"] #generation-panel-slot,
-#inspector-sidebar[data-studio-tab="reference"] #render-panel-slot,
-#inspector-sidebar[data-studio-tab="reference"] #storage-panel-slot {
+#inspector-sidebar[data-studio-tab="reference"] #export-panel-slot {
   display: none;
 }
 
-#inspector-sidebar[data-studio-tab="render"] #brush-panel,
-#inspector-sidebar[data-studio-tab="render"] #layers-panel-slot,
-#inspector-sidebar[data-studio-tab="render"] #palette-panel-slot,
-#inspector-sidebar[data-studio-tab="render"] #generation-panel-slot,
-#inspector-sidebar[data-studio-tab="render"] #reference-panel-slot,
-#inspector-sidebar[data-studio-tab="render"] #storage-panel-slot {
-  display: none;
-}
-
-#inspector-sidebar[data-studio-tab="storage"] #brush-panel,
-#inspector-sidebar[data-studio-tab="storage"] #layers-panel-slot,
-#inspector-sidebar[data-studio-tab="storage"] #palette-panel-slot,
-#inspector-sidebar[data-studio-tab="storage"] #generation-panel-slot,
-#inspector-sidebar[data-studio-tab="storage"] #reference-panel-slot,
-#inspector-sidebar[data-studio-tab="storage"] #render-panel-slot {
+#inspector-sidebar[data-studio-tab="export"] #brush-panel,
+#inspector-sidebar[data-studio-tab="export"] #layers-panel-slot,
+#inspector-sidebar[data-studio-tab="export"] #palette-panel-slot,
+#inspector-sidebar[data-studio-tab="export"] #generation-panel-slot,
+#inspector-sidebar[data-studio-tab="export"] #reference-panel-slot {
   display: none;
 }
 

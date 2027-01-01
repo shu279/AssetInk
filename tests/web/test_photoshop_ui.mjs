@@ -606,8 +606,7 @@ test('Topbar, tool-rail, studio-dock, and extension buttons with hints carry SVG
       'dock-tab-layers',
       'dock-tab-ai',
       'dock-tab-reference',
-      'dock-tab-render',
-      'dock-tab-storage',
+      'dock-tab-export',
     ];
 
     for (const id of iconButtonIds) {
@@ -1020,29 +1019,53 @@ test('Undo and Redo show arrows without counts or tooltips and stay in sync with
   });
 });
 
-test('Final Render selects a supported output size without resizing the project or starting a job', async () => {
+test('Export selects Original offline and supported AI sizes when connected without resizing the project or starting a job', async () => {
   await withMockStudioApp({}, async ({ app, doc }) => {
     app.engine.newDocument(683, 1024);
     const size = doc.getElementById('render-dimensions');
+    const original = doc.getElementById('render-size-original');
+    const standard = doc.getElementById('render-size-1024');
+    const high = doc.getElementById('render-size-1536');
     const ultra = doc.getElementById('render-size-2048');
+    const max = doc.getElementById('render-size-4096');
     const run = doc.getElementById('btn-final-render');
+
+    // Disconnected: defaults to Original (enabled), disables AI presets
+    assert.equal(original.getAttribute('aria-pressed'), 'true');
+    assert.equal(original.disabled, false);
+    assert.equal(standard.disabled, true);
+    assert.equal(ultra.disabled, true);
+    assert.equal(max.disabled, true);
     assert.equal(size.textContent, '683 × 1024 px');
-    assert.equal(run.disabled, true);
+    assert.equal(run.disabled, false);
+    assert.equal(run.textContent, 'Export');
+
+    // Connected: AI presets become selectable without mutating canvas dimensions or history
+    const manager = app.connectionManager;
+    manager.isGeneratable = () => true;
+    manager.setAutoPreviewPaused(!manager.isAutoPreviewPaused());
+    assert.equal(standard.getAttribute('aria-pressed'), 'true');
+    assert.equal(ultra.disabled, false);
     ultra.click();
     assert.equal(ultra.getAttribute('aria-pressed'), 'true');
     assert.equal(size.textContent, '1365 × 2048 px');
-    const max = doc.getElementById('render-size-4096');
     max.click();
     assert.equal(max.getAttribute('aria-pressed'), 'true');
     assert.equal(size.textContent, '2731 × 4096 px');
 
-    const manager = app.connectionManager;
+    // Server cap reduction disables unsupported presets without silently downgrading selection
     manager.capabilities = { resolution: { max_width: 1536, max_height: 1536 } };
     manager.setAutoPreviewPaused(!manager.isAutoPreviewPaused());
     assert.equal(ultra.disabled, true);
     assert.equal(max.disabled, true);
-    doc.getElementById('render-size-1536').click();
+    assert.equal(high.getAttribute('aria-pressed'), 'false');
+    assert.equal(standard.getAttribute('aria-pressed'), 'false');
+    assert.equal(run.disabled, true);
+
+    high.click();
+    assert.equal(high.getAttribute('aria-pressed'), 'true');
     assert.equal(size.textContent, '1024 × 1536 px');
+    assert.equal(run.disabled, false);
     assert.deepEqual([app.layerStore.width, app.layerStore.height], [683, 1024]);
     assert.equal(app.history.undoCount, 0);
     assert.equal(manager.getActiveJobs().length, 0);
@@ -1378,21 +1401,23 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
     const dockLayers = doc.getElementById('dock-tab-layers');
     const dockAi = doc.getElementById('dock-tab-ai');
     const dockRef = doc.getElementById('dock-tab-reference');
-    const dockRender = doc.getElementById('dock-tab-render');
-    const dockStorage = doc.getElementById('dock-tab-storage');
+    const dockExport = doc.getElementById('dock-tab-export');
     const dockAll = doc.getElementById('dock-tab-all');
     const dockLayersBadge = doc.getElementById('dock-layers-badge');
     const topbarStatus = doc.getElementById('editor-topbar-status');
 
-    // All Panels dock tab is removed; the focused studio tabs exist in exact order
+    // All Panels and old split render/storage dock tabs are removed; unified studio tabs exist in exact order
     assert.equal(dockAll, null, '#dock-tab-all must be removed from the studio dock');
+    assert.equal(doc.getElementById('dock-tab-render'), null, '#dock-tab-render must be unified into #dock-tab-export');
+    assert.equal(doc.getElementById('dock-tab-storage'), null, '#dock-tab-storage must be unified into #dock-tab-export');
     const dockBtns = doc.querySelectorAll('.studio-dock-btn[data-studio-tab]');
-    assert.equal(dockBtns.length, 6);
+    assert.equal(dockBtns.length, 5);
     assert.deepEqual(
       dockBtns.map((b) => b.getAttribute('data-studio-tab')),
-      ['essentials', 'layers', 'ai', 'reference', 'render', 'storage']
+      ['essentials', 'layers', 'ai', 'reference', 'export']
     );
     assert.ok(dockRef, '#dock-tab-reference image icon tab must exist');
+    assert.ok(dockExport, '#dock-tab-export tab must exist');
 
     // Starts on essentials tab (Palette: Object Palette above Brush & Fill, no Layers or Global Prompts)
     assert.equal(app.getStudioTab(), 'essentials');
@@ -1412,34 +1437,33 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
     assert.equal(headerTitle.textContent, 'Global Prompt');
     assert.equal(dockRef.classList.contains('is-active'), true);
 
-    // Clicking active dock tab on desktop (> 960px) keeps sidebar open; clicking another tab switches cleanly
+    // Clicking active dock tab on desktop (> 960px) keeps sidebar open; clicking unified Export tab switches cleanly
     dockRef.click();
     assert.equal(app.isSidebarOpen(), true);
     assert.equal(app.getStudioTab(), 'reference');
-    dockRender.click();
-    assert.equal(app.getStudioTab(), 'render');
-    assert.equal(headerTitle.textContent, 'Final Render');
-    assert.equal(dockRender.getAttribute('aria-pressed'), 'true');
-    dockStorage.click();
-    assert.equal(dockRender.getAttribute('aria-pressed'), 'false');
+    dockExport.click();
+    assert.equal(app.getStudioTab(), 'export');
+    assert.equal(headerTitle.textContent, 'Export');
+    assert.equal(dockExport.getAttribute('aria-pressed'), 'true');
     assert.equal(app.isSidebarOpen(), true);
-    assert.equal(app.getStudioTab(), 'storage');
-    assert.equal(headerTitle.textContent, 'Save & Export');
 
     // Clicking topbar Server status pill jumps directly to Server tab
     topbarStatus.click();
+    assert.equal(dockExport.getAttribute('aria-pressed'), 'false');
     assert.equal(app.isSidebarOpen(), true);
     assert.equal(app.getStudioTab(), 'ai');
     assert.equal(dockAi.classList.contains('is-active'), true);
     assert.equal(headerTitle.textContent, 'Server');
 
-    // Attempting to select removed 'all' tab is ignored cleanly
-    app.setStudioTab('all');
-    assert.equal(app.getStudioTab(), 'ai');
-    assert.equal(headerTitle.textContent, 'Server');
+    // Attempting to select removed 'all' / 'render' / 'storage' tabs is ignored cleanly
+    for (const removedTab of ['all', 'render', 'storage']) {
+      app.setStudioTab(removedTab);
+      assert.equal(app.getStudioTab(), 'ai');
+      assert.equal(headerTitle.textContent, 'Server');
+    }
 
     // All extension mount slots remain mounted in DOM
-    for (const slotId of ['layers-panel-slot', 'palette-panel-slot', 'generation-panel-slot', 'reference-panel-slot', 'render-panel-slot', 'storage-panel-slot']) {
+    for (const slotId of ['layers-panel-slot', 'palette-panel-slot', 'generation-panel-slot', 'reference-panel-slot', 'export-panel-slot']) {
       const slot = doc.getElementById(slotId);
       assert.ok(slot && slot.children.length > 0, `#${slotId} remains mounted across tab switches`);
     }
@@ -1469,7 +1493,7 @@ test('CSS defines studio tab filtering, omits removed panel-hide rules, and main
   assert.doesNotMatch(css, /\.status-tab-hint/);
 
   // Studio tab filtering rules exist for all specialized tabs, and Layers is excluded from essentials
-  for (const tab of ['essentials', 'layers', 'ai', 'reference', 'render', 'storage']) {
+  for (const tab of ['essentials', 'layers', 'ai', 'reference', 'export']) {
     assert.match(css, new RegExp(`#inspector-sidebar\\[data-studio-tab="${tab}"\\]`));
   }
   assert.match(css, /#inspector-sidebar\[data-studio-tab="essentials"\]\s+#layers-panel-slot/);
@@ -1559,7 +1583,7 @@ test('Circular ? help button links to English white-theme web/help.html and pane
   assert.match(helpHtml, /--bg-surface:\s*#ffffff\b/i);
   assert.match(helpHtml, /href="\.\/index\.html"/);
   assert.equal(jpRe.test(helpHtml), false, 'web/help.html must be 100% English');
-  for (const topic of ['Move / Transform', 'Eraser', 'Paint Bucket', 'Rectangular Marquee', 'Palette Tab', 'Server Tab', 'Global Prompt Tab', 'Style Reference', 'Alt+Backspace', 'Delete', 'Ctrl+D', 'Pen Pressure Size', 'Renaming a material', 'Works Offline', '.assetink.json', 'Direct Export']) {
+  for (const topic of ['Move / Transform', 'Eraser', 'Paint Bucket', 'Rectangular Marquee', 'Palette Tab', 'Server Tab', 'Global Prompt Tab', 'Style Reference', 'Alt+Backspace', 'Delete', 'Ctrl+D', 'Pen Pressure Size', 'Renaming a material', 'Works Offline', '.assetink.json', 'Export Studio Tab', 'Original', 'Individual Layers', 'ZIP archive']) {
     assert.ok(helpHtml.includes(topic), `web/help.html must document "${topic}"`);
   }
   assert.equal(helpHtml.includes('Canvas Focus Mode'), false, 'web/help.html must not document removed Canvas Focus Mode');

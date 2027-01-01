@@ -376,7 +376,7 @@ test('web/index.html IDs are unique, match every getElementById in web/src/app.j
     'palette-panel-slot',
     'generation-panel-slot',
     'reference-panel-slot',
-    'storage-panel-slot',
+    'export-panel-slot',
   ]) {
     assert.ok(htmlIdSet.has(slotId), `Missing extension mount slot #${slotId}`);
   }

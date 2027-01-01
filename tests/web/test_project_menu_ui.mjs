@@ -809,13 +809,13 @@ test('Main Menu mounts over the editor and supports thumbnail open, inline renam
     assert.ok(doc.getElementById('inspector-sidebar'), 'Editor sidebar remains mounted underneath');
     assert.equal(emptyState.classList.contains('is-hidden'), false, 'Empty state shown when 0 projects');
 
-    for (const id of ['btn-menu-import', 'btn-empty-import-project', 'storage-btn-load-project']) {
+    for (const id of ['btn-menu-import', 'btn-empty-import-project']) {
       assert.equal(doc.getElementById(id).textContent, 'Import Project', id);
     }
-    for (const id of ['storage-btn-save-project', 'btn-menu-save-backup']) {
-      assert.equal(doc.getElementById(id).textContent, 'Export Project', id);
-    }
+    assert.equal(doc.getElementById('btn-menu-save-backup').textContent, 'Export Project');
     assert.equal(doc.getElementById('btn-topbar-save-backup').getAttribute('aria-label'), 'Export Project');
+    assert.equal(doc.getElementById('storage-btn-load-project'), null, 'Project import lives on Home screen, not editor sidebar');
+    assert.equal(doc.getElementById('storage-btn-save-project'), null, 'Project export lives on Home screen, not editor sidebar');
 
     // 1. Create Project "Potion" via New Project dialog
     doc.getElementById('btn-menu-new-project').click();
@@ -1143,7 +1143,8 @@ test('Editor title changes in place without losing artwork or edits during autos
     assert.equal(app.projectSession.activeProjectId, id);
     assert.equal(app.layerStore.activeLayerId, layer);
     assert.equal((await libraryStore.getProject(id)).name, 'Crystal Sword');
-    assert.equal(app.storage.panel.inputProjectName.value, 'Crystal Sword');
+    assert.equal(app.projectSession.activeProjectName, 'Crystal Sword');
+    assert.equal(app.storage.panel, null, 'Editor sidebar omits legacy .assetink.json storage panel');
 
     const tap = timeStamp => name.dispatchEvent({ type: 'click', pointerType: 'touch', timeStamp, detail: 1 });
     tap(500);

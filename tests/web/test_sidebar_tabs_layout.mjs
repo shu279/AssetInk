@@ -672,8 +672,7 @@ test('Right-dock tabs keep their order, labels and tooltips without stale copy',
       { id: 'dock-tab-layers', tab: 'layers', label: 'Layers' },
       { id: 'dock-tab-ai', tab: 'ai', label: 'Server' },
       { id: 'dock-tab-reference', tab: 'reference', label: 'Global Prompt' },
-      { id: 'dock-tab-render', tab: 'render', label: 'Final Render' },
-      { id: 'dock-tab-storage', tab: 'storage', label: 'Save & Export' },
+      { id: 'dock-tab-export', tab: 'export', label: 'Export' },
     ];
 
     assert.equal(dockBtns.length, expected.length);
@@ -961,7 +960,7 @@ test('Palette shows Object Palette above Brush & Fill (no Layers/Global Prompts)
     const layersSlot = doc.getElementById('layers-panel-slot');
     const genSlot = doc.getElementById('generation-panel-slot');
     const refSlot = doc.getElementById('reference-panel-slot');
-    const storageSlot = doc.getElementById('storage-panel-slot');
+    const exportSlot = doc.getElementById('export-panel-slot');
 
     // 1. Palette DOM order: Object Palette slot immediately follows header and precedes Brush & Fill
     const directIds = sidebar.children.map((c) => c.id || c.className);
@@ -985,16 +984,14 @@ test('Palette shows Object Palette above Brush & Fill (no Layers/Global Prompts)
       'layers-panel-slot',
       'generation-panel-slot',
       'reference-panel-slot',
-      'render-panel-slot',
-      'storage-panel-slot',
+      'export-panel-slot',
     ];
     const expectedVisibleByTab = {
       essentials: ['palette-panel-slot', 'brush-panel'],
       layers: ['layers-panel-slot'],
       ai: ['generation-panel-slot'],
       reference: ['reference-panel-slot'],
-      render: ['render-panel-slot'],
-      storage: ['storage-panel-slot'],
+      export: ['export-panel-slot'],
     };
     for (const [tab, expectedVisible] of Object.entries(expectedVisibleByTab)) {
       const hidden = getHiddenSlotIdsForTab(css, tab);
@@ -1039,7 +1036,8 @@ test('Palette shows Object Palette above Brush & Fill (no Layers/Global Prompts)
     assert.equal(refSlot.children[0], globalPanel, 'Global Style Prompts must be child 0 of Global Prompt tab');
     assert.equal(refSlot.children[1], refPanel, 'Style Reference must be child 1 of Global Prompt tab');
     assert.ok(genSlot.querySelector('#editor-connection-panel'));
-    assert.ok(storageSlot.querySelector('#storage-panel'));
+    assert.ok(exportSlot.querySelector('#final-render-panel'));
+    assert.equal(doc.getElementById('storage-panel'), null, 'Legacy .assetink.json storage panel is not mounted in editor');
 
     // 5. Material Prompt IME composition + Safari focus-retained switch (#73) still intact inside Palette
     const matPromptInput = doc.getElementById('input-material-prompt');
@@ -1147,8 +1145,7 @@ test('Tab switching preserves prompts, material, layer, reference image & streng
       'dock-tab-layers',
       'dock-tab-ai',
       'dock-tab-reference',
-      'dock-tab-render',
-      'dock-tab-storage',
+      'dock-tab-export',
       'dock-tab-reference',
       'dock-tab-reference', // collapse sidebar
       'dock-tab-essentials', // reopen sidebar
