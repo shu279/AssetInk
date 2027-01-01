@@ -25,7 +25,10 @@ Verifies `experiments/benchmark_prompt_suggestions.py` with Python 3.12 stdlib o
 
 from __future__ import annotations
 
+import contextlib
+from dataclasses import dataclass
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -35,12 +38,25 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from typing import Any, Sequence
 import zlib
 
 from experiments.benchmark_prompt_suggestions import (
+    PromptSuggestionBenchmarkConfig,
+    _aggregate_quality_report,
+    _render_summary_markdown,
+    build_arg_parser,
+    main as benchmark_main,
     resolve_benchmark_auxiliary_revisions,
+    run_prompt_suggestion_benchmark,
 )
+from server.inference.prompt_suggester import (
+    HeuristicLocalPromptSuggester,
+    PromptSuggestionRequest,
+    PromptSuggestionResult,
+)
+from server.inference.stub_engine import StubInferenceEngine
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CLI_SCRIPT = REPO_ROOT / "experiments" / "benchmark_prompt_suggestions.py"
@@ -210,6 +226,8 @@ class TestIssue158BenchmarkCliContract(unittest.TestCase):
         self.assertIn("--dry-run", proc.stdout)
         self.assertIn("--output-dir", proc.stdout)
         self.assertIn("--conditions", proc.stdout)
+        self.assertIn("--local-files-only", proc.stdout)
+        self.assertIn("--llm-model-id", proc.stdout)
         self.assertEqual(proc.stderr.strip(), "")
 
     def test_dry_run_outputs_and_no_repo_writes(self) -> None:
@@ -312,8 +330,27 @@ class TestIssue158BenchmarkCliContract(unittest.TestCase):
         self.assertEqual(q["contradiction_count"], 0)
         self.assertEqual(q["language_match_rate"], 1.0)
         self.assertEqual(q["empty_global_object_leak_count"], 0)
+        self.assertEqual(q["fallback_count"], 0)
+        self.assertEqual(q["fallback_rate"], 0.0)
+        self.assertEqual(q["non_fallback_count"], 8)
+        self.assertEqual(q["non_fallback_passed_count"], 8)
+        self.assertEqual(q["non_fallback_pass_rate"], 1.0)
+        self.assertEqual(q["non_fallback_conditional_pass_rate"], 1.0)
+        self.assertEqual(q["json_repaired_count"], 0)
         self.assertTrue(q["all_passed"])
         self.assertTrue(m["invariants"]["all_invariants_passed"])
+
+        for step in q["steps"]:
+            self.assertIs(step["fallback_used"], False)
+            self.assertIsNone(step["fallback_reason"])
+            self.assertIs(step["json_repaired"], False)
+            self.assertEqual(step["raw_candidate_count"], 3)
+
+        self.assertIn("| Fallback Used | JSON Repaired | Quality |", self.summary_text)
+        self.assertIn("Heuristic fallback rate: `0/8 (0.0%)`", self.summary_text)
+        self.assertIn("Non-fallback (real output) pass rate: `8/8 (100.0%)`", self.summary_text)
+        self.assertIn("JSON repaired steps: `0/8`", self.summary_text)
+        self.assertIs(m["config"]["local_files_only"], False)
 
     def test_all_emitted_pngs_valid_and_sha_verified(self) -> None:
         arts = self.manifest["artifacts"]
@@ -486,6 +523,392 @@ class TestIssue158BenchmarkCliContract(unittest.TestCase):
             self.assertTrue(gpu_aux["lcm_lora_sdxl"]["loaded"])
             self.assertEqual(gpu_aux["taesdxl"]["revision"], tae_sha)
             self.assertTrue(gpu_aux["taesdxl"]["loaded"])
+
+
+@dataclass(frozen=True)
+class _RepairedPromptSuggestionResult(PromptSuggestionResult):
+    """Subclass carrying `json_repaired=True` for pre- and post-merge compatibility."""
+
+    json_repaired: bool = True
+
+
+class TestIssue158FallbackAuditAndLocalFilesOnly(unittest.TestCase):
+    """Tests for honest fallback/non-fallback auditing and `--local-files-only` wiring."""
+
+    def test_mixed_fallback_json_repaired_and_local_files_only_wiring(self) -> None:
+        captured_img_configs: list[Any] = []
+        captured_llm_configs: list[Any] = []
+        heuristic = HeuristicLocalPromptSuggester()
+        heuristic.load()
+
+        class _FakeDiffusersEngine(StubInferenceEngine):
+            def __init__(self, cfg: Any) -> None:
+                captured_img_configs.append(cfg)
+                super().__init__(cfg)
+
+        class _FakeTransformersSuggester:
+            backend_name = "transformers"
+
+            def __init__(self, cfg: Any) -> None:
+                captured_llm_configs.append(cfg)
+                self.config = cfg
+                self.model_id = cfg.model_id
+                self.resolved_model_revision = "a" * 40
+                self._model = None
+
+            def load(self) -> dict[str, Any]:
+                return {"backend": "transformers", "model_id": self.model_id}
+
+            def unload(self) -> None:
+                pass
+
+            def suggest(self, request: PromptSuggestionRequest) -> PromptSuggestionResult:
+                base = heuristic.suggest(request)
+                req_id = request.request_id or ""
+                # Step index is encoded at the end of request_id ("...-s<idx>").
+                step_idx = int(req_id.rsplit("-s", 1)[-1])
+
+                # 4/8 steps fall back to heuristics with explicit reasons & raw counts
+                if step_idx in (0, 3):
+                    return PromptSuggestionResult(
+                        suggestions=base.suggestions,
+                        language=base.language,
+                        backend="transformers",
+                        model_id=self.model_id,
+                        latency_ms=12.5,
+                        fallback_used=True,
+                        fallback_reason="empty_or_invalid_llm_output",
+                        raw_candidate_count=0,
+                    )
+                if step_idx in (5, 7):
+                    return PromptSuggestionResult(
+                        suggestions=base.suggestions,
+                        language=base.language,
+                        backend="transformers",
+                        model_id=self.model_id,
+                        latency_ms=14.0,
+                        fallback_used=True,
+                        fallback_reason="partial_llm_output_2_of_3",
+                        raw_candidate_count=2,
+                    )
+                # 2/8 non-fallback steps repaired from minor LLM formatting quirks
+                if step_idx in (1, 4):
+                    return _RepairedPromptSuggestionResult(
+                        suggestions=base.suggestions,
+                        language=base.language,
+                        backend="transformers",
+                        model_id=self.model_id,
+                        latency_ms=11.0,
+                        fallback_used=False,
+                        fallback_reason=None,
+                        raw_candidate_count=3,
+                        json_repaired=True,
+                    )
+                # 1/8 non-fallback step with semantic contradiction on frosted glass (FAIL)
+                if step_idx == 2:
+                    return PromptSuggestionResult(
+                        suggestions=("透明なガラス", "乾いたコルクの栓", "丸みのある瓶の肩"),
+                        language="ja",
+                        backend="transformers",
+                        model_id=self.model_id,
+                        latency_ms=10.0,
+                        fallback_used=False,
+                        fallback_reason=None,
+                        raw_candidate_count=3,
+                    )
+                # 1/8 clean non-fallback passing step (plain PromptSuggestionResult)
+                return PromptSuggestionResult(
+                    suggestions=base.suggestions,
+                    language=base.language,
+                    backend="transformers",
+                    model_id=self.model_id,
+                    latency_ms=9.5,
+                    fallback_used=False,
+                    fallback_reason=None,
+                    raw_candidate_count=3,
+                )
+
+        with tempfile.TemporaryDirectory(prefix="assetink_i158_audit_") as td:
+            out_dir = Path(td) / "run_3b"
+            cfg = PromptSuggestionBenchmarkConfig(
+                output_dir=out_dir,
+                backend="diffusers",
+                device="cpu",
+                dtype="bf16",
+                size=64,
+                seed=42,
+                repeats=1,
+                warmup=False,
+                conditions=("input_priority",),
+                llm_backend="transformers",
+                llm_model_id="Qwen/Qwen2.5-3B-Instruct",
+                local_files_only=True,
+            )
+            with (
+                mock.patch(
+                    "experiments.benchmark_prompt_suggestions.DiffusersInferenceEngine",
+                    _FakeDiffusersEngine,
+                ),
+                mock.patch(
+                    "experiments.benchmark_prompt_suggestions.LocalTransformersPromptSuggester",
+                    _FakeTransformersSuggester,
+                ),
+            ):
+                exit_code, manifest, manifest_path = run_prompt_suggestion_benchmark(cfg)
+
+            self.assertEqual(exit_code, 0)
+            self.assertIsNotNone(manifest_path)
+
+            # Verify --local-files-only & multi-model ID passed cleanly to BOTH SDXL and LLM
+            self.assertEqual(len(captured_img_configs), 1)
+            self.assertTrue(captured_img_configs[0].local_files_only)
+            self.assertEqual(len(captured_llm_configs), 1)
+            self.assertTrue(captured_llm_configs[0].local_files_only)
+            self.assertEqual(captured_llm_configs[0].model_id, "Qwen/Qwen2.5-3B-Instruct")
+            self.assertIs(manifest["config"]["local_files_only"], True)
+            self.assertEqual(manifest["config"]["llm_model_id"], "Qwen/Qwen2.5-3B-Instruct")
+            self.assertIn("--local-files-only", manifest["command_line"])
+            self.assertIn("Qwen/Qwen2.5-3B-Instruct", manifest["command_line"])
+
+            # Verify aggregate fallback/non-fallback/json_repaired metrics in manifest
+            q = manifest["quality_report"]
+            self.assertEqual(q["total_steps"], 8)
+            self.assertEqual(q["fallback_count"], 4)
+            self.assertEqual(q["fallback_rate"], 0.5)
+            self.assertEqual(q["non_fallback_count"], 4)
+            self.assertEqual(q["non_fallback_passed_count"], 3)
+            self.assertEqual(q["non_fallback_pass_rate"], 0.375)
+            self.assertEqual(q["non_fallback_conditional_pass_rate"], 0.75)
+            self.assertEqual(q["json_repaired_count"], 2)
+            self.assertGreaterEqual(q["contradiction_count"], 1)
+            self.assertIs(q["all_passed"], False)
+            self.assertIs(manifest["invariants"]["quality_checks_passed"], False)
+            self.assertIs(manifest["invariants"]["all_invariants_passed"], False)
+
+            # Verify per-step audit fields
+            by_step = {s["step_id"]: s for s in q["steps"]}
+            self.assertIs(by_step["jp_mat_initial_bottle"]["fallback_used"], True)
+            self.assertEqual(
+                by_step["jp_mat_initial_bottle"]["fallback_reason"],
+                "empty_or_invalid_llm_output",
+            )
+            self.assertIs(by_step["jp_mat_initial_bottle"]["json_repaired"], False)
+            self.assertEqual(by_step["jp_mat_initial_bottle"]["raw_candidate_count"], 0)
+
+            self.assertIs(by_step["en_mat_initial_bottle"]["fallback_used"], True)
+            self.assertEqual(
+                by_step["en_mat_initial_bottle"]["fallback_reason"],
+                "partial_llm_output_2_of_3",
+            )
+            self.assertEqual(by_step["en_mat_initial_bottle"]["raw_candidate_count"], 2)
+
+            self.assertIs(by_step["jp_mat_tap_thick_glass"]["fallback_used"], False)
+            self.assertIsNone(by_step["jp_mat_tap_thick_glass"]["fallback_reason"])
+            self.assertIs(by_step["jp_mat_tap_thick_glass"]["json_repaired"], True)
+            self.assertEqual(by_step["jp_mat_tap_thick_glass"]["raw_candidate_count"], 3)
+
+            self.assertIs(by_step["jp_mat_edit_frosted_glass"]["fallback_used"], False)
+            self.assertIs(by_step["jp_mat_edit_frosted_glass"]["json_repaired"], False)
+            self.assertIs(by_step["jp_mat_edit_frosted_glass"]["quality"]["passed"], False)
+
+            # Verify summary.md surfaces headline fallback/non-fallback rates & table column
+            summary_md = (out_dir / "summary.md").read_text(encoding="utf-8")
+            self.assertIn("Qwen/Qwen2.5-3B-Instruct", summary_md)
+            self.assertIn("local_files_only=`True`", summary_md)
+            self.assertIn("Heuristic fallback rate: `4/8 (50.0%)`", summary_md)
+            self.assertIn("Non-fallback (real output) pass rate: `3/8 (37.5%)`", summary_md)
+            self.assertIn("non-fallback steps: `4/8`", summary_md)
+            self.assertIn("within non-fallback: `3/4 (75.0%)`", summary_md)
+            self.assertIn("JSON repaired steps: `2/8`", summary_md)
+            self.assertIn("| Fallback Used | JSON Repaired | Quality |", summary_md)
+            self.assertIn("`yes` (empty_or_invalid_llm_output)", summary_md)
+            self.assertIn("`yes` (partial_llm_output_2_of_3)", summary_md)
+            self.assertIn("`PASS (fallback)`", summary_md)
+            self.assertIn("`FAIL`", summary_md)
+
+    def test_aggregate_quality_report_empty_and_all_fallback_edge_cases(self) -> None:
+        empty = _aggregate_quality_report([])
+        self.assertEqual(empty["total_steps"], 0)
+        self.assertEqual(empty["fallback_count"], 0)
+        self.assertEqual(empty["fallback_rate"], 0.0)
+        self.assertEqual(empty["non_fallback_count"], 0)
+        self.assertEqual(empty["non_fallback_passed_count"], 0)
+        self.assertEqual(empty["non_fallback_pass_rate"], 0.0)
+        self.assertIsNone(empty["non_fallback_conditional_pass_rate"])
+        self.assertEqual(empty["json_repaired_count"], 0)
+
+        all_fb_steps = [
+            {
+                "step_id": f"step_{i}",
+                "field_kind": "material",
+                "material_name": "薬瓶",
+                "current_text": "",
+                "suggestions": ["厚手のガラス", "コルクの栓", "手書きのラベル"],
+                "fallback_used": True,
+                "fallback_reason": None if i == 0 else "empty_or_invalid_llm_output",
+                "json_repaired": False,
+                "raw_candidate_count": 0,
+                "quality": {
+                    "exact_count_3": True,
+                    "duplicate_count": 0,
+                    "contradiction_count": 0,
+                    "language_match": True,
+                    "empty_global_object_leak": False,
+                    "passed": True,
+                },
+            }
+            for i in range(4)
+        ]
+        agg = _aggregate_quality_report(all_fb_steps)
+        self.assertEqual(agg["total_steps"], 4)
+        self.assertEqual(agg["fallback_count"], 4)
+        self.assertEqual(agg["fallback_rate"], 1.0)
+        self.assertEqual(agg["non_fallback_count"], 0)
+        self.assertEqual(agg["non_fallback_passed_count"], 0)
+        self.assertEqual(agg["non_fallback_pass_rate"], 0.0)
+        self.assertIsNone(agg["non_fallback_conditional_pass_rate"])
+        self.assertEqual(agg["json_repaired_count"], 0)
+
+        # Render summary.md cleanly with 0 non-fallback steps and None fallback_reason
+        fake_manifest = {
+            "issue": 158,
+            "timestamp_utc": "2027-01-01T00:00:00+00:00",
+            "git_sha": "0" * 40,
+            "git_dirty": False,
+            "execution_mode": "gpu_diffusers",
+            "real_gpu_verified": True,
+            "command_line": "python3 experiments/benchmark_prompt_suggestions.py --local-files-only",
+            "gpu": {"device_name": "NVIDIA A100-SXM4-40GB", "available": True},
+            "model_revision": "b" * 40,
+            "auxiliary_model_revisions": {"prompt_llm": {"revision": "c" * 40}},
+            "config": {
+                "model_id": "stabilityai/stable-diffusion-xl-base-1.0",
+                "llm_backend": "transformers",
+                "llm_model_id": "Qwen/Qwen2.5-1.5B-Instruct",
+                "llm_quantization": "none",
+                "dtype": "bf16",
+                "size": 512,
+                "seed": 42,
+                "repeats": 1,
+                "conditions": [],
+                "local_files_only": True,
+            },
+            "conditions": {},
+            "quality_report": agg,
+        }
+        md = _render_summary_markdown(fake_manifest)
+        self.assertIn("Heuristic fallback rate: `4/4 (100.0%)`", md)
+        self.assertIn("Non-fallback (real output) pass rate: `0/4 (0.0%)`", md)
+        self.assertIn("within non-fallback: `0/0 (N/A)`", md)
+        self.assertIn("| `step_0` | `material` | `薬瓶` | `` | 厚手のガラス / コルクの栓 / 手書きのラベル | `yes` | `no` | `PASS (fallback)` |", md)
+
+    def test_cli_local_files_only_flag_parsing_and_dry_run_manifest(self) -> None:
+        parser = build_arg_parser()
+        default_args = parser.parse_args([])
+        self.assertIs(default_args.local_files_only, False)
+
+        parsed = parser.parse_args(
+            ["--local-files-only", "--llm-model-id", "Qwen/Qwen2.5-3B-Instruct"]
+        )
+        self.assertIs(parsed.local_files_only, True)
+        self.assertEqual(parsed.llm_model_id, "Qwen/Qwen2.5-3B-Instruct")
+
+        with tempfile.TemporaryDirectory(prefix="assetink_i158_lfo_") as td:
+            out_dir = Path(td) / "run"
+            stdout_buf = io.StringIO()
+            with contextlib.redirect_stdout(stdout_buf):
+                rc = benchmark_main(
+                    [
+                        "--dry-run",
+                        "--local-files-only",
+                        "--size",
+                        "64",
+                        "--repeats",
+                        "1",
+                        "--no-warmup",
+                        "--conditions",
+                        "input_priority",
+                        "--output-dir",
+                        str(out_dir),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertIs(manifest["config"]["local_files_only"], True)
+            self.assertIn("--local-files-only", manifest["command_line"])
+            summary = (out_dir / "summary.md").read_text(encoding="utf-8")
+            self.assertIn("local_files_only=`True`", summary)
+
+            # Also verify CLI main() wires --local-files-only & --llm-model-id through
+            # to BOTH DiffusersInferenceEngine and LocalTransformersPromptSuggester configs.
+            captured_img: list[Any] = []
+            captured_llm: list[Any] = []
+            heuristic = HeuristicLocalPromptSuggester()
+            heuristic.load()
+
+            class _MockDiffusers(StubInferenceEngine):
+                def __init__(self, cfg: Any) -> None:
+                    captured_img.append(cfg)
+                    super().__init__(cfg)
+
+            class _MockTransformers:
+                backend_name = "transformers"
+
+                def __init__(self, cfg: Any) -> None:
+                    captured_llm.append(cfg)
+                    self.model_id = cfg.model_id
+                    self.resolved_model_revision = "d" * 40
+                    self._model = None
+
+                def load(self) -> dict[str, Any]:
+                    return {"backend": "transformers", "model_id": self.model_id}
+
+                def unload(self) -> None:
+                    pass
+
+                def suggest(self, req: PromptSuggestionRequest) -> PromptSuggestionResult:
+                    return heuristic.suggest(req)
+
+            gpu_out_dir = Path(td) / "run_cli_wired"
+            with (
+                mock.patch(
+                    "experiments.benchmark_prompt_suggestions.DiffusersInferenceEngine",
+                    _MockDiffusers,
+                ),
+                mock.patch(
+                    "experiments.benchmark_prompt_suggestions.LocalTransformersPromptSuggester",
+                    _MockTransformers,
+                ),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc2 = benchmark_main(
+                    [
+                        "--backend",
+                        "diffusers",
+                        "--device",
+                        "cpu",
+                        "--llm-backend",
+                        "transformers",
+                        "--llm-model-id",
+                        "Qwen/Qwen2.5-3B-Instruct",
+                        "--local-files-only",
+                        "--size",
+                        "64",
+                        "--repeats",
+                        "1",
+                        "--no-warmup",
+                        "--conditions",
+                        "input_priority",
+                        "--output-dir",
+                        str(gpu_out_dir),
+                    ]
+                )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(len(captured_img), 1)
+            self.assertTrue(captured_img[0].local_files_only)
+            self.assertEqual(len(captured_llm), 1)
+            self.assertTrue(captured_llm[0].local_files_only)
+            self.assertEqual(captured_llm[0].model_id, "Qwen/Qwen2.5-3B-Instruct")
 
 
 if __name__ == "__main__":

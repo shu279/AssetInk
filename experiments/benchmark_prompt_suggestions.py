@@ -711,6 +711,11 @@ def _run_condition_trial(
                     input_confirm_samples.append(elapsed_ms)
                     assert isinstance(res, PromptSuggestionResult)
                     qual = evaluate_suggestion_quality(s_req, res.suggestions)
+                    raw_cand_count = getattr(res, "raw_candidate_count", None)
+                    if raw_cand_count is None:
+                        raw_cand_count = len(res.suggestions)
+                    raw_fb_reason = getattr(res, "fallback_reason", None)
+                    fallback_reason = str(raw_fb_reason) if raw_fb_reason else None
                     step_outputs.append(
                         {
                             "step_id": step.step_id,
@@ -721,7 +726,10 @@ def _run_condition_trial(
                             "suggestions": list(res.suggestions),
                             "language": res.language,
                             "backend": res.backend,
-                            "fallback_used": res.fallback_used,
+                            "fallback_used": bool(getattr(res, "fallback_used", False)),
+                            "fallback_reason": fallback_reason,
+                            "json_repaired": bool(getattr(res, "json_repaired", False)),
+                            "raw_candidate_count": int(raw_cand_count),
                             "suggest_wall_ms": round(elapsed_ms, 3),
                             "model_latency_ms": round(res.latency_ms, 3),
                             "quality": qual,
@@ -908,6 +916,13 @@ def _aggregate_quality_report(
             "contradiction_count": 0,
             "language_match_rate": 0.0,
             "empty_global_object_leak_count": 0,
+            "fallback_count": 0,
+            "fallback_rate": 0.0,
+            "non_fallback_count": 0,
+            "non_fallback_passed_count": 0,
+            "non_fallback_pass_rate": 0.0,
+            "non_fallback_conditional_pass_rate": None,
+            "json_repaired_count": 0,
             "all_passed": False,
             "steps": [],
         }
@@ -919,6 +934,24 @@ def _aggregate_quality_report(
     obj_leaks = sum(
         1 for s in representative_steps if s["quality"]["empty_global_object_leak"]
     )
+    fallback_count = sum(
+        1 for s in representative_steps if bool(s.get("fallback_used", False))
+    )
+    non_fallback_steps = [
+        s for s in representative_steps if not bool(s.get("fallback_used", False))
+    ]
+    non_fallback_count = len(non_fallback_steps)
+    non_fallback_passed_count = sum(
+        1 for s in non_fallback_steps if bool(s["quality"]["passed"])
+    )
+    non_fallback_conditional_pass_rate = (
+        round(non_fallback_passed_count / non_fallback_count, 4)
+        if non_fallback_count > 0
+        else None
+    )
+    json_repaired_count = sum(
+        1 for s in representative_steps if bool(s.get("json_repaired", False))
+    )
     all_passed = all(bool(s["quality"]["passed"]) for s in representative_steps)
 
     return {
@@ -928,6 +961,13 @@ def _aggregate_quality_report(
         "contradiction_count": contras,
         "language_match_rate": round(lang_ok / total, 4),
         "empty_global_object_leak_count": obj_leaks,
+        "fallback_count": fallback_count,
+        "fallback_rate": round(fallback_count / total, 4),
+        "non_fallback_count": non_fallback_count,
+        "non_fallback_passed_count": non_fallback_passed_count,
+        "non_fallback_pass_rate": round(non_fallback_passed_count / total, 4),
+        "non_fallback_conditional_pass_rate": non_fallback_conditional_pass_rate,
+        "json_repaired_count": json_repaired_count,
         "all_passed": all_passed,
         "steps": list(representative_steps),
     }
@@ -962,8 +1002,10 @@ def _render_summary_markdown(manifest: dict[str, Any]) -> str:
             f"- Device: `{gpu['device_name']}` (CUDA available=`{gpu['available']}`)",
             f"- Image model: `{manifest['config']['model_id']}` (`model_revision={manifest['model_revision']}`)",
             f"- Prompt LLM: `{manifest['config']['llm_model_id']}` "
-            f"(`revision={manifest['auxiliary_model_revisions']['prompt_llm']['revision']}`, "
-            f"quantization=`{manifest['config']['llm_quantization']}`, dtype=`{manifest['config']['dtype']}`)",
+            f"(backend=`{manifest['config']['llm_backend']}`, "
+            f"revision=`{manifest['auxiliary_model_revisions']['prompt_llm']['revision']}`, "
+            f"quantization=`{manifest['config']['llm_quantization']}`, dtype=`{manifest['config']['dtype']}`, "
+            f"local_files_only=`{manifest['config'].get('local_files_only', False)}`)",
             f"- Canvas size: `{manifest['config']['size']}x{manifest['config']['size']}` | "
             f"Seed: `{manifest['config']['seed']}` | Warm repeats: `{manifest['config']['repeats']}`",
             "",
@@ -1008,28 +1050,61 @@ def _render_summary_markdown(manifest: dict[str, Any]) -> str:
         )
 
     q = manifest["quality_report"]
+    total_steps = int(q["total_steps"])
+    passed_steps = sum(1 for s in q["steps"] if bool(s["quality"]["passed"]))
+    fallback_count = int(q.get("fallback_count", 0))
+    fallback_rate = float(q.get("fallback_rate", 0.0))
+    non_fallback_count = int(q.get("non_fallback_count", total_steps - fallback_count))
+    non_fallback_passed_count = int(q.get("non_fallback_passed_count", 0))
+    non_fallback_pass_rate = float(q.get("non_fallback_pass_rate", 0.0))
+    json_repaired_count = int(q.get("json_repaired_count", 0))
+    if non_fallback_count > 0:
+        within_non_fb = (
+            f"{non_fallback_passed_count}/{non_fallback_count} "
+            f"({(non_fallback_passed_count / non_fallback_count) * 100:.1f}%)"
+        )
+    else:
+        within_non_fb = "0/0 (N/A)"
+
     lines.extend(
         [
             "",
             "## Suggestion Quality Checks (JP + EN Scripted Sequence)",
             "",
-            f"- Total steps evaluated: `{q['total_steps']}`",
+            f"- Total steps evaluated: `{total_steps}`",
+            f"- Overall quality checks passed (incl. fallback): `{passed_steps}/{total_steps}` (`all_passed={q['all_passed']}`)",
+            f"- Heuristic fallback rate: `{fallback_count}/{total_steps} ({fallback_rate * 100:.1f}%)`",
+            f"- Non-fallback (real output) pass rate: `{non_fallback_passed_count}/{total_steps} ({non_fallback_pass_rate * 100:.1f}%)` "
+            f"| non-fallback steps: `{non_fallback_count}/{total_steps}` | within non-fallback: `{within_non_fb}`",
+            f"- JSON repaired steps: `{json_repaired_count}/{total_steps}`",
             f"- Exact 3-chip rate: `{q['exact_count_3_rate'] * 100:.1f}%`",
             f"- Duplicate count: `{q['duplicate_count']}`",
             f"- Contradiction count: `{q['contradiction_count']}`",
             f"- Language match rate: `{q['language_match_rate'] * 100:.1f}%`",
             f"- Empty global object leaks: `{q['empty_global_object_leak_count']}`",
             "",
-            "| Step | Field | Material | Current Text | 3 Suggestions | Quality |",
-            "| --- | --- | --- | --- | --- | --- |",
+            "| Step | Field | Material | Current Text | 3 Suggestions | Fallback Used | JSON Repaired | Quality |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- |",
         ]
     )
     for step in q["steps"]:
-        chips = " / ".join(step["suggestions"])
-        status = "PASS" if step["quality"]["passed"] else "FAIL"
+        chips = " / ".join(step["suggestions"]).replace("|", "\\|")
+        fb_used = bool(step.get("fallback_used", False))
+        fb_reason = step.get("fallback_reason")
+        if fb_used:
+            reason_clean = str(fb_reason).replace("|", "\\|") if fb_reason else None
+            fb_cell = f"`yes` ({reason_clean})" if reason_clean else "`yes`"
+        else:
+            fb_cell = "`no`"
+        repaired_cell = "`yes`" if bool(step.get("json_repaired", False)) else "`no`"
+        passed = bool(step["quality"]["passed"])
+        if fb_used:
+            status = "PASS (fallback)" if passed else "FAIL (fallback)"
+        else:
+            status = "PASS" if passed else "FAIL"
         lines.append(
             f"| `{step['step_id']}` | `{step['field_kind']}` | `{step['material_name']}` | "
-            f"`{step['current_text']}` | {chips} | `{status}` |"
+            f"`{step['current_text']}` | {chips} | {fb_cell} | {repaired_cell} | `{status}` |"
         )
 
     lines.extend(
@@ -1083,6 +1158,8 @@ def _build_reproduce_command(config: PromptSuggestionBenchmarkConfig) -> str:
         )
     if not config.warmup:
         cmd.append("--no-warmup")
+    if config.local_files_only:
+        cmd.append("--local-files-only")
     if config.model_revision:
         cmd.extend(["--model-revision", config.model_revision])
     if config.llm_model_revision:
@@ -1146,6 +1223,7 @@ def run_prompt_suggestion_benchmark(
             "preview_steps": config.preview_steps,
             "finish_steps": config.finish_steps,
             "strength": config.strength,
+            "local_files_only": config.local_files_only,
         },
         "environment": _collect_environment_info(),
         "gpu": {
