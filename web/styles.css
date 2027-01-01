@@ -560,6 +560,8 @@ input[type="range"] {
 }
 
 .diag-stat-card {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
   background: var(--bg-surface);
   border: 1px solid var(--border);
   border-radius: 6px;

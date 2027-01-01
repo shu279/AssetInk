@@ -236,18 +236,10 @@ export function createAssetInkApp(root = document) {
       empty.textContent = 'キャンバスに線を描くと記録されます。';
       diagStatsTable.appendChild(empty);
     } else {
-      const fmtRange = (r, digits) =>
-        r.samples === 0
-          ? '-'
-          : `${r.min.toFixed(digits)}..${r.max.toFixed(digits)} [${r.varies ? '変化あり' : '一定'}]`;
       for (const s of entries) {
         const card = document.createElement('div');
         card.className = 'diag-stat-card';
-        card.textContent = [
-          `type: ${s.pointerType}  (down:${s.downCount} move:${s.moveCount} up:${s.upCount} cancel:${s.cancelCount})`,
-          `pressure: ${fmtRange(s.pressure, 3)}`,
-          `tiltX: ${fmtRange(s.tiltX, 1)}  tiltY: ${fmtRange(s.tiltY, 1)}  coalescedMax: ${s.maxCoalesced}`,
-        ].join('\n');
+        card.textContent = engine.diagnostics.formatPointerStatSummary(s);
         diagStatsTable.appendChild(card);
       }
     }
