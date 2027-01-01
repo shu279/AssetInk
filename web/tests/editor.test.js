@@ -511,6 +511,8 @@ test('3. /health 4状態遷移 (starting / ready / busy / error) と /capabiliti
     currentHealthStatus = 'ready';
     await h.manager.refreshHealth();
     assertEqual(h.manager.serverStatus, 'ready', 'transitioned to ready');
+    assertEqual(h.topbarSlot.querySelector('#editor-topbar-status-text').textContent,
+      '接続済み (gpu)', 'real GPU detected even on the default mock URL');
     assertEqual(h.manager.isGeneratable(), true, 'generatable when ready');
     assert(
       !h.generationSlot.querySelector('#editor-neg-prompt-note').classList.contains('is-hidden'),
@@ -994,8 +996,9 @@ test('8. サーバー切替・再接続・切断後の接続世代 (connectionEp
 
 test('9. UIパネル操作統合テスト（登録フォーム・エラーバナー切替・停止/再開・プレビュー開閉）', async () => {
   const previewPng = makeSolidPngBase64(96, 96, 'rgba(130, 110, 230, 1)');
+  let mockStatus = 'ready';
   const mockFetch = async (url, init = {}) => {
-    if (url.endsWith('/health')) return makeJsonResponse(200, makeHealthBody('ready', { serverKind: 'mock' }));
+    if (url.endsWith('/health')) return makeJsonResponse(200, makeHealthBody(mockStatus, { serverKind: 'mock' }));
     if (url.endsWith('/capabilities')) return makeJsonResponse(200, makeCapabilitiesBody());
     if (url.endsWith('/generate')) {
       const payload = JSON.parse(init.body);
@@ -1041,6 +1044,15 @@ test('9. UIパネル操作統合テスト（登録フォーム・エラーバナ
       'topbar status pill reflects ready state'
     );
 
+    const badge = h.topbarSlot.querySelector('#editor-topbar-status-text');
+    assert(badge.textContent.includes('AI生成なし'), 'custom URL serving mock warns that AI is off');
+
+    mockStatus = 'busy';
+    await h.manager.refreshHealth();
+    assert(badge.textContent.includes('AI生成なし'), 'test warning remains visible while busy');
+    mockStatus = 'ready';
+    await h.manager.refreshHealth();
+
     // Click manual test send even while auto-preview is paused
     h.generationSlot.querySelector('#editor-btn-test-send').click();
     await waitFor(() => h.manager.lastPreview !== null, {
@@ -1050,6 +1062,9 @@ test('9. UIパネル操作統合テスト（登録フォーム・エラーバナ
       !h.generationSlot.querySelector('#editor-preview-card').classList.contains('is-hidden'),
       'preview card displayed'
     );
+
+    const meta = h.generationSlot.querySelector('#editor-preview-meta').textContent;
+    assert(meta.includes('AI生成なし') && !meta.includes('gpu '), 'mock processing is not GPU time');
 
     // Click close preview button
     h.generationSlot.querySelector('#editor-btn-clear-preview').click();

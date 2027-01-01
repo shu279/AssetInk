@@ -837,7 +837,11 @@ export class AutoPreviewScheduler {
     }
 
     // res.status === 'completed'
-    const serverTimings = res.data && res.data.timings ? { ...res.data.timings } : null;
+    // Keep the raw API timing even for test runs, but never count it as GPU work.
+    const serverMetrics = {
+      server_is_test: res.testServer,
+      server_timings: res.data && res.data.timings ? { ...res.data.timings } : null,
+    };
 
     // 1st freshness gate BEFORE async PNG decode
     const preCheck = this._checkFreshness(tracker, entry);
@@ -866,7 +870,7 @@ export class AutoPreviewScheduler {
         decode_render_ms: null,
         send_to_display_ms: null,
         edit_to_display_ms: null,
-        server_timings: serverTimings,
+        ...serverMetrics,
       });
       maybeFollowUpCoalesced();
       this._emitState();
@@ -902,7 +906,7 @@ export class AutoPreviewScheduler {
         decode_render_ms: null,
         send_to_display_ms: null,
         edit_to_display_ms: null,
-        server_timings: serverTimings,
+        ...serverMetrics,
       });
       maybeFollowUpCoalesced();
       this._emitState();
@@ -936,7 +940,7 @@ export class AutoPreviewScheduler {
         decode_render_ms: null,
         send_to_display_ms: null,
         edit_to_display_ms: null,
-        server_timings: serverTimings,
+        ...serverMetrics,
       });
       maybeFollowUpCoalesced();
       this._emitState();
@@ -980,7 +984,7 @@ export class AutoPreviewScheduler {
         decode_render_ms: null,
         send_to_display_ms: null,
         edit_to_display_ms: null,
-        server_timings: serverTimings,
+        ...serverMetrics,
       });
       maybeFollowUpCoalesced();
       this._emitState();
@@ -1012,7 +1016,7 @@ export class AutoPreviewScheduler {
       decode_render_ms: roundMs(displayedAtMs - responseAtMs),
       send_to_display_ms: roundMs(displayedAtMs - entry.sentAtMs),
       edit_to_display_ms: roundMs(displayedAtMs - entry.editAtMs),
-      server_timings: serverTimings,
+      ...serverMetrics,
     };
     this._recordMetric(metric);
     maybeFollowUpCoalesced();
@@ -1050,7 +1054,7 @@ export class AutoPreviewScheduler {
         poll_wait_ms: summarizeTimingSeries(applied.map((r) => r.poll_wait_ms)),
         decode_render_ms: summarizeTimingSeries(applied.map((r) => r.decode_render_ms)),
         server_gpu_ms: summarizeTimingSeries(
-          applied.map((r) => (r.server_timings ? r.server_timings.gpu_ms : NaN))
+          applied.map((r) => (!r.server_is_test && r.server_timings ? r.server_timings.gpu_ms : NaN))
         ),
         server_total_ms: summarizeTimingSeries(
           applied.map((r) => (r.server_timings ? r.server_timings.total_ms : NaN))
@@ -1083,10 +1087,10 @@ export class AutoPreviewScheduler {
     ];
 
     for (const r of snap.records) {
-      const gpuMs = r.server_timings ? r.server_timings.gpu_ms : null;
+      const gpuMs = r.server_is_test ? 'テスト' : fmt(r.server_timings?.gpu_ms);
       const outLabel = r.discard_reason ? `${r.outcome} (${r.discard_reason})` : r.outcome;
       lines.push(
-        `| \`${r.request_id}\` | \`${r.layer_id}\` | ${r.edit_revision} | ${r.settings_version} | ${fmt(r.edit_to_display_ms)} | ${fmt(r.send_to_display_ms)} | ${fmt(gpuMs)} | ${outLabel} |`
+        `| \`${r.request_id}\` | \`${r.layer_id}\` | ${r.edit_revision} | ${r.settings_version} | ${fmt(r.edit_to_display_ms)} | ${fmt(r.send_to_display_ms)} | ${gpuMs} | ${outLabel} |`
       );
     }
 
