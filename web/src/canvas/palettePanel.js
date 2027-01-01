@@ -10,7 +10,6 @@
  */
 
 import { clamp } from './coordinates.js';
-import { TOOLS } from './engine.js';
 import { MIN_BRUSH_SIZE, MAX_BRUSH_SIZE } from './stroke.js';
 import { hexToHsv, hsvToHex } from './paletteStore.js';
 import { setTooltipAttrs } from '../ui/tooltip.js';
@@ -365,7 +364,7 @@ export function createGlobalPromptPanel(engine) {
   };
 }
 
-function createBrushControl(doc, { id, label, min, max, preview, description, onChange }) {
+function createBrushControl(doc, { id, label, min, max, description, onChange }) {
   const block = doc.createElement('div');
   block.className = 'control-block';
   const header = doc.createElement('div');
@@ -390,15 +389,7 @@ function createBrushControl(doc, { id, label, min, max, preview, description, on
     input.step = '1';
   }
 
-  if (preview) {
-    const inline = doc.createElement('div');
-    inline.className = 'size-inline';
-    inline.appendChild(preview);
-    inline.appendChild(number);
-    header.appendChild(inline);
-  } else {
-    header.appendChild(number);
-  }
+  header.appendChild(number);
   block.appendChild(header);
   block.appendChild(slider);
 
@@ -584,16 +575,11 @@ export function createPalettePanel(
     },
   });
 
-  const sizeDot = doc.createElement('span');
-  sizeDot.id = 'size-preview-dot';
-  sizeDot.className = 'size-preview-dot';
-  sizeDot.setAttribute('aria-hidden', 'true');
   const size = createBrushControl(doc, {
     id: 'input-size',
     label: 'Size (px)',
     min: MIN_BRUSH_SIZE,
     max: MAX_BRUSH_SIZE,
-    preview: sizeDot,
     onChange: (px) => engine.setBrushSize(px),
   });
 
@@ -1398,9 +1384,6 @@ export function createPalettePanel(
     matSwatches.style.setProperty?.('--swatch-opacity', String(engine.brushOpacity));
     size.sync(engine.brushSize);
     tolerance.sync(engine.fillTolerance);
-    const dotPx = clamp(engine.brushSize, 4, 24);
-    sizeDot.style.width = sizeDot.style.height = `${dotPx}px`;
-    sizeDot.style.backgroundColor = engine.tool === TOOLS.ERASER ? '#dc2626' : engine.brushColor;
     overlayCb.checked = engine.showSemanticOverlay;
   }
 

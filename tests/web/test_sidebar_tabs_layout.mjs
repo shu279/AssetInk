@@ -1012,8 +1012,15 @@ test('Object groups brush and fill controls in order and keeps them synchronized
     assert.ok(brush.children[1] === pressure.parentNode);
     assert.equal(brush.children[brush.children.length - 1].id, 'btn-toggle-diagnostics');
     assert.ok(opacity.querySelector('#input-material-opacity-num'));
-    assert.ok(size.querySelector('#input-size-num'));
-    assert.ok(size.querySelector('#size-preview-dot'));
+    const sizeHeader = size.querySelector('.control-header');
+    const sizeNum = size.querySelector('#input-size-num');
+    assert.deepEqual(Array.from(sizeHeader.children, el => el.tagName), ['LABEL', 'INPUT']);
+    assert.equal(sizeHeader.children[1], sizeNum);
+    assert.equal(size.querySelector('#size-preview-dot'), null);
+    sizeNum.value = '70';
+    sizeNum.dispatchEvent({ type: 'change', bubbles: true });
+    assert.equal(app.engine.brushSize, 70);
+    assert.equal(size.querySelector('#input-size').value, '70');
     for (const id of [
       'input-material-opacity', 'input-material-opacity-num', 'input-size', 'input-size-num',
       'input-fill-tolerance', 'input-fill-tolerance-num', 'input-show-semantic-overlay',
