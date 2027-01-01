@@ -14,6 +14,7 @@ import {
   resizeViewport,
   screenToCanvas,
   canvasToScreen,
+  canvasRectToScreenRect,
   setViewportZoom,
   zoomAtPoint,
 } from './coordinates.js';
@@ -41,6 +42,18 @@ import {
   computeSelectionFillMask,
   applyFillToLayerData,
 } from './fill.js';
+import {
+  TRANSFORM_HANDLES,
+  computeTargetBounds,
+  extractTransformTarget,
+  computeMovedRect,
+  computeScaledRect,
+  getTransformHandlePositions,
+  hitTestTransformBox,
+  isTransformDirty,
+  computeTransformDirtyRect,
+  composeTransformedLayer,
+} from './transform.js';
 
 // Sidecar on Chrome can release capture 2–3 ms before pointerup, a few CSS pixels apart.
 const PEN_LIFT_WAIT_MS = 24;
@@ -50,6 +63,7 @@ export const TOOLS = Object.freeze({
   BRUSH: 'brush',
   ERASER: 'eraser',
   FILL: 'fill',
+  MOVE: 'move',
   PAN: 'pan',
 });
 
@@ -150,6 +164,8 @@ export class CanvasEngine {
     this.showPreviews = true;
     this.showSemanticOverlay = false;
     this._selectionMaskProvider = null;
+    this._selectionController = null;
+    this._unsubSelectionController = null;
 
     // Active interaction state
     this._pendingPenLift = null;
@@ -158,6 +174,9 @@ export class CanvasEngine {
     this._activeStrokeSawButtons = false;
     this._activeStrokeId = 0;
     this._currentStrokeMeta = null;
+    this._transformSession = null;
+    this._transformHoverHit = null;
+    this._displayTransformBounds = undefined;
     this._panState = null;
     this._panSawButtons = false;
     this._trackedPointers = new Map();
@@ -204,6 +223,7 @@ export class CanvasEngine {
       this._emit('diagnostics', this.diagnostics.getSnapshot());
     });
     this._unsubLayers = this.layerStore.subscribe((event) => {
+      this._displayTransformBounds = undefined;
       this._emit('layers', event);
       this._emit('state', this.getState());
     });
@@ -809,6 +829,8 @@ export class CanvasEngine {
     if (this.tool === tool) return;
     this.interruptActiveStroke('tool-change');
     this.tool = tool;
+    this._transformHoverHit = null;
+    this._displayTransformBounds = undefined;
     this._emit('state', this.getState());
     this.scheduleRender();
   }
@@ -857,6 +879,39 @@ export class CanvasEngine {
    */
   setSelectionMaskProvider(providerFn) {
     this._selectionMaskProvider = typeof providerFn === 'function' ? providerFn : null;
+    this._displayTransformBounds = undefined;
+  }
+
+  /**
+   * Register the active selection controller (LassoTool) so Move/Transform can snapshot,
+   * transform, cancel-restore, and Undo/Redo selection contours in lockstep with pixels.
+   */
+  setSelectionController(controller) {
+    if (this._unsubSelectionController) {
+      this._unsubSelectionController();
+      this._unsubSelectionController = null;
+    }
+    this._selectionController = controller || null;
+    if (controller && typeof controller.getRegionMaskCanvas === 'function') {
+      this._selectionMaskProvider = () => controller.getRegionMaskCanvas();
+    }
+    if (controller && typeof controller.subscribe === 'function') {
+      this._unsubSelectionController = controller.subscribe(() => {
+        this._displayTransformBounds = undefined;
+        if (this.tool === TOOLS.MOVE && !this._transformSession) {
+          this.scheduleRender();
+        }
+      });
+    }
+    this._displayTransformBounds = undefined;
+  }
+
+  isSelectionToolActive() {
+    return Boolean(
+      this._selectionController &&
+        typeof this._selectionController.isActive === 'function' &&
+        this._selectionController.isActive()
+    );
   }
 
   getSelectionMaskCanvas() {
@@ -866,6 +921,648 @@ export class CanvasEngine {
     } catch {
       return null;
     }
+  }
+
+  // --- Move & Aspect-Ratio Transform Tool (Issue #89) ---
+
+  _makeImageData(data, width, height) {
+    return typeof ImageData !== 'undefined'
+      ? new ImageData(data, width, height)
+      : { data, width, height };
+  }
+
+  /**
+   * Compute exact tight canvas-pixel bounding box for the current Move/Transform target:
+   * - No active selection: all non-transparent pixels (`drawingA > 0 || committedA > 0`) on active layer.
+   * - Active selection: strictly non-transparent pixels inside the selection mask on active layer.
+   * - Empty target (or empty selection): returns `null` (NEVER falls back to full layer!).
+   */
+  getTransformTargetBounds(regionMaskCanvas = undefined) {
+    const layer = this.layerStore.getActiveLayer();
+    if (!layer) return null;
+    const w = this.layerStore.width;
+    const h = this.layerStore.height;
+    const resolvedMask =
+      regionMaskCanvas !== undefined ? regionMaskCanvas : this.getSelectionMaskCanvas();
+    const regionMaskData = this._extractRegionMaskData(resolvedMask);
+    const drawingData = layer.drawingCtx.getImageData(0, 0, w, h).data;
+    const committedData = layer.committedCtx.getImageData(0, 0, w, h).data;
+    const res = computeTargetBounds({
+      drawingData,
+      committedData,
+      width: w,
+      height: h,
+      regionMaskData,
+    });
+    return res.empty ? null : res.bounds;
+  }
+
+  hasActiveTransform() {
+    return Boolean(this._transformSession);
+  }
+
+  getTransformState() {
+    const s = this._transformSession;
+    if (!s) {
+      return {
+        active: false,
+        isDragging: false,
+        isDirty: false,
+        dragMode: null,
+        layerId: this.layerStore.activeLayerId,
+        hasSelection: Boolean(this.getSelectionMaskCanvas()),
+        sourceBounds: null,
+        currentBounds: null,
+        deltaX: 0,
+        deltaY: 0,
+        scale: 1,
+      };
+    }
+    return {
+      active: true,
+      isDragging: Boolean(s.drag),
+      isDirty: Boolean(s.isDirty),
+      dragMode: s.drag ? s.drag.mode : null,
+      layerId: s.layerId,
+      hasSelection: s.hasSelection,
+      sourceBounds: { ...s.sourceBounds },
+      currentBounds: { ...s.currentBounds },
+      deltaX: s.currentBounds.x - s.sourceBounds.x,
+      deltaY: s.currentBounds.y - s.sourceBounds.y,
+      scale: s.sourceBounds.width > 0 ? s.currentBounds.width / s.sourceBounds.width : 1,
+    };
+  }
+
+  /**
+   * Lift target pixels (`drawingCanvas`, `committedCanvas`, `semanticMask`) and snapshot any
+   * active selection to start a live, non-destructive Move/Transform session.
+   * Returns `{ ok: false, reason: 'empty_selection' | 'empty_layer' }` when target has 0 pixels.
+   */
+  beginTransform(regionMaskCanvas = undefined) {
+    if (this._transformSession) {
+      return {
+        ok: true,
+        layerId: this._transformSession.layerId,
+        sourceBounds: { ...this._transformSession.sourceBounds },
+        currentBounds: { ...this._transformSession.currentBounds },
+      };
+    }
+
+    const layer = this.layerStore.getActiveLayer();
+    if (!layer) {
+      return { ok: false, reason: 'no_layer' };
+    }
+
+    const w = this.layerStore.width;
+    const h = this.layerStore.height;
+    const resolvedMask =
+      regionMaskCanvas !== undefined ? regionMaskCanvas : this.getSelectionMaskCanvas();
+    const hasSelection = Boolean(resolvedMask);
+    const regionMaskData = this._extractRegionMaskData(resolvedMask);
+
+    const drawingData = layer.drawingCtx.getImageData(0, 0, w, h).data;
+    const committedData = layer.committedCtx.getImageData(0, 0, w, h).data;
+    const extracted = extractTransformTarget({
+      drawingData,
+      committedData,
+      semanticMaskData: layer.semanticMask.data,
+      width: w,
+      height: h,
+      regionMaskData,
+    });
+
+    if (extracted.empty || !extracted.sourceBounds) {
+      return {
+        ok: false,
+        reason: hasSelection ? 'empty_selection' : 'empty_layer',
+      };
+    }
+
+    const bw = extracted.sourceBounds.width;
+    const bh = extracted.sourceBounds.height;
+
+    // Pre-composite base (remaining) layer and lifted floating artwork once for crisp 60fps preview.
+    const baseCompositeCanvas = createOffscreenCanvas(w, h);
+    const baseCompCtx = baseCompositeCanvas.getContext('2d', { willReadFrequently: true });
+    baseCompCtx.putImageData(this._makeImageData(extracted.baseCommittedData, w, h), 0, 0);
+    const tmpBaseDraw = createOffscreenCanvas(w, h);
+    tmpBaseDraw
+      .getContext('2d', { willReadFrequently: true })
+      .putImageData(this._makeImageData(extracted.baseDrawingData, w, h), 0, 0);
+    baseCompCtx.drawImage(tmpBaseDraw, 0, 0);
+
+    const liftedCompositeCanvas = createOffscreenCanvas(bw, bh);
+    const liftCompCtx = liftedCompositeCanvas.getContext('2d', { willReadFrequently: true });
+    liftCompCtx.putImageData(this._makeImageData(extracted.liftedCommittedData, bw, bh), 0, 0);
+    const tmpLiftDraw = createOffscreenCanvas(bw, bh);
+    tmpLiftDraw
+      .getContext('2d', { willReadFrequently: true })
+      .putImageData(this._makeImageData(extracted.liftedDrawingData, bw, bh), 0, 0);
+    liftCompCtx.drawImage(tmpLiftDraw, 0, 0);
+
+    const beforeSelection =
+      hasSelection &&
+      this._selectionController &&
+      typeof this._selectionController.captureSelectionSnapshot === 'function'
+        ? this._selectionController.captureSelectionSnapshot()
+        : null;
+
+    this._transformSession = {
+      layerId: layer.id,
+      width: w,
+      height: h,
+      hasSelection,
+      beforeSelection,
+      sourceBounds: { ...extracted.sourceBounds },
+      currentBounds: { ...extracted.sourceBounds },
+      baseDrawingData: extracted.baseDrawingData,
+      baseCommittedData: extracted.baseCommittedData,
+      baseSemanticData: extracted.baseSemanticData,
+      liftedDrawingData: extracted.liftedDrawingData,
+      liftedCommittedData: extracted.liftedCommittedData,
+      liftedSemanticData: extracted.liftedSemanticData,
+      baseCompositeCanvas,
+      liftedCompositeCanvas,
+      isDirty: false,
+      drag: null,
+    };
+    this._displayTransformBounds = { ...extracted.sourceBounds };
+
+    this._emit('transform:start', {
+      layerId: layer.id,
+      hasSelection,
+      sourceBounds: { ...extracted.sourceBounds },
+    });
+    this._emit('state', this.getState());
+    this.scheduleRender();
+
+    return {
+      ok: true,
+      layerId: layer.id,
+      hasSelection,
+      sourceBounds: { ...extracted.sourceBounds },
+      currentBounds: { ...extracted.sourceBounds },
+    };
+  }
+
+  _applyTransformBounds(nextBounds) {
+    const session = this._transformSession;
+    if (!session || !nextBounds) return false;
+
+    const w = Math.max(1e-4, Number(nextBounds.width));
+    const h = Math.max(1e-4, Number(nextBounds.height));
+    const x = Number(nextBounds.x);
+    const y = Number(nextBounds.y);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h)) {
+      return false;
+    }
+
+    session.currentBounds = { x, y, width: w, height: h };
+    session.isDirty = isTransformDirty(session.sourceBounds, session.currentBounds);
+    this._displayTransformBounds = { ...session.currentBounds };
+
+    if (
+      session.hasSelection &&
+      session.beforeSelection &&
+      this._selectionController &&
+      typeof this._selectionController.applyTransformedSelection === 'function'
+    ) {
+      this._selectionController.applyTransformedSelection(
+        session.beforeSelection,
+        session.sourceBounds,
+        session.currentBounds
+      );
+    }
+
+    this._emit('state', this.getState());
+    this.scheduleRender();
+    return true;
+  }
+
+  /**
+   * Programmatically update the active transform session by explicit bounds `{ x, y, width, height }`
+   * or relative `{ deltaX, deltaY, scale }` (preserving exact aspect ratio).
+   */
+  updateTransform(patch = {}) {
+    if (!this._transformSession) {
+      const started = this.beginTransform();
+      if (!started.ok) return started;
+    }
+    const session = this._transformSession;
+    const sb = session.sourceBounds;
+
+    let nextBounds;
+    if (
+      patch &&
+      Number.isFinite(patch.x) &&
+      Number.isFinite(patch.y) &&
+      Number.isFinite(patch.width) &&
+      Number.isFinite(patch.height)
+    ) {
+      nextBounds = {
+        x: Number(patch.x),
+        y: Number(patch.y),
+        width: Number(patch.width),
+        height: Number(patch.height),
+      };
+    } else {
+      const scale =
+        patch && Number.isFinite(patch.scale) && patch.scale > 0
+          ? Number(patch.scale)
+          : session.currentBounds.width / Math.max(1e-6, sb.width);
+      const dx = patch && Number.isFinite(patch.deltaX) ? Number(patch.deltaX) : session.currentBounds.x - sb.x;
+      const dy = patch && Number.isFinite(patch.deltaY) ? Number(patch.deltaY) : session.currentBounds.y - sb.y;
+      nextBounds = {
+        x: sb.x + dx,
+        y: sb.y + dy,
+        width: sb.width * scale,
+        height: sb.height * scale,
+      };
+    }
+
+    this._applyTransformBounds(nextBounds);
+    return {
+      ok: true,
+      layerId: session.layerId,
+      isDirty: session.isDirty,
+      sourceBounds: { ...session.sourceBounds },
+      currentBounds: { ...session.currentBounds },
+    };
+  }
+
+  _endTransformDrag(reason = 'pointerup') {
+    const session = this._transformSession;
+    if (!session || !session.drag) return false;
+    const pid = session.drag.pointerId;
+    session.drag = null;
+    this._releasePointerCaptureSafe(pid);
+    this._trackedPointers.delete(pid);
+    if (!session.isDirty && reason !== 'keep-open') {
+      this._transformSession = null;
+      this._displayTransformBounds = undefined;
+    }
+    this._emit('state', this.getState());
+    this.scheduleRender();
+    return true;
+  }
+
+  /**
+   * Cancel the active Move/Transform session cleanly, restoring original pixels, `semanticMask`,
+   * and selection mask/contour with zero Undo entry or revision bump.
+   */
+  cancelTransform({ silent = false } = {}) {
+    const session = this._transformSession;
+    if (!session) {
+      return { ok: false, reason: 'no_active_transform' };
+    }
+    if (session.drag) {
+      const pid = session.drag.pointerId;
+      session.drag = null;
+      this._releasePointerCaptureSafe(pid);
+      this._trackedPointers.delete(pid);
+    }
+
+    this._transformSession = null;
+    this._transformHoverHit = null;
+    this._displayTransformBounds = undefined;
+
+    if (
+      session.hasSelection &&
+      session.beforeSelection &&
+      this._selectionController &&
+      typeof this._selectionController.restoreSelectionSnapshot === 'function'
+    ) {
+      this._selectionController.restoreSelectionSnapshot(session.beforeSelection);
+    }
+
+    if (!silent) {
+      this._emit('transform:cancel', {
+        layerId: session.layerId,
+        hasSelection: session.hasSelection,
+      });
+      this._emit('state', this.getState());
+      this.render();
+    }
+    return { ok: true, layerId: session.layerId };
+  }
+
+  /**
+   * Commit the active Move/Transform session onto the target layer (`drawingCanvas`,
+   * `committedCanvas`, `semanticMask`, and selection contour) as ONE atomic Undo/Redo entry,
+   * bumping `editRevision` to invalidate any stale pre-transform AI previews.
+   */
+  commitTransform() {
+    const session = this._transformSession;
+    if (!session) {
+      return { ok: false, changed: false, reason: 'no_active_transform' };
+    }
+
+    if (session.drag) {
+      const pid = session.drag.pointerId;
+      session.drag = null;
+      this._releasePointerCaptureSafe(pid);
+      this._trackedPointers.delete(pid);
+    }
+
+    const layer = this.layerStore.getLayer(session.layerId);
+    if (!layer || !session.isDirty) {
+      this._transformSession = null;
+      this._transformHoverHit = null;
+      this._displayTransformBounds = undefined;
+      if (
+        session.hasSelection &&
+        session.beforeSelection &&
+        this._selectionController &&
+        typeof this._selectionController.restoreSelectionSnapshot === 'function'
+      ) {
+        this._selectionController.restoreSelectionSnapshot(session.beforeSelection);
+      }
+      this._emit('state', this.getState());
+      this.render();
+      return { ok: true, changed: false, reason: layer ? 'no_change' : 'layer_deleted' };
+    }
+
+    const w = this.layerStore.width;
+    const h = this.layerStore.height;
+    const sourceBounds = { ...session.sourceBounds };
+    const dstBounds = { ...session.currentBounds };
+    const dirtyRect = computeTransformDirtyRect(sourceBounds, dstBounds, w, h);
+
+    if (!dirtyRect) {
+      this._transformSession = null;
+      this._transformHoverHit = null;
+      this._displayTransformBounds = undefined;
+      this._emit('state', this.getState());
+      this.render();
+      return { ok: true, changed: false, reason: 'empty_dirty_rect' };
+    }
+
+    const beforeDrawing = layer.drawingCtx.getImageData(
+      dirtyRect.x,
+      dirtyRect.y,
+      dirtyRect.width,
+      dirtyRect.height
+    );
+    const beforeCommitted = layer.committedCtx.getImageData(
+      dirtyRect.x,
+      dirtyRect.y,
+      dirtyRect.width,
+      dirtyRect.height
+    );
+    const beforeMask = layer.semanticMask.readRect(dirtyRect);
+
+    const composed = composeTransformedLayer({
+      baseDrawingData: session.baseDrawingData,
+      baseCommittedData: session.baseCommittedData,
+      baseSemanticData: session.baseSemanticData,
+      liftedDrawingData: session.liftedDrawingData,
+      liftedCommittedData: session.liftedCommittedData,
+      liftedSemanticData: session.liftedSemanticData,
+      sourceBounds,
+      dstRect: dstBounds,
+      width: w,
+      height: h,
+    });
+
+    const extractRgbaPatch = (fullData) => {
+      const patch = new Uint8ClampedArray(dirtyRect.width * dirtyRect.height * 4);
+      const rowBytes = dirtyRect.width * 4;
+      for (let r = 0; r < dirtyRect.height; r += 1) {
+        const srcOff = ((dirtyRect.y + r) * w + dirtyRect.x) * 4;
+        patch.set(fullData.subarray(srcOff, srcOff + rowBytes), r * rowBytes);
+      }
+      return this._makeImageData(patch, dirtyRect.width, dirtyRect.height);
+    };
+
+    const afterDrawing = extractRgbaPatch(composed.drawingData);
+    const afterCommitted = extractRgbaPatch(composed.committedData);
+    const afterMask = new Uint16Array(dirtyRect.width * dirtyRect.height);
+    for (let r = 0; r < dirtyRect.height; r += 1) {
+      const srcOff = (dirtyRect.y + r) * w + dirtyRect.x;
+      afterMask.set(
+        composed.semanticData.subarray(srcOff, srcOff + dirtyRect.width),
+        r * dirtyRect.width
+      );
+    }
+
+    layer.drawingCtx.putImageData(afterDrawing, dirtyRect.x, dirtyRect.y);
+    layer.committedCtx.putImageData(afterCommitted, dirtyRect.x, dirtyRect.y);
+    layer.semanticMask.writeRect(dirtyRect, afterMask);
+
+    // Finalize transformed selection mask & capture afterSelection for Undo/Redo.
+    let afterSelection = null;
+    const beforeSelection = session.beforeSelection;
+    if (session.hasSelection && beforeSelection && this._selectionController) {
+      if (typeof this._selectionController.applyTransformedSelection === 'function') {
+        this._selectionController.applyTransformedSelection(beforeSelection, sourceBounds, dstBounds);
+      }
+      if (typeof this._selectionController.captureSelectionSnapshot === 'function') {
+        afterSelection = this._selectionController.captureSelectionSnapshot();
+      }
+    }
+
+    this._transformSession = null;
+    this._transformHoverHit = null;
+    this._displayTransformBounds = undefined;
+
+    // Bump editRevision to clear layer.previewCanvas & invalidate in-flight stale AI previews!
+    const editRevision = this.layerStore.incrementEditRevision(layer.id);
+
+    const hasSelection = session.hasSelection;
+    const selectionController = this._selectionController;
+    const isScaled =
+      Math.abs(dstBounds.width - sourceBounds.width) > 1e-3 ||
+      Math.abs(dstBounds.height - sourceBounds.height) > 1e-3;
+    const label = isScaled
+      ? hasSelection
+        ? 'Transform Selection'
+        : 'Transform Layer'
+      : hasSelection
+        ? 'Move Selection'
+        : 'Move Layer';
+
+    this.history.push({
+      type: 'transform',
+      label,
+      layerId: layer.id,
+      meta: {
+        hasSelection,
+        sourceBounds,
+        dstBounds,
+        rect: { ...dirtyRect },
+      },
+      undo: () => {
+        const target = this.layerStore.getLayer(layer.id);
+        if (!target) return;
+        this.layerStore.putLayerDrawingImageData(layer.id, beforeDrawing, dirtyRect.x, dirtyRect.y);
+        this.layerStore.putLayerCommittedImageData(layer.id, beforeCommitted, dirtyRect.x, dirtyRect.y);
+        target.semanticMask.writeRect(dirtyRect, beforeMask);
+        if (
+          hasSelection &&
+          selectionController &&
+          typeof selectionController.restoreSelectionSnapshot === 'function'
+        ) {
+          selectionController.restoreSelectionSnapshot(beforeSelection);
+        }
+        this._displayTransformBounds = undefined;
+        this.layerStore.incrementEditRevision(layer.id);
+        this.scheduleRender();
+      },
+      redo: () => {
+        const target = this.layerStore.getLayer(layer.id);
+        if (!target) return;
+        this.layerStore.putLayerDrawingImageData(layer.id, afterDrawing, dirtyRect.x, dirtyRect.y);
+        this.layerStore.putLayerCommittedImageData(layer.id, afterCommitted, dirtyRect.x, dirtyRect.y);
+        target.semanticMask.writeRect(dirtyRect, afterMask);
+        if (
+          hasSelection &&
+          selectionController &&
+          typeof selectionController.restoreSelectionSnapshot === 'function'
+        ) {
+          selectionController.restoreSelectionSnapshot(afterSelection);
+        }
+        this._displayTransformBounds = undefined;
+        this.layerStore.incrementEditRevision(layer.id);
+        this.scheduleRender();
+      },
+    });
+
+    this._emit('transform:commit', {
+      layerId: layer.id,
+      editRevision,
+      hasSelection,
+      sourceBounds,
+      dstBounds,
+      rect: { ...dirtyRect },
+    });
+    this._emit('state', this.getState());
+    this.render();
+
+    return {
+      ok: true,
+      changed: true,
+      layerId: layer.id,
+      editRevision,
+      hasSelection,
+      sourceBounds,
+      dstBounds,
+    };
+  }
+
+  /**
+   * One-shot convenience helper: lifts target pixels, applies `{ deltaX, deltaY, scale }` or
+   * `{ x, y, width, height }`, and commits in ONE Undo entry.
+   */
+  applyLayerTransform(patch = {}, regionMaskCanvas = undefined) {
+    this.interruptActiveStroke('apply-transform');
+    const started = this.beginTransform(regionMaskCanvas);
+    if (!started.ok) return started;
+    this.updateTransform(patch);
+    return this.commitTransform();
+  }
+
+  _handleTransformPointerDown(e, canvasPos, incomingType) {
+    const activeBox = this._transformSession
+      ? this._transformSession.currentBounds
+      : this.getTransformTargetBounds();
+
+    this._displayTransformBounds = activeBox ? { ...activeBox } : null;
+
+    if (!activeBox) {
+      // Empty layer or empty selection: strictly NO-OP (never pan viewport, never move whole layer!).
+      this._transformHoverHit = null;
+      this._trackedPointers.set(e.pointerId, {
+        role: 'transform',
+        pointerType: incomingType,
+        strokeId: null,
+        active: false,
+        endReason: 'transform-empty',
+      });
+      this._pruneTrackedPointers();
+      this.diagnostics.recordPointerEvent('pointerdown', e, canvasPos, {
+        isDrawing: false,
+        role: 'transform',
+      });
+      return;
+    }
+
+    const hit = hitTestTransformBox(canvasPos, activeBox, this.viewport.zoom);
+    if (!hit) {
+      // Clicked outside transform box: commit pending dirty transform cleanly, never pan viewport!
+      if (this._transformSession) {
+        if (this._transformSession.isDirty) {
+          this.commitTransform();
+        } else {
+          this.cancelTransform({ silent: false });
+        }
+      }
+      this._transformHoverHit = null;
+      this._trackedPointers.set(e.pointerId, {
+        role: 'transform',
+        pointerType: incomingType,
+        strokeId: null,
+        active: false,
+        endReason: 'transform-outside',
+      });
+      this._pruneTrackedPointers();
+      this.diagnostics.recordPointerEvent('pointerdown', e, canvasPos, {
+        isDrawing: false,
+        role: 'transform',
+      });
+      return;
+    }
+
+    e.preventDefault();
+    if (!this._transformSession) {
+      const startRes = this.beginTransform();
+      if (!startRes.ok) return;
+    } else if (this._transformSession.drag) {
+      this._endTransformDrag('keep-open');
+    }
+
+    const session = this._transformSession;
+    this._setPointerCaptureSafe(e.pointerId);
+    session.drag = {
+      mode: hit,
+      pointerId: e.pointerId,
+      pointerType: incomingType,
+      startPointer: { x: canvasPos.x, y: canvasPos.y },
+      startRect: { ...session.currentBounds },
+      sawButtons: typeof e.buttons === 'number' && e.buttons > 0,
+    };
+    this._transformHoverHit = hit;
+    this._trackedPointers.set(e.pointerId, {
+      role: 'transform',
+      pointerType: incomingType,
+      strokeId: null,
+      active: true,
+      endReason: null,
+    });
+    this._pruneTrackedPointers();
+    this.diagnostics.recordPointerEvent('pointerdown', e, canvasPos, {
+      isDrawing: false,
+      role: 'transform',
+    });
+    this._emit('state', this.getState());
+    this.scheduleRender();
+  }
+
+  _updateTransformDragFromPoint(canvasPos) {
+    const session = this._transformSession;
+    if (!session || !session.drag) return;
+    const drag = session.drag;
+    let nextBounds;
+    if (drag.mode === 'move') {
+      const isUnscaled =
+        Math.abs(drag.startRect.width - session.sourceBounds.width) < 1e-4 &&
+        Math.abs(drag.startRect.height - session.sourceBounds.height) < 1e-4;
+      nextBounds = computeMovedRect(drag.startRect, drag.startPointer, canvasPos, {
+        snapToInteger: isUnscaled,
+      });
+    } else {
+      nextBounds = computeScaledRect(session.sourceBounds, drag.startRect, drag.mode, canvasPos);
+    }
+    this._applyTransformBounds(nextBounds);
   }
 
   _extractRegionMaskData(regionMaskCanvas) {
@@ -1414,10 +2111,28 @@ export class CanvasEngine {
   }
 
   /**
-   * Public interruption handler: safely commits/finalizes any active stroke before releasing
-   * pointer capture so the next stroke never connects to the previous stroke.
+   * Public interruption handler: safely commits/finalizes any active stroke or pending
+   * transform before releasing pointer capture so the next operation starts cleanly.
    */
   interruptActiveStroke(reason = 'interrupt') {
+    if (this._transformSession) {
+      if (reason === 'new-document' || reason === 'destroy') {
+        this.cancelTransform({ silent: true });
+      } else if (
+        reason === 'pan-start' ||
+        reason === 'window-blur' ||
+        reason === 'visibilitychange' ||
+        reason === 'pointercancel' ||
+        reason === 'lostpointercapture'
+      ) {
+        if (this._transformSession.drag) {
+          this._endTransformDrag(reason);
+        }
+      } else {
+        this.commitTransform();
+      }
+    }
+
     if (!this._activeStroke) {
       return false;
     }
@@ -1503,6 +2218,9 @@ export class CanvasEngine {
       if (this._activeStroke) {
         this.interruptActiveStroke('pan-start');
       }
+      if (this._transformSession && this._transformSession.drag) {
+        this._endTransformDrag('pan-start');
+      }
       if (this._panState && this._panState.pointerId !== e.pointerId) {
         this._releasePointerCaptureSafe(this._panState.pointerId);
         this._markTrackedPointerEnded(this._panState.pointerId, 'reentrant-pan', {
@@ -1569,6 +2287,11 @@ export class CanvasEngine {
 
     const layer = this.layerStore.getActiveLayer();
     if (!layer) return;
+
+    if (this.tool === TOOLS.MOVE) {
+      this._handleTransformPointerDown(e, canvasPos, incomingType);
+      return;
+    }
 
     if (this.tool === TOOLS.FILL) {
       e.preventDefault();
@@ -1685,11 +2408,51 @@ export class CanvasEngine {
       return;
     }
 
+    if (
+      this._transformSession &&
+      this._transformSession.drag &&
+      e.pointerId === this._transformSession.drag.pointerId
+    ) {
+      const drag = this._transformSession.drag;
+      if (drag.sawButtons && typeof e.buttons === 'number' && e.buttons === 0) {
+        this._endTransformDrag('buttons-zero-lift');
+        this.diagnostics.recordPointerEvent('pointermove', e, topCanvasPos, { isDrawing: false });
+        return;
+      }
+      if (typeof e.buttons === 'number' && e.buttons > 0) {
+        drag.sawButtons = true;
+      }
+      e.preventDefault();
+      const samples = extractCoalescedEvents(e);
+      const lastSample = samples[samples.length - 1];
+      const lastPos = this.screenToCanvas(lastSample.clientX, lastSample.clientY);
+      this._hoverCanvasPos = lastPos;
+      this._updateTransformDragFromPoint(lastPos);
+      this.diagnostics.recordPointerEvent('pointermove', e, lastPos, {
+        isDrawing: false,
+        role: 'transform',
+      });
+      return;
+    }
+
     // Capture has already ended. Never extend a stroke along a hover path.
     if (this._pendingPenLift && e.pointerId === this._activePointerId && e.buttons > 0) {
       this.interruptActiveStroke('lostpointercapture');
     }
     if (this._pendingPenLift || !this._activeStroke || e.pointerId !== this._activePointerId) {
+      if (this.tool === TOOLS.MOVE && !this._spacePressed && !this.isSelectionToolActive()) {
+        const hoverBox = this._transformSession
+          ? this._transformSession.currentBounds
+          : this._displayTransformBounds;
+        const nextHit = hoverBox
+          ? hitTestTransformBox(topCanvasPos, hoverBox, this.viewport.zoom)
+          : null;
+        if (nextHit !== this._transformHoverHit) {
+          this._transformHoverHit = nextHit;
+          this._emit('state', this.getState());
+          this.scheduleRender();
+        }
+      }
       this.diagnostics.recordPointerEvent('pointermove', e, topCanvasPos, { isDrawing: false });
       if (this.showCursorPreview) {
         this.scheduleRender();
@@ -1781,6 +2544,23 @@ export class CanvasEngine {
       return;
     }
 
+    if (
+      this._transformSession &&
+      this._transformSession.drag &&
+      e.pointerId === this._transformSession.drag.pointerId
+    ) {
+      const canvasPos = this.screenToCanvas(e.clientX, e.clientY);
+      this._hoverCanvasPos = canvasPos;
+      this._updateTransformDragFromPoint(canvasPos);
+      this.diagnostics.recordPointerEvent('pointerup', e, canvasPos, {
+        isDrawing: false,
+        role: 'transform',
+      });
+      this._endTransformDrag('pointerup');
+      this.render();
+      return;
+    }
+
     const lift = this._pendingPenLift;
     if (lift && e.pointerId === this._activePointerId) {
       if (e.pointerType !== 'pen' || e.timeStamp - lift.timeStamp > PEN_LIFT_WAIT_MS) {
@@ -1850,6 +2630,20 @@ export class CanvasEngine {
       return;
     }
 
+    if (
+      this._transformSession &&
+      this._transformSession.drag &&
+      e.pointerId === this._transformSession.drag.pointerId
+    ) {
+      const canvasPos = this.screenToCanvas(e.clientX, e.clientY);
+      this.diagnostics.recordPointerEvent('pointercancel', e, canvasPos, {
+        isDrawing: false,
+        role: 'transform',
+      });
+      this._endTransformDrag('pointercancel');
+      return;
+    }
+
     if (!this._activeStroke || e.pointerId !== this._activePointerId) {
       const tracked = this._trackedPointers.get(e.pointerId);
       if (tracked && !tracked.active) {
@@ -1892,6 +2686,20 @@ export class CanvasEngine {
       return;
     }
 
+    if (
+      this._transformSession &&
+      this._transformSession.drag &&
+      e.pointerId === this._transformSession.drag.pointerId
+    ) {
+      const canvasPos = this.screenToCanvas(e.clientX, e.clientY);
+      this.diagnostics.recordPointerEvent('lostpointercapture', e, canvasPos, {
+        isDrawing: false,
+        role: 'transform',
+      });
+      this._endTransformDrag('lostpointercapture');
+      return;
+    }
+
     if (!this._activeStroke || e.pointerId !== this._activePointerId) {
       return;
     }
@@ -1920,6 +2728,10 @@ export class CanvasEngine {
 
   _handlePointerLeave() {
     this._hoverCanvasPos = null;
+    if (this._transformHoverHit !== null && (!this._transformSession || !this._transformSession.drag)) {
+      this._transformHoverHit = null;
+      this._emit('state', this.getState());
+    }
     this.scheduleRender();
   }
 
@@ -2181,9 +2993,11 @@ export class CanvasEngine {
     ctx.imageSmoothingEnabled = vp.zoom < 2;
 
     const activeLayer = this.layerStore.getActiveLayer();
+    const activeTransform = this._transformSession;
     for (const layer of this.layerStore.getLayers()) {
       if (!layer.visible) continue;
       const isActiveDrawing = Boolean(this._activeStroke && activeLayer && layer.id === activeLayer.id);
+      const isActiveTransforming = Boolean(activeTransform && layer.id === activeTransform.layerId);
       const hasFreshPreview =
         this.showPreviews &&
         layer.previewVisible &&
@@ -2193,7 +3007,18 @@ export class CanvasEngine {
       ctx.save();
       ctx.globalAlpha = layer.opacity;
 
-      if (hasFreshPreview && !isActiveDrawing) {
+      if (isActiveTransforming) {
+        // Live non-destructive transform preview (base layer + floating transformed pixels)
+        ctx.drawImage(activeTransform.baseCompositeCanvas, 0, 0);
+        const dst = activeTransform.currentBounds;
+        ctx.drawImage(
+          activeTransform.liftedCompositeCanvas,
+          dst.x,
+          dst.y,
+          dst.width,
+          dst.height
+        );
+      } else if (hasFreshPreview && !isActiveDrawing) {
         // Display-only preview replaces visual presentation without mutating committed/drawing data.
         ctx.drawImage(layer.previewCanvas, 0, 0);
       } else if (isActiveDrawing && this._activeStroke.tool === TOOLS.BRUSH) {
@@ -2241,6 +3066,59 @@ export class CanvasEngine {
     ctx.strokeStyle = 'rgba(15, 23, 42, 0.14)';
     ctx.lineWidth = 1;
     ctx.strokeRect(drawX + 0.5, drawY + 0.5, Math.max(0, drawW - 1), Math.max(0, drawH - 1));
+
+    // Photoshop-style crisp transform bounding box & 4 corner handles (rendered in viewport
+    // CSS pixels outside canvas clip so handles remain visible & crisp even near canvas edges)
+    if (this.tool === TOOLS.MOVE && !this.isSelectionToolActive()) {
+      let boxRect = null;
+      if (activeTransform) {
+        boxRect = activeTransform.currentBounds;
+      } else {
+        if (this._displayTransformBounds === undefined) {
+          this._displayTransformBounds = this.getTransformTargetBounds();
+        }
+        boxRect = this._displayTransformBounds;
+      }
+
+      if (boxRect) {
+        const sr = canvasRectToScreenRect(boxRect.x, boxRect.y, boxRect.width, boxRect.height, vp);
+        ctx.save();
+        ctx.setLineDash([]);
+        // Subtle white halo for visibility over both dark and light art
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+        ctx.lineWidth = 3;
+        ctx.strokeRect(sr.x, sr.y, sr.width, sr.height);
+
+        ctx.strokeStyle = '#2563eb';
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(sr.x, sr.y, sr.width, sr.height);
+
+        const corners = getTransformHandlePositions(boxRect);
+        const handleSize = 8;
+        const half = handleSize / 2;
+        const activeHandle = activeTransform && activeTransform.drag
+          ? activeTransform.drag.mode
+          : this._transformHoverHit;
+
+        for (const key of [
+          TRANSFORM_HANDLES.NW,
+          TRANSFORM_HANDLES.NE,
+          TRANSFORM_HANDLES.SE,
+          TRANSFORM_HANDLES.SW,
+        ]) {
+          const pt = corners[key];
+          const hx = pt.x * vp.zoom + vp.panX;
+          const hy = pt.y * vp.zoom + vp.panY;
+          const isHighlighted = activeHandle === key;
+          ctx.fillStyle = isHighlighted ? '#2563eb' : '#ffffff';
+          ctx.strokeStyle = '#2563eb';
+          ctx.lineWidth = 1.5;
+          ctx.fillRect(hx - half, hy - half, handleSize, handleSize);
+          ctx.strokeRect(hx - half, hy - half, handleSize, handleSize);
+        }
+        ctx.restore();
+      }
+    }
 
     if (
       this.showCursorPreview &&
@@ -2318,6 +3196,8 @@ export class CanvasEngine {
       viewport: { ...this.viewport },
       history: this.history.getState(),
       isDrawing: Boolean(this._activeStroke),
+      transform: this.getTransformState(),
+      transformHoverHit: this._transformHoverHit,
     };
   }
 
@@ -2386,6 +3266,7 @@ export class CanvasEngine {
     if (this._unsubDiagnostics) this._unsubDiagnostics();
     if (this._unsubLayers) this._unsubLayers();
     if (this._unsubPalette) this._unsubPalette();
+    if (this._unsubSelectionController) this._unsubSelectionController();
     this._listeners.clear();
   }
 }

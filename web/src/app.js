@@ -31,6 +31,7 @@ const TOOL_LABELS = Object.freeze({
   [TOOLS.BRUSH]: 'Brush',
   [TOOLS.ERASER]: 'Eraser',
   [TOOLS.FILL]: 'Fill',
+  [TOOLS.MOVE]: 'Move',
   [TOOLS.PAN]: 'Pan',
 });
 
@@ -94,6 +95,10 @@ export function createAssetInkApp(root = document) {
   const btnSizeInc = root.getElementById('btn-size-inc');
   const topbarSizeReadout = root.getElementById('topbar-size-readout');
   const topbarOpacityReadout = root.getElementById('topbar-opacity-readout');
+  const topbarTransformActions = root.getElementById('topbar-transform-actions');
+  const topbarTransformReadout = root.getElementById('topbar-transform-readout');
+  const btnTransformApply = root.getElementById('btn-transform-apply');
+  const btnTransformCancel = root.getElementById('btn-transform-cancel');
 
   const railSwatchBtn = root.getElementById('rail-swatch-btn');
   const railFgColor = root.getElementById('rail-fg-color');
@@ -232,11 +237,28 @@ export function createAssetInkApp(root = document) {
     }
 
     const isPanCursor = state.tool === TOOLS.PAN || state.spacePan;
+    const isMoveMode = !isPanCursor && !activeSelectionMode && state.tool === TOOLS.MOVE;
+    const moveHit =
+      isMoveMode && state.transform && state.transform.dragMode
+        ? state.transform.dragMode
+        : isMoveMode
+          ? state.transformHoverHit
+          : null;
     displayCanvas.classList.toggle('cursor-pan', isPanCursor);
     displayCanvas.classList.toggle(
       'cursor-fill',
       !isPanCursor && !activeSelectionMode && state.tool === TOOLS.FILL
     );
+    displayCanvas.classList.toggle('cursor-move', isMoveMode && moveHit === 'move');
+    displayCanvas.classList.toggle(
+      'cursor-nwse',
+      isMoveMode && (moveHit === 'nw' || moveHit === 'se')
+    );
+    displayCanvas.classList.toggle(
+      'cursor-nesw',
+      isMoveMode && (moveHit === 'ne' || moveHit === 'sw')
+    );
+    displayCanvas.classList.toggle('cursor-default', isMoveMode && !moveHit);
 
     const upperColor = state.brushColor.toUpperCase();
     if (inputColor.value.toUpperCase() !== upperColor) {
@@ -275,11 +297,25 @@ export function createAssetInkApp(root = document) {
     if (topbarColorSwatch) {
       topbarColorSwatch.classList.toggle('is-lasso', activeSelectionMode === 'lasso');
       topbarColorSwatch.classList.toggle('is-rect', activeSelectionMode === 'rect');
-      topbarColorSwatch.style.backgroundColor = activeSelectionMode
-        ? 'transparent'
-        : state.tool === TOOLS.ERASER
-          ? '#dc2626'
-          : state.brushColor;
+      topbarColorSwatch.classList.toggle(
+        'is-move',
+        !activeSelectionMode && state.tool === TOOLS.MOVE
+      );
+      topbarColorSwatch.style.backgroundColor =
+        activeSelectionMode || state.tool === TOOLS.MOVE
+          ? 'transparent'
+          : state.tool === TOOLS.ERASER
+            ? '#dc2626'
+            : state.brushColor;
+    }
+    if (topbarTransformActions) {
+      const showTransformActions = Boolean(
+        state.transform && state.transform.active && state.transform.isDirty
+      );
+      topbarTransformActions.classList.toggle('is-hidden', !showTransformActions);
+      if (topbarTransformReadout && showTransformActions) {
+        topbarTransformReadout.textContent = `${Math.round((state.transform.scale || 1) * 100)}%`;
+      }
     }
     if (topbarToolName) {
       topbarToolName.textContent =
@@ -404,6 +440,12 @@ export function createAssetInkApp(root = document) {
   }
   if (btnSizeInc) {
     btnSizeInc.addEventListener('click', () => engine.setBrushSize(engine.brushSize + 2));
+  }
+  if (btnTransformApply) {
+    btnTransformApply.addEventListener('click', () => engine.commitTransform());
+  }
+  if (btnTransformCancel) {
+    btnTransformCancel.addEventListener('click', () => engine.cancelTransform());
   }
 
   btnZoomOut.addEventListener('click', () => engine.zoomOut());
@@ -743,6 +785,21 @@ export function createAssetInkApp(root = document) {
       return;
     }
 
+    // Active Move / Transform confirm (Enter) & cancel (Escape) before other shortcuts
+    if (!mod && !e.altKey && engine.hasActiveTransform()) {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        engine.commitTransform();
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e._assetInkTransformHandled = true;
+        engine.cancelTransform();
+        return;
+      }
+    }
+
     if (mod || e.altKey) return;
 
     switch (e.key.toLowerCase()) {
@@ -755,8 +812,8 @@ export function createAssetInkApp(root = document) {
       case 'g':
         engine.setTool(TOOLS.FILL);
         break;
-      case 'h':
-        engine.setTool(TOOLS.PAN);
+      case 'v':
+        engine.setTool(TOOLS.MOVE);
         break;
       case '[':
         engine.setBrushSize(engine.brushSize - 2);
@@ -861,6 +918,7 @@ export function createAssetInkApp(root = document) {
         unsubLassoTool();
         unsubLassoTool = null;
       }
+      engine.setSelectionController(null);
       engine.setSelectionMaskProvider(null);
       if (app.storage) {
         app.storage.destroy();
@@ -882,11 +940,7 @@ export function createAssetInkApp(root = document) {
   app.registerPanel('palette', palettePanel.element);
   initEditorConnection(app, { root });
   if (app.lassoTool) {
-    engine.setSelectionMaskProvider(() =>
-      app.lassoTool && typeof app.lassoTool.getRegionMaskCanvas === 'function'
-        ? app.lassoTool.getRegionMaskCanvas()
-        : null
-    );
+    engine.setSelectionController(app.lassoTool);
     if (typeof app.lassoTool.subscribe === 'function') {
       unsubLassoTool = app.lassoTool.subscribe((lassoState) => {
         const nextMode =

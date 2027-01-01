@@ -592,6 +592,8 @@ test('All primary topbar, tool-rail, studio-dock, and extension icon buttons car
       'btn-clear',
       'btn-size-dec',
       'btn-size-inc',
+      'btn-transform-cancel',
+      'btn-transform-apply',
       'btn-zoom-out',
       'btn-zoom-in',
       'btn-zoom-fit',
@@ -602,7 +604,7 @@ test('All primary topbar, tool-rail, studio-dock, and extension icon buttons car
       'tool-brush',
       'tool-eraser',
       'tool-fill',
-      'tool-pan',
+      'tool-move',
       'tool-rect-select',
       'tool-lasso',
       'btn-lasso-delete',
@@ -943,10 +945,16 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
     assert.equal(topbarSwatch.classList.contains('is-lasso'), false);
     assert.equal(topbarSwatch.classList.contains('is-rect'), false);
 
+    win.dispatchKeyDown({ key: 'v' });
+    assert.equal(app.lassoTool.isActive(), false);
+    assert.equal(topbarToolName.textContent, 'Move');
+    assert.equal(topbarSwatch.classList.contains('is-move'), true);
+
     win.dispatchKeyDown({ key: 'b' });
     assert.equal(app.lassoTool.isActive(), false);
     assert.equal(topbarToolName.textContent, 'Brush');
     assert.equal(topbarSwatch.classList.contains('is-lasso'), false);
+    assert.equal(topbarSwatch.classList.contains('is-move'), false);
   });
 });
 
@@ -1049,7 +1057,7 @@ test('Circular ? help button links to English white-theme web/help.html and pane
   assert.match(helpHtml, /--bg-surface:\s*#ffffff\b/i);
   assert.match(helpHtml, /href="\.\/index\.html"/);
   assert.equal(jpRe.test(helpHtml), false, 'web/help.html must be 100% English');
-  for (const topic of ['Eraser', 'Paint Bucket', 'Rectangular Marquee', 'Style Reference Tab', 'Alt+Backspace', 'Delete', 'Ctrl+D', 'Pen Pressure Size', 'Renaming a material', 'Works Offline', '.assetink.json', 'Direct Export', 'Shift+Tab']) {
+  for (const topic of ['Move / Transform', 'Eraser', 'Paint Bucket', 'Rectangular Marquee', 'Style Reference Tab', 'Alt+Backspace', 'Delete', 'Ctrl+D', 'Pen Pressure Size', 'Renaming a material', 'Works Offline', '.assetink.json', 'Direct Export', 'Shift+Tab']) {
     assert.ok(helpHtml.includes(topic), `web/help.html must document "${topic}"`);
   }
 
