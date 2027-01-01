@@ -2202,32 +2202,27 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   color: var(--text);
 }
 
-/* Shared GPU Status Bar in Main Menu Header */
+/* GPU status and controls share the project grid's horizontal alignment. */
+.project-menu-footer {
+  flex: none;
+  background: var(--bg-surface);
+  border-top: 1px solid var(--border);
+}
+
 .menu-gpu-bar {
-  display: inline-flex;
+  max-width: 1240px;
+  margin: 0 auto;
+  padding: 8px 24px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 8px 10px;
-  padding: 5px 10px;
-  border-radius: 10px;
-  background: var(--bg-panel);
-  border: 1px solid var(--border);
-  min-width: 0;
+  gap: 6px 16px;
 }
 
-.menu-gpu-bar.is-ready {
-  background: #f0fdf4;
-  border-color: #86efac;
-}
-
-.menu-gpu-bar.is-starting {
-  background: #fffbeb;
-  border-color: #fcd34d;
-}
-
-.menu-gpu-bar.is-error {
-  background: #fef2f2;
-  border-color: #fca5a5;
+.menu-gpu-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .menu-gpu-status-pill {
@@ -2273,9 +2268,10 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
 }
 
 .menu-gpu-metrics {
-  display: inline-flex;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 4px 12px;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-size: 11px;
@@ -2284,11 +2280,13 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
 
 .menu-gpu-elapsed,
 .menu-gpu-cost {
+  white-space: nowrap;
   color: var(--text);
   font-weight: 500;
 }
 
 .menu-gpu-note {
+  overflow-wrap: anywhere;
   font-family: var(--font-sans);
   font-size: 11px;
   color: var(--text-muted);
@@ -2617,6 +2615,10 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
     padding: 10px 14px;
   }
 
+  .menu-gpu-bar {
+    padding-inline: 14px;
+  }
+
   .project-menu-body {
     padding: 14px 14px 28px;
   }
@@ -2624,5 +2626,17 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   .project-card-grid {
     grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
     gap: 12px;
+  }
+}
+
+@media (max-width: 600px) {
+  .menu-gpu-bar {
+    grid-template-columns: 1fr auto;
+    column-gap: 8px;
+  }
+
+  .menu-gpu-metrics {
+    grid-row: 2;
+    grid-column: 1 / -1;
   }
 }

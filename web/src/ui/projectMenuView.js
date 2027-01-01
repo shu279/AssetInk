@@ -171,7 +171,7 @@ export function describeSaveStatus(state) {
 }
 
 /**
- * Map `coordinator.getSharedGpuStatus()` into a crisp English summary for the Main Menu header.
+ * Map `coordinator.getSharedGpuStatus()` into a crisp English summary for the Main Menu footer.
  */
 export function describeSharedGpuStatus(gpu) {
   const safe = gpu || {};
@@ -446,7 +446,7 @@ export function mountProjectMenuView({
     title: 'Stop GPU',
     desc: 'Disconnects all projects.',
     disabledDesc: 'GPU session is already stopped',
-    placement: 'bottom',
+    placement: 'top',
   });
 
   const btnMenuServerTab = createEl(doc, 'button', {
@@ -458,8 +458,10 @@ export function mountProjectMenuView({
 
   gpuBar.appendChild(gpuPill);
   gpuBar.appendChild(gpuMetrics);
-  gpuBar.appendChild(btnMenuGpuStop);
-  gpuBar.appendChild(btnMenuServerTab);
+  const gpuActions = createEl(doc, 'div', { className: 'menu-gpu-actions' });
+  gpuActions.appendChild(btnMenuGpuStop);
+  gpuActions.appendChild(btnMenuServerTab);
+  gpuBar.appendChild(gpuActions);
 
   // Header Primary Action Buttons
   const actionsWrap = createEl(doc, 'div', { className: 'project-menu-actions' });
@@ -492,7 +494,6 @@ export function mountProjectMenuView({
   actionsWrap.appendChild(btnNewProject);
 
   headerInner.appendChild(brandWrap);
-  headerInner.appendChild(gpuBar);
   headerInner.appendChild(actionsWrap);
   headerEl.appendChild(headerInner);
   viewEl.appendChild(headerEl);
@@ -624,6 +625,11 @@ export function mountProjectMenuView({
   bodyEl.appendChild(emptyState);
 
   viewEl.appendChild(bodyEl);
+
+  // Keep the session controls visible while only the project list scrolls.
+  const footerEl = createEl(doc, 'footer', { className: 'project-menu-footer' });
+  footerEl.appendChild(gpuBar);
+  viewEl.appendChild(footerEl);
 
   // --- Modal 1: New Project Dialog ---
   const newProjectDialog = createEl(doc, 'dialog', {

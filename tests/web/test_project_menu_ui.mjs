@@ -1285,7 +1285,17 @@ test('Shared GPU status (starting / connected / stopped, elapsed, cost) and Stop
       const editorTopbarStatusText = doc.getElementById('editor-topbar-status-text');
       const editorInfoConn = doc.getElementById('editor-info-conn');
 
-      // 1. Starting phase reflected on Main Menu header
+      const menu = doc.getElementById('project-menu-view');
+      const footer = menu.querySelector('.project-menu-footer');
+      const body = menu.querySelector('.project-menu-body');
+      assert.equal(footer.parentNode, menu);
+      assert.ok([...menu.children].indexOf(footer) > [...menu.children].indexOf(body));
+      assert.equal(gpuBar.parentNode, footer);
+      assert.equal(footer.querySelector('#btn-menu-server-settings'), doc.getElementById('btn-menu-server-settings'));
+      assert.equal(footer.querySelector('#btn-menu-gpu-stop'), btnMenuGpuStop);
+      assert.equal(btnMenuGpuStop.getAttribute('data-tooltip-placement'), 'top');
+
+      // 1. Starting phase reflected in the library footer
       assert.equal(gpuStatusText.textContent, 'Starting GPU...');
       assert.equal(gpuBar.classList.contains('is-starting'), true);
       assert.equal(gpuElapsed.textContent, '00:02:00');
