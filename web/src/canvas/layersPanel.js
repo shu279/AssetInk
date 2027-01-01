@@ -3,7 +3,7 @@
  *
  * Displays up to 10 layers top-to-bottom (top-most z-order first) with:
  * - Add layer (with clear non-destructive feedback at 10/10 limit)
- * - Active layer selection, rename (double-click), compact eye visibility icon, z-order arrows, delete
+ * - Active layer selection, rename (double-click), compact eye visibility icon, drag handles, delete
  * - Per-layer autoPreviewEnabled toggle (for #12)
  * - Global preview display toggle & clear-all-previews button
  */
@@ -137,7 +137,159 @@ export function createLayersPanel(engine) {
     );
   });
 
+  // Keep the captured handle mounted while previews refresh. Only the drop changes history.
+  let drag = null;
+
+  function positionRows(y) {
+    const d = drag;
+    d.y = y;
+    if (!d.moved && Math.abs(y - d.startY) < 4) return;
+    if (!d.moved) {
+      d.moved = true;
+      d.rows[d.from].el.classList.add('is-dragging');
+      listEl.classList.add('is-reordering');
+    }
+
+    const { rows, from } = d;
+    const source = rows[from];
+    const delta = y - d.startY + (listEl.scrollTop - d.scrollTop);
+    const shift = Math.max(rows[0].top - source.top,
+      Math.min(rows[rows.length - 1].bottom - source.bottom, delta));
+    // Cross the midpoint of each neighbor with the leading edge of the dragged row.
+    let to = from;
+    while (to > 0 && source.top + shift < rows[to - 1].middle) to--;
+    while (to < rows.length - 1 && source.bottom + shift > rows[to + 1].middle) to++;
+    d.to = to;
+    rows.forEach(({ el }, i) => {
+      let offset = 0;
+      if (i === from) offset = shift;
+      else if (i >= to && i < from) offset = d.pitch;
+      else if (i <= to && i > from) offset = -d.pitch;
+      el.style.transform = offset ? `translateY(${offset}px)` : '';
+    });
+  }
+
+  function scrollAtEdge() {
+    const d = drag;
+    d.frame = 0;
+    const { top, bottom } = listEl.getBoundingClientRect();
+    const edge = 28;
+    const distance = Math.min(0, d.y - top - edge) + Math.max(0, d.y - bottom + edge);
+    if (!distance) return;
+    const before = listEl.scrollTop;
+    listEl.scrollTop += Math.sign(distance) * Math.min(10, Math.ceil(Math.abs(distance) / 3));
+    if (listEl.scrollTop !== before) {
+      positionRows(d.y);
+      d.frame = requestAnimationFrame(scrollAtEdge);
+    }
+  }
+
+  function clearDrag() {
+    const d = drag;
+    drag = null;
+    cancelAnimationFrame(d.frame);
+    window.removeEventListener('keydown', cancelOnEscape, true);
+    window.removeEventListener('blur', cancelDrag);
+    if (d.handle.hasPointerCapture?.(d.pointer)) d.handle.releasePointerCapture(d.pointer);
+    d.rows.forEach(({ el }) => {
+      el.classList.remove('is-dragging');
+      el.style.transform = '';
+    });
+    listEl.classList.remove('is-reordering');
+  }
+
+  function cancelDrag() {
+    if (!drag) return;
+    const pending = drag.pending;
+    clearDrag();
+    if (pending) renderList(pending);
+  }
+
+  function cancelOnEscape(e) {
+    if (e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    cancelDrag();
+  }
+
+  function makeDragHandle(layer, count) {
+    const handle = document.createElement('button');
+    handle.type = 'button';
+    handle.className = 'btn btn-icon btn-subtle layer-drag-handle';
+    handle.appendChild(makeSvg(['M4 6h16', 'M4 12h16', 'M4 18h16'], 16));
+    handle.disabled = count < 2;
+    setTooltipAttrs(handle, {
+      title: 'Reorder Layer',
+      desc: 'Drag or use the up and down arrow keys',
+      placement: 'left',
+    });
+    handle.setAttribute('aria-label', `Reorder ${layer.name}`);
+    handle.setAttribute('aria-keyshortcuts', 'ArrowUp ArrowDown');
+    handle.addEventListener('click', (e) => e.stopPropagation());
+    handle.addEventListener('keydown', (e) => {
+      if (drag || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const target = layer.index + (e.key === 'ArrowUp' ? 1 : -1);
+      if (target < 0 || target >= count) return;
+      engine.moveLayer(layer.id, target);
+      const moved = listEl.children[count - 1 - target];
+      moved.querySelector('.layer-drag-handle').focus();
+      moved.scrollIntoView?.({ block: 'nearest' });
+    });
+
+    handle.addEventListener('pointerdown', (e) => {
+      if (drag || handle.disabled || e.button !== 0 || e.isPrimary === false) return;
+      e.preventDefault();
+      handle.setPointerCapture?.(e.pointerId);
+      const rows = Array.from(listEl.children, (el) => {
+        const { top, bottom } = el.getBoundingClientRect();
+        return { el, top, bottom, middle: (top + bottom) / 2 };
+      });
+      const from = count - 1 - layer.index;
+      drag = {
+        handle, pointer: e.pointerId, startY: e.clientY, scrollTop: listEl.scrollTop,
+        rows, from, to: from, pitch: rows[from].bottom - rows[from].top + rows[1].top - rows[0].bottom,
+        epoch: engine.layerStore.documentEpoch, moved: false, frame: 0,
+      };
+      window.addEventListener('keydown', cancelOnEscape, true);
+      window.addEventListener('blur', cancelDrag);
+    });
+    handle.addEventListener('pointermove', (e) => {
+      if (drag?.pointer !== e.pointerId) return;
+      e.stopPropagation();
+      positionRows(e.clientY);
+      if (drag.moved && !drag.frame) {
+        drag.frame = requestAnimationFrame(scrollAtEdge);
+      }
+    });
+    handle.addEventListener('pointerup', (e) => {
+      if (drag?.pointer !== e.pointerId) return;
+      positionRows(e.clientY);
+      if (drag.to === drag.from) return cancelDrag();
+      const target = count - 1 - drag.to;
+      clearDrag();
+      engine.moveLayer(layer.id, target);
+    });
+    const cancel = (e) => {
+      if (drag?.pointer === e.pointerId) cancelDrag();
+    };
+    handle.addEventListener('pointercancel', cancel);
+    handle.addEventListener('lostpointercapture', cancel);
+    return handle;
+  }
+
   function renderList(state) {
+    if (drag) {
+      const { rows, epoch } = drag;
+      if (epoch === engine.layerStore.documentEpoch && state.layers.length === rows.length &&
+          state.layers.every((l, i) => l.id === rows[rows.length - 1 - i].el.dataset.layerId)) {
+        drag.pending = state;
+        return;
+      }
+      // A project switch or external change invalidates the original drop positions.
+      clearDrag();
+    }
     const count = state.layerCount;
     const max = state.maxLayers;
     title.textContent = `Layers (${count} / ${max})`;
@@ -224,12 +376,7 @@ export function createLayersPanel(engine) {
         nameRow.appendChild(pvBadge);
       }
 
-      const metaRow = document.createElement('div');
-      metaRow.className = 'layer-meta';
-      metaRow.textContent = `${layer.id} · rev ${layer.editRevision}`;
-
       info.appendChild(nameRow);
-      info.appendChild(metaRow);
 
       const controls = document.createElement('div');
       controls.className = 'layer-controls';
@@ -254,36 +401,6 @@ export function createLayersPanel(engine) {
       autoLabel.appendChild(autoCb);
       autoLabel.appendChild(autoText);
 
-      const upBtn = document.createElement('button');
-      upBtn.type = 'button';
-      upBtn.className = 'btn btn-icon btn-xs layer-order-btn';
-      upBtn.appendChild(makeSvg(['M12 19V5', 'M5 12l7-7 7 7'], 12));
-      setTooltipAttrs(upBtn, {
-        title: 'Move Up',
-        desc: 'Move this layer one step forward',
-        placement: 'left',
-      });
-      upBtn.disabled = layer.index >= count - 1;
-      upBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        engine.moveLayerUp(layer.id);
-      });
-
-      const downBtn = document.createElement('button');
-      downBtn.type = 'button';
-      downBtn.className = 'btn btn-icon btn-xs layer-order-btn';
-      downBtn.appendChild(makeSvg(['M12 5v14', 'M19 12l-7 7-7-7'], 12));
-      setTooltipAttrs(downBtn, {
-        title: 'Move Down',
-        desc: 'Move this layer one step backward',
-        placement: 'left',
-      });
-      downBtn.disabled = layer.index <= 0;
-      downBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        engine.moveLayerDown(layer.id);
-      });
-
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
       delBtn.className = 'btn btn-icon btn-xs layer-del-btn';
@@ -303,10 +420,9 @@ export function createLayersPanel(engine) {
       });
 
       controls.appendChild(autoLabel);
-      controls.appendChild(upBtn);
-      controls.appendChild(downBtn);
       controls.appendChild(delBtn);
 
+      li.appendChild(makeDragHandle(layer, count));
       li.appendChild(visBtn);
       li.appendChild(info);
       li.appendChild(controls);
@@ -325,6 +441,7 @@ export function createLayersPanel(engine) {
   return {
     element: section,
     destroy() {
+      if (drag) clearDrag();
       if (feedbackTimer) clearTimeout(feedbackTimer);
       unsub();
     },

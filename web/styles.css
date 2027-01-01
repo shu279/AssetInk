@@ -1581,9 +1581,16 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   gap: 4px;
   max-height: 260px;
   overflow-y: auto;
+  overflow-anchor: none;
+}
+
+.layers-list.is-reordering {
+  user-select: none;
+  cursor: grabbing;
 }
 
 .layer-item {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -1615,6 +1622,40 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   padding: 2px;
   flex-shrink: 0;
   color: var(--text-muted);
+}
+
+.layer-item .layer-drag-handle {
+  flex: 0 0 24px;
+  min-width: 24px;
+  height: 30px;
+  padding: 0;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.layer-drag-handle:disabled {
+  cursor: default;
+}
+
+.layer-item.is-dragging {
+  position: relative;
+  z-index: 1;
+  border-color: var(--accent);
+  background: var(--bg-surface);
+  box-shadow: 0 3px 8px rgba(15, 23, 42, 0.16);
+}
+
+.layer-item.is-dragging .layer-drag-handle {
+  color: var(--accent);
+  cursor: grabbing;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .layers-list.is-reordering .layer-item:not(.is-dragging) {
+    transition: transform 100ms ease;
+  }
 }
 
 .layer-vis-btn[aria-pressed="true"] {
@@ -1657,12 +1698,6 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   flex-shrink: 0;
 }
 
-.layer-meta {
-  font-family: var(--font-mono);
-  font-size: 10px;
-  color: var(--text-muted);
-}
-
 .layer-controls {
   display: flex;
   align-items: center;
@@ -1680,7 +1715,6 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   cursor: pointer;
 }
 
-.layer-order-btn,
 .layer-del-btn {
   min-width: 22px;
   min-height: 22px;
