@@ -653,18 +653,40 @@
 .studio-session-controls button { flex: 1; min-height: 32px; }
 .studio-session-controls #studio-stop { color: var(--danger); }
 
-/* Final render */
+/* Unified Export panel (#251) */
+.export-panel {
+  gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.export-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
 .render-quality {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 5px;
+  min-width: 0;
 }
 
 .render-quality .btn {
   flex-direction: column;
-  padding: 8px 2px;
-  gap: 3px;
+  padding: 7px 4px;
+  gap: 2px;
   font-size: 12px;
+  min-width: 0;
+}
+
+.render-quality .render-quality-original {
+  grid-column: 1 / -1;
+  flex-direction: row;
+  justify-content: space-between;
+  padding: 7px 10px;
 }
 
 .render-quality .btn[aria-pressed="true"] {
@@ -683,21 +705,175 @@
   color: inherit;
 }
 
-#render-status {
-  font-size: 12px;
-  color: var(--text-muted);
+.export-target-group {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
-#render-status:empty,
-#render-result:empty,
-#btn-render-download.is-hidden {
+.export-layer-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.export-layer-picker.is-hidden {
   display: none;
 }
 
-#render-result canvas {
-  display: block;
-  width: 100%;
-  height: auto;
+.export-layer-picker-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.export-layer-count {
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+}
+
+.export-layer-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 156px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 4px;
   border-radius: 6px;
-  background: repeating-conic-gradient(#e5e8ef 0 25%, white 0 50%) 0 0 / 16px 16px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  min-width: 0;
+}
+
+.export-layer-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  font-size: 12px;
+  color: var(--text);
+  cursor: pointer;
+  min-width: 0;
+  transition: background 0.1s ease;
+}
+
+.export-layer-item:hover {
+  background: var(--bg-surface-2);
+}
+
+.export-layer-item.is-disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.export-layer-checkbox {
+  margin: 0;
+  flex-shrink: 0;
+  accent-color: var(--accent);
+}
+
+.export-layer-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.export-layer-hidden-tag {
+  flex-shrink: 0;
+  font-size: 10px;
+  color: var(--text-muted);
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--bg-surface-2);
+}
+
+.export-run-btn {
+  width: 100%;
+}
+
+#render-status {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+#render-status:empty {
+  display: none;
+}
+
+.export-error {
+  padding: 7px 9px;
+  border-radius: 7px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  border-left: 4px solid #dc2626;
+  color: #b91c1c;
+  font-size: 11.5px;
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.export-error.is-hidden {
+  display: none;
+}
+
+.export-fallback-downloads {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+  border-left: 4px solid #16a34a;
+  color: #166534;
+  font-size: 11px;
+  line-height: 1.4;
+  max-height: 160px;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.export-fallback-downloads.is-hidden {
+  display: none;
+}
+
+.export-fallback-heading {
+  font-weight: 600;
+  color: #166534;
+}
+
+.export-fallback-downloads .export-save-link {
+  display: block;
+  padding: 2px 0;
+  color: var(--accent-hover);
+  text-decoration: underline;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 1180px) {
+  .export-panel {
+    gap: 7px;
+  }
+
+  .render-quality .btn {
+    padding: 6px 3px;
+    font-size: 11.5px;
+  }
+
+  .render-quality .render-quality-original {
+    padding: 6px 8px;
+  }
+
+  .export-layer-list {
+    max-height: 132px;
+  }
 }

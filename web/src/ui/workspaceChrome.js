@@ -2,7 +2,7 @@
  * Studio dock tab controller for AssetInk.
  *
  * Responsibilities:
- * - Studio Dock Tabs (`essentials` | `layers` | `ai` | `reference` | `render` | `storage`): keeps every
+ * - Studio Dock Tabs (`essentials` | `layers` | `ai` | `reference` | `export`): keeps every
  *   extension mount slot alive in the DOM while switching which studio panels are displayed.
  * - On narrow viewports (<= 960px overlay drawer), clicking the active dock icon closes the drawer
  *   and clicking any tab opens it; on wide desktop / Sidecar viewports (> 960px), the studio panel
@@ -14,8 +14,7 @@ export const STUDIO_TABS = Object.freeze({
   LAYERS: 'layers',
   AI: 'ai',
   REFERENCE: 'reference',
-  RENDER: 'render',
-  STORAGE: 'storage',
+  EXPORT: 'export',
 });
 
 const STUDIO_TAB_LABELS = Object.freeze({
@@ -23,8 +22,7 @@ const STUDIO_TAB_LABELS = Object.freeze({
   [STUDIO_TABS.LAYERS]: 'Layers',
   [STUDIO_TABS.AI]: 'Server',
   [STUDIO_TABS.REFERENCE]: 'Global Prompt',
-  [STUDIO_TABS.RENDER]: 'Final Render',
-  [STUDIO_TABS.STORAGE]: 'Save & Export',
+  [STUDIO_TABS.EXPORT]: 'Export',
 });
 
 const VALID_TABS = new Set(Object.values(STUDIO_TABS));

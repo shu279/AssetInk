@@ -829,7 +829,7 @@ test('web/help.html documents current main tools, Studio tabs, #153-#172 UI upda
   );
   assert.deepEqual(
     dockTabTitles,
-    ['Palette', 'Layers', 'Server', 'Global Prompt', 'Final Render', 'Save & Export'],
+    ['Palette', 'Layers', 'Server', 'Global Prompt', 'Export'],
     'Studio Dock tabs in web/index.html must match the current tabs'
   );
   for (const tabTitle of dockTabTitles) {

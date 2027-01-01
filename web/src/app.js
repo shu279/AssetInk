@@ -882,8 +882,7 @@ export function createAssetInkApp(root = document, options = {}) {
     palette: root.getElementById('palette-panel-slot'),
     generation: root.getElementById('generation-panel-slot'),
     reference: root.getElementById('reference-panel-slot'),
-    render: root.getElementById('render-panel-slot'),
-    storage: root.getElementById('storage-panel-slot'),
+    export: root.getElementById('export-panel-slot'),
   });
 
   const layersPanel = createLayersPanel(engine);
@@ -1043,7 +1042,7 @@ export function createAssetInkApp(root = document, options = {}) {
       });
     }
   }
-  initStorage(app, { root, ...(options.storageOptions || {}) });
+  initStorage(app, { root, mountPanels: false, ...(options.storageOptions || {}) });
 
   // --- Main Menu Project Library & GPU-Preserving Session Coordinator (Issue #93) ---
   projectLibrary =
@@ -1112,8 +1111,6 @@ export function createAssetInkApp(root = document, options = {}) {
     if (!state) return;
     const projName = state.activeProjectName || 'Untitled Project';
     if (activeProjectNameEl && activeProjectNameEl.textContent !== projName) {
-      const exportName = app.storage?.panel?.inputProjectName;
-      if (exportName && exportName.value === activeProjectNameEl.textContent) exportName.value = projName;
       activeProjectNameEl.textContent = projName;
     }
     const desc = describeSaveStatus(state);
@@ -1348,13 +1345,10 @@ export function createAssetInkApp(root = document, options = {}) {
     syncTopbarProjectUi(state);
   });
 
-  unsubProjectSwitched = projectSession.on('project:switched', ({ projectName } = {}) => {
+  unsubProjectSwitched = projectSession.on('project:switched', () => {
     titleEditor?.cancel();
     scratchSaving = false;
     scratchSaveError = null;
-    if (app.storage && app.storage.panel && app.storage.panel.inputProjectName && projectName) {
-      app.storage.panel.inputProjectName.value = projectName;
-    }
     syncAllSaveStatusUi();
     updateUI(engine.getState());
     scheduleViewportSync('project-switch');
@@ -1427,7 +1421,7 @@ export function createAssetInkApp(root = document, options = {}) {
   app.exportActiveProjectBackup = exportActiveProjectBackup;
   app.stopSharedGpu = stopSharedGpu;
   const unbindPreviewActions = bindPreviewActions(app, root);
-  const unmountFinalRender = mountFinalRender(app, root);
+  const unmountFinalRender = mountFinalRender(app, root, options.exportOptions || {});
   const unmountPlaceImage = mountPlaceImage(app, root);
 
   return app;
