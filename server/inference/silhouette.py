@@ -29,7 +29,9 @@ fast C-level Python stdlib byte/bitmask operations with matching semantics.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import math
+import re
 from typing import Any
 
 try:
@@ -63,6 +65,9 @@ _TRANSLUCENT_TO_FF = b"\x00" + b"\xff" * (TRANSLUCENT_ALPHA_THRESHOLD - 1) + b"\
     256 - TRANSLUCENT_ALPHA_THRESHOLD
 )
 _SEMI_1_TO_254 = b"\x00" + b"\xff" * 254 + b"\x00"
+
+_RE_FF_RUNS = re.compile(b"\xff+")
+_RE_SEMI_RUNS = re.compile(b"[\x01-\xfe]+")
 
 _NEGATIVE_ISOLATION_TERMS = (
     "messy background",
@@ -107,41 +112,55 @@ def _bbox_from_nonzero_bytes(mask: bytes, width: int, height: int) -> tuple[int,
         return (int(xs[0]), int(ys[0]), int(xs[-1]) + 1, int(ys[-1]) + 1)
 
     nz_b = mask.translate(_NONZERO_TO_01)
-    if b"\x01" not in nz_b:
+    first_nz = nz_b.find(1)
+    if first_nz == -1:
         return None
+    last_nz = nz_b.rfind(1)
+    min_y = first_nz // width
+    max_y = last_nz // width
     zero_row = b"\x00" * width
-    min_y = height
-    max_y = -1
     min_x = width
     max_x = -1
-    off = 0
-    for y in range(height):
+    off = min_y * width
+    for _ in range(min_y, max_y + 1):
         row = nz_b[off : off + width]
         off += width
         if row != zero_row:
-            if y < min_y:
-                min_y = y
-            max_y = y
             fx = row.find(1)
             if fx < min_x:
                 min_x = fx
             lx = row.rfind(1)
             if lx > max_x:
                 max_x = lx
-    if max_y < 0:
-        return None
+            if min_x == 0 and max_x == width - 1:
+                break
     return (min_x, min_y, max_x + 1, max_y + 1)
 
 
+@lru_cache(maxsize=64)
+def _all_ones_int(n: int) -> int:
+    """Return `int.from_bytes(b'\\xff' * n, 'little')` without allocating `n` bytes."""
+    return (1 << (n * 8)) - 1
+
+
+@lru_cache(maxsize=64)
 def _bitmask_borders(width: int, height: int) -> tuple[int, int, int]:
     """Build 1-byte-per-pixel integer masks `(all_mask, not_left_col, not_right_col)`."""
     n = width * height
-    all_mask = int.from_bytes(b"\xff" * n, "little")
+    all_mask = _all_ones_int(n)
     if width <= 1:
         return all_mask, 0, 0
     not_left = int.from_bytes((b"\x00" + b"\xff" * (width - 1)) * height, "little")
     not_right = int.from_bytes((b"\xff" * (width - 1) + b"\x00") * height, "little")
     return all_mask, not_left, not_right
+
+
+@lru_cache(maxsize=128)
+def _box_shift_masks(width: int, height: int, d: int) -> tuple[int, int]:
+    """Cached `(not_left_d, not_right_d)` bitmasks for `_dilate_box_bytes`."""
+    nl = int.from_bytes((b"\x00" * d + b"\xff" * (width - d)) * height, "little")
+    nr = int.from_bytes((b"\xff" * (width - d) + b"\x00" * d) * height, "little")
+    return nl, nr
 
 
 def _dilate_box_bytes(mask_ff: bytes, width: int, height: int, radius: int) -> bytes:
@@ -173,7 +192,7 @@ def _dilate_box_bytes(mask_ff: bytes, width: int, height: int, radius: int) -> b
         return _NP.where(vert, _NP.uint8(255), _NP.uint8(0)).tobytes()
 
     n = width * height
-    all_mask = int.from_bytes(b"\xff" * n, "little")
+    all_mask = _all_ones_int(n)
     m = int.from_bytes(mask_ff, "little")
     row_bits = width * 8
 
@@ -183,8 +202,7 @@ def _dilate_box_bytes(mask_ff: bytes, width: int, height: int, radius: int) -> b
     while rem > 0:
         d = step if step <= rem else rem
         rem -= d
-        nl = int.from_bytes((b"\x00" * d + b"\xff" * (width - d)) * height, "little")
-        nr = int.from_bytes((b"\xff" * (width - d) + b"\x00" * d) * height, "little")
+        nl, nr = _box_shift_masks(width, height, d)
         shift = d * 8
         m = m | ((m & nr) << shift) | ((m & nl) >> shift)
         step <<= 1
@@ -258,7 +276,7 @@ def _erode8_bytes(mask_ff: bytes, width: int, height: int, radius: int = 1) -> b
 
     # Exact duality: erode8(M, r) == ~dilate_box(~M, r)
     n = width * height
-    all_m = int.from_bytes(b"\xff" * n, "little")
+    all_m = _all_ones_int(n)
     inv_ff = (all_m ^ int.from_bytes(mask_ff, "little")).to_bytes(n, "little")
     dil_inv = _dilate_box_bytes(inv_ff, width, height, radius)
     return (all_m ^ int.from_bytes(dil_inv, "little")).to_bytes(n, "little")
@@ -282,6 +300,7 @@ def _scanline_flood_fill(
 
     rows = [cand_01[y * width : (y + 1) * width] for y in range(height)]
     vis = [bytearray(width) for _ in range(height)]
+    ones_mv = memoryview(b"\x01" * width)
     stack: list[tuple[int, int, int]] = []
 
     for sy, sx in seeds:
@@ -292,7 +311,7 @@ def _scanline_flood_fill(
                 lx = rc.rfind(0, 0, sx) + 1
                 rx = rc.find(0, sx)
                 rx = width - 1 if rx == -1 else rx - 1
-                rv[lx : rx + 1] = b"\x01" * (rx - lx + 1)
+                rv[lx : rx + 1] = ones_mv[: rx - lx + 1]
                 stack.append((sy, lx, rx))
 
     is_8 = connectivity == 8
@@ -318,7 +337,7 @@ def _scanline_flood_fill(
                     lx = rc.rfind(0, 0, nx) + 1
                     rx = rc.find(0, nx)
                     rx = width - 1 if rx == -1 else rx - 1
-                    rv[lx : rx + 1] = b"\x01" * (rx - lx + 1)
+                    rv[lx : rx + 1] = ones_mv[: rx - lx + 1]
                     stack.append((ny, lx, rx))
                     x = rx + 1
 
@@ -338,12 +357,14 @@ def _crop_mask_roi(
         arr = _NP.frombuffer(mask_bytes, dtype=_NP.uint8).reshape(h, width)
         return _NP.ascontiguousarray(arr[y0:y1, x0:x1]).tobytes()
     rw = x1 - x0
+    mv = memoryview(mask_bytes)
     out = bytearray(rw * (y1 - y0))
     dst = 0
-    for y in range(y0, y1):
-        src = y * width + x0
-        out[dst : dst + rw] = mask_bytes[src : src + rw]
+    src = y0 * width + x0
+    for _ in range(y0, y1):
+        out[dst : dst + rw] = mv[src : src + rw]
         dst += rw
+        src += width
     return bytes(out)
 
 
@@ -361,12 +382,14 @@ def _paste_mask_roi(
         out[y0:y1, x0:x1] = _NP.frombuffer(roi_bytes, dtype=_NP.uint8).reshape(y1 - y0, x1 - x0)
         return out.tobytes()
     rw = x1 - x0
+    mv = memoryview(roi_bytes)
     out = bytearray(width * height)
     src = 0
-    for y in range(y0, y1):
-        dst = y * width + x0
-        out[dst : dst + rw] = roi_bytes[src : src + rw]
+    dst = y0 * width + x0
+    for _ in range(y0, y1):
+        out[dst : dst + rw] = mv[src : src + rw]
         src += rw
+        dst += width
     return bytes(out)
 
 
@@ -669,36 +692,41 @@ def _propagate_rgb_outward_fast(
     gi = int.from_bytes(g_bytes, "little") & vi
     bi = int.from_bytes(b_bytes, "little") & vi
 
+    not_vi = all_m ^ vi
     for _ in range(steps):
-        if vi == all_m:
+        if not_vi == 0:
             break
         start_v = vi
         # Horizontal pass (from start_v) then vertical pass (from updated vi) -> 8-connected reach per step!
-        f_r = ((start_v & not_r) << 8) & (all_m ^ vi)
+        f_r = ((start_v & not_r) << 8) & not_vi
         if f_r:
-            ri |= ((ri & not_r) << 8) & f_r
-            gi |= ((gi & not_r) << 8) & f_r
-            bi |= ((bi & not_r) << 8) & f_r
+            ri |= (ri << 8) & f_r
+            gi |= (gi << 8) & f_r
+            bi |= (bi << 8) & f_r
             vi |= f_r
-        f_l = ((start_v & not_l) >> 8) & (all_m ^ vi)
+            not_vi ^= f_r
+        f_l = ((start_v & not_l) >> 8) & not_vi
         if f_l:
-            ri |= ((ri & not_l) >> 8) & f_l
-            gi |= ((gi & not_l) >> 8) & f_l
-            bi |= ((bi & not_l) >> 8) & f_l
+            ri |= (ri >> 8) & f_l
+            gi |= (gi >> 8) & f_l
+            bi |= (bi >> 8) & f_l
             vi |= f_l
+            not_vi ^= f_l
         mid_v = vi
-        f_d = ((mid_v << row_bits) & all_m) & (all_m ^ vi)
+        f_d = ((mid_v << row_bits) & all_m) & not_vi
         if f_d:
-            ri |= ((ri << row_bits) & all_m) & f_d
-            gi |= ((gi << row_bits) & all_m) & f_d
-            bi |= ((bi << row_bits) & all_m) & f_d
+            ri |= (ri << row_bits) & f_d
+            gi |= (gi << row_bits) & f_d
+            bi |= (bi << row_bits) & f_d
             vi |= f_d
-        f_u = (mid_v >> row_bits) & (all_m ^ vi)
+            not_vi ^= f_d
+        f_u = (mid_v >> row_bits) & not_vi
         if f_u:
             ri |= (ri >> row_bits) & f_u
             gi |= (gi >> row_bits) & f_u
             bi |= (bi >> row_bits) & f_u
             vi |= f_u
+            not_vi ^= f_u
         if vi == start_v:
             break
 
@@ -754,10 +782,24 @@ def prepare_shape_guide_rgb(
 
     # Operate strictly on tight ROI around sketch contour, leaving outside ROI flat backdrop_rgb
     src = image.pixels
-    r_roi = _crop_mask_roi(src[0::4], width, rx0, ry0, rx1, ry1)
-    g_roi = _crop_mask_roi(src[1::4], width, rx0, ry0, rx1, ry1)
-    b_roi = _crop_mask_roi(src[2::4], width, rx0, ry0, rx1, ry1)
-    a_roi = _crop_mask_roi(src[3::4], width, rx0, ry0, rx1, ry1)
+    if rx0 == 0 and rx1 == width:
+        src_roi = src[ry0 * width * 4 : ry1 * width * 4]
+    else:
+        src_mv = memoryview(src)
+        roi_b4 = rw * 4
+        full_b4 = width * 4
+        buf4 = bytearray(roi_b4 * rh)
+        s_off = ry0 * full_b4 + rx0 * 4
+        d_off = 0
+        for _ in range(ry0, ry1):
+            buf4[d_off : d_off + roi_b4] = src_mv[s_off : s_off + roi_b4]
+            s_off += full_b4
+            d_off += roi_b4
+        src_roi = bytes(buf4)
+    r_roi = src_roi[0::4]
+    g_roi = src_roi[1::4]
+    b_roi = src_roi[2::4]
+    a_roi = src_roi[3::4]
     v_roi = a_roi.translate(_NONZERO_TO_FF)
 
     br_roi, bg_roi, bb_roi, _ = _propagate_rgb_outward_fast(
@@ -785,25 +827,48 @@ def prepare_shape_guide_rgb(
         full_out[ry0:ry1, rx0:rx1, :] = roi_out
         return full_out.tobytes()
 
-    roi_rgba = bytearray(rw * rh * 4)
-    roi_rgba[0::4] = br_roi
-    roi_rgba[1::4] = bg_roi
-    roi_rgba[2::4] = bb_roi
-    roi_rgba[3::4] = soft_alpha_roi
-    roi_rgb = composite_rgba_over_rgb(
-        RgbaImage(width=rw, height=rh, pixels=bytes(roi_rgba)), backdrop_rgb
-    )
+    roi_n = rw * rh
+    bg_r, bg_g, bg_b = backdrop_rgb
+    keep_i = int.from_bytes(soft_alpha_roi.translate(_NONZERO_TO_FF), "little")
+    bg_mask_i = int.from_bytes(soft_alpha_roi.translate(_ZERO_TO_FF), "little")
+
+    def _merge_ch(ch: bytes, bg_c: int) -> bytearray:
+        val = int.from_bytes(ch, "little") & keep_i
+        if bg_c == 255:
+            val |= bg_mask_i
+        elif bg_c != 0:
+            val |= int.from_bytes(bytes((bg_c,)) * roi_n, "little") & bg_mask_i
+        return bytearray(val.to_bytes(roi_n, "little"))
+
+    out_r = _merge_ch(br_roi, bg_r)
+    out_g = _merge_ch(bg_roi, bg_g)
+    out_b = _merge_ch(bb_roi, bg_b)
+
+    for m in _RE_SEMI_RUNS.finditer(soft_alpha_roi):
+        for pos in range(m.start(), m.end()):
+            av = soft_alpha_roi[pos]
+            inv = 255 - av
+            out_r[pos] = (br_roi[pos] * av + bg_r * inv + 127) // 255
+            out_g[pos] = (bg_roi[pos] * av + bg_g * inv + 127) // 255
+            out_b[pos] = (bb_roi[pos] * av + bg_b * inv + 127) // 255
+
+    roi_rgb = bytearray(roi_n * 3)
+    roi_rgb[0::3] = out_r
+    roi_rgb[1::3] = out_g
+    roi_rgb[2::3] = out_b
     if rx0 == 0 and ry0 == 0 and rx1 == width and ry1 == height:
-        return roi_rgb
+        return bytes(roi_rgb)
 
     out = bytearray(bytes(backdrop_rgb) * (width * height))
+    roi_mv = memoryview(roi_rgb)
     roi_stride = rw * 3
     full_stride = width * 3
     src_off = 0
-    for y in range(ry0, ry1):
-        dst_off = y * full_stride + rx0 * 3
-        out[dst_off : dst_off + roi_stride] = roi_rgb[src_off : src_off + roi_stride]
+    dst_off = ry0 * full_stride + rx0 * 3
+    for _ in range(ry0, ry1):
+        out[dst_off : dst_off + roi_stride] = roi_mv[src_off : src_off + roi_stride]
         src_off += roi_stride
+        dst_off += full_stride
     return bytes(out)
 
 
@@ -1258,6 +1323,8 @@ def _compute_bg_candidate_01(
     height: int,
     bg_rgb: tuple[int, int, int],
     bg_low: float,
+    *,
+    gen_planes: tuple[bytes, bytes, bytes] | None = None,
 ) -> bytes:
     """Compute `0x00`/`0x01` background-candidate mask where perceptual distance <= `bg_low`."""
     n = width * height
@@ -1318,12 +1385,21 @@ def _compute_bg_candidate_01(
     # Pure-Python C-speed pre-filter:
     # - Any pixel with |dr|, |dg|, |db| <= sure_ch AND chroma_bonus small is definite bg.
     # - Any pixel with max(|dr|, |dg|, |db|) > near_ch is guaranteed NOT bg (since min channel weight >= 2/3 -> sqrt(2/3)*d > bg_low).
-    gen_r = generated_rgb[0::3]
-    gen_g = generated_rgb[1::3]
-    gen_b = generated_rgb[2::3]
+    if gen_planes is not None:
+        gen_r, gen_g, gen_b = gen_planes
+    else:
+        gen_r = generated_rgb[0::3]
+        gen_g = generated_rgb[1::3]
+        gen_b = generated_rgb[2::3]
 
     def _lut(center: int, thresh: int) -> bytes:
-        return bytes(255 if abs(v - center) <= thresh else 0 for v in range(256))
+        lo = center - thresh
+        if lo < 0:
+            lo = 0
+        hi = center + thresh
+        if hi > 255:
+            hi = 255
+        return b"\x00" * lo + b"\xff" * (hi - lo + 1) + b"\x00" * (255 - hi)
 
     near_i = (
         int.from_bytes(gen_r.translate(_lut(er, near_ch)), "little")
@@ -1340,14 +1416,13 @@ def _compute_bg_candidate_01(
     out = bytearray(sure_i.to_bytes(n, "little").translate(_NONZERO_TO_01))
     if ambig_i:
         ambig_b = ambig_i.to_bytes(n, "little")
-        pos = ambig_b.find(255, 0)
-        while pos != -1:
-            if (
-                _perceptual_distance(gen_r[pos], gen_g[pos], gen_b[pos], er, eg, eb, chroma_bg)
-                <= bg_low
-            ):
-                out[pos] = 1
-            pos = ambig_b.find(255, pos + 1)
+        for m in _RE_FF_RUNS.finditer(ambig_b):
+            for pos in range(m.start(), m.end()):
+                if (
+                    _perceptual_distance(gen_r[pos], gen_g[pos], gen_b[pos], er, eg, eb, chroma_bg)
+                    <= bg_low
+                ):
+                    out[pos] = 1
     return bytes(out)
 
 
@@ -1567,7 +1642,7 @@ def extract_refined_foreground_alpha(
     core_r = max(2, min(8, eff_margin // 6)) if eff_margin > 0 else 0
     core_roi_ff = _dilate_box_bytes(orig_fg_roi, rw_roi, rh_roi, core_r) if core_r > 0 else orig_fg_roi
     envelope_ff = env_roi_ff if is_full_roi else _paste_mask_roi(env_roi_ff, width, height, rx0, ry0, rx1, ry1)
-    all_m = int.from_bytes(b"\xff" * n, "little") if _NP is None else 0
+    all_m = _all_ones_int(n) if (_NP is None and region_mask_weights is not None) else 0
 
     # 4. Estimate actual rendered background color & noise spread from outer borders
     bg_rgb, bg_noise = _estimate_rendered_background(
@@ -1585,7 +1660,17 @@ def extract_refined_foreground_alpha(
     noise_floor = max(4.0, 1.5 * bg_noise)
 
     # 5. Compute background candidates & border-seeded 4-connected background flood fill
-    bg_cand_01 = _compute_bg_candidate_01(generated_rgb, width, height, bg_rgb, bg_low)
+    gen_r = generated_rgb[0::3] if _NP is None else b""
+    gen_g = generated_rgb[1::3] if _NP is None else b""
+    gen_b = generated_rgb[2::3] if _NP is None else b""
+    bg_cand_01 = _compute_bg_candidate_01(
+        generated_rgb,
+        width,
+        height,
+        bg_rgb,
+        bg_low,
+        gen_planes=(gen_r, gen_g, gen_b) if _NP is None else None,
+    )
 
     bg_seeds: list[tuple[int, int]] = []
     # Seed from all 4 outer canvas borders
@@ -1695,11 +1780,6 @@ def extract_refined_foreground_alpha(
     solid_roi_ff = _erode8_bytes(fg_roi_ff, rw_roi, rh_roi, radius=3)
     fg_dil1_roi_ff = _dilate4_bytes(fg_roi_ff, rw_roi, rh_roi)
 
-    if is_full_roi:
-        solid_fg_ff = solid_roi_ff
-    else:
-        solid_fg_ff = _paste_mask_roi(solid_roi_ff, width, height, rx0, ry0, rx1, ry1)
-
     if _NP is not None:
         solid_r_arr = _NP.frombuffer(solid_roi_ff, dtype=_NP.uint8)
         dil1_r_arr = _NP.frombuffer(fg_dil1_roi_ff, dtype=_NP.uint8)
@@ -1715,207 +1795,275 @@ def extract_refined_foreground_alpha(
         )
         edge_roi_ff = edge_roi_i.to_bytes(roi_n, "little")
 
-    # Initialize refined straight-alpha RGBA buffers in C bulk:
-    # - solid_fg pixels get generated RGB + alpha 255
-    # - everything outside solid_fg starts as (0, 0, 0, 0) and edge_band pixels are solved below
-    gen_r = generated_rgb[0::3]
-    gen_g = generated_rgb[1::3]
-    gen_b = generated_rgb[2::3]
+    # Initialize refined straight-alpha RGBA ROI buffers in C bulk:
+    # - solid_roi pixels get generated RGB + alpha 255
+    # - everything outside solid_roi starts as (0, 0, 0, 0) and edge_band pixels are solved below
+    if _NP is not None:
+        gen_r = generated_rgb[0::3]
+        gen_g = generated_rgb[1::3]
+        gen_b = generated_rgb[2::3]
+    gr_roi = gen_r if is_full_roi else _crop_mask_roi(gen_r, width, rx0, ry0, rx1, ry1)
+    gg_roi = gen_g if is_full_roi else _crop_mask_roi(gen_g, width, rx0, ry0, rx1, ry1)
+    gb_roi = gen_b if is_full_roi else _crop_mask_roi(gen_b, width, rx0, ry0, rx1, ry1)
 
     if _NP is not None:
-        solid_m = _NP.frombuffer(solid_fg_ff, dtype=_NP.uint8) > 0
-        gen_arr = _NP.frombuffer(generated_rgb, dtype=_NP.uint8).reshape(n, 3)
-        ref_r = bytearray(_NP.where(solid_m, gen_arr[:, 0], _NP.uint8(0)).tobytes())
-        ref_g = bytearray(_NP.where(solid_m, gen_arr[:, 1], _NP.uint8(0)).tobytes())
-        ref_b = bytearray(_NP.where(solid_m, gen_arr[:, 2], _NP.uint8(0)).tobytes())
-        ref_a = bytearray(_NP.where(solid_m, _NP.uint8(255), _NP.uint8(0)).tobytes())
+        solid_rm = _NP.frombuffer(solid_roi_ff, dtype=_NP.uint8) > 0
+        ref_r_roi = bytearray(_NP.where(solid_rm, _NP.frombuffer(gr_roi, dtype=_NP.uint8), _NP.uint8(0)).tobytes())
+        ref_g_roi = bytearray(_NP.where(solid_rm, _NP.frombuffer(gg_roi, dtype=_NP.uint8), _NP.uint8(0)).tobytes())
+        ref_b_roi = bytearray(_NP.where(solid_rm, _NP.frombuffer(gb_roi, dtype=_NP.uint8), _NP.uint8(0)).tobytes())
+        ref_a_roi = bytearray(solid_roi_ff)
     else:
-        solid_i = int.from_bytes(solid_fg_ff, "little")
-        ref_r = bytearray((int.from_bytes(gen_r, "little") & solid_i).to_bytes(n, "little"))
-        ref_g = bytearray((int.from_bytes(gen_g, "little") & solid_i).to_bytes(n, "little"))
-        ref_b = bytearray((int.from_bytes(gen_b, "little") & solid_i).to_bytes(n, "little"))
-        ref_a = bytearray(solid_fg_ff)
+        solid_roi_i = int.from_bytes(solid_roi_ff, "little")
+        ref_r_roi = bytearray((int.from_bytes(gr_roi, "little") & solid_roi_i).to_bytes(roi_n, "little"))
+        ref_g_roi = bytearray((int.from_bytes(gg_roi, "little") & solid_roi_i).to_bytes(roi_n, "little"))
+        ref_b_roi = bytearray((int.from_bytes(gb_roi, "little") & solid_roi_i).to_bytes(roi_n, "little"))
+        ref_a_roi = bytearray(solid_roi_ff)
 
-    # 8. Pre-propagate nearest unmixed solid_fg RGB outward by 5 steps in C/NumPy (~3 ms)
+    # 8. Pre-propagate nearest unmixed solid_fg RGB outward by 4 steps in C/NumPy (~3 ms)
     #    so every boundary pixel gets O(1) color-line projection & decontamination!
-    gr_roi = _crop_mask_roi(gen_r, width, rx0, ry0, rx1, ry1)
-    gg_roi = _crop_mask_roi(gen_g, width, rx0, ry0, rx1, ry1)
-    gb_roi = _crop_mask_roi(gen_b, width, rx0, ry0, rx1, ry1)
     nf_r, nf_g, nf_b, nf_valid = _propagate_rgb_outward_fast(
         gr_roi, gg_roi, gb_roi, solid_roi_ff, rw_roi, rh_roi, steps=4
     )
 
     _NEIGHBORS_8 = ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1))
     sqrt_fn = math.sqrt
-    rpos = edge_roi_ff.find(255, 0)
-    while rpos != -1:
-        ry = rpos // rw_roi
-        rx = rpos - ry * rw_roi
-        pos = (ry0 + ry) * width + (rx0 + rx)
-        in_fg = fg_roi_ff[rpos] != 0
-        pr = gr_roi[rpos]
-        pg = gg_roi[rpos]
-        pb = gb_roi[rpos]
+    round_fn = round
+    f_er = float(er)
+    f_eg = float(eg)
+    f_eb = float(eb)
+    bg_span = bg_high - bg_low
+    inv_bg_span = 1.0 / bg_span
+    inv_bg_span_safe = 1.0 / (1.0 if bg_span < 1.0 else bg_span)
+    inv_256 = 1.0 / 256.0
+    fg_roi_b = fg_roi_ff
 
-        # Fast path: inner edge-band pixels already matching unmixed solid_fg stay crisp opaque
-        if in_fg and nf_valid[rpos] and pr == nf_r[rpos] and pg == nf_g[rpos] and pb == nf_b[rpos]:
-            ref_r[pos], ref_g[pos], ref_b[pos], ref_a[pos] = pr, pg, pb, 255
-            rpos = edge_roi_ff.find(255, rpos + 1)
-            continue
+    for match in _RE_FF_RUNS.finditer(edge_roi_ff):
+        start = match.start()
+        end = match.end()
+        ry, rx = divmod(start, rw_roi)
+        for rpos in range(start, end):
+            in_fg = fg_roi_b[rpos] != 0
+            pr = gr_roi[rpos]
+            pg = gg_roi[rpos]
+            pb = gb_roi[rpos]
 
-        ux = float(pr - er)
-        uy = float(pg - eg)
-        uz = float(pb - eb)
-        u_sq = ux * ux + uy * uy + uz * uz
-
-        # Inline perceptual distance for tight inner loop speed
-        r_bar = 0.5 * (pr + er)
-        w_r = 2.0 + r_bar / 256.0
-        w_b = 2.0 + (255.0 - r_bar) / 256.0
-        p_dist = sqrt_fn((w_r * ux * ux + 4.0 * uy * uy + w_b * uz * uz) / 3.0)
-        c_hi = pr if pr >= pg else pg
-        if pb > c_hi:
-            c_hi = pb
-        c_lo = pr if pr <= pg else pg
-        if pb < c_lo:
-            c_lo = pb
-        c_diff = (c_hi - c_lo) - chroma_bg
-        if c_diff > 0:
-            p_dist += 0.35 * c_diff
-
-        # Quick skip for pure background pixels in the 1px exterior ring
-        if not in_fg and p_dist <= noise_floor:
-            rpos = edge_roi_ff.find(255, rpos + 1)
-            continue
-
-        best_fg: tuple[int, int, int] | None = None
-        best_v_sq = 0.0
-        best_perp_sq = 1e18
-
-        if nf_valid[rpos]:
-            fr = nf_r[rpos]
-            fg_c = nf_g[rpos]
-            fb = nf_b[rpos]
-            vx = float(fr - er)
-            vy = float(fg_c - eg)
-            vz = float(fb - eb)
-            v_sq = vx * vx + vy * vy + vz * vz
-            best_fg = (fr, fg_c, fb)
-            best_v_sq = v_sq
-            if v_sq >= 1.0:
-                t = (ux * vx + uy * vy + uz * vz) / v_sq
-                t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
-                dx_r = ux - t * vx
-                dy_r = uy - t * vy
-                dz_r = uz - t * vz
-                best_perp_sq = dx_r * dx_r + dy_r * dy_r + dz_r * dz_r
-            else:
-                best_perp_sq = u_sq
-
-        # Fallback / refinement when no solid_fg nearby (ultra-thin 1-3 px shapes) OR high residual
-        # (e.g. AA edge next to a dark ink outline whose color differs from the interior fill).
-        if best_fg is None or best_perp_sq > 900.0:
-            for dx, dy in _NEIGHBORS_8:
-                nx = rx + dx
-                ny = ry + dy
-                if 0 <= nx < rw_roi and 0 <= ny < rh_roi:
-                    ni = ny * rw_roi + nx
-                    if fg_roi_ff[ni]:
-                        fr = gr_roi[ni]
-                        fg_c = gg_roi[ni]
-                        fb = gb_roi[ni]
-                        vx = float(fr - er)
-                        vy = float(fg_c - eg)
-                        vz = float(fb - eb)
-                        v_sq = vx * vx + vy * vy + vz * vz
-                        if v_sq > u_sq:
-                            t = (ux * vx + uy * vy + uz * vz) / v_sq
-                            t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
-                            dx_r = ux - t * vx
-                            dy_r = uy - t * vy
-                            dz_r = uz - t * vz
-                            perp_sq = dx_r * dx_r + dy_r * dy_r + dz_r * dz_r
-                            if perp_sq < best_perp_sq:
-                                best_perp_sq = perp_sq
-                                best_v_sq = v_sq
-                                best_fg = (fr, fg_c, fb)
-
-        if best_fg is None:
-            if in_fg:
-                if p_dist >= bg_high:
-                    ref_r[pos], ref_g[pos], ref_b[pos], ref_a[pos] = pr, pg, pb, 255
-                elif p_dist > bg_low:
-                    a_lin = (p_dist - bg_low) / (bg_high - bg_low)
-                    av = max(1, min(255, int(round(a_lin * 255.0))))
-                    inv_a = 1.0 - a_lin
-                    denom = max(a_lin, 0.15)
-                    cr = int(round((pr - inv_a * er) / denom))
-                    cg = int(round((pg - inv_a * eg) / denom))
-                    cb = int(round((pb - inv_a * eb) / denom))
-                    ref_r[pos] = 0 if cr < 0 else (255 if cr > 255 else cr)
-                    ref_g[pos] = 0 if cg < 0 else (255 if cg > 255 else cg)
-                    ref_b[pos] = 0 if cb < 0 else (255 if cb > 255 else cb)
-                    ref_a[pos] = av
-            rpos = edge_roi_ff.find(255, rpos + 1)
-            continue
-
-        fr, fg_c, fb = best_fg
-        if in_fg and (
-            u_sq >= best_v_sq * 0.985
-            or (best_perp_sq > 52.0 * 52.0 and p_dist > bg_high)
-        ):
-            ref_r[pos], ref_g[pos], ref_b[pos], ref_a[pos] = pr, pg, pb, 255
-            rpos = edge_roi_ff.find(255, rpos + 1)
-            continue
-
-        if best_v_sq >= 64.0:
-            vx = float(fr - er)
-            vy = float(fg_c - eg)
-            vz = float(fb - eb)
-            a_proj = (ux * vx + uy * vy + uz * vz) / best_v_sq
-            if a_proj < 0.0:
-                a_proj = 0.0
-            elif a_proj > 1.0:
-                a_proj = 1.0
-
-            if (not in_fg) and (a_proj < 0.04 or best_perp_sq > 30.0 * 30.0):
-                rpos = edge_roi_ff.find(255, rpos + 1)
+            # Fast path: inner edge-band pixels already matching unmixed solid_fg stay crisp opaque
+            if in_fg and nf_valid[rpos] and pr == nf_r[rpos] and pg == nf_g[rpos] and pb == nf_b[rpos]:
+                ref_r_roi[rpos] = pr
+                ref_g_roi[rpos] = pg
+                ref_b_roi[rpos] = pb
+                ref_a_roi[rpos] = 255
+                rx += 1
+                if rx == rw_roi:
+                    rx = 0
+                    ry += 1
                 continue
-            if a_proj < 0.04:
-                rpos = edge_roi_ff.find(255, rpos + 1)
-                continue
-            if a_proj >= 0.992:
-                ref_r[pos], ref_g[pos], ref_b[pos], ref_a[pos] = pr, pg, pb, 255
-            else:
-                av = max(1, min(254, int(round(a_proj * 255.0))))
-                inv_a = 1.0 - a_proj
-                denom = max(a_proj, 0.04)
-                ur = (pr - inv_a * er) / denom
-                ug = (pg - inv_a * eg) / denom
-                ub = (pb - inv_a * eb) / denom
-                ur = 0.0 if ur < 0.0 else (255.0 if ur > 255.0 else ur)
-                ug = 0.0 if ug < 0.0 else (255.0 if ug > 255.0 else ug)
-                ub = 0.0 if ub < 0.0 else (255.0 if ub > 255.0 else ub)
-                if a_proj < 0.25:
-                    pull = (0.25 - a_proj) / 0.25
-                    keep = 1.0 - pull
-                    ur = keep * ur + pull * fr
-                    ug = keep * ug + pull * fg_c
-                    ub = keep * ub + pull * fb
-                ref_r[pos] = max(0, min(255, int(round(ur))))
-                ref_g[pos] = max(0, min(255, int(round(ug))))
-                ref_b[pos] = max(0, min(255, int(round(ub))))
-                ref_a[pos] = av
-        else:
-            if p_dist > bg_low:
-                a_lin = min(1.0, (p_dist - bg_low) / max(1.0, bg_high - bg_low))
-                av = max(1, min(255, int(round(a_lin * 255.0))))
-                if av >= 250:
-                    ref_r[pos], ref_g[pos], ref_b[pos], ref_a[pos] = pr, pg, pb, 255
+
+            ux = pr - f_er
+            uy = pg - f_eg
+            uz = pb - f_eb
+            u_sq = ux * ux + uy * uy + uz * uz
+
+            # Quick skip for pure background pixels in the 1px exterior ring (lazy p_dist)
+            p_dist = -1.0
+            if not in_fg:
+                r_bar = 0.5 * (pr + er)
+                w_r = 2.0 + r_bar * inv_256
+                w_b = 2.0 + (255.0 - r_bar) * inv_256
+                p_dist = sqrt_fn((w_r * ux * ux + 4.0 * uy * uy + w_b * uz * uz) / 3.0)
+                c_hi = pr if pr >= pg else pg
+                if pb > c_hi:
+                    c_hi = pb
+                c_lo = pr if pr <= pg else pg
+                if pb < c_lo:
+                    c_lo = pb
+                c_diff = (c_hi - c_lo) - chroma_bg
+                if c_diff > 0:
+                    p_dist += 0.35 * c_diff
+                if p_dist <= noise_floor:
+                    rx += 1
+                    if rx == rw_roi:
+                        rx = 0
+                        ry += 1
+                    continue
+
+            has_best_fg = False
+            b_fr = 0
+            b_fg = 0
+            b_fb = 0
+            best_v_sq = 0.0
+            best_perp_sq = 1e18
+
+            if nf_valid[rpos]:
+                fr = nf_r[rpos]
+                fg_c = nf_g[rpos]
+                fb = nf_b[rpos]
+                vx = fr - f_er
+                vy = fg_c - f_eg
+                vz = fb - f_eb
+                v_sq = vx * vx + vy * vy + vz * vz
+                has_best_fg = True
+                b_fr, b_fg, b_fb = fr, fg_c, fb
+                best_v_sq = v_sq
+                if v_sq >= 1.0:
+                    t = (ux * vx + uy * vy + uz * vz) / v_sq
+                    t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+                    dx_r = ux - t * vx
+                    dy_r = uy - t * vy
+                    dz_r = uz - t * vz
+                    best_perp_sq = dx_r * dx_r + dy_r * dy_r + dz_r * dz_r
                 else:
-                    ref_r[pos], ref_g[pos], ref_b[pos], ref_a[pos] = fr, fg_c, fb, av
+                    best_perp_sq = u_sq
 
-        rpos = edge_roi_ff.find(255, rpos + 1)
+            # Fallback / refinement when no solid_fg nearby (ultra-thin 1-3 px shapes) OR high residual
+            # (e.g. AA edge next to a dark ink outline whose color differs from the interior fill).
+            if not has_best_fg or best_perp_sq > 900.0:
+                for dx, dy in _NEIGHBORS_8:
+                    nx = rx + dx
+                    ny = ry + dy
+                    if 0 <= nx < rw_roi and 0 <= ny < rh_roi:
+                        ni = ny * rw_roi + nx
+                        if fg_roi_b[ni]:
+                            fr = gr_roi[ni]
+                            fg_c = gg_roi[ni]
+                            fb = gb_roi[ni]
+                            vx = fr - f_er
+                            vy = fg_c - f_eg
+                            vz = fb - f_eb
+                            v_sq = vx * vx + vy * vy + vz * vz
+                            if v_sq > u_sq:
+                                t = (ux * vx + uy * vy + uz * vz) / v_sq
+                                t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+                                dx_r = ux - t * vx
+                                dy_r = uy - t * vy
+                                dz_r = uz - t * vz
+                                perp_sq = dx_r * dx_r + dy_r * dy_r + dz_r * dz_r
+                                if perp_sq < best_perp_sq:
+                                    best_perp_sq = perp_sq
+                                    best_v_sq = v_sq
+                                    has_best_fg = True
+                                    b_fr, b_fg, b_fb = fr, fg_c, fb
+
+            if not has_best_fg:
+                if in_fg:
+                    if p_dist < 0.0:
+                        p_dist = _perceptual_distance(pr, pg, pb, er, eg, eb, chroma_bg)
+                    if p_dist >= bg_high:
+                        ref_r_roi[rpos] = pr
+                        ref_g_roi[rpos] = pg
+                        ref_b_roi[rpos] = pb
+                        ref_a_roi[rpos] = 255
+                    elif p_dist > bg_low:
+                        a_lin = (p_dist - bg_low) * inv_bg_span
+                        av = round_fn(a_lin * 255.0)
+                        av = 1 if av < 1 else (255 if av > 255 else av)
+                        inv_a = 1.0 - a_lin
+                        denom = a_lin if a_lin > 0.15 else 0.15
+                        cr = round_fn((pr - inv_a * er) / denom)
+                        cg = round_fn((pg - inv_a * eg) / denom)
+                        cb = round_fn((pb - inv_a * eb) / denom)
+                        ref_r_roi[rpos] = 0 if cr < 0 else (255 if cr > 255 else cr)
+                        ref_g_roi[rpos] = 0 if cg < 0 else (255 if cg > 255 else cg)
+                        ref_b_roi[rpos] = 0 if cb < 0 else (255 if cb > 255 else cb)
+                        ref_a_roi[rpos] = av
+                rx += 1
+                if rx == rw_roi:
+                    rx = 0
+                    ry += 1
+                continue
+
+            if in_fg and (
+                u_sq >= best_v_sq * 0.985
+                or (
+                    best_perp_sq > 2704.0
+                    and (p_dist if p_dist >= 0.0 else _perceptual_distance(pr, pg, pb, er, eg, eb, chroma_bg)) > bg_high
+                )
+            ):
+                ref_r_roi[rpos] = pr
+                ref_g_roi[rpos] = pg
+                ref_b_roi[rpos] = pb
+                ref_a_roi[rpos] = 255
+                rx += 1
+                if rx == rw_roi:
+                    rx = 0
+                    ry += 1
+                continue
+
+            if best_v_sq >= 64.0:
+                vx = b_fr - f_er
+                vy = b_fg - f_eg
+                vz = b_fb - f_eb
+                a_proj = (ux * vx + uy * vy + uz * vz) / best_v_sq
+                if a_proj < 0.0:
+                    a_proj = 0.0
+                elif a_proj > 1.0:
+                    a_proj = 1.0
+
+                if (not in_fg) and (a_proj < 0.04 or best_perp_sq > 900.0):
+                    rx += 1
+                    if rx == rw_roi:
+                        rx = 0
+                        ry += 1
+                    continue
+                if a_proj < 0.04:
+                    rx += 1
+                    if rx == rw_roi:
+                        rx = 0
+                        ry += 1
+                    continue
+                if a_proj >= 0.992:
+                    ref_r_roi[rpos] = pr
+                    ref_g_roi[rpos] = pg
+                    ref_b_roi[rpos] = pb
+                    ref_a_roi[rpos] = 255
+                else:
+                    av = round_fn(a_proj * 255.0)
+                    av = 1 if av < 1 else (254 if av > 254 else av)
+                    inv_a = 1.0 - a_proj
+                    denom = a_proj if a_proj > 0.04 else 0.04
+                    ur = (pr - inv_a * er) / denom
+                    ug = (pg - inv_a * eg) / denom
+                    ub = (pb - inv_a * eb) / denom
+                    ur = 0.0 if ur < 0.0 else (255.0 if ur > 255.0 else ur)
+                    ug = 0.0 if ug < 0.0 else (255.0 if ug > 255.0 else ug)
+                    ub = 0.0 if ub < 0.0 else (255.0 if ub > 255.0 else ub)
+                    if a_proj < 0.25:
+                        pull = (0.25 - a_proj) * 4.0
+                        keep = 1.0 - pull
+                        ur = keep * ur + pull * b_fr
+                        ug = keep * ug + pull * b_fg
+                        ub = keep * ub + pull * b_fb
+                    ir = round_fn(ur)
+                    ig = round_fn(ug)
+                    ib = round_fn(ub)
+                    ref_r_roi[rpos] = 0 if ir < 0 else (255 if ir > 255 else ir)
+                    ref_g_roi[rpos] = 0 if ig < 0 else (255 if ig > 255 else ig)
+                    ref_b_roi[rpos] = 0 if ib < 0 else (255 if ib > 255 else ib)
+                    ref_a_roi[rpos] = av
+            else:
+                if p_dist < 0.0:
+                    p_dist = _perceptual_distance(pr, pg, pb, er, eg, eb, chroma_bg)
+                if p_dist > bg_low:
+                    a_lin = (p_dist - bg_low) * inv_bg_span_safe
+                    if a_lin > 1.0:
+                        a_lin = 1.0
+                    av = round_fn(a_lin * 255.0)
+                    av = 1 if av < 1 else (255 if av > 255 else av)
+                    if av >= 250:
+                        ref_r_roi[rpos] = pr
+                        ref_g_roi[rpos] = pg
+                        ref_b_roi[rpos] = pb
+                        ref_a_roi[rpos] = 255
+                    else:
+                        ref_r_roi[rpos] = b_fr
+                        ref_g_roi[rpos] = b_fg
+                        ref_b_roi[rpos] = b_fb
+                        ref_a_roi[rpos] = av
+
+            rx += 1
+            if rx == rw_roi:
+                rx = 0
+                ry += 1
 
     # 9. Respect intentional translucent user strokes/materials and static semi-transparent boundary pixels
     has_any_translucent = b"\xff" in orig_alpha.translate(_TRANSLUCENT_TO_FF)
@@ -1924,54 +2072,75 @@ def extract_refined_foreground_alpha(
         fg_mask_ff = fg_roi_ff if is_full_roi else _paste_mask_roi(fg_roi_ff, width, height, rx0, ry0, rx1, ry1)
         target_opacity = _detect_translucent_target_opacity(orig_alpha, width, height, fg_mask_ff)
     if target_opacity is not None:
+        to_roi = target_opacity if is_full_roi else _crop_mask_roi(target_opacity, width, rx0, ry0, rx1, ry1)
         if _NP is not None:
-            ra = _NP.frombuffer(ref_a, dtype=_NP.uint8).astype(_NP.uint16)
-            to = _NP.frombuffer(target_opacity, dtype=_NP.uint8).astype(_NP.uint16)
+            ra = _NP.frombuffer(ref_a_roi, dtype=_NP.uint8).astype(_NP.uint16)
+            to = _NP.frombuffer(to_roi, dtype=_NP.uint8).astype(_NP.uint16)
             mod = ((ra * to + _NP.uint16(127)) // _NP.uint16(255)).astype(_NP.uint8)
-            # Keep non-zero foreground minimally visible (alpha >= 1) when both ra > 0 and to > 0
             mod = _NP.where((ra > 0) & (to > 0) & (mod == 0), _NP.uint8(1), mod)
-            ref_a = bytearray(mod.tobytes())
+            ref_a_roi = bytearray(mod.tobytes())
         else:
-            for idx in range(n):
-                ra_v = ref_a[idx]
-                to_v = target_opacity[idx]
+            for idx in range(roi_n):
+                ra_v = ref_a_roi[idx]
+                to_v = to_roi[idx]
                 if ra_v > 0 and to_v < 255:
                     if to_v == 0:
-                        ref_r[idx] = ref_g[idx] = ref_b[idx] = ref_a[idx] = 0
+                        ref_r_roi[idx] = ref_g_roi[idx] = ref_b_roi[idx] = ref_a_roi[idx] = 0
                     else:
                         mv = (ra_v * to_v + 127) // 255
-                        ref_a[idx] = 1 if mv == 0 else mv
+                        ref_a_roi[idx] = 1 if mv == 0 else mv
     else:
         # Preserve exact straight alpha for static semi-transparent edge pixels (`1 <= orig_alpha <= 254`)
         # ONLY when the pixel itself is still semi-transparent on the refined boundary (`32 <= ref_a <= 245`),
         # so solid +1..2px expanded pixels (`ref_a == 255`) are NEVER downgraded into ghost rings.
-        semi_orig_ff = orig_alpha.translate(_SEMI_1_TO_254)
-        if b"\xff" in semi_orig_ff:
-            p = semi_orig_ff.find(255, 0)
-            while p != -1:
-                if solid_fg_ff[p] == 0 and 32 <= ref_a[p] <= 245:
-                    ref_a[p] = orig_alpha[p]
-                p = semi_orig_ff.find(255, p + 1)
+        orig_a_roi = orig_alpha if is_full_roi else _crop_mask_roi(orig_alpha, width, rx0, ry0, rx1, ry1)
+        semi_orig_roi_ff = orig_a_roi.translate(_SEMI_1_TO_254)
+        if b"\xff" in semi_orig_roi_ff:
+            for m in _RE_FF_RUNS.finditer(semi_orig_roi_ff):
+                for p in range(m.start(), m.end()):
+                    if solid_roi_ff[p] == 0 and 32 <= ref_a_roi[p] <= 245:
+                        ref_a_roi[p] = orig_a_roi[p]
 
     # 10. Assemble final straight-alpha RGBA, enforcing canonical (0,0,0,0) and strict region_mask invariance
     if region_mask_weights is None:
         if _NP is not None:
-            out = _NP.empty((n, 4), dtype=_NP.uint8)
-            a_arr = _NP.frombuffer(ref_a, dtype=_NP.uint8)
+            roi_out = _NP.empty((rh_roi, rw_roi, 4), dtype=_NP.uint8)
+            a_arr = _NP.frombuffer(ref_a_roi, dtype=_NP.uint8).reshape(rh_roi, rw_roi)
             nz = a_arr > 0
-            out[:, 0] = _NP.where(nz, _NP.frombuffer(ref_r, dtype=_NP.uint8), _NP.uint8(0))
-            out[:, 1] = _NP.where(nz, _NP.frombuffer(ref_g, dtype=_NP.uint8), _NP.uint8(0))
-            out[:, 2] = _NP.where(nz, _NP.frombuffer(ref_b, dtype=_NP.uint8), _NP.uint8(0))
-            out[:, 3] = a_arr
-            return RgbaImage(width=width, height=height, pixels=out.tobytes())
+            roi_out[:, :, 0] = _NP.where(nz, _NP.frombuffer(ref_r_roi, dtype=_NP.uint8).reshape(rh_roi, rw_roi), _NP.uint8(0))
+            roi_out[:, :, 1] = _NP.where(nz, _NP.frombuffer(ref_g_roi, dtype=_NP.uint8).reshape(rh_roi, rw_roi), _NP.uint8(0))
+            roi_out[:, :, 2] = _NP.where(nz, _NP.frombuffer(ref_b_roi, dtype=_NP.uint8).reshape(rh_roi, rw_roi), _NP.uint8(0))
+            roi_out[:, :, 3] = a_arr
+            if is_full_roi:
+                return RgbaImage(width=width, height=height, pixels=roi_out.tobytes())
+            full_out = _NP.zeros((height, width, 4), dtype=_NP.uint8)
+            full_out[ry0:ry1, rx0:rx1, :] = roi_out
+            return RgbaImage(width=width, height=height, pixels=full_out.tobytes())
 
-        # Exact invariant: every pixel with ref_a == 0 already has ref_r == ref_g == ref_b == 0
+        # Exact invariant: every pixel with ref_a_roi == 0 already has ref_r == ref_g == ref_b == 0
+        roi_rgba = bytearray(roi_n * 4)
+        roi_rgba[0::4] = ref_r_roi
+        roi_rgba[1::4] = ref_g_roi
+        roi_rgba[2::4] = ref_b_roi
+        roi_rgba[3::4] = ref_a_roi
+        if is_full_roi:
+            return RgbaImage(width=width, height=height, pixels=bytes(roi_rgba))
         out_b = bytearray(n * 4)
-        out_b[0::4] = ref_r
-        out_b[1::4] = ref_g
-        out_b[2::4] = ref_b
-        out_b[3::4] = ref_a
+        roi_mv = memoryview(roi_rgba)
+        roi_stride = rw_roi * 4
+        full_stride = width * 4
+        src_off = 0
+        dst_off = ry0 * full_stride + rx0 * 4
+        for _ in range(ry0, ry1):
+            out_b[dst_off : dst_off + roi_stride] = roi_mv[src_off : src_off + roi_stride]
+            src_off += roi_stride
+            dst_off += full_stride
         return RgbaImage(width=width, height=height, pixels=bytes(out_b))
+
+    ref_r = ref_r_roi if is_full_roi else bytearray(_paste_mask_roi(bytes(ref_r_roi), width, height, rx0, ry0, rx1, ry1))
+    ref_g = ref_g_roi if is_full_roi else bytearray(_paste_mask_roi(bytes(ref_g_roi), width, height, rx0, ry0, rx1, ry1))
+    ref_b = ref_b_roi if is_full_roi else bytearray(_paste_mask_roi(bytes(ref_b_roi), width, height, rx0, ry0, rx1, ry1))
+    ref_a = ref_a_roi if is_full_roi else bytearray(_paste_mask_roi(bytes(ref_a_roi), width, height, rx0, ry0, rx1, ry1))
 
     # Edge-straddling region_mask: rw == 0 MUST remain byte-for-byte identical to original!
     rm_b = bytes(region_mask_weights) if not isinstance(region_mask_weights, bytes) else region_mask_weights
