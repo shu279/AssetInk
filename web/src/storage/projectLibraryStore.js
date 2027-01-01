@@ -25,6 +25,14 @@ import {
   validateAndParseProject,
 } from './projectFormat.js';
 import { buildProjectFilename } from './projectStorage.js';
+import {
+  VALID_INTERIOR_ALPHA_MODES,
+  DEFAULT_INTERIOR_ALPHA_MODE,
+  VALID_CROP_DETAIL_MODES,
+  DEFAULT_CROP_DETAIL_MODE,
+  VALID_SYNTHESIS_MODES,
+  DEFAULT_SYNTHESIS_MODE,
+} from '../editor/generationSettingsStore.js';
 
 export const PROJECT_LIBRARY_DB_NAME = 'assetink-project-library';
 export const PROJECT_LIBRARY_STORE_NAME = 'projects';
@@ -394,6 +402,21 @@ function buildCanonicalProjectObject(validated, { savedAt = null } = {}) {
     if (validated.settings.generationStrength !== undefined) {
       s.generation_strength = validated.settings.generationStrength;
     }
+    s.interior_alpha_mode = VALID_INTERIOR_ALPHA_MODES.includes(
+      validated.settings.interiorAlphaMode
+    )
+      ? validated.settings.interiorAlphaMode
+      : DEFAULT_INTERIOR_ALPHA_MODE;
+    s.crop_detail_mode = VALID_CROP_DETAIL_MODES.includes(
+      validated.settings.cropDetailMode
+    )
+      ? validated.settings.cropDetailMode
+      : DEFAULT_CROP_DETAIL_MODE;
+    s.synthesis_mode = VALID_SYNTHESIS_MODES.includes(
+      validated.settings.synthesisMode
+    )
+      ? validated.settings.synthesisMode
+      : DEFAULT_SYNTHESIS_MODE;
     if (validated.settings.showPreviews !== undefined) {
       s.show_previews = validated.settings.showPreviews;
     }
