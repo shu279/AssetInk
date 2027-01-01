@@ -64,6 +64,7 @@ from server.inference.layout_synthesis import (
     blend_coarse_color_guidance,
     blend_latent_coarse_guidance,
     build_object_synthesis_plan,
+    build_object_synthesis_plan_from_request,
     compose_object_synthesis_results,
     compute_coarse_guidance_weight,
     compute_object_layout_fingerprints,
@@ -71,11 +72,13 @@ from server.inference.layout_synthesis import (
     diff_object_layout_changes,
     extract_object_foreground_rgba,
     extract_object_layouts,
+    resolve_object_prompt,
     run_layout_guided_synthesis,
 )
+from server.inference.material_reference import MaterialReferenceSpec
 from server.inference.silhouette import DEFAULT_DARK_BACKDROP_RGB, DEFAULT_LIGHT_BACKDROP_RGB
 from server.png_codec import RgbaImage, mask_weights_to_rgba_image
-from server.protocol import MaterialSpec, ReferenceImageSpec
+from server.protocol import GenerateRequest, GenerationSettings, MaterialSpec, ReferenceImageSpec
 
 
 def _make_two_tone_blob(
@@ -393,6 +396,297 @@ class TestStep2GuidanceScheduleAndPlanner(unittest.TestCase):
         plan_s = build_object_synthesis_plan(img_l, (mat_short,))
         self.assertEqual(plan_s.items[0].prompt_source, "name")
         self.assertIn("bottle", plan_s.items[0].positive_prompt.lower())
+
+    def test_japanese_shape_and_negation_preserves_and_merges_negative_hints(self) -> None:
+        w, h = 128, 128
+        img_l, mask_l = render_rough_circle_blob(w, h, 40.0, 72.0, 18.0, LIGHT_BLUE_RGB)
+        img_r, mask_r = render_rough_circle_blob(w, h, 90.0, 72.0, 18.0, LIGHT_BLUE_RGB)
+        canvas = merge_rgba_layers(w, h, (img_l, img_r))
+
+        # 1. Japanese shape + pattern negation ("模様のない丸いガラスの薬瓶")
+        mat_plain_bottle = make_material_spec(
+            "mat_plain_bottle", "薬瓶", "模様のない丸いガラスの薬瓶", LIGHT_BLUE_HEX, mask_l, w, h
+        )
+        src_b, raw_b, tr_b, shape_b, pos_b, neg_b = resolve_object_prompt(mat_plain_bottle)
+        self.assertEqual(src_b, "prompt")
+        self.assertEqual(raw_b, "模様のない丸いガラスの薬瓶")
+        self.assertIn("薬瓶", shape_b)
+        self.assertIn("bottle", pos_b.lower())
+        self.assertIn("plain unpatterned", pos_b.lower())
+        for expected_hint in ("patterned", "floral pattern", "printed pattern", "embroidery", "lace"):
+            self.assertIn(expected_hint, tr_b.negative_hints)
+            self.assertIn(expected_hint, neg_b.lower())
+
+        # 2. Japanese shape + gloss negation ("光沢のない六角柱の水晶")
+        mat_matte_crystal = make_material_spec(
+            "mat_matte_crystal", "水晶", "光沢のない六角柱の水晶", LIGHT_BLUE_HEX, mask_r, w, h
+        )
+        src_c, _, tr_c, shape_c, pos_c, neg_c = resolve_object_prompt(mat_matte_crystal)
+        self.assertEqual(src_c, "prompt")
+        self.assertIn("六角柱の水晶", shape_c)
+        self.assertIn("hexagonal", pos_c.lower())
+        self.assertIn("matte", pos_c.lower())
+        for expected_hint in ("glossy", "specular highlights"):
+            self.assertIn(expected_hint, tr_c.negative_hints)
+            self.assertIn(expected_hint, neg_c.lower())
+        # Mixed-prompt conflict filter from prompt_i18n ("sparkling" vs "shiny") stays respected
+        self.assertNotIn("shiny", tr_c.negative_hints)
+
+        # 3. Blank prompt falling back to negated Japanese name ("無地の薬瓶")
+        mat_name_fallback = make_material_spec(
+            "mat_name_neg", "無地の薬瓶", "   ", LIGHT_BLUE_HEX, mask_l, w, h
+        )
+        src_n, raw_n, tr_n, shape_n, pos_n, neg_n = resolve_object_prompt(mat_name_fallback)
+        self.assertEqual(src_n, "name")
+        self.assertEqual(raw_n, "無地の薬瓶")
+        self.assertIn("薬瓶", shape_n)
+        self.assertIn("bottle", pos_n.lower())
+        self.assertIn("patterned", tr_n.negative_hints)
+        self.assertIn("floral pattern", tr_n.negative_hints)
+        self.assertIn("patterned", neg_n.lower())
+        self.assertIn("floral pattern", neg_n.lower())
+
+        # 4. Deduplication against caller negative_prompt + global Japanese negation + JP negative_prompt
+        _, _, tr_dedup, _, _, neg_dedup = resolve_object_prompt(
+            mat_plain_bottle,
+            global_prompt="光沢のないアニメ風",
+            negative_prompt="blurry, LACE",
+        )
+        self.assertIn("glossy", tr_dedup.negative_hints)
+        self.assertIn("patterned", tr_dedup.negative_hints)
+        neg_clauses = [c.strip().lower() for c in neg_dedup.split(",") if c.strip()]
+        self.assertEqual(neg_clauses.count("lace"), 1)
+        self.assertIn("blurry", neg_clauses)
+        self.assertIn("patterned", neg_clauses)
+        self.assertIn("glossy", neg_clauses)
+
+        # Japanese negative_prompt translates cleanly and still merges negative_hints without dupes
+        _, _, _, _, _, neg_jp = resolve_object_prompt(
+            mat_plain_bottle,
+            negative_prompt="花柄, レース",
+        )
+        self.assertIn("intricate floral pattern", neg_jp.lower())
+        self.assertIn("patterned", neg_jp.lower())
+
+        # 5. End-to-end plan + telemetry surfaces negative_hints and merged negative_prompt
+        plan = build_object_synthesis_plan(canvas, (mat_plain_bottle, mat_matte_crystal))
+        item_b = plan.get_item("mat_plain_bottle")
+        item_c = plan.get_item("mat_matte_crystal")
+        assert item_b is not None and item_c is not None
+        self.assertIn("patterned", item_b.translated_prompt.negative_hints)
+        self.assertIn("patterned", item_b.negative_prompt.lower())
+        self.assertIn("patterned", item_b.to_dict()["translated_prompt"]["negative_hints"])
+        self.assertIn("glossy", item_c.translated_prompt.negative_hints)
+        self.assertIn("glossy", item_c.negative_prompt.lower())
+
+    def test_per_material_reference_none_entry_falls_back_to_global_reference(self) -> None:
+        w, h = 160, 160
+        img_l, mask_l = render_rough_circle_blob(w, h, 46.0, 96.0, 20.0, LIGHT_BLUE_RGB)
+        img_r, mask_r = render_rough_circle_blob(w, h, 114.0, 96.0, 20.0, LIGHT_BLUE_RGB)
+        canvas = merge_rgba_layers(w, h, (img_l, img_r))
+
+        mat_p = make_material_spec("mat_potion", "薬瓶", JP_POTION_PROMPT, LIGHT_BLUE_HEX, mask_l, w, h)
+        mat_c = make_material_spec("mat_crystal", "水晶", JP_CRYSTAL_PROMPT, LIGHT_BLUE_HEX, mask_r, w, h)
+
+        global_ref = build_floral_reference_image(64)
+        potion_ref = build_vertical_stripes_reference_image(64)
+
+        # Passing {m.id: m.reference} where mat_crystal has None MUST fall back to global_ref
+        plan_with_none = build_object_synthesis_plan(
+            canvas,
+            (mat_p, mat_c),
+            per_material_references={"mat_potion": potion_ref, "mat_crystal": None},
+            global_reference=global_ref,
+        )
+        plan_omitted = build_object_synthesis_plan(
+            canvas,
+            (mat_p, mat_c),
+            per_material_references={"mat_potion": potion_ref},
+            global_reference=global_ref,
+        )
+
+        ip_none = plan_with_none.get_item("mat_potion")
+        ic_none = plan_with_none.get_item("mat_crystal")
+        ic_omit = plan_omitted.get_item("mat_crystal")
+        assert ip_none is not None and ic_none is not None and ic_omit is not None
+
+        # mat_potion uses its own per-material reference; mat_crystal falls back to global_ref
+        self.assertIs(ip_none.reference_image, potion_ref)
+        self.assertIs(ic_none.reference_image, global_ref)
+        self.assertGreater(ic_none.effective_reference_weight, 0.0)
+        self.assertIn("complex background", ic_none.negative_prompt.lower())
+
+        # Exact parity between explicit None entry and omitted key
+        self.assertEqual(ic_none.reference_image, ic_omit.reference_image)
+        self.assertEqual(ic_none.effective_reference_weight, ic_omit.effective_reference_weight)
+        self.assertEqual(ic_none.fingerprint, ic_omit.fingerprint)
+
+        # All-None per-material dict falls back to global_ref for both, and None when no global_ref
+        plan_all_none_glob = build_object_synthesis_plan(
+            canvas,
+            (mat_p, mat_c),
+            per_material_references={"mat_potion": None, "mat_crystal": None},
+            global_reference=global_ref,
+        )
+        self.assertIs(plan_all_none_glob.items[0].reference_image, global_ref)
+        self.assertIs(plan_all_none_glob.items[1].reference_image, global_ref)
+
+        plan_all_none_no_glob = build_object_synthesis_plan(
+            canvas,
+            (mat_p, mat_c),
+            per_material_references={"mat_potion": None, "mat_crystal": None},
+            global_reference=None,
+        )
+        self.assertIsNone(plan_all_none_no_glob.items[0].reference_image)
+        self.assertIsNone(plan_all_none_no_glob.items[1].reference_image)
+
+        # End-to-end synthesis parity: None entry renders crystal identically to omitted key
+        out_none, _, _ = run_layout_guided_synthesis(
+            canvas,
+            (mat_p, mat_c),
+            per_material_references={"mat_potion": potion_ref, "mat_crystal": None},
+            global_reference=global_ref,
+            mode="finish",
+            seed=42,
+            steps=6,
+        )
+        out_omit, _, _ = run_layout_guided_synthesis(
+            canvas,
+            (mat_p, mat_c),
+            per_material_references={"mat_potion": potion_ref},
+            global_reference=global_ref,
+            mode="finish",
+            seed=42,
+            steps=6,
+        )
+        self.assertEqual(out_none.image.pixels, out_omit.image.pixels)
+
+    def test_build_object_synthesis_plan_from_request_auto_extracts_material_references(self) -> None:
+        w, h = 160, 160
+        img_l, mask_l = render_rough_circle_blob(w, h, 46.0, 96.0, 20.0, LIGHT_BLUE_RGB)
+        img_r, mask_r = render_rough_circle_blob(w, h, 114.0, 96.0, 20.0, LIGHT_BLUE_RGB)
+        canvas = merge_rgba_layers(w, h, (img_l, img_r))
+
+        ref_stripes_img = build_vertical_stripes_reference_image(64).image
+        ref_floral_img = build_floral_reference_image(64).image
+        mat_ref_stripes = MaterialReferenceSpec(image=ref_stripes_img, mode="pattern", weight=0.75)
+        mat_ref_floral = MaterialReferenceSpec(image=ref_floral_img, mode="texture", weight=0.65)
+        global_ref = ReferenceImageSpec(image=ref_floral_img, mode="style", weight=0.55)
+
+        mat_p = MaterialSpec(
+            id="mat_potion",
+            name="薬瓶",
+            prompt=JP_POTION_PROMPT,
+            color=LIGHT_BLUE_HEX,
+            palette_colors=(LIGHT_BLUE_HEX,),
+            opacity=1.0,
+            mask_image=mask_weights_to_rgba_image(w, h, mask_l),
+            mask_weights=mask_l,
+            reference=mat_ref_stripes,
+        )
+        mat_c = MaterialSpec(
+            id="mat_crystal",
+            name="水晶",
+            prompt=JP_CRYSTAL_PROMPT,
+            color=LIGHT_BLUE_HEX,
+            palette_colors=(LIGHT_BLUE_HEX,),
+            opacity=1.0,
+            mask_image=mask_weights_to_rgba_image(w, h, mask_r),
+            mask_weights=mask_r,
+            reference=None,
+        )
+        settings = GenerationSettings(steps=8, strength=0.65, guidance_scale=7.0, seed=42)
+
+        # 1. No global reference: mat_potion auto-extracts its reference; mat_crystal stays None (0 leak)
+        req_no_global = GenerateRequest(
+            request_id="req-86-auto-1",
+            layer_id="layer-1",
+            edit_revision=1,
+            mode="finish",
+            image=canvas,
+            global_prompt="",
+            negative_prompt="",
+            materials=(mat_p, mat_c),
+            region_mask_image=None,
+            region_mask_weights=None,
+            reference_image=None,
+            settings=settings,
+        )
+        plan_no_global = build_object_synthesis_plan_from_request(req_no_global)
+        ip1 = plan_no_global.get_item("mat_potion")
+        ic1 = plan_no_global.get_item("mat_crystal")
+        assert ip1 is not None and ic1 is not None
+        self.assertIs(ip1.reference_image, mat_ref_stripes)
+        self.assertGreater(ip1.effective_reference_weight, 0.0)
+        self.assertIsNone(ic1.reference_image)
+        self.assertEqual(ic1.effective_reference_weight, 0.0)
+
+        # Swapping ONLY mat_potion.reference marks ONLY mat_potion dirty in fingerprints
+        mat_p_swapped = MaterialSpec(
+            id="mat_potion",
+            name="薬瓶",
+            prompt=JP_POTION_PROMPT,
+            color=LIGHT_BLUE_HEX,
+            palette_colors=(LIGHT_BLUE_HEX,),
+            opacity=1.0,
+            mask_image=mat_p.mask_image,
+            mask_weights=mask_l,
+            reference=mat_ref_floral,
+        )
+        req_swapped = GenerateRequest(
+            request_id="req-86-auto-2",
+            layer_id="layer-1",
+            edit_revision=2,
+            mode="finish",
+            image=canvas,
+            global_prompt="",
+            negative_prompt="",
+            materials=(mat_p_swapped, mat_c),
+            region_mask_image=None,
+            region_mask_weights=None,
+            reference_image=None,
+            settings=settings,
+        )
+        plan_swapped = build_object_synthesis_plan_from_request(
+            req_swapped,
+            previous_fingerprints=plan_no_global.fingerprints,
+        )
+        self.assertEqual(plan_swapped.dirty_material_ids, ("mat_potion",))
+        self.assertEqual(plan_swapped.protected_material_ids, ("mat_crystal",))
+        self.assertEqual(
+            plan_no_global.fingerprints["mat_crystal"],
+            plan_swapped.fingerprints["mat_crystal"],
+        )
+
+        # 2. With global reference: mat_potion keeps its own reference; mat_crystal falls back to global_ref
+        req_with_global = GenerateRequest(
+            request_id="req-86-auto-3",
+            layer_id="layer-1",
+            edit_revision=3,
+            mode="finish",
+            image=canvas,
+            global_prompt="",
+            negative_prompt="",
+            materials=(mat_p, mat_c),
+            region_mask_image=None,
+            region_mask_weights=None,
+            reference_image=global_ref,
+            settings=settings,
+        )
+        plan_with_global = build_object_synthesis_plan_from_request(req_with_global)
+        ip2 = plan_with_global.get_item("mat_potion")
+        ic2 = plan_with_global.get_item("mat_crystal")
+        assert ip2 is not None and ic2 is not None
+        self.assertIs(ip2.reference_image, mat_ref_stripes)
+        self.assertIs(ic2.reference_image, global_ref)
+
+        # 3. Explicit per_material_references override with None still falls back cleanly to req.reference_image
+        plan_override = build_object_synthesis_plan_from_request(
+            req_with_global,
+            per_material_references={"mat_potion": None, "mat_crystal": None},
+        )
+        self.assertIs(plan_override.items[0].reference_image, global_ref)
+        self.assertIs(plan_override.items[1].reference_image, global_ref)
 
 
 class TestStep3IsolatedCompositionAndInvariants(unittest.TestCase):
