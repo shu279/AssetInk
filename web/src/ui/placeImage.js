@@ -7,7 +7,11 @@ export function mountPlaceImage(app, root) {
   const button = root.getElementById('btn-place-image');
   const input = root.getElementById('place-image-file');
   const error = root.getElementById('place-image-error');
-  const actions = root.querySelector('.topbar-actions');
+  const actions = [
+    root.querySelector('.topbar-actions'),
+    app.editor.panels.rasterizeButton,
+    app.editor.panels.regenerateButton,
+  ];
   const apply = root.getElementById('btn-transform-apply');
   const cancel = root.getElementById('btn-transform-cancel');
   const originalHint = (element) => ({
@@ -50,7 +54,7 @@ export function mountPlaceImage(app, root) {
     if (next === placing) return;
     placing = next;
     // Only show the active checkmark during placement, never the separate AI rasterize action.
-    actions.classList.toggle('is-hidden', placing);
+    for (const action of actions) action.classList.toggle('is-hidden', placing);
     setTooltipAttrs(apply, placing ? {
       title: 'Place Image', desc: 'Add editable pixels on a new layer', shortcut: 'Enter',
     } : applyHint);

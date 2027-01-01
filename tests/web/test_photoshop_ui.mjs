@@ -1092,8 +1092,15 @@ test('Rasterize ignores intermediate frames and previews from an earlier prompt'
 test('Regenerate follows Rasterize and requires a connected server and a current, visible preview', async () => {
   await withMockStudioApp({}, async ({ app, doc }) => {
     const button = doc.getElementById('btn-regenerate');
-    const actions = doc.querySelector('.topbar-actions').children.map(child => child.id);
-    assert.equal(actions[actions.indexOf('btn-rasterize') + 1], 'btn-regenerate');
+    const actions = doc.querySelector('.topbar-actions');
+    assert.deepEqual(actions.children.map(child => child.id), ['btn-undo', 'btn-redo']);
+    const widget = doc.getElementById('editor-topbar-widget');
+    assert.ok(widget.closest('.topbar-utilities'));
+    assert.equal(doc.getElementById('editor-topbar-status-text').textContent, 'Offline');
+    assert.deepEqual(widget.children.map(child => child.id), [
+      'editor-topbar-status', 'btn-rasterize', 'btn-regenerate',
+      'editor-btn-topbar-pause', 'editor-btn-topbar-stop',
+    ]);
     assert.equal(button.getAttribute('aria-label'), 'Regenerate');
     assert.equal(button.querySelector('svg').getAttribute('aria-hidden'), 'true');
     assert.equal(button.disabled, true);

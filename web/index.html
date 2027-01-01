@@ -45,20 +45,6 @@
             <path d="M4 12h16m-7-7 7 7-7 7" />
           </svg>
         </button>
-        <button id="btn-rasterize" class="btn btn-icon" type="button" disabled
-                aria-label="Rasterize" aria-description="Apply the preview to the entire active layer as editable pixels."
-                data-tooltip-title="Rasterize" data-tooltip-desc="Apply the preview to the entire active layer as editable pixels." data-tooltip-placement="bottom">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <polyline points="20 6 9 17 4 12" />
-          </svg>
-        </button>
-        <button id="btn-regenerate" class="btn btn-icon" type="button" disabled
-                aria-label="Regenerate" aria-description="Regenerate the active layer."
-                data-tooltip-title="Regenerate" data-tooltip-desc="Regenerate the active layer." data-tooltip-placement="bottom">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M21 10a9 9 0 1 0-.6 6M21 4v6h-6" />
-          </svg>
-        </button>
       </div>
 
       <div id="topbar-transform-actions" class="topbar-group topbar-transform-actions is-hidden" role="group" aria-label="Transform actions">
@@ -77,7 +63,7 @@
       </div>
 
       <div class="topbar-group topbar-utilities">
-        <!-- Extension slot for #10 (server connection indicator & quick pause/stop) -->
+        <!-- Server status, preview actions, pause and stop -->
         <div id="topbar-ext-slot" class="ext-slot-inline"></div>
 
         <div class="btn-divider" aria-hidden="true"></div>
