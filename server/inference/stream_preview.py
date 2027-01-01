@@ -46,6 +46,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+from functools import lru_cache
 import hashlib
 import importlib.util
 import inspect
@@ -1043,21 +1044,18 @@ class StreamResetRecord:
     timestamp_monotonic_ms: float
 
 
-def _stub_stylize_rgb(
-    rgb_bytes: bytes,
-    *,
-    width: int,
-    height: int,
-    prompt: str,
-    seed: int,
-    strength: float,
+@lru_cache(maxsize=64)
+def _build_stub_luts(
     steps_tag: str,
     vae_kind: str,
-    edit_revision: int,
-) -> bytes:
-    """Fast deterministic pure-stdlib RGB transform preserving thin strokes & erasers."""
+    seed: int,
+    prompt_stripped: str,
+    strength_key: str,
+    strength: float,
+) -> tuple[bytes, bytes, bytes]:
+    """Build and cache 3-channel 256-byte LUTs for deterministic stub stylization."""
     sig = hashlib.sha256(
-        f"{steps_tag}|{vae_kind}|{seed}|{prompt.strip()}|{strength:.4f}".encode("utf-8")
+        f"{steps_tag}|{vae_kind}|{seed}|{prompt_stripped}|{strength_key}".encode("utf-8")
     ).digest()
     contrast = 1.18 if vae_kind == "full" else 1.12
     levels = 42 if vae_kind == "full" else 28
@@ -1072,6 +1070,30 @@ def _stub_stylize_rgb(
             blended = v * (1.0 - strength) + stylized * strength
             table[v] = 0 if blended < 0 else (255 if blended > 255 else int(round(blended)))
         luts.append(bytes(table))
+    return (luts[0], luts[1], luts[2])
+
+
+def _stub_stylize_rgb(
+    rgb_bytes: bytes,
+    *,
+    width: int,
+    height: int,
+    prompt: str,
+    seed: int,
+    strength: float,
+    steps_tag: str,
+    vae_kind: str,
+    edit_revision: int,
+) -> bytes:
+    """Fast deterministic pure-stdlib RGB transform preserving thin strokes & erasers."""
+    luts = _build_stub_luts(
+        steps_tag,
+        vae_kind,
+        seed,
+        prompt.strip(),
+        f"{strength:.4f}",
+        float(strength),
+    )
     out = bytearray(len(rgb_bytes))
     out[0::3] = rgb_bytes[0::3].translate(luts[0])
     out[1::3] = rgb_bytes[1::3].translate(luts[1])
@@ -1205,6 +1227,7 @@ class SdxlStreamBatchEngine:
         self._slot_noises: list[Any] = []  # length L fixed-seed per-slot noises
         self._init_neg_channel_bias: Any | None = None
         self._last_accepted_dedup_key: tuple[Any, ...] | None = None
+        self._last_accepted_edit_revision: int | None = None
         self._last_input_rgb: bytes | None = None
         self._last_output: StreamFrameOutput | None = None
         self._reset_history: list[StreamResetRecord] = []
@@ -1542,6 +1565,7 @@ class SdxlStreamBatchEngine:
             self._slot_noises.clear()
             self._init_neg_channel_bias = None
             self._last_accepted_dedup_key = None
+            self._last_accepted_edit_revision = None
             self._last_input_rgb = None
             self._last_output = None
             self._active_project_id = None
@@ -2033,6 +2057,34 @@ class SdxlStreamBatchEngine:
                     warnings=support.warnings,
                 )
 
+            if (
+                self._last_accepted_edit_revision is not None
+                and frame.edit_revision < self._last_accepted_edit_revision
+                and self._last_output is not None
+            ):
+                return StreamFrameOutput(
+                    rgb_bytes=self._last_output.rgb_bytes,
+                    width=frame.width,
+                    height=frame.height,
+                    phase="stroke_stream",
+                    project_id=frame.project_id,
+                    layer_id=frame.layer_id,
+                    input_edit_revision=frame.edit_revision,
+                    emitted_edit_revision=self._last_output.emitted_edit_revision,
+                    gpu_ms=0.0,
+                    wall_ms=0.0,
+                    peak_vram_bytes=0,
+                    timing_method="stale_skip",
+                    vae_kind=self._active_vae,
+                    unet_calls=0,
+                    unet_batch_size=0,
+                    prompt_cache_hit=True,
+                    skipped=True,
+                    skipped_reason="stale_edit_revision",
+                    stream_epoch=self._stream_epoch,
+                    warnings=support.warnings,
+                )
+
             # 4. Optional similarity skip (DISABLED by default per Issue #108!)
             if (
                 self._config.similarity_skip
@@ -2070,7 +2122,8 @@ class SdxlStreamBatchEngine:
             self._active_prompt_key = prompt_key
             self._active_resolution = resolution
             self._last_accepted_dedup_key = dedup_key
-            self._last_input_rgb = frame.rgb_bytes
+            self._last_accepted_edit_revision = frame.edit_revision
+            self._last_input_rgb = frame.rgb_bytes if self._config.similarity_skip else None
 
             if self._config.backend == "stub":
                 out = self._process_frame_stub(frame, warnings=support.warnings)
@@ -2110,16 +2163,16 @@ class SdxlStreamBatchEngine:
                             "layer_id": frame.layer_id,
                         }
                     )
-            emitted_entry = self._stub_queue[-1]
-            self._stub_queue = [
+            emitted_entry = self._stub_queue.pop()
+            self._stub_queue.insert(
+                0,
                 {
                     "rgb": frame.rgb_bytes,
                     "edit_revision": frame.edit_revision,
                     "project_id": frame.project_id,
                     "layer_id": frame.layer_id,
                 },
-                *self._stub_queue[:-1],
-            ]
+            )
 
         out_rgb = _stub_stylize_rgb(
             emitted_entry["rgb"],
