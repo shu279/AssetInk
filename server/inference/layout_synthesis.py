@@ -3129,7 +3129,7 @@ def _peel_outer_pale_mist_01(
     height: int,
     model: _CropBackdropModel,
     *,
-    max_depth: int = 5,
+    max_depth: int = 48,
 ) -> bytes:
     """Peel thin outer-boundary pale tinted mist halos connected to outer background without touching interiors.
 
@@ -3145,9 +3145,9 @@ def _peel_outer_pale_mist_01(
     strict_thresh = max(12.0, min(38.0, 12.0 + 1.8 * model.bg_spread + 1.6 * model.bg_local_var))
     relax_thresh = max(strict_thresh + 10.0, min(60.0, strict_thresh * 1.55 + 6.0))
     min_mist_d = max(relax_thresh + 6.0, 32.0)
-    max_mist_d = 76.0
-    max_mist_chroma_excess = 42.0
-    max_entry_step = 42
+    max_mist_d = 135.0
+    max_mist_chroma_excess = 82.0
+    max_entry_step = 78
     max_inner_step = 36
 
     if _NP is not None:
@@ -3180,8 +3180,10 @@ def _peel_outer_pale_mist_01(
         chroma_bonus = _NP.where(chroma_excess > 0, chroma_excess.astype(_NP.float64) * 0.35, 0.0)
         d_field = rgb_d + chroma_bonus
 
-        lum_floor = _NP.maximum(_NP.int32(185), lum_bg - _NP.int32(52))
-        chroma_cap = _NP.maximum(_NP.int32(46), chroma_bg + _NP.int32(38))
+        lum_floor = _NP.maximum(_NP.int32(172), lum_bg - _NP.int32(72))
+        chroma_cap_base = _NP.maximum(_NP.int32(58), chroma_bg + _NP.int32(54))
+        chroma_cap_bright = _NP.maximum(_NP.int32(72), chroma_bg + _NP.int32(68))
+        chroma_cap = _NP.where(lum_px >= lum_bg - _NP.int32(28), chroma_cap_bright, chroma_cap_base)
         mist_m = (
             fg_arr
             & (lum_bg >= 140)
@@ -3206,7 +3208,7 @@ def _peel_outer_pale_mist_01(
             lum_bg = (77 * br_v + 150 * bg_v + 29 * bb_v) >> 8
             if lum_bg >= 140:
                 lum_px = (77 * rv + 150 * gv + 29 * bv) >> 8
-                lum_floor = 185 if (lum_bg - 52) < 185 else (lum_bg - 52)
+                lum_floor = 172 if (lum_bg - 72) < 172 else (lum_bg - 72)
                 if lum_floor <= lum_px <= lum_bg + 12:
                     c_hi = rv if rv >= gv else gv
                     if bv > c_hi:
@@ -3223,7 +3225,10 @@ def _peel_outer_pale_mist_01(
                     chroma_px = c_hi - c_lo
                     chroma_bg = b_hi - b_lo
                     chroma_excess = chroma_px - chroma_bg
-                    chroma_cap = 46 if (chroma_bg + 38) < 46 else (chroma_bg + 38)
+                    if lum_px >= lum_bg - 28:
+                        chroma_cap = 72 if (chroma_bg + 68) < 72 else (chroma_bg + 68)
+                    else:
+                        chroma_cap = 58 if (chroma_bg + 54) < 58 else (chroma_bg + 54)
                     if float(chroma_excess) <= max_mist_chroma_excess and chroma_px <= chroma_cap:
                         d_field = _perceptual_distance(rv, gv, bv, br_v, bg_v, bb_v, chroma_bg)
                         if min_mist_d < d_field <= max_mist_d:
@@ -3303,6 +3308,27 @@ def _peel_outer_pale_mist_01(
             cur + width if cy + 1 < height else -1,
         ):
             if nb >= 0 and mist_01[nb] and depth[nb] == 0:
+                ny = nb // width
+                nx = nb - ny * width
+                # Never peel a 1-px AA filament sandwiched between non-mist foreground on opposite sides
+                h_pinched = (
+                    nx > 0
+                    and nx + 1 < width
+                    and fg_kept_01[nb - 1]
+                    and (not mist_01[nb - 1])
+                    and fg_kept_01[nb + 1]
+                    and (not mist_01[nb + 1])
+                )
+                v_pinched = (
+                    ny > 0
+                    and ny + 1 < height
+                    and fg_kept_01[nb - width]
+                    and (not mist_01[nb - width])
+                    and fg_kept_01[nb + width]
+                    and (not mist_01[nb + width])
+                )
+                if h_pinched or v_pinched:
+                    continue
                 if (
                     abs(gen_r[nb] - cr) <= max_inner_step
                     and abs(gen_g[nb] - cg) <= max_inner_step
@@ -3335,6 +3361,10 @@ def _peel_outer_pale_mist_01(
     for idx_p in range(n):
         if 1 <= depth[idx_p] <= max_depth and not protected_deep[idx_p]:
             out_fg[idx_p] = 0
+    fg_cnt = fg_kept_01.count(1)
+    out_cnt = out_fg.count(1)
+    if out_cnt == 0 or (out_cnt * 100 < fg_cnt * 15):
+        return fg_kept_01
     return bytes(out_fg)
 
 
@@ -3420,9 +3450,9 @@ def _carve_interior_openings(
         return fg_kept_01, 0
 
     strict_hole_thresh = max(18.0, min(46.0, 18.0 + 2.0 * model.bg_spread + 1.8 * model.bg_local_var))
-    relaxed_hole_thresh = max(58.0, min(72.0, strict_hole_thresh * 1.85 + 22.0))
+    relaxed_hole_thresh = max(98.0, min(115.0, strict_hole_thresh * 2.1 + 42.0))
     max_hole_chroma = max(22.0, min(44.0, 22.0 + 1.5 * model.bg_chroma_spread))
-    relaxed_max_chroma = max(20.0, min(32.0, 20.0 + 1.2 * model.bg_chroma_spread))
+    relaxed_max_chroma = max(24.0, min(40.0, 24.0 + 1.4 * model.bg_chroma_spread))
 
     if _NP is not None:
         fg_arr = _NP.frombuffer(fg_kept_01, dtype=_NP.uint8) > 0
@@ -3458,8 +3488,8 @@ def _carve_interior_openings(
         lum_ok_strict = _NP.where(is_light_bg, lum_diff <= 6, (lum_diff <= 36) & (lum_px < 190))
         lum_ok_relax = _NP.where(
             is_light_bg,
-            (lum_diff >= -54) & (lum_diff <= 5),
-            (lum_diff >= -20) & (lum_diff <= 30),
+            (lum_diff >= -82) & (lum_diff <= 6),
+            (lum_diff >= -24) & (lum_diff <= 34),
         )
         strict_m = (
             fg_arr
@@ -3467,7 +3497,7 @@ def _carve_interior_openings(
             & (d_field <= strict_hole_thresh)
             & (chroma_excess.astype(_NP.float64) <= max_hole_chroma)
         )
-        relax_chroma_cap = _NP.maximum(_NP.int32(32), chroma_bg + _NP.int32(22))
+        relax_chroma_cap = _NP.maximum(_NP.int32(38), chroma_bg + _NP.int32(28))
         relax_m = (
             fg_arr
             & (~strict_m)
@@ -3517,10 +3547,10 @@ def _carve_interior_openings(
             lum_diff = lum_px - lum_bg
             if lum_bg >= 140:
                 lum_ok_strict = lum_diff <= 6
-                lum_ok_relax = -54 <= lum_diff <= 5
+                lum_ok_relax = -82 <= lum_diff <= 6
             else:
                 lum_ok_strict = (lum_diff <= 36) and (lum_px < 190)
-                lum_ok_relax = -20 <= lum_diff <= 30
+                lum_ok_relax = -24 <= lum_diff <= 34
 
             matched = False
             if lum_ok_strict or lum_ok_relax:
@@ -3531,7 +3561,7 @@ def _carve_interior_openings(
                     cand_cnt += 1
                     matched = True
                 elif lum_ok_relax and (d <= relaxed_hole_thresh) and (float(chroma_excess) <= relaxed_max_chroma):
-                    relax_chroma_cap = 32 if (c_bg + 22) < 32 else (c_bg + 22)
+                    relax_chroma_cap = 38 if (c_bg + 28) < 38 else (c_bg + 28)
                     if chroma_px <= relax_chroma_cap:
                         cand_buf[p] = 1
                         cand_cnt += 1
@@ -3612,6 +3642,7 @@ def _carve_interior_openings(
                 comp_max_lum = 0
                 comp_bg_lum_sum = 0
                 comp_chroma_sum = 0
+                bright_cnt = 0
                 ring_list: list[int] = []
                 ring_seen: set[int] = set()
 
@@ -3634,10 +3665,13 @@ def _carve_interior_openings(
                         c_lo = bv
                     comp_chroma_sum += c_hi - c_lo
                     lum_v = (77 * rv + 150 * gv + 29 * bv) >> 8
+                    bg_lum_v = (77 * br_v + 150 * bg_v + 29 * bb_v) >> 8
                     comp_lum_sum += lum_v
                     if lum_v > comp_max_lum:
                         comp_max_lum = lum_v
-                    comp_bg_lum_sum += (77 * br_v + 150 * bg_v + 29 * bb_v) >> 8
+                    if lum_v > bg_lum_v + 4:
+                        bright_cnt += 1
+                    comp_bg_lum_sum += bg_lum_v
                     comp_d_sum += _perceptual_distance(rv, gv, bv, br_v, bg_v, bb_v, c_bg)
 
                     py = idx_p // width
@@ -3708,8 +3742,12 @@ def _carve_interior_openings(
                 # local saturation / backdrop-proximity contrast against the surrounding ring.
                 is_specular = False
                 if comp_mean_bg_lum >= 140.0 and (
-                    comp_mean_lum > comp_mean_bg_lum + 5.0
-                    or (outside_seed * 4 < comp_len and float(comp_max_lum) > comp_mean_bg_lum + 6.0)
+                    comp_mean_lum >= comp_mean_bg_lum + 4.0
+                    or (
+                        outside_seed * 4 < comp_len
+                        and (bright_cnt * 2 >= comp_len or comp_mean_lum >= comp_mean_bg_lum - 2.0)
+                        and float(comp_max_lum) > comp_mean_bg_lum + 6.0
+                    )
                 ):
                     is_specular = True
                 elif (
@@ -3750,8 +3788,14 @@ def _carve_interior_openings(
                     elif (
                         ring_len > 0
                         and comp_mean_d <= interior_mean_d_cap
-                        and d_contrast >= 28.0
-                        and (sat_contrast >= 16.0 or ring_mean_d >= 56.0)
+                        and (
+                            (
+                                strict_cnt * 2 >= comp_len
+                                and d_contrast >= 20.0
+                                and (sat_contrast >= 10.0 or ring_mean_d >= 42.0)
+                            )
+                            or (d_contrast >= 22.0 and (sat_contrast >= 12.0 or ring_mean_d >= 48.0))
+                        )
                     ):
                         should_carve = True
 
