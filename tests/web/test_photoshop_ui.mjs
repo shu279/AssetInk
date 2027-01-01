@@ -618,10 +618,12 @@ test('Topbar, tool-rail, studio-dock, and extension buttons with hints carry SVG
         (btn.getAttribute('data-tooltip-title') || '').trim().length > 0,
         `Button #${id} must define non-empty data-tooltip-title`
       );
-      assert.ok(
-        (btn.getAttribute('data-tooltip-desc') || '').trim().length > 0,
-        `Button #${id} must define non-empty data-tooltip-desc`
-      );
+      const description = btn.getAttribute('data-tooltip-desc');
+      if (id === 'btn-help') {
+        assert.equal(description, null, 'Help uses a title-only tooltip');
+      } else {
+        assert.ok(description?.trim(), `Button #${id} must define non-empty data-tooltip-desc`);
+      }
       assert.ok(
         (btn.getAttribute('aria-label') || '').trim().length > 0,
         `Button #${id} must define aria-label`
@@ -1550,6 +1552,8 @@ test('Circular ? help button links to English white-theme web/help.html and pane
 
   // Help page matches white theme, AGY fonts, English copy, back link, and houses moved explanations
   assert.match(helpHtml, /<html\s+lang="en"/);
+  assert.ok(helpHtml.includes('<title>Help</title>'));
+  assert.ok(helpHtml.includes('<h1>Help</h1>'));
   assert.match(helpHtml, /Google\+Sans\+Flex/);
   assert.match(helpHtml, /Google\+Sans\+Code/);
   assert.match(helpHtml, /--bg-surface:\s*#ffffff\b/i);
@@ -1570,6 +1574,7 @@ test('Circular ? help button links to English white-theme web/help.html and pane
     const helpBtn = doc.getElementById('btn-help');
     assert.ok(helpBtn, 'Circular help link #btn-help must exist');
     assert.equal(helpBtn.tagName, 'A');
+    assert.equal(helpBtn.getAttribute('aria-label'), 'Help');
     assert.equal(helpBtn.classList.contains('btn-help-circle'), true);
     assert.equal(helpBtn.getAttribute('href'), './help.html');
     assert.equal(helpBtn.getAttribute('target'), '_blank');
@@ -1580,7 +1585,8 @@ test('Circular ? help button links to English white-theme web/help.html and pane
     helpBtn._rect = { left: 1380, top: 6, width: 30, height: 30, right: 1410, bottom: 36 };
     helpBtn.dispatchEvent({ type: 'pointerover', target: helpBtn, bubbles: true });
     assert.equal(app.tooltip.isVisible(), true);
-    assert.equal(doc.getElementById('ui-tooltip-title').textContent, 'Help & Guide');
+    assert.equal(doc.getElementById('ui-tooltip-title').textContent, 'Help');
+    assert.ok(doc.getElementById('ui-tooltip-desc').classList.contains('is-hidden'));
 
     // Verbose prose paragraphs removed from main studio UI
     const bodyText = doc.body.textContent;
