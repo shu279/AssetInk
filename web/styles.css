@@ -2381,16 +2381,6 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   display: block;
 }
 
-.project-card-thumb-placeholder {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--text-muted);
-  padding: 3px 8px;
-  border-radius: 6px;
-  background: rgba(255, 255, 255, 0.9);
-  border: 1px solid var(--border);
-}
-
 .project-card-body {
   padding: 12px;
   display: flex;
@@ -2434,18 +2424,8 @@ button.project-card-name {
   outline-offset: 2px;
 }
 
-.project-card-meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 4px 8px;
-  font-size: 11px;
+.project-card-updated {
   color: var(--text-muted);
-}
-
-.project-card-updated,
-.project-card-dims {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-size: 10.5px;

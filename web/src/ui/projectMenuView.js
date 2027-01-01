@@ -911,8 +911,6 @@ export function mountProjectMenuView({
       live = {
         id: activeId,
         name: state.activeProjectName || 'Untitled Project',
-        width: app.layerStore.width,
-        height: app.layerStore.height,
         thumbnailDataUrl: liveThumbnail,
       };
       projects = [live, ...stored.filter((project) => project.id !== activeId)];
@@ -955,13 +953,6 @@ export function mountProjectMenuView({
           },
         });
         thumbBtn.appendChild(img);
-      } else {
-        thumbBtn.appendChild(
-          createEl(doc, 'span', {
-            className: 'project-card-thumb-placeholder',
-            text: `${proj.width || 512} × ${proj.height || 512}`,
-          })
-        );
       }
 
       card.appendChild(thumbBtn);
@@ -974,9 +965,8 @@ export function mountProjectMenuView({
       });
       cardBody.appendChild(name);
 
-      const metaRow = createEl(doc, 'div', { className: 'project-card-meta' });
       if (proj.updatedAt) {
-        metaRow.appendChild(
+        cardBody.appendChild(
           createEl(doc, 'span', {
             className: 'project-card-updated',
             text: formatProjectTimestamp(proj.updatedAt),
@@ -984,14 +974,6 @@ export function mountProjectMenuView({
           })
         );
       }
-      metaRow.appendChild(
-        createEl(doc, 'span', {
-          className: 'project-card-dims',
-          text: `${proj.width || 512}×${proj.height || 512}`,
-        })
-      );
-      cardBody.appendChild(metaRow);
-
       card.appendChild(cardBody);
       cardGrid.appendChild(card);
 

@@ -870,16 +870,17 @@ test('Main Menu mounts over the editor and supports thumbnail open, inline renam
     assertCurrentCard(cardGrid, cards[0]);
     assert.equal(cards[0].querySelector('.project-card-name').textContent, 'Gem', 'Newest project sorted first');
     assert.equal(cards[1].querySelector('.project-card-name').textContent, 'Potion');
-    assert.equal(cards[0].querySelector('.project-card-dims').textContent, '512×1024');
-    assert.equal(cards[1].querySelector('.project-card-dims').textContent, '1024×1024');
 
     // Every card renders thumbnail <img>, project name, and last updated timestamp
     for (const card of cards) {
+      assert.equal(card.querySelector('.project-card-dims'), null);
       const thumb = card.querySelector('.project-card-thumb');
       const updated = card.querySelector('.project-card-updated');
       assert.ok(thumb && (thumb.getAttribute('src') || '').startsWith('data:image/png;base64,'), 'Card renders inline PNG thumbnail');
       assert.ok(updated && updated.textContent.trim().length > 0, 'Card renders formatted updated timestamp');
       assert.ok((updated.getAttribute('data-updated-at') || '').includes('2027-'), 'Card stores ISO timestamp');
+      const name = card.querySelector('.project-card-name').textContent;
+      assert.equal(card.textContent, name + updated.textContent + 'ExportDelete');
       const actions = card.querySelector('.project-card-actions').querySelectorAll('button');
       assert.deepEqual(actions.map((button) => button.textContent), ['Export', 'Delete']);
       assert.equal(card.querySelector('[data-action="duplicate"]'), null);
@@ -1037,6 +1038,7 @@ test('A visited canvas has a card without a save label or a blank project in sto
     assert.equal(doc.getElementById('btn-menu-export-backup'), null);
     assert.equal(grid.querySelectorAll('.project-card').length, 0);
     assert.ok(doc.getElementById('menu-save-bar').classList.contains('is-hidden'));
+    app.projectSession.captureCurrentThumbnail = () => null;
     app.returnToEditor();
     assertSilentAutoSave(doc);
     await app.returnToProjectMenu();
@@ -1045,6 +1047,8 @@ test('A visited canvas has a card without a save label or a blank project in sto
     assertCurrentCard(grid);
     assert.equal(grid.querySelector('.project-card-name').textContent, 'Untitled Project');
     assert.equal(grid.querySelector('.project-card-thumb-btn').getAttribute('aria-label'), 'Open Untitled Project');
+    assert.equal(grid.querySelector('.project-card-thumb-btn').textContent, '', 'Missing thumbnails have no size label');
+    assert.equal(grid.querySelector('.project-card-meta'), null);
     assert.equal(grid.querySelector('.project-card-updated'), null);
     assert.ok(doc.getElementById('project-menu-empty').classList.contains('is-hidden'));
     assert.equal((await libraryStore.listProjects()).length, 0);
@@ -1435,7 +1439,8 @@ test('Auto-save stays silent and only shows Retry and Export Project on failure'
       assert.equal(grid.querySelectorAll('.project-card').length, 1);
       assert.equal(grid.querySelector('.project-card').getAttribute('data-project-id'), activeId);
       assertCurrentCard(grid);
-      assert.equal(grid.querySelector('.project-card-dims').textContent, '1024×1024');
+      assert.equal(grid.querySelector('.project-card-dims'), null);
+      assert.equal(grid.querySelector('.project-card-meta'), null);
       assert.equal(grid.querySelector('.project-card-actions'), null);
       assert.equal(grid.querySelector('[data-action="export"]'), null);
       grid.querySelector('.project-card-thumb-btn').click();
