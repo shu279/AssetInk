@@ -24,7 +24,7 @@
  * 5. Japanese IME composition (compositionstart -> input[isComposing] -> compositionend)
  *    and change-only commits work safely without premature half-composed triggers.
  * 6. Switching/adding a material while #input-material-prompt holds focus (macOS WebKit
- *    button click behavior) syncs name/prompt inputs immediately instead of showing stale text.
+ *    button click behavior) syncs the selected row and prompt immediately.
  * 7. In-flight prompt edits discard stale previews and trigger immediate coalesced follow-up.
  * 8. Live HTTP correlation against real `python3 -m server.gpu_server --backend stub` verifies
  *    matching `request_id`, `applied_settings.active_material_ids`, `material_prompts_applied`,
@@ -609,6 +609,13 @@ class MiniElement extends MiniEventTarget {
     this.children.push(child);
     return child;
   }
+  removeChild(child) {
+    const index = this.children.indexOf(child);
+    if (index < 0) throw new Error('Not a child');
+    this.children.splice(index, 1);
+    child.parentNode = null;
+    return child;
+  }
   setAttribute(k, v) {
     this.attributes.set(k, String(v));
     if (k === 'id') this.id = String(v);
@@ -649,10 +656,13 @@ class MiniElement extends MiniEventTarget {
     this._captured.delete(id);
   }
   querySelector(sel) {
-    if (sel.startsWith('#')) {
-      const targetId = sel.slice(1);
+    if (sel.startsWith('#') || sel.startsWith('.')) {
+      const target = sel.slice(1);
+      const matches = sel.startsWith('#')
+        ? (node) => node.id === target
+        : (node) => node.classList.contains(target) || node.className.split(/\s+/).includes(target);
       const walk = (node) => {
-        if (node.id === targetId) return node;
+        if (matches(node)) return node;
         for (const c of node.children) {
           const hit = walk(c);
           if (hit) return hit;
@@ -1255,10 +1265,18 @@ test('3. Renaming ONLY material name via PalettePanel keeps id/maskIndex immutab
     const baselineMaskB64 = captured[0].materials.find((m) => m.id === laceMatId).mask_png_base64;
     const svBefore = scheduler.settingsVersion;
 
-    // Rename ONLY material name via #input-material-name
-    const nameInput = panel.element.querySelector('#input-material-name');
+    // The inline draft must not trigger an intermediate preview request.
+    const list = panel.element.querySelector('#material-list');
+    const row = list.querySelector('.is-active');
+    assert.equal(row.dataset.materialId, laceMatId);
+    row.querySelector('.material-name').dispatchEvent({ type: 'dblclick' });
+    const nameInput = row.querySelector('#input-material-name');
+    assert.ok(nameInput, 'Double-click must open the name editor in the lace row');
     nameInput.value = JP_LACE_NAME;
     nameInput.dispatchEvent({ type: 'input', isComposing: false });
+    assert.equal(scheduler.settingsVersion, svBefore);
+    nameInput.dispatchEvent({ type: 'keydown', key: 'Enter' });
+    assert.equal(list.querySelector('.is-active').querySelector('.material-name').textContent, JP_LACE_NAME);
 
     const matAfter = engine.paletteStore.getMaterial(laceMatId);
     assert.equal(matAfter.id, laceMatId);
@@ -1294,7 +1312,6 @@ test('4. PalettePanel Japanese IME composition (compositionstart/end + change) a
   try {
     const { laceMatId } = buildIssue73Scene(engine, panel, displayCanvas);
     const promptInput = panel.element.querySelector('#input-material-prompt');
-    const nameInput = panel.element.querySelector('#input-material-name');
     const sv0 = scheduler.settingsVersion;
 
     // Simulate Mac Chrome Japanese IME composition: intermediate kana must NOT bump settingsVersion
@@ -1328,7 +1345,9 @@ test('4. PalettePanel Japanese IME composition (compositionstart/end + change) a
     const newest = engine.paletteStore.getActiveMaterial();
     assert.notEqual(newest.id, 'mat_wood');
     assert.equal(promptInput.value, '', 'promptInput must sync to newly added material even while focused');
-    assert.equal(nameInput.value, newest.name, 'nameInput must sync to newly added material even while focused');
+    const row = panel.element.querySelector('#material-list').querySelector('.is-active');
+    assert.equal(row.dataset.materialId, newest.id);
+    assert.equal(row.querySelector('.material-name').textContent, newest.name);
 
     // Switching back to laceMatId while still focused must show lace prompt immediately
     engine.selectMaterial(laceMatId);

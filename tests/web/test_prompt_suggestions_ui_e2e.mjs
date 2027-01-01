@@ -920,6 +920,16 @@ async function withMockApp(
   }
 }
 
+function editObjectName(doc, name) {
+  const list = doc.getElementById('material-list');
+  list.querySelector('.is-active').querySelector('.material-name').dispatchEvent({ type: 'dblclick' });
+  const input = list.querySelector('.is-active').querySelector('#input-material-name');
+  assert.ok(input, 'Double-click opens the name editor in the active object row');
+  input.value = name;
+  input.dispatchEvent({ type: 'input', isComposing: false });
+  return input;
+}
+
 function getVisibleChips(doc, containerId) {
   const container = doc.getElementById(containerId);
   if (!container || container.classList.contains('is-hidden') || container.hidden) {
@@ -1036,7 +1046,6 @@ test('Material Prompt shows 3 chips on object name confirm (Enter/change/blur), 
   await withMockApp({ server: srv }, async ({ app, doc }) => {
     await app.connectionManager.connect();
 
-    const nameInput = doc.getElementById('input-material-name');
     const promptInput = doc.getElementById('input-material-prompt');
 
     // Clear active material prompt so we test empty prompt + object name confirm
@@ -1044,10 +1053,17 @@ test('Material Prompt shows 3 chips on object name confirm (Enter/change/blur), 
     app.engine.updateMaterial(activeMat.id, { prompt: '' });
     assert.equal(promptInput.value, '');
 
+    // Cancelling a draft must not generate suggestions, even if blur follows Escape.
+    const originalName = activeMat.name;
+    const cancelled = editObjectName(doc, 'Discarded draft');
+    cancelled.dispatchEvent({ type: 'keydown', key: 'Escape' });
+    cancelled.blur();
+    await flushMicrotasks();
+    assert.equal(app.paletteStore.getActiveMaterial().name, originalName);
+    assert.equal(srv.log.suggestRequests.length, 0);
+
     // 1. Confirm object name via Enter key
-    nameInput.focus();
-    nameInput.value = 'Potion Bottle';
-    nameInput.dispatchEvent({ type: 'input', isComposing: false });
+    const nameInput = editObjectName(doc, 'Potion Bottle');
     // Typing alone does NOT fire /suggest-prompts before confirm
     assert.equal(srv.log.suggestRequests.length, 0);
 
@@ -1116,10 +1132,11 @@ test('Material Prompt shows 3 chips on object name confirm (Enter/change/blur), 
 
     // 3. Confirming object name via `change` event works
     app.engine.updateMaterial(activeMat.id, { prompt: '' });
-    nameInput.value = 'Glass Jar';
-    nameInput.dispatchEvent({ type: 'input', isComposing: false });
-    nameInput.dispatchEvent({ type: 'change' });
+    const changed = editObjectName(doc, 'Glass Jar');
+    changed.dispatchEvent({ type: 'change' });
+    changed.blur();
     await flushMicrotasks();
+    assert.equal(srv.log.suggestRequests.length, beforeDupCount + 1);
 
     chips = getVisibleChips(doc, 'material-prompt-suggestions');
     assert.deepEqual(
@@ -1128,11 +1145,9 @@ test('Material Prompt shows 3 chips on object name confirm (Enter/change/blur), 
     );
 
     // 4. Confirming object name via `blur` event works
-    nameInput.focus();
-    nameInput.value = 'Wooden Crate';
-    nameInput.dispatchEvent({ type: 'input', isComposing: false });
-    nameInput.blur();
+    editObjectName(doc, 'Wooden Crate').blur();
     await flushMicrotasks();
+    assert.equal(srv.log.suggestRequests.length, beforeDupCount + 2);
 
     chips = getVisibleChips(doc, 'material-prompt-suggestions');
     assert.deepEqual(

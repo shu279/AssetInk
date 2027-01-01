@@ -496,17 +496,6 @@ export function createPalettePanel(
   const editor = doc.createElement('div');
   editor.className = 'material-editor';
 
-  const nameField = doc.createElement('label');
-  nameField.className = 'palette-field';
-  const nameLabel = doc.createElement('span');
-  nameLabel.textContent = 'Name';
-  const nameInput = doc.createElement('input');
-  nameInput.type = 'text';
-  nameInput.id = 'input-material-name';
-  nameInput.className = 'palette-text-input';
-  nameField.appendChild(nameLabel);
-  nameField.appendChild(nameInput);
-
   const promptField = doc.createElement('label');
   promptField.className = 'palette-field';
   const promptLabel = doc.createElement('span');
@@ -627,7 +616,6 @@ export function createPalettePanel(
   overlayLabel.appendChild(overlayCb);
   overlayLabel.appendChild(overlayText);
 
-  editor.appendChild(nameField);
   editor.appendChild(promptField);
   editor.appendChild(matSuggest.container);
   editor.appendChild(pickerBlock);
@@ -854,7 +842,7 @@ export function createPalettePanel(
   });
 
   // Material text input wiring (Japanese IME composition-safe + change fallback)
-  let nameComposing = false;
+  let nameEdit = null;
   let promptComposing = false;
   let promptFocused = false;
   let suggestionController = null;
@@ -905,7 +893,7 @@ export function createPalettePanel(
     return {
       fieldKind: 'material',
       materialId: active ? active.id : null,
-      materialName: active ? (nameInput.value.trim() || active.name || '') : '',
+      materialName: active?.name || '',
       currentText: promptInput.value,
       globalStyle: paletteStore.globalPrompt || '',
       projectId: proj.projectId,
@@ -945,7 +933,7 @@ export function createPalettePanel(
       lastMaterialAppliedCount = state.stats.responsesApplied;
       lastReadyMaterialSnapshot = {
         materialId: active.id,
-        materialName: nameInput.value.trim() || active.name || '',
+        materialName: active.name,
         text: promptInput.value,
         projectId: proj.projectId,
         projectSwitchEpoch: proj.projectSwitchEpoch,
@@ -961,7 +949,7 @@ export function createPalettePanel(
       lastReadyMaterialSnapshot &&
         active &&
         lastReadyMaterialSnapshot.materialId === active.id &&
-        lastReadyMaterialSnapshot.materialName === (nameInput.value.trim() || active.name || '') &&
+        lastReadyMaterialSnapshot.materialName === active.name &&
         lastReadyMaterialSnapshot.text === promptInput.value &&
         lastReadyMaterialSnapshot.projectId === proj.projectId &&
         lastReadyMaterialSnapshot.projectSwitchEpoch === proj.projectSwitchEpoch
@@ -1040,12 +1028,6 @@ export function createPalettePanel(
 
   section._assetInkAttachPromptSuggestions = attachPromptSuggestions;
 
-  const commitMaterialName = () => {
-    const active = paletteStore.getActiveMaterial();
-    if (active && nameInput.value.trim()) {
-      engine.updateMaterial(active.id, { name: nameInput.value });
-    }
-  };
   const commitMaterialPrompt = () => {
     const active = paletteStore.getActiveMaterial();
     if (active) {
@@ -1054,13 +1036,10 @@ export function createPalettePanel(
   };
 
   function triggerMaterialNameSuggestions() {
-    commitMaterialName();
     if (!suggestionController || !isMaterialSuggestionsEnabled()) {
       renderMaterialSuggestions();
       return;
     }
-    const active = paletteStore.getActiveMaterial();
-    if (!active || !nameInput.value.trim()) return;
     const ctx = buildMaterialSuggestionContext();
     const connEpoch =
       suggestionConnManager && typeof suggestionConnManager.getConnectionEpoch === 'function'
@@ -1081,36 +1060,6 @@ export function createPalettePanel(
     lastReadyMaterialSnapshot = null;
     suggestionController.handleMaterialNameCommitted(ctx, { immediate: true });
   }
-
-  nameInput.addEventListener('compositionstart', () => {
-    nameComposing = true;
-  });
-  nameInput.addEventListener('compositionend', () => {
-    nameComposing = false;
-    lastCommittedNameTriggerKey = null;
-    commitMaterialName();
-  });
-  nameInput.addEventListener('input', (e) => {
-    if (nameComposing || (e && e.isComposing)) return;
-    lastCommittedNameTriggerKey = null;
-    commitMaterialName();
-    renderMaterialSuggestions();
-  });
-  nameInput.addEventListener('keydown', (e) => {
-    if (!e || nameComposing || e.isComposing || e.keyCode === 229) return;
-    if (e.key === 'Enter') {
-      triggerMaterialNameSuggestions();
-    }
-  });
-  nameInput.addEventListener('change', () => {
-    triggerMaterialNameSuggestions();
-  });
-  const handleNameBlur = () => {
-    if (nameComposing) return;
-    triggerMaterialNameSuggestions();
-  };
-  nameInput.addEventListener('blur', handleNameBlur);
-  nameInput.addEventListener('focusout', handleNameBlur);
 
   const handlePromptFocus = () => {
     if (promptFocused) return;
@@ -1223,53 +1172,137 @@ export function createPalettePanel(
     }
   });
 
+  function startRename(id, button) {
+    if (nameEdit?.id === id) return;
+    nameEdit?.cancel();
+    if (paletteStore.activeMaterialId !== id) engine.selectMaterial(id);
+    const material = paletteStore.getMaterial(id);
+    if (!material || paletteStore.activeMaterialId !== id) return;
+
+    const input = doc.createElement('input');
+    input.type = 'text';
+    input.id = 'input-material-name';
+    input.className = 'palette-text-input material-name-input';
+    input.setAttribute('aria-label', 'Object name');
+    input.setAttribute('autocomplete', 'off');
+    input.value = material.name;
+    let composing = false;
+
+    function finish(save, restoreFocus = false) {
+      // Removing the focused input can fire blur again, even after Escape.
+      if (nameEdit?.input !== input) return;
+      nameEdit = null;
+      const name = input.value.trim();
+      button.parentNode.removeChild(input);
+      button.hidden = false;
+      if (restoreFocus) button.focus();
+      if (!save || !name || name === material.name || paletteStore.activeMaterialId !== id) return;
+      engine.updateMaterial(id, { name });
+      triggerMaterialNameSuggestions();
+    }
+
+    nameEdit = { id, input, cancel: () => finish(false) };
+    input.addEventListener('click', (e) => e.stopPropagation());
+    input.addEventListener('compositionstart', () => { composing = true; });
+    input.addEventListener('compositionend', () => { composing = false; });
+    input.addEventListener('keydown', (e) => {
+      if (composing || e.isComposing || e.keyCode === 229) return;
+      if (e.key !== 'Enter' && e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      finish(e.key === 'Enter', true);
+    });
+    input.addEventListener('change', () => { if (!composing) finish(true); });
+    input.addEventListener('blur', () => finish(!composing));
+    input.addEventListener('focusout', () => finish(!composing));
+    button.hidden = true;
+    button.parentNode.appendChild(input);
+    input.focus();
+    input.select?.();
+  }
+
+  function createMaterialRow(id) {
+    const li = doc.createElement('li');
+    li.className = 'material-item';
+    li.dataset.materialId = id;
+    const dot = doc.createElement('span');
+    dot.className = 'material-color-dot';
+
+    const slot = doc.createElement('span');
+    slot.className = 'material-name-slot';
+    const name = doc.createElement('button');
+    name.type = 'button';
+    name.className = 'material-name';
+    slot.appendChild(name);
+    let lastTap = null;
+    const rename = () => {
+      lastTap = null;
+      startRename(id, name);
+    };
+    name.addEventListener('dblclick', rename);
+    name.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== 'F2') return;
+      e.preventDefault();
+      e.stopPropagation();
+      rename();
+    });
+    name.addEventListener('click', (e) => {
+      // Stylus and touch taps may not produce a native dblclick.
+      if (e.pointerType !== 'pen' && e.pointerType !== 'touch') return;
+      if (lastTap !== null && e.timeStamp - lastTap < 400) {
+        e.stopPropagation();
+        rename();
+      } else {
+        lastTap = e.timeStamp;
+      }
+    });
+
+    const delBtn = doc.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'material-delete-btn';
+    delBtn.appendChild(createTrashIcon(doc));
+    setTooltipAttrs(delBtn, {
+      title: 'Delete Object',
+      disabledDesc: 'At least one object is required',
+      placement: 'left',
+    });
+    delBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      engine.deleteMaterial(id);
+    });
+    li.appendChild(dot);
+    li.appendChild(slot);
+    li.appendChild(delBtn);
+    li.addEventListener('click', () => engine.selectMaterial(id));
+    listEl.appendChild(li);
+    return { id, li, dot, name, delBtn };
+  }
+
+  let rows = [];
   function render(event) {
     const state = paletteStore.getState();
     const forceSync = Boolean(event && event.type === 'palette:restore');
     count.textContent = `${state.materials.length} / ${state.maxMaterials}`;
     overlayCb.checked = engine.showSemanticOverlay;
 
-    // Material list
-    listEl.innerHTML = '';
-    for (const mat of state.materials) {
-      const li = doc.createElement('li');
-      li.className = 'material-item';
-      li.dataset.materialId = mat.id;
-      if (mat.id === state.activeMaterialId) li.classList.add('is-active');
-
-      const dot = doc.createElement('span');
-      dot.className = 'material-color-dot';
+    // Preserve the click target between the first click (selection) and dblclick.
+    const { materials, activeMaterialId } = state;
+    const rebuild = forceSync || rows.length !== materials.length ||
+      materials.some((mat, index) => rows[index].id !== mat.id);
+    if (rebuild || nameEdit?.id !== activeMaterialId) nameEdit?.cancel();
+    if (rebuild) {
+      listEl.innerHTML = '';
+      rows = materials.map((mat) => createMaterialRow(mat.id));
+    }
+    materials.forEach((mat, index) => {
+      const { li, dot, name, delBtn } = rows[index];
+      li.classList.toggle('is-active', mat.id === activeMaterialId);
       dot.style.backgroundColor = mat.color;
       dot.style.opacity = String(mat.opacity);
-
-      const mName = doc.createElement('span');
-      mName.className = 'material-name';
-      mName.textContent = mat.name;
-
-      const delBtn = doc.createElement('button');
-      delBtn.type = 'button';
-      delBtn.className = 'material-delete-btn';
-      delBtn.appendChild(createTrashIcon(doc));
-      delBtn.disabled = state.materials.length <= 1;
-      setTooltipAttrs(delBtn, {
-        title: 'Delete Object',
-        disabledDesc: 'At least one object is required',
-        placement: 'left',
-      });
+      name.textContent = mat.name;
+      delBtn.disabled = materials.length <= 1;
       delBtn.setAttribute('aria-label', `Delete ${mat.name}`);
-      delBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        engine.deleteMaterial(mat.id);
-      });
-
-      li.appendChild(dot);
-      li.appendChild(mName);
-      li.appendChild(delBtn);
-      li.addEventListener('click', () => {
-        engine.selectMaterial(mat.id);
-      });
-      listEl.appendChild(li);
-    }
+    });
 
     const active = paletteStore.getActiveMaterial();
     if (!active) return;
@@ -1279,9 +1312,6 @@ export function createPalettePanel(
       pendingAddFromPicker = null;
       lastCommittedNameTriggerKey = null;
       lastReadyMaterialSnapshot = null;
-    }
-    if ((materialSwitched || forceSync || doc.activeElement !== nameInput) && nameInput.value !== active.name) {
-      nameInput.value = active.name;
     }
     if ((materialSwitched || forceSync || doc.activeElement !== promptInput) && promptInput.value !== active.prompt) {
       promptInput.value = active.prompt;
@@ -1384,6 +1414,7 @@ export function createPalettePanel(
       pendingAddFromPicker = null;
       detachPromptSuggestions();
       delete section._assetInkAttachPromptSuggestions;
+      nameEdit?.cancel();
       if (feedbackTimer) clearTimeout(feedbackTimer);
       unsubPalette();
       unsubEngine();

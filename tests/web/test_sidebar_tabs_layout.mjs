@@ -395,6 +395,7 @@ class MockElement {
     if (this.ownerDocument && this.ownerDocument.activeElement === this) {
       this.ownerDocument.activeElement = null;
     }
+    this.dispatchEvent({ type: 'blur', target: this, bubbles: false });
     this.dispatchEvent({ type: 'focusout', target: this, bubbles: true });
   }
 
@@ -847,7 +848,7 @@ test('The object list scrolls with its add button and both lists keep labelled p
   });
 });
 
-test('Object rows omit metadata and the editor labels its fields Name and Description', async () => {
+test('Object rows omit metadata and the editor keeps Description without a separate Name field', async () => {
   await withMockStudioApp({}, async ({ app, doc }) => {
     const rows = doc.getElementById('material-list').children;
     const { materials } = app.paletteStore.getState();
@@ -865,11 +866,73 @@ test('Object rows omit metadata and the editor labels its fields Name and Descri
       assert.ok(remove.getAttribute('aria-label').includes(material.name));
       assert.equal(row.textContent, material.name, 'Hide the ID, hex code and opacity');
     }
-    for (const [id, caption] of [['input-material-name', 'Name'], ['input-material-prompt', 'Description']]) {
-      const label = doc.getElementById(id).parentNode;
-      assert.equal(label.tagName, 'LABEL');
-      assert.equal(label.querySelector('span').textContent, caption);
+    const editor = doc.querySelector('.material-editor');
+    assert.ok(!doc.querySelector('#input-material-name'));
+    assert.ok(!editor.querySelectorAll('label').some((label) => label.textContent.trim() === 'Name'));
+    const description = editor.querySelector('#input-material-prompt').parentNode;
+    assert.equal(description.tagName, 'LABEL');
+    assert.equal(description.querySelector('span').textContent, 'Description');
+  });
+});
+
+test('Object names edit in place after double-click, with IME-safe Enter and blur to commit', async () => {
+  await withMockStudioApp({}, async ({ app, doc }) => {
+    const list = doc.getElementById('material-list');
+    const [wood, metal] = app.paletteStore.getState().materials;
+    list.children[1].querySelector('.material-name').click();
+    assert.equal(app.paletteStore.activeMaterialId, metal.id);
+    assert.ok(!list.querySelector('#input-material-name'));
+
+    list.children[0].querySelector('.material-name').dispatchEvent({ type: 'dblclick' });
+    assert.equal(app.paletteStore.activeMaterialId, wood.id);
+    const input = list.children[0].querySelector('#input-material-name');
+    assert.ok(input && doc.activeElement === input);
+    assert.equal(input.value, wood.name);
+    input.dispatchEvent({ type: 'compositionstart' });
+    input.value = 'かさ';
+    input.dispatchEvent({ type: 'input', isComposing: true });
+    input.dispatchEvent({ type: 'keydown', key: 'Enter', isComposing: true });
+    assert.equal(app.paletteStore.getActiveMaterial().name, wood.name);
+    assert.ok(list.querySelector('#input-material-name') === input);
+    input.value = '傘';
+    input.dispatchEvent({ type: 'compositionend' });
+    input.dispatchEvent({ type: 'keydown', key: 'Enter' });
+    assert.ok(!list.querySelector('#input-material-name'));
+    assert.equal(list.children[0].querySelector('.material-name').textContent, '傘');
+    assert.equal(app.paletteStore.getMaterial(wood.id).name, '傘');
+    assert.equal(app.paletteStore.getMaterial(metal.id).name, metal.name);
+
+    list.children[0].querySelector('.material-name').dispatchEvent({ type: 'dblclick' });
+    const draft = list.children[0].querySelector('#input-material-name');
+    draft.value = 'Brown umbrella';
+    draft.dispatchEvent({ type: 'input' });
+    assert.equal(app.paletteStore.getActiveMaterial().name, '傘');
+    draft.blur();
+    assert.ok(!list.querySelector('#input-material-name'));
+    assert.equal(app.paletteStore.getActiveMaterial().name, 'Brown umbrella');
+  });
+});
+
+test('Object rename ignores Escape, blank names and late blur after switching objects', async () => {
+  await withMockStudioApp({}, async ({ app, doc }) => {
+    const list = doc.getElementById('material-list');
+    const [wood, metal] = app.paletteStore.getState().materials;
+    for (const [value, key] of [['Discard', 'Escape'], ['   ', 'Enter']]) {
+      list.children[0].querySelector('.material-name').dispatchEvent({ type: 'dblclick' });
+      const input = list.querySelector('#input-material-name');
+      input.value = value;
+      input.dispatchEvent({ type: 'input' });
+      input.dispatchEvent({ type: 'keydown', key });
+      assert.ok(!list.querySelector('#input-material-name'));
+      assert.equal(app.paletteStore.getActiveMaterial().name, wood.name);
     }
+    list.children[0].querySelector('.material-name').dispatchEvent({ type: 'dblclick' });
+    const pending = list.querySelector('#input-material-name');
+    pending.value = 'Stale input';
+    app.engine.selectMaterial(metal.id);
+    pending.blur();
+    assert.equal(app.paletteStore.getActiveMaterial().name, metal.name);
+    assert.ok(!list.querySelector('#input-material-name'));
   });
 });
 
@@ -1085,7 +1148,6 @@ test('Palette shows Object Palette above Brush & Fill (no Layers/Global Prompts)
 
     // 5. Material Prompt IME composition + Safari focus-retained switch (#73) still intact inside Palette
     const matPromptInput = doc.getElementById('input-material-prompt');
-    const matNameInput = doc.getElementById('input-material-name');
     matPromptInput.focus();
     matPromptInput.dispatchEvent({ type: 'compositionstart' });
     matPromptInput.value = 'かれは';
@@ -1098,7 +1160,8 @@ test('Palette shows Object Palette above Brush & Fill (no Layers/Global Prompts)
     // Safari focus retention: adding a material while prompt input keeps focus syncs inputs immediately
     doc.getElementById('btn-material-add').click();
     assert.equal(matPromptInput.value, '');
-    assert.equal(matNameInput.value, app.paletteStore.getActiveMaterial().name);
+    const activeRow = doc.getElementById('material-list').querySelector('.is-active');
+    assert.equal(activeRow.querySelector('.material-name').textContent, app.paletteStore.getActiveMaterial().name);
   });
 });
 
@@ -1110,7 +1173,7 @@ test('Tab switching preserves prompts, material, layer, reference image & streng
   await withMockStudioApp({ width: 1069, height: 744 }, async ({ app, doc }) => {
     const globalInput = doc.getElementById('input-global-prompt');
     const negInput = doc.getElementById('input-negative-prompt');
-    const matNameInput = doc.getElementById('input-material-name');
+    const activeName = () => doc.getElementById('material-list').querySelector('.is-active').querySelector('.material-name');
     const matPromptInput = doc.getElementById('input-material-prompt');
     const dropzone = doc.getElementById('editor-ref-dropzone');
     const refWeightInput = doc.getElementById('editor-input-ref-weight');
@@ -1172,8 +1235,11 @@ test('Tab switching preserves prompts, material, layer, reference image & streng
     doc.getElementById('dock-tab-essentials').click();
     doc.getElementById('btn-material-add').click();
     const activeMatId = app.paletteStore.activeMaterialId;
+    activeName().dispatchEvent({ type: 'dblclick' });
+    const matNameInput = doc.querySelector('#input-material-name');
     matNameInput.value = 'Silk Ribbon';
     matNameInput.dispatchEvent({ type: 'input', isComposing: false });
+    matNameInput.dispatchEvent({ type: 'keydown', key: 'Enter' });
     matPromptInput.value = 'glossy crimson silk ribbon with stitched hem';
     matPromptInput.dispatchEvent({ type: 'input', isComposing: false });
 
@@ -1203,7 +1269,7 @@ test('Tab switching preserves prompts, material, layer, reference image & streng
     assert.equal(globalInput.value, 'hand-painted RPG icon, soft studio light');
     assert.equal(negInput.value, 'blurry, photorealistic, text');
     assert.equal(app.paletteStore.activeMaterialId, activeMatId);
-    assert.equal(matNameInput.value, 'Silk Ribbon');
+    assert.equal(activeName().textContent, 'Silk Ribbon');
     assert.equal(matPromptInput.value, 'glossy crimson silk ribbon with stitched hem');
     assert.equal(app.layerStore.activeLayerId, activeLayerId);
     assert.equal(app.paletteStore.referenceImage.image_png_base64, refB64Before);
@@ -1231,7 +1297,7 @@ test('Tab switching preserves prompts, material, layer, reference image & streng
     assert.equal(globalInput.value, 'hand-painted RPG icon, soft studio light');
     assert.equal(negInput.value, 'blurry, photorealistic, text');
     assert.equal(app.paletteStore.activeMaterialId, activeMatId);
-    assert.equal(matNameInput.value, 'Silk Ribbon');
+    assert.equal(activeName().textContent, 'Silk Ribbon');
     assert.equal(matPromptInput.value, 'glossy crimson silk ribbon with stitched hem');
     assert.equal(app.layerStore.activeLayerId, activeLayerId);
     assert.equal(app.layerStore.getLayers().length, 2);
