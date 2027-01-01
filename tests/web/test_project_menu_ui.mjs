@@ -896,6 +896,37 @@ test('Main Menu mounts on startup with Editor underneath and supports New, Open,
 // 2. Top-Left Brand Button -> Main Menu -> Return to Editor + 0 GPU Disconnects
 // =============================================================================
 
+test('Only the icon needs a library hint; project names and labeled buttons speak for themselves', async () => {
+  await withMockProjectMenuApp({}, async ({ app, doc }) => {
+    const icon = doc.getElementById('btn-project-menu');
+    assert.equal(icon.getAttribute('data-tooltip-title'), 'Return to Library');
+    assert.equal(icon.getAttribute('aria-label'), 'Return to Library');
+    assert.equal(icon.getAttribute('data-tooltip-desc'), null);
+
+    for (const id of [
+      'active-project-name', 'btn-menu-return-editor', 'btn-menu-new-project',
+      'btn-menu-import', 'btn-menu-server-settings', 'topbar-save-pill', 'menu-save-pill',
+    ]) {
+      const control = doc.getElementById(id);
+      for (const attr of ['title', 'data-tooltip-title', 'data-tooltip-desc']) {
+        assert.equal(control.getAttribute(attr), null, id + ' should not repeat its label');
+      }
+    }
+
+    doc.getElementById('btn-menu-new-project').click();
+    doc.getElementById('input-new-project-name').value = 'Crystal Sword';
+    await app.projectMenu.submitNewProject();
+    const name = doc.getElementById('active-project-name');
+    assert.equal(name.textContent, 'Crystal Sword');
+    assert.equal(name.getAttribute('aria-label'), null);
+    assert.equal(name.getAttribute('aria-description'), 'Return to Library');
+    name.click();
+    await flushMicrotasks();
+    assert.equal(app.projectSession.view, WORKSPACE_VIEWS.MENU);
+    assert.equal(doc.getElementById('menu-active-project-label').textContent, 'Crystal Sword');
+  });
+});
+
 test('Top-left AssetInk brand icon -> Main Menu -> Return to Editor preserves live artwork and triggers 0 GPU disconnects/stops/starts', async () => {
   let connectCount = 0;
   let disconnectCount = 0;
@@ -1085,6 +1116,8 @@ test('Auto-save indicator shows Saving... -> Saved, and on Save failed NEVER sho
       assert.equal(topbarSaveText.textContent, 'Save failed');
       assert.notEqual(topbarSaveText.textContent, 'Saved', 'Topbar must NEVER display Saved when save failed');
       assert.equal(topbarSavePill.getAttribute('data-save-status'), 'failed');
+      assert.match(topbarSavePill.getAttribute('data-tooltip-title'), /quota|storage/i);
+      assert.equal(doc.getElementById('menu-save-pill').getAttribute('data-tooltip-title'), null);
       assert.equal(btnTopbarRetry.classList.contains('is-hidden'), false, 'Topbar Retry button visible on failure');
       assert.equal(btnTopbarBackup.classList.contains('is-hidden'), false, 'Topbar Export backup button visible on failure');
 
@@ -1114,6 +1147,8 @@ test('Auto-save indicator shows Saving... -> Saved, and on Save failed NEVER sho
       assert.equal(app.projectSession.saveStatus, SAVE_STATUSES.SAVED);
       assert.equal(topbarSaveText.textContent, 'Saved');
       assert.equal(menuSaveText.textContent, 'Saved');
+      assert.equal(topbarSavePill.getAttribute('data-tooltip-title'), null);
+      assert.equal(topbarSavePill.getAttribute('aria-description'), null);
       assert.equal(btnTopbarRetry.classList.contains('is-hidden'), true);
       assert.equal(btnTopbarBackup.classList.contains('is-hidden'), true);
       assert.equal(btnMenuRetry.classList.contains('is-hidden'), true);

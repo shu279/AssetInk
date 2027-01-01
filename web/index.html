@@ -19,17 +19,17 @@
     <!-- Photoshop-inspired Top Action & Options Bar -->
     <header class="topbar" aria-label="Toolbar">
       <div class="topbar-group topbar-brand">
-        <button id="btn-project-menu" class="btn-brand-menu" type="button" aria-label="Project Library" data-tooltip-title="Project Library" data-tooltip-desc="Return to the Main Menu project library without disconnecting GPU" data-tooltip-placement="bottom">
+        <button id="btn-project-menu" class="btn-brand-menu" type="button" aria-label="Return to Library" data-tooltip-title="Return to Library" data-tooltip-placement="bottom">
           <img class="brand-mark" src="./assets/assetink-gear.svg" width="32" height="32" alt="AssetInk" draggable="false">
         </button>
-        <button id="active-project-name" class="badge badge-interactive project-name-badge" type="button" aria-label="Active Project" data-tooltip-title="Active Project" data-tooltip-desc="Click to open the Main Menu project library" data-tooltip-placement="bottom">Untitled Project</button>
+        <button id="active-project-name" class="badge badge-interactive project-name-badge" type="button" aria-description="Return to Library">Untitled Project</button>
         <div id="topbar-save-status" class="save-status-group is-idle" role="status" aria-live="polite">
-          <span id="topbar-save-pill" class="save-status-pill is-idle" data-save-status="idle" data-tooltip-title="Auto-Save Status" data-tooltip-desc="Automatic browser library save status for the active project" data-tooltip-placement="bottom">
+          <span id="topbar-save-pill" class="save-status-pill is-idle" data-save-status="idle">
             <span class="save-status-dot" aria-hidden="true"></span>
             <span id="topbar-save-text" class="save-status-text">Saved</span>
           </span>
-          <button id="btn-topbar-save-retry" class="btn btn-xs btn-save-retry is-hidden" type="button" aria-label="Retry Save" data-tooltip-title="Retry Save" data-tooltip-desc="Retry saving the active project to the browser library" data-tooltip-placement="bottom">Retry</button>
-          <button id="btn-topbar-save-backup" class="btn btn-xs btn-save-backup is-hidden" type="button" aria-label="Export .assetink.json" data-tooltip-title="Export Backup" data-tooltip-desc="Download live artwork as an offline .assetink.json backup file" data-tooltip-placement="bottom">Export .assetink.json</button>
+          <button id="btn-topbar-save-retry" class="btn btn-xs btn-save-retry is-hidden" type="button" aria-label="Retry Save">Retry</button>
+          <button id="btn-topbar-save-backup" class="btn btn-xs btn-save-backup is-hidden" type="button" aria-label="Export .assetink.json">Export .assetink.json</button>
         </div>
         <span id="doc-badge" class="badge badge-interactive" data-tooltip-title="Canvas Size" data-tooltip-desc="Click to create a new transparent canvas with custom dimensions" data-tooltip-placement="bottom">512 × 512 px</span>
         <span id="layer-badge" class="badge badge-muted" data-tooltip-title="Active Layer" data-tooltip-desc="Currently selected layer name, ID, and edit revision" data-tooltip-placement="bottom">layer_01 · rev 0</span>

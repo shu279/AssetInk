@@ -1064,11 +1064,14 @@ export function createAssetInkApp(root = document, options = {}) {
     if (topbarSavePill) {
       topbarSavePill.className = `save-status-pill ${desc.cls}`;
       topbarSavePill.setAttribute('data-save-status', desc.status);
-      setTooltipAttrs(topbarSavePill, {
-        title: desc.tooltipTitle,
-        desc: desc.tooltipDesc,
-        placement: 'bottom',
-      });
+      // The library shows the error inline. The compact editor only has room for the status.
+      if (desc.errorMessage) {
+        topbarSavePill.setAttribute('data-tooltip-title', desc.errorMessage);
+        topbarSavePill.setAttribute('aria-description', desc.errorMessage);
+      } else {
+        topbarSavePill.removeAttribute('data-tooltip-title');
+        topbarSavePill.removeAttribute('aria-description');
+      }
     }
     if (topbarSaveText) {
       topbarSaveText.textContent = desc.text;
