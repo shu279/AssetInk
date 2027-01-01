@@ -27,6 +27,7 @@ import argparse
 from collections import deque
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import inspect
 import json
 import sys
 import threading
@@ -71,6 +72,41 @@ from server.protocol import (
 
 def _default_log_sink(line: str) -> None:
     print(line, file=sys.stderr, flush=True)
+
+
+_GRANULAR_TIMING_FLOAT_KEYS: tuple[str, ...] = (
+    "ip_adapter_load_ms",
+    "ip_adapter_attach_ms",
+    "ip_adapter_encode_ms",
+    "ip_adapter_detach_ms",
+)
+_GRANULAR_TIMING_INT_KEYS: tuple[str, ...] = (
+    "ip_adapter_cache_hit",
+    "ip_adapter_load_count",
+    "ip_adapter_embed_cache_entries",
+    "ip_adapter_embed_cache_bytes",
+    "generation_pass_count",
+)
+
+
+@dataclass(frozen=True)
+class DetailedStageTimings(StageTimings):
+    """`StageTimings` subclass exposing core #4 timings plus granular #149 IP-Adapter telemetry."""
+
+    extra_timings: tuple[tuple[str, int | float | bool], ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = super().to_dict()
+        for key, val in self.extra_timings:
+            if key not in payload:
+                payload[key] = round(val, 3) if isinstance(val, float) else val
+        return payload
+
+    def __getattr__(self, name: str) -> Any:
+        for key, val in self.extra_timings:
+            if key == name:
+                return val
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
 
 
 @dataclass
@@ -285,6 +321,7 @@ class GpuServerRuntime:
             "model_loaded": status in ("ready", "busy"),
             "model_load_count": self._engine.load_count,
             "lora_load_count": getattr(self._engine, "lora_load_count", 0),
+            "ip_adapter_load_count": getattr(self._engine, "ip_adapter_load_count", 0),
             "preset_id": meta.preset_id if meta is not None else self.capabilities.get("preset_id"),
             "active_jobs": active_jobs,
             "queued_jobs": queued_jobs,
@@ -358,21 +395,50 @@ class GpuServerRuntime:
         assert job.response is not None and job.encoded_b64 is not None
         return job.response, job.encoded_b64
 
+    def clear_reference_cache(self, *, reset_stats: bool = False) -> int:
+        """Clear cached IP-Adapter image embeddings on the resident engine (Issue #149)."""
+        clear_fn = getattr(self._engine, "clear_reference_cache", None)
+        if callable(clear_fn):
+            return int(clear_fn(reset_stats=reset_stats))
+        return 0
+
     def reset_stream_state(
         self,
         *,
         reason: str = "http_reset",
         clear_prompt_cache: bool = False,
+        clear_reference_cache: bool = True,
     ) -> dict[str, Any]:
-        """Reset resident stream preview pipeline state (Issue #108)."""
+        """Reset resident stream preview pipeline state (Issue #108 & #149)."""
         reset_fn = getattr(self._engine, "reset_stream_state", None)
+        cleared_ref_entries = 0
         if callable(reset_fn):
-            result = reset_fn(reason=reason, clear_prompt_cache=clear_prompt_cache)
+            try:
+                sig = inspect.signature(reset_fn)
+                accepts_ref_kw = "clear_reference_cache" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_ref_kw = False
+            if accepts_ref_kw:
+                result = reset_fn(
+                    reason=reason,
+                    clear_prompt_cache=clear_prompt_cache,
+                    clear_reference_cache=clear_reference_cache,
+                )
+            else:
+                result = reset_fn(reason=reason, clear_prompt_cache=clear_prompt_cache)
+                if clear_reference_cache:
+                    cleared_ref_entries = self.clear_reference_cache()
         else:
             result = {}
+            if clear_reference_cache:
+                cleared_ref_entries = self.clear_reference_cache()
         if isinstance(result, dict):
             stream_epoch = int(result.get("stream_epoch", result.get("epoch", 0)))
             cleared_slots = int(result.get("cleared_slots", 0))
+            if "cleared_reference_cache_entries" in result:
+                cleared_ref_entries = int(result["cleared_reference_cache_entries"])
         else:
             stream_epoch = int(getattr(result, "epoch", 0))
             cleared_slots = int(getattr(result, "cleared_slots", 0))
@@ -382,12 +448,15 @@ class GpuServerRuntime:
             stream_epoch=stream_epoch,
             cleared_slots=cleared_slots,
             clear_prompt_cache=bool(clear_prompt_cache),
+            clear_reference_cache=bool(clear_reference_cache),
+            cleared_reference_cache_entries=cleared_ref_entries,
         )
         return {
             "api_version": API_VERSION,
             "status": "reset",
             "stream_epoch": stream_epoch,
             "cleared_slots": cleared_slots,
+            "cleared_reference_cache_entries": cleared_ref_entries,
             "reason": reason,
         }
 
@@ -515,12 +584,33 @@ class GpuServerRuntime:
                 encode_ms = (time.perf_counter() - t_encode) * 1000.0
                 total_ms = (time.perf_counter() - job.t_request_start) * 1000.0
 
-                timings = StageTimings(
+                raw_out_timings = getattr(output, "timings", None)
+                if not isinstance(raw_out_timings, dict):
+                    raw_out_timings = {}
+                default_pass_count = int(
+                    output.applied_settings.get(
+                        "generation_pass_count",
+                        output.applied_settings.get("regional_pass_count", 1),
+                    )
+                )
+                extra_pairs: list[tuple[str, int | float | bool]] = []
+                for fkey in _GRANULAR_TIMING_FLOAT_KEYS:
+                    extra_pairs.append((fkey, round(float(raw_out_timings.get(fkey, 0.0)), 3)))
+                for ikey in _GRANULAR_TIMING_INT_KEYS:
+                    default_i = default_pass_count if ikey == "generation_pass_count" else 0
+                    raw_val = raw_out_timings.get(ikey, default_i)
+                    if ikey == "ip_adapter_cache_hit":
+                        extra_pairs.append((ikey, 1 if bool(raw_val) else 0))
+                    else:
+                        extra_pairs.append((ikey, int(raw_val)))
+
+                timings = DetailedStageTimings(
                     queue_ms=queue_ms,
                     preprocess_ms=job.preprocess_ms,
                     gpu_ms=output.gpu_ms,
                     encode_ms=encode_ms,
                     total_ms=total_ms,
+                    extra_timings=tuple(extra_pairs),
                 )
                 combined_warnings = tuple(list(job.req.warnings) + list(output.warnings))
                 job.response = GenerateResponse(
@@ -774,9 +864,18 @@ def make_gpu_handler(runtime: GpuServerRuntime) -> type[BaseHTTPRequestHandler]:
                             "Field 'clear_prompt_cache' must be a boolean",
                             details={"field": "clear_prompt_cache"},
                         )
+                    raw_clear_ref_cache = payload.get("clear_reference_cache", True)
+                    if not isinstance(raw_clear_ref_cache, bool):
+                        raise ApiError(
+                            400,
+                            "INVALID_FIELD_TYPE",
+                            "Field 'clear_reference_cache' must be a boolean",
+                            details={"field": "clear_reference_cache"},
+                        )
                     result = runtime.reset_stream_state(
                         reason=raw_reason.strip()[:128],
                         clear_prompt_cache=raw_clear_cache,
+                        clear_reference_cache=raw_clear_ref_cache,
                     )
                     self._send_json(200, result)
                     return
@@ -838,11 +937,15 @@ class AssetInkGpuServer(ThreadingHTTPServer):
         super().__init__(server_address, make_gpu_handler(runtime))
 
 
-def create_engine_from_config(config: InferenceEngineConfig) -> InferenceEngine:
+def create_engine_from_config(
+    config: InferenceEngineConfig,
+    *,
+    preload_ip_adapter: bool = False,
+) -> InferenceEngine:
     if config.backend == "stub":
         return StubInferenceEngine(config)
     if config.backend == "diffusers":
-        return DiffusersInferenceEngine(config)
+        return DiffusersInferenceEngine(config, preload_ip_adapter=preload_ip_adapter)
     raise ValueError(f"Unsupported backend '{config.backend}'")
 
 
@@ -904,6 +1007,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=("instantstyle", "ip_adapter", "disabled"),
         default=None,
         help="Override reference image strategy (instantstyle, ip_adapter, or disabled for text-only)",
+    )
+    parser.add_argument(
+        "--preload-ip-adapter",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in startup preload of resident IP-Adapter weights (detached back to base UNet "
+            "immediately so reference-free latency is unchanged while eliminating the first-reference spike; "
+            "default: False)."
+        ),
     )
     parser.add_argument(
         "--regional-feather-radius",
@@ -1014,7 +1127,10 @@ def main(argv: list[str] | None = None) -> int:
         synthesis_mode=args.synthesis_mode,
         enable_stream_preview=args.enable_stream_preview,
     )
-    engine = create_engine_from_config(engine_cfg)
+    engine = create_engine_from_config(
+        engine_cfg,
+        preload_ip_adapter=args.preload_ip_adapter,
+    )
     runtime = GpuServerRuntime(
         engine,
         cors_policy=CorsPolicy(allowed_origins=args.allow_origin, allow_loopback=True),
