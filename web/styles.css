@@ -2558,6 +2558,11 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   border-top: 1px solid var(--border);
 }
 
+.project-card-actions-end {
+  display: flex;
+  gap: inherit;
+}
+
 .project-card-actions .btn-xs {
   padding-inline: 5px;
 }

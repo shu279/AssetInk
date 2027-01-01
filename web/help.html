@@ -335,8 +335,8 @@
       <ul>
         <li>Click the AssetInk icon or project name to open the library. Click a thumbnail or <strong>Open</strong> to resume editing.</li>
         <li>Each project has one canvas. Choose <strong>New Project</strong> to start a separate canvas and set its width and height (64–4096 px).</li>
-        <li>Edits save automatically in this browser. An <strong>Unsaved</strong> card opens the live canvas in this tab. If saving fails, use <strong>Retry</strong> or <strong>Export .assetink.json</strong> before closing the tab.</li>
-        <li>Use <strong>Import</strong> and <strong>Export</strong> for editable <code>.assetink.json</code> projects. Deleting a project only removes the browser copy. For PNG images, open the project and select <a href="#save-export">Save &amp; Export</a>.</li>
+        <li>Edits save automatically in this browser. An <strong>Unsaved</strong> card opens the live canvas in this tab. If saving fails, use <strong>Retry</strong> or <strong>Export Project</strong> before closing the tab.</li>
+        <li>In the library, <strong>Import Project</strong> adds a separate copy. <strong>Export Project</strong> downloads an editable <code>.assetink.json</code> file. Deleting a project only removes the browser copy. For PNG images, open the project and select <a href="#save-export">Save &amp; Export</a>.</li>
         <li>GPU connections stay active when you switch projects. <strong>Stop GPU</strong> disconnects all projects.</li>
       </ul>
     </section>
@@ -400,9 +400,10 @@
     </section>
 
     <section id="save-export" class="help-card">
-      <h2>Project Save / Load &amp; Transparent PNG Export</h2>
+      <h2>Project Files &amp; Transparent PNG Export</h2>
       <h3>Project Files (<code>.assetink.json</code>)</h3>
       <ul>
+        <li>In the editor, <strong>Import Project</strong> replaces the current canvas. To keep both projects, import from the library.</li>
         <li><strong>Lossless Offline Storage</strong>: Saves and restores canvas dimensions, all layers (keeping hand-drawn and committed 8-bit RGBA straight-alpha pixels separate), semantic material masks, active lasso mask, object palette, global/negative prompts, style reference image, and brush settings.</li>
         <li><strong>Intentionally Excluded</strong>: Unconfirmed auto-previews, pending finish candidates, server URLs, and credentials are never written to project files.</li>
         <li><strong>Safe Reload</strong>: Loading a project never auto-starts AI generation. If a file is invalid or corrupted, your current canvas, layers, history, and settings remain completely unchanged.</li>

@@ -36,12 +36,12 @@ export function mountStoragePanel({ app, root = document, downloadImpl = null, d
   const panelEl = createEl(doc, 'section', {
     id: 'storage-panel',
     className: 'panel storage-panel',
-    attrs: { 'aria-label': 'Project Save and Export' },
+    attrs: { 'aria-label': 'Project Files' },
   });
 
   const headerRow = createEl(doc, 'div', { className: 'panel-header-row' });
   headerRow.appendChild(
-    createEl(doc, 'h2', { className: 'panel-title', text: 'Project Save & Load' })
+    createEl(doc, 'h2', { className: 'panel-title', text: 'Project Files' })
   );
   const formatBadge = createEl(doc, 'span', {
     id: 'storage-format-badge',
@@ -84,12 +84,9 @@ export function mountStoragePanel({ app, root = document, downloadImpl = null, d
   const btnSave = createEl(doc, 'button', {
     id: 'storage-btn-save-project',
     className: 'btn btn-primary storage-btn-full',
-    text: 'Save Project (.assetink.json)',
+    text: 'Export Project',
     attrs: {
       type: 'button',
-      'data-tooltip-title': 'Save Project',
-      'data-tooltip-desc': 'Download all layers, committed artwork, material masks, lasso mask, palette, and settings',
-      'data-tooltip-placement': 'left',
     },
   });
 
@@ -106,11 +103,11 @@ export function mountStoragePanel({ app, root = document, downloadImpl = null, d
   const btnLoad = createEl(doc, 'button', {
     id: 'storage-btn-load-project',
     className: 'btn storage-btn-full',
-    text: 'Load Project',
+    text: 'Import Project',
     attrs: {
       type: 'button',
-      'data-tooltip-title': 'Load Project',
-      'data-tooltip-desc': 'Restore a saved .assetink.json file offline without auto-starting generation',
+      'data-tooltip-title': 'Replaces the current canvas',
+      'aria-description': 'Replaces the current canvas',
       'data-tooltip-placement': 'left',
     },
   });
