@@ -1426,10 +1426,60 @@ test('Final Render preserves preset ratios and respects each server dimension li
     }
   }
   const caps = { resolution: { max_width: 1536, max_height: 1024 } };
-  assert.deepEqual(renderOptions(fitLongEdge(3, 2), caps).map(o => o.supported), [true, true, false]);
-  assert.deepEqual(renderOptions(fitLongEdge(2, 3), caps).map(o => o.supported), [true, false, false]);
-  assert.ok(renderOptions({ width: 4096, height: 64 }).every(o => !o.supported));
+  assert.deepEqual(renderOptions(fitLongEdge(3, 2), caps).map(o => o.supported), [true, true, false, false]);
+  assert.deepEqual(renderOptions(fitLongEdge(2, 3), caps).map(o => o.supported), [true, false, false, false]);
+  assert.deepEqual(renderOptions({ width: 4096, height: 64 }).map(o => o.supported), [false, false, false, true]);
   assert.ok(renderOptions(fitLongEdge(1, 1), { modes: { finish: { supported: false } } }).every(o => !o.supported));
+});
+
+test('Max uses one native finish when supported, otherwise covers the output with overlapping tiles', () => {
+  const square = fitLongEdge(1, 1);
+  const native = { resolution: { max_width: 4096, max_height: 4096 } };
+  assert.deepEqual(renderOptions(square, native).at(-1), {
+    width: 4096, height: 4096, edge: 4096, tiles: null, supported: true,
+  });
+  for (const [canvas, count] of [[square, 9], [fitLongEdge(3, 2), 6], [fitLongEdge(1, 2), 3]]) {
+    const { width, height, tiles, supported } = renderOptions(canvas).at(-1);
+    assert.ok(supported);
+    assert.equal(tiles.length, count);
+    assert.equal(tiles[0].x, 0);
+    assert.equal(tiles[0].y, 0);
+    assert.equal(tiles.at(-1).x + tiles.at(-1).width, width);
+    assert.equal(tiles.at(-1).y + tiles.at(-1).height, height);
+    for (const tile of tiles) {
+      assert.ok(tile.width <= 2048 && tile.height <= 2048);
+      if (tile.x) assert.ok(tiles.some(t => t.y === tile.y && t.x + t.width === tile.x + 256));
+      if (tile.y) assert.ok(tiles.some(t => t.x === tile.x && t.y + t.height === tile.y + 256));
+    }
+  }
+});
+
+test('Max uses distinct finish requests and stops between tiles on cancel', async () => {
+  await fetch(`${mockServer.baseUrl}/_mock/reset`, { method: 'POST' });
+  const ws = createE2EWorkspace({ width: 2048, height: 64, serverUrl: mockServer.baseUrl });
+  try {
+    const { connectionManager, layerStore } = ws;
+    assert.ok((await connectionManager.connect()).ok);
+    paintRectOnLayer(layerStore, layerStore.getActiveLayer().id, 0, 0, 2048, 64, '#ff8844');
+    const jobs = [];
+    const progress = [];
+    connectionManager.on('generation:start', job => jobs.push(job.requestId));
+    const controller = new AbortController();
+    const { blob } = await renderVisibleLayers(ws.app, 4096, {
+      signal: controller.signal, onProgress: (...args) => progress.push(args),
+    });
+    const png = decodePngToRgba(new Uint8Array(await blob.arrayBuffer()));
+    assert.deepEqual([png.width, png.height], [4096, 128]);
+    assert.deepEqual(progress, [[1, 1, 1, 3], [1, 1, 2, 3], [1, 1, 3, 3]]);
+    assert.equal(new Set(jobs).size, 3);
+    await assert.rejects(renderVisibleLayers(ws.app, 4096, {
+      signal: controller.signal,
+      onProgress: (index, total, part) => { if (part === 2) controller.abort(); },
+    }), { name: 'AbortError' });
+    assert.equal(jobs.length, 4);
+  } finally {
+    ws.cleanup();
+  }
 });
 
 test('Final Render sends only visible artwork for finish and exports one transparent PNG without changing edits', async () => {

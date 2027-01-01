@@ -1015,6 +1015,54 @@ test('Final render scales committed and drawn pixels and disjoint material masks
   assert.ok(store.hasFreshPreview(layer.id));
 });
 
+test('Overlapping render tiles sample image and material masks in full output coordinates', () => {
+  const store = new LayerStore({ width: 96, height: 80 });
+  const palette = new PaletteStore();
+  store.setPaletteStore(palette);
+  const layer = store.getActiveLayer();
+  const [wood, metal] = palette.getMaterials();
+  layer.drawingCtx.fillStyle = wood.color;
+  layer.drawingCtx.fillRect(18, 10, 31, 60);
+  layer.committedCtx.fillStyle = metal.color;
+  layer.committedCtx.fillRect(49, 10, 29, 60);
+  for (let y = 10; y < 70; y += 1) {
+    for (let x = 18; x < 78; x += 1) {
+      layer.semanticMask.set(x, y, x < 49 ? wood.maskIndex : metal.maskIndex);
+    }
+  }
+  const size = { width: 157, height: 131 };
+  const decode = (input) => [input.image_png_base64, ...input.materials.map(m => m.mask_png_base64)]
+    .map(decodePngBase64ToRgba);
+  const full = decode(buildFinalRenderInput(store, layer.id, size));
+  assert.equal(full.length, 3);
+  for (const tile of [{ x: 0, y: 0, width: 96, height: 92 }, { x: 61, y: 39, width: 96, height: 92 }]) {
+    const input = buildFinalRenderInput(store, layer.id, size, tile);
+    assert.deepEqual([input.width, input.height], [tile.width, tile.height]);
+    const images = decode(input);
+    assert.equal(images.length, full.length);
+    for (const [index, { width, height, data }] of images.entries()) {
+      assert.deepEqual([width, height], [tile.width, tile.height]);
+      for (let row = 0; row < height; row++) {
+        const offset = ((row + tile.y) * size.width + tile.x) * 4;
+        assert.deepEqual(data.subarray(row * width * 4, (row + 1) * width * 4),
+          full[index].data.subarray(offset, offset + width * 4));
+      }
+    }
+  }
+
+  const tile = { x: 0, y: 0, width: 64, height: 64 };
+  const createCanvas = store._createCanvas;
+  store._createCanvas = (w, h) => {
+    assert.deepEqual([w, h], [64, 64], 'no full-resolution intermediate canvas');
+    return createCanvas(w, h);
+  };
+  const large = { width: 4096, height: 3413 };
+  assert.equal(buildFinalRenderInput(store, layer.id, large, tile), null);
+  assert.throws(() => buildFinalRenderInput(store, layer.id, large, { ...tile, width: 2049 }), RangeError);
+  assert.throws(() => buildFinalRenderInput(store, layer.id, large, { ...tile, height: 63 }), RangeError);
+  assert.throws(() => buildFinalRenderInput(store, layer.id, size, { ...tile, x: 94 }), RangeError);
+});
+
 test('1. 512x512 3-material #72/#73 strokes build strictly disjoint masks and semantic overlay', () => {
   const { engine, panel, displayCanvas } = create512EngineWithPanel();
   try {

@@ -23,14 +23,18 @@ export function mountFinalRender(app, root) {
   let message = '';
   let transforming = engine.hasActiveTransform();
 
+  function clearResult() {
+    if (!rendered) return;
+    result.removeChild(rendered.canvas);
+    rendered.canvas.width = 0;
+    rendered = null;
+  }
+
   function refresh() {
     const sizes = renderOptions(layerStore, manager.capabilities);
     const selected = sizes.find(option => option.edge === edge && option.supported)
       || sizes.find(option => option.supported);
-    if (rendered && selected?.edge !== edge) {
-      result.removeChild(rendered.canvas);
-      rendered = null;
-    }
+    if (selected?.edge !== edge) clearResult();
     if (selected) edge = selected.edge;
     for (const [i, button] of buttons.entries()) {
       button.disabled = !sizes[i].supported || !!current;
@@ -47,6 +51,9 @@ export function mountFinalRender(app, root) {
     else if (!manager.isGeneratable()) hint = 'Connect in Server to render.';
     else if (engine.hasActiveTransform()) hint = 'Apply or cancel the transform first.';
     else if (isTestServer(manager.health)) hint = 'Test server · No AI';
+    if (!rendered && selected?.tiles && manager.isGeneratable() && !engine.hasActiveTransform()) {
+      hint = [hint, `Up to ${selected.tiles.length} tiles per layer`].filter(Boolean).join(' · ');
+    }
     status.textContent = message || hint;
   }
 
@@ -54,8 +61,7 @@ export function mountFinalRender(app, root) {
     const previous = current;
     current = null;
     previous?.abort();
-    if (rendered) result.removeChild(rendered.canvas);
-    rendered = null;
+    clearResult();
     message = reason;
     refresh();
   }
@@ -75,8 +81,10 @@ export function mountFinalRender(app, root) {
     try {
       const output = await renderVisibleLayers(app, edge, {
         signal: job.signal,
-        onProgress(index, total) {
-          message = total > 1 ? `Rendering layer ${index} of ${total}…` : 'Rendering…';
+        onProgress(index, total, part, parts) {
+          message = parts > 1
+            ? `Layer ${index}/${total} · Tile ${part}/${parts}`
+            : total > 1 ? `Rendering layer ${index} of ${total}…` : 'Rendering…';
           refresh();
         },
       });
