@@ -205,7 +205,7 @@ export function mountStoragePanel({ app, root = document, downloadImpl = null, d
       if (s.hasReferenceImage) extras.push('参考画像あり');
       const extraText = extras.length > 0 ? ` · ${extras.join(' · ')}` : '';
       showStatus(
-        `保存しました: ${res.filename}（${s.width}×${s.height} · ${s.layerCount}レイヤー · 素材${s.materialCount}件${extraText} · ${formatByteSize(res.byteLength)}）`
+        `プロジェクトファイルを作成しました。${res.filename}（${s.width}×${s.height} · ${s.layerCount}レイヤー · 素材${s.materialCount}件${extraText} · ${formatByteSize(res.byteLength)}）画面を閉じる前に、ブラウザのダウンロード履歴で保存の完了を確認してください。`
       );
       return res;
     } catch (err) {
