@@ -12,6 +12,7 @@ from server.inference.base import EngineLoadError
 from server.inference.prompt_suggester import (
     DEFAULT_LLM_MODEL_ID,
     ISSUE_158_SYSTEM_PROMPT,
+    LLM_OVERSAMPLE_COUNT,
     SUGGESTION_COUNT,
     GpuShareArbitrator,
     HeuristicLocalPromptSuggester,
@@ -24,6 +25,8 @@ from server.inference.prompt_suggester import (
     detect_target_language,
     evaluate_suggestion_quality,
     has_contradiction,
+    has_dangling_japanese_particle,
+    has_non_cp932_cjk_ideograph,
     is_duplicate_or_paraphrase,
     parse_llm_suggestion_json,
     parse_llm_suggestions_with_repair,
@@ -1597,6 +1600,238 @@ class TestGpuShareArbitrator(unittest.TestCase):
         for h in handles:
             h.wait(timeout=5.0)
         self.assertEqual(max_active, 1)
+
+
+class TestWave6QwenQualityImprovements(unittest.TestCase):
+    """Wave 6 Issue #158: 5-to-3 oversampling, JIS/CP932 purity, dangling particle & EN fixes."""
+
+    def test_prompt_requests_five_candidates_for_oversampling(self) -> None:
+        self.assertEqual(LLM_OVERSAMPLE_COUNT, 5)
+        for req in (
+            PromptSuggestionRequest(
+                field_kind="material",
+                material_name="薬瓶",
+                current_text="すりガラス",
+                user_language="ja",
+            ),
+            PromptSuggestionRequest(
+                field_kind="material",
+                material_name="potion bottle",
+                current_text="",
+                user_language="en",
+            ),
+        ):
+            msgs = build_suggestion_messages(req)
+            self.assertEqual(msgs[0]["content"], ISSUE_158_SYSTEM_PROMPT)
+            payload = json.loads(msgs[1]["content"])
+            self.assertEqual(payload["candidate_count"], 5)
+            self.assertIn("5", payload["output_format"])
+            joined = " ".join(payload["constraints"])
+            self.assertIn("5", joined)
+            if req.resolved_language() == "en":
+                self.assertIn("English", joined)
+                self.assertIn("no Japanese", joined)
+
+    def test_oversample_five_to_three_prevents_partial_fallback(self) -> None:
+        cfg = LocalTransformersSuggesterConfig(device="cpu", enforce_gpu_policy=False)
+
+        # Case 1: jp_mat_edit_frosted_glass with 2 rejected out of 5 (contradiction + duplicate)
+        req_jp = PromptSuggestionRequest(
+            field_kind="material",
+            material_name="薬瓶",
+            current_text="すりガラス",
+            user_language="ja",
+        )
+        raw_jp = json.dumps(
+            [
+                "透明なガラス肌",        # contradiction -> rejected
+                "表面の細かな凹凸",      # valid 1
+                "すりガラス",            # duplicate -> rejected
+                "ぼんやり透ける液面",    # valid 2
+                "乾いたコルクの栓",      # valid 3
+            ],
+            ensure_ascii=False,
+        )
+        sug_jp = LocalTransformersPromptSuggester(
+            cfg,
+            model=_FakeLocalModel(raw_jp),
+            tokenizer=_FakeTokenizer(),
+        )
+        sug_jp.load()
+        res_jp = sug_jp.suggest(req_jp)
+        self.assertFalse(res_jp.fallback_used)
+        self.assertIsNone(res_jp.fallback_reason)
+        self.assertEqual(res_jp.raw_candidate_count, 5)
+        self.assertEqual(
+            res_jp.suggestions,
+            ("表面の細かな凹凸", "ぼんやり透ける液面", "乾いたコルクの栓"),
+        )
+        self.assertTrue(evaluate_suggestion_quality(req_jp, res_jp.suggestions)["passed"])
+
+        # Case 2: en_mat_tap_thick_glass with 2 rejected out of 5 (drift + too long)
+        req_en = PromptSuggestionRequest(
+            field_kind="material",
+            material_name="potion bottle",
+            current_text="thick blown glass",
+            previous_suggestions=(
+                "thick blown glass",
+                "tapered cork stopper",
+                "handwritten parchment label",
+            ),
+            user_language="en",
+        )
+        raw_en = json.dumps(
+            [
+                "ceramic flask with gold accents",                      # material drift -> rejected
+                "tiny trapped air bubbles",                             # valid 1
+                "intricately engraved filigree collar wrapped tightly",  # > 36 chars -> rejected
+                "cracked red wax seal",                                 # valid 2
+                "twine tied around neck",                               # valid 3
+            ]
+        )
+        sug_en = LocalTransformersPromptSuggester(
+            cfg,
+            model=_FakeLocalModel(raw_en),
+            tokenizer=_FakeTokenizer(),
+        )
+        sug_en.load()
+        res_en = sug_en.suggest(req_en)
+        self.assertFalse(res_en.fallback_used)
+        self.assertIsNone(res_en.fallback_reason)
+        self.assertEqual(res_en.raw_candidate_count, 5)
+        self.assertEqual(
+            res_en.suggestions,
+            ("tiny trapped air bubbles", "cracked red wax seal", "twine tied around neck"),
+        )
+        self.assertTrue(evaluate_suggestion_quality(req_en, res_en.suggestions)["passed"])
+
+    def test_japanese_cp932_purity_rejects_simplified_chinese_hanzi(self) -> None:
+        self.assertTrue(has_non_cp932_cjk_ideograph("空気感のある薄雾"))
+        self.assertFalse(has_non_cp932_cjk_ideograph("空気感のある薄霧"))
+        self.assertFalse(has_non_cp932_cjk_ideograph("淡い水彩画"))
+
+        req = PromptSuggestionRequest(
+            field_kind="global",
+            current_text="淡い水彩画",
+            user_language="ja",
+        )
+        raw = json.dumps(
+            [
+                "空気感のある薄雾",   # SC Hanzi 雾 -> rejected
+                "柔らかな夕日照らし", # valid 1
+                "明るい陽射しに輝く", # valid 2
+                "紙の細かな繊維",     # valid 3
+                "透明な色の重なり",   # extra valid
+            ],
+            ensure_ascii=False,
+        )
+        cfg = LocalTransformersSuggesterConfig(device="cpu", enforce_gpu_policy=False)
+        sug = LocalTransformersPromptSuggester(
+            cfg,
+            model=_FakeLocalModel(raw),
+            tokenizer=_FakeTokenizer(),
+        )
+        sug.load()
+        res = sug.suggest(req)
+        self.assertFalse(res.fallback_used)
+        self.assertNotIn("空気感のある薄雾", res.suggestions)
+        self.assertEqual(
+            res.suggestions,
+            ("柔らかな夕日照らし", "明るい陽射しに輝く", "紙の細かな繊維"),
+        )
+        self.assertFalse(
+            evaluate_suggestion_quality(
+                req,
+                ("空気感のある薄雾", "柔らかな夕日照らし", "明るい陽射しに輝く"),
+            )["passed"]
+        )
+
+    def test_japanese_dangling_trailing_particles_rejected(self) -> None:
+        for bad in (
+            "薬瓶の蓋に金箔を",
+            "静かな森に",
+            "紙の上へ",
+            "細い筆で",
+            "淡い光が",
+            "背景は",
+            "表面の",
+        ):
+            with self.subTest(bad=bad):
+                self.assertTrue(has_dangling_japanese_particle(bad))
+
+        for good in ("コルクの栓", "表面の細かな凹凸", "薬瓶の底に苔を生やす"):
+            with self.subTest(good=good):
+                self.assertFalse(has_dangling_japanese_particle(good))
+
+        req = PromptSuggestionRequest(
+            field_kind="material",
+            material_name="薬瓶",
+            current_text="厚手のガラス",
+            user_language="ja",
+        )
+        raw = json.dumps(
+            [
+                "薬瓶の蓋に金箔を",       # dangling を -> rejected
+                "薬瓶の底に苔を生やす",   # valid 1
+                "表面の",                 # dangling の -> rejected
+                "薬瓶の側面に絵を描く",   # valid 2
+                "首に巻いた麻紐",         # valid 3
+            ],
+            ensure_ascii=False,
+        )
+        cfg = LocalTransformersSuggesterConfig(device="cpu", enforce_gpu_policy=False)
+        sug = LocalTransformersPromptSuggester(
+            cfg,
+            model=_FakeLocalModel(raw),
+            tokenizer=_FakeTokenizer(),
+        )
+        sug.load()
+        res = sug.suggest(req)
+        self.assertFalse(res.fallback_used)
+        self.assertNotIn("薬瓶の蓋に金箔を", res.suggestions)
+        self.assertEqual(
+            res.suggestions,
+            ("薬瓶の底に苔を生やす", "薬瓶の側面に絵を描く", "首に巻いた麻紐"),
+        )
+        self.assertFalse(
+            evaluate_suggestion_quality(
+                req,
+                ("薬瓶の蓋に金箔を", "薬瓶の底に苔を生やす", "薬瓶の側面に絵を描く"),
+            )["passed"]
+        )
+
+    def test_en_mat_initial_bottle_accepts_valid_five_to_three_english_candidates(self) -> None:
+        req = PromptSuggestionRequest(
+            field_kind="material",
+            material_name="potion bottle",
+            current_text="",
+            user_language="en",
+        )
+        raw = json.dumps(
+            [
+                "厚手のガラス",                           # Japanese leak -> rejected
+                "thick blown glass",                      # valid 1
+                "ornate bottle with glowing liquid and runes",  # > 36 chars -> rejected
+                "tapered cork stopper",                   # valid 2
+                "handwritten parchment label",            # valid 3
+            ],
+            ensure_ascii=False,
+        )
+        cfg = LocalTransformersSuggesterConfig(device="cpu", enforce_gpu_policy=False)
+        sug = LocalTransformersPromptSuggester(
+            cfg,
+            model=_FakeLocalModel(raw),
+            tokenizer=_FakeTokenizer(),
+        )
+        sug.load()
+        res = sug.suggest(req)
+        self.assertFalse(res.fallback_used)
+        self.assertIsNone(res.fallback_reason)
+        self.assertEqual(
+            res.suggestions,
+            ("thick blown glass", "tapered cork stopper", "handwritten parchment label"),
+        )
+        self.assertTrue(evaluate_suggestion_quality(req, res.suggestions)["passed"])
 
 
 if __name__ == "__main__":

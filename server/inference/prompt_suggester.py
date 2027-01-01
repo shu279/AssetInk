@@ -44,6 +44,7 @@ from server.inference.base import (
 
 VALID_FIELD_KINDS: tuple[str, ...] = ("material", "global")
 SUGGESTION_COUNT: int = 3
+LLM_OVERSAMPLE_COUNT: int = 5
 DEFAULT_LLM_MODEL_ID: str = "Qwen/Qwen2.5-1.5B-Instruct"
 RECOMMENDED_LLM_MODEL_IDS: tuple[str, ...] = (
     "Qwen/Qwen2.5-1.5B-Instruct",
@@ -77,6 +78,7 @@ _JAPANESE_CHAR_RE = re.compile(
     r"[\u3040-\u309f\u30a0-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff65-\uff9f]"
 )
 _LATIN_CHAR_RE = re.compile(r"[A-Za-z]")
+_DANGLING_JA_PARTICLES: tuple[str, ...] = ("を", "に", "へ", "で", "が", "は", "の")
 _CLAUSE_SPLIT_RE = re.compile(r"[、。，．,.;；/\／\n\r\t・]+")
 _PUNCT_STRIP_RE = re.compile(
     r"[\s、。，．,.;；:：!！?？/\／\\\-‐‑–—―・'\"「」『』【】（）()\[\]{}]+",
@@ -376,6 +378,32 @@ _FORBIDDEN_EMPTY_GLOBAL_NOUNS: tuple[str, ...] = (
 def contains_japanese(text: str) -> bool:
     """Return True if `text` contains Hiragana, Katakana, or CJK ideographs."""
     return bool(text and _JAPANESE_CHAR_RE.search(text))
+
+
+def _is_cjk_ideograph(ch: str) -> bool:
+    cp = ord(ch)
+    return (
+        0x3400 <= cp <= 0x4DBF
+        or 0x4E00 <= cp <= 0x9FFF
+        or 0xF900 <= cp <= 0xFAFF
+    )
+
+
+def has_non_cp932_cjk_ideograph(text: str) -> bool:
+    """Return True if `text` contains any CJK ideograph not representable in CP932 (JIS)."""
+    for ch in text:
+        if _is_cjk_ideograph(ch):
+            try:
+                ch.encode("cp932")
+            except UnicodeEncodeError:
+                return True
+    return False
+
+
+def has_dangling_japanese_particle(text: str) -> bool:
+    """Return True if a Japanese phrase ends abruptly with a dangling particle."""
+    stripped = (text or "").strip()
+    return len(stripped) >= 2 and stripped.endswith(_DANGLING_JA_PARTICLES)
 
 
 def normalize_user_language(user_language: str | None) -> str:
@@ -1084,27 +1112,33 @@ class PromptSuggestionResult:
 def _build_llm_constraints(request: PromptSuggestionRequest, target_lang: str) -> list[str]:
     """Build concise, context-specific guardrails for local instruct LLMs (Qwen2.5-1.5B/3B)."""
     is_ja = target_lang == "ja"
+    en_char_budget = min(request.max_phrase_length, 32)
     constraints: list[str] = [
         (
-            f"前置き・説明・番号・ラベル（「案1:」「1.」等）・コードブロックなしで、そのまま追記できる具体的な短い日本語表現3件（各{request.max_phrase_length}文字以内）のJSON配列だけを返す。"
+            f"前置き・説明・番号・ラベル（「案1:」「1.」等）・コードブロックなしで、そのまま追記できる具体的な短い日本語表現{LLM_OVERSAMPLE_COUNT}件（各{request.max_phrase_length}文字以内）のJSON配列だけを返す（上位3件を採用）。"
             if is_ja
-            else f"Return ONLY a raw JSON array of 3 concrete, appendable English phrases (2-5 words, <= {request.max_phrase_length} chars each) with no preamble, numbering, labels (such as '1.' or 'option 1:'), bullets, markdown, or explanations."
+            else f"Write strictly in English (no Japanese characters). Return ONLY a raw JSON array of {LLM_OVERSAMPLE_COUNT} concrete, appendable English phrases (2-4 words, strictly <= {en_char_budget} chars each) with no preamble, numbering, labels (such as '1.' or 'option 1:'), bullets, markdown, or explanations."
         )
     ]
 
+    if is_ja:
+        constraints.append(
+            "日本の標準的な漢字（JIS漢字）のみを使い、簡体字は使わない。助詞（「を」「に」「へ」「で」「が」「は」「の」）で文を途中で終わらせず、自然な体言止めまたは完結した表現にする。"
+        )
+
     if request.current_text.strip() or request.previous_suggestions:
         constraints.append(
-            "current_textやprevious_suggestionsの重複・言い換えを避け、異なる3観点の新しい細部を加える。"
+            f"current_textやprevious_suggestionsの重複・言い換えを避け、互いに異なる観点の新しい細部を{LLM_OVERSAMPLE_COUNT}件提案する。"
             if is_ja
-            else "Do not repeat or paraphrase current_text or previous_suggestions; provide 3 distinct facets."
+            else f"Do not repeat or paraphrase current_text or previous_suggestions; provide {LLM_OVERSAMPLE_COUNT} distinct facets."
         )
 
     if request.field_kind == "global":
         if not request.current_text.strip():
             constraints.append(
-                "特定の物や場面を書かず、互いに異なる画風だけを3つ提案する。"
+                f"特定の物や場面を書かず、互いに異なる画風だけを{LLM_OVERSAMPLE_COUNT}つ提案する。"
                 if is_ja
-                else "Suggest 3 distinct art styles only without mentioning specific objects or scenes."
+                else f"Suggest {LLM_OVERSAMPLE_COUNT} distinct art styles only without mentioning specific objects or scenes."
             )
         else:
             constraints.append(
@@ -1176,10 +1210,11 @@ def _build_llm_constraints(request: PromptSuggestionRequest, target_lang: str) -
 def build_suggestion_messages(request: PromptSuggestionRequest) -> list[dict[str, str]]:
     """Build chat messages for a local instruct LLM using the Issue #158 template."""
     target_lang = request.resolved_language()
+    en_char_budget = min(request.max_phrase_length, 32)
     output_format = (
-        f"具体的な短い日本語表現3件のJSON配列のみを返す（例示文字や「1.」「案1:」などの番号・ラベルは付けない、各{request.max_phrase_length}文字以内、前置き・説明不要）"
+        f"具体的な短い日本語表現{LLM_OVERSAMPLE_COUNT}件のJSON配列のみを返す（例示文字や「1.」「案1:」などの番号・ラベルは付けない、各{request.max_phrase_length}文字以内、前置き・説明不要）"
         if target_lang == "ja"
-        else f"Raw JSON array of exactly 3 concrete short English strings (<= {request.max_phrase_length} chars each; no numbering, labels like '1.' or 'option 1:', preamble, or markdown)"
+        else f"Raw JSON array of exactly {LLM_OVERSAMPLE_COUNT} concise English strings (2-4 words, strictly <= {en_char_budget} chars each; no Japanese, no numbering, no labels like '1.' or 'option 1:', no preamble or markdown)"
     )
     user_payload: dict[str, Any] = {
         "field_kind": request.field_kind,
@@ -1187,6 +1222,7 @@ def build_suggestion_messages(request: PromptSuggestionRequest) -> list[dict[str
         "previous_suggestions": list(request.previous_suggestions),
         "user_language": request.user_language,
         "target_language": target_lang,
+        "candidate_count": LLM_OVERSAMPLE_COUNT,
         "max_phrase_length": request.max_phrase_length,
         "output_format": output_format,
         "constraints": _build_llm_constraints(request, target_lang),
@@ -1847,8 +1883,13 @@ def sanitize_and_select_suggestions(
         if not cleaned:
             continue
         is_jp = contains_japanese(cleaned)
-        if target_lang == "ja" and not is_jp:
-            continue
+        if target_lang == "ja":
+            if not is_jp:
+                continue
+            if has_non_cp932_cjk_ideograph(cleaned):
+                continue
+            if has_dangling_japanese_particle(cleaned):
+                continue
         if target_lang == "en" and (is_jp or not _LATIN_CHAR_RE.search(cleaned)):
             continue
         if is_empty_global and any(
@@ -2036,7 +2077,7 @@ class LocalTransformersSuggesterConfig:
     device: str = "cuda"
     dtype: str = "bf16"
     quantization: str = "none"  # "none" | "4bit" | "8bit"
-    max_new_tokens: int = 96
+    max_new_tokens: int = 128
     temperature: float = 0.0
     local_files_only: bool = False
     cache_dir: str | None = None
@@ -2425,7 +2466,11 @@ def evaluate_suggestion_quality(
     for phrase in items:
         is_jp = contains_japanese(phrase)
         if target_lang == "ja" and is_jp:
-            lang_matches += 1
+            if (
+                not has_non_cp932_cjk_ideograph(phrase)
+                and not has_dangling_japanese_particle(phrase)
+            ):
+                lang_matches += 1
         elif target_lang == "en" and not is_jp and bool(_LATIN_CHAR_RE.search(phrase)):
             lang_matches += 1
     language_match = len(items) > 0 and lang_matches == len(items)
