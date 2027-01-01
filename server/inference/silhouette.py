@@ -1913,8 +1913,11 @@ def extract_refined_foreground_alpha(
                 ra_v = ref_a[idx]
                 to_v = target_opacity[idx]
                 if ra_v > 0 and to_v < 255:
-                    mv = (ra_v * to_v + 127) // 255
-                    ref_a[idx] = 1 if (mv == 0 and to_v > 0) else mv
+                    if to_v == 0:
+                        ref_r[idx] = ref_g[idx] = ref_b[idx] = ref_a[idx] = 0
+                    else:
+                        mv = (ra_v * to_v + 127) // 255
+                        ref_a[idx] = 1 if mv == 0 else mv
     else:
         # Preserve exact straight alpha for static semi-transparent edge pixels (`1 <= orig_alpha <= 254`)
         # ONLY when the pixel itself is still semi-transparent on the refined boundary (`32 <= ref_a <= 245`),
@@ -1939,13 +1942,12 @@ def extract_refined_foreground_alpha(
             out[:, 3] = a_arr
             return RgbaImage(width=width, height=height, pixels=out.tobytes())
 
-        ref_a_b = bytes(ref_a)
-        keep_i = int.from_bytes(ref_a_b.translate(_NONZERO_TO_FF), "little")
+        # Exact invariant: every pixel with ref_a == 0 already has ref_r == ref_g == ref_b == 0
         out_b = bytearray(n * 4)
-        out_b[0::4] = (int.from_bytes(ref_r, "little") & keep_i).to_bytes(n, "little")
-        out_b[1::4] = (int.from_bytes(ref_g, "little") & keep_i).to_bytes(n, "little")
-        out_b[2::4] = (int.from_bytes(ref_b, "little") & keep_i).to_bytes(n, "little")
-        out_b[3::4] = ref_a_b
+        out_b[0::4] = ref_r
+        out_b[1::4] = ref_g
+        out_b[2::4] = ref_b
+        out_b[3::4] = ref_a
         return RgbaImage(width=width, height=height, pixels=bytes(out_b))
 
     # Edge-straddling region_mask: rw == 0 MUST remain byte-for-byte identical to original!
