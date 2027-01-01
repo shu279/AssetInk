@@ -152,10 +152,17 @@ body {
   border: 0;
   border-radius: 6px;
   background: transparent;
-  cursor: pointer;
+  cursor: text;
+  touch-action: manipulation;
 }
 
-.project-title:hover {
+input.project-title {
+  width: 220px;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+button.project-title:hover {
   background: var(--bg-surface-2);
 }
 
@@ -506,7 +513,7 @@ body {
   cursor: crosshair;
 }
 
-.place-image-error,
+.canvas-error,
 .zoom-indicator {
   position: absolute;
   top: 14px;
@@ -525,7 +532,7 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-.place-image-error {
+.canvas-error {
   top: auto;
   bottom: 14px;
   width: max-content;

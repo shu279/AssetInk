@@ -362,6 +362,12 @@ class MockElement {
     return child;
   }
 
+  before(child) {
+    const parent = this.parentNode;
+    child.parentNode = parent;
+    parent.children.splice(parent.children.indexOf(this), 0, child);
+  }
+
   prepend(child) {
     if (child.parentNode && child.parentNode !== this) {
       child.parentNode.removeChild(child);
@@ -1080,12 +1086,132 @@ test('Only the icon needs a library hint; project names and labeled buttons spea
     assert.ok(name.classList.contains('project-title'));
     assert.equal(name.classList.contains('badge'), false);
     assert.equal(name.getAttribute('aria-label'), null);
-    assert.equal(name.getAttribute('aria-description'), 'Return to Library');
-    name.click();
+    assert.equal(name.getAttribute('aria-description'), 'Double-click to rename');
+    name.dispatchEvent({ type: 'click', detail: 1, pointerType: 'mouse' });
+    await flushMicrotasks();
+    assert.equal(app.projectSession.view, WORKSPACE_VIEWS.EDITOR);
+    assert.equal(name.hidden, false);
+    icon.click();
     await flushMicrotasks();
     assert.equal(app.projectSession.view, WORKSPACE_VIEWS.MENU);
     assert.equal(doc.querySelector('.project-card-name').textContent, 'Crystal Sword');
     assert.ok(doc.getElementById('menu-save-bar').classList.contains('is-hidden'));
+  });
+});
+
+test('Editor title changes in place without losing artwork or edits during autosave', async () => {
+  await withMockProjectMenuApp({}, async ({ app, doc, libraryStore, adapter }) => {
+    doc.getElementById('btn-menu-new-project').click();
+    doc.getElementById('input-new-project-name').value = 'Sword';
+    await app.projectMenu.submitNewProject();
+    const id = app.projectSession.activeProjectId;
+    const name = doc.getElementById('active-project-name');
+    const edit = () => {
+      name.dispatchEvent({ type: 'dblclick' });
+      const input = doc.activeElement;
+      assert.equal(input.tagName, 'INPUT');
+      assert.equal(input.value, 'Sword');
+      assert.equal(input.getAttribute('maxlength'), '120');
+      return input;
+    };
+    const draft = edit();
+    draft.value = 'Shield';
+    app.engine.addLayer();
+    const layer = app.layerStore.activeLayerId;
+    const save = app.projectSession.flushAutoSave();
+    assert.equal(draft.value, 'Shield');
+    draft.dispatchEvent({ type: 'keydown', key: 'Enter', isComposing: true });
+    assert.equal(name.hidden, true);
+    draft.dispatchEvent({ type: 'keydown', key: 'Escape' });
+    assert.equal(name.textContent, 'Sword');
+    assert.equal(name.hidden, false);
+    await save;
+    const blank = edit();
+    blank.value = '   ';
+    blank.blur();
+    assert.equal(name.textContent, 'Sword');
+    const input = edit();
+    input.value = '  Crystal Sword  ';
+    input.dispatchEvent({ type: 'keydown', key: 'Enter' });
+    await flushMicrotasks();
+    assert.equal(name.textContent, 'Crystal Sword');
+    assert.equal(app.projectSession.view, WORKSPACE_VIEWS.EDITOR);
+    assert.equal(app.projectSession.activeProjectId, id);
+    assert.equal(app.layerStore.activeLayerId, layer);
+    assert.equal((await libraryStore.getProject(id)).name, 'Crystal Sword');
+    assert.equal(app.storage.panel.inputProjectName.value, 'Crystal Sword');
+
+    const tap = timeStamp => name.dispatchEvent({ type: 'click', pointerType: 'touch', timeStamp, detail: 1 });
+    tap(500);
+    assert.equal(name.hidden, false);
+    tap(650);
+    doc.activeElement.value = 'New Sword';
+    doc.activeElement.blur();
+    await app.returnToProjectMenu();
+    await app.projectMenu.refreshProjects();
+    assert.equal(doc.querySelector('.project-card-name').textContent, 'New Sword');
+    assert.equal((await libraryStore.listProjects()).length, 1);
+
+    app.returnToEditor();
+    const put = adapter.put;
+    adapter.put = async () => { throw new Error('write failed'); };
+    name.dispatchEvent({ type: 'click', detail: 0 });
+    doc.activeElement.value = 'Not saved';
+    doc.activeElement.blur();
+    await flushMicrotasks();
+    adapter.put = put;
+    assert.equal(doc.getElementById('project-name-error').hidden, false);
+    assert.equal(name.textContent, 'New Sword');
+    assert.equal((await libraryStore.getProject(id)).name, 'New Sword');
+    name.dispatchEvent({ type: 'dblclick' });
+    doc.activeElement.value = 'Saved again';
+    doc.activeElement.blur();
+    await app.returnToProjectMenu();
+    assert.equal((await libraryStore.getProject(id)).name, 'Saved again');
+  });
+});
+
+test('A canvas press commits a scratch title without needing a focus change', async () => {
+  await withMockProjectMenuApp({}, async ({ app, doc, libraryStore }) => {
+    app.returnToEditor();
+    const title = doc.getElementById('active-project-name');
+    title.dispatchEvent({ type: 'dblclick' });
+    doc.activeElement.value = 'Scratch';
+    doc.getElementById('display-canvas').dispatchEvent({ type: 'pointerdown', button: 1, pointerId: 3 });
+    assert.equal(title.hidden, false);
+    await app.returnToProjectMenu();
+    assert.deepEqual((await libraryStore.listProjects()).map(p => p.name), ['Scratch']);
+  });
+});
+
+test('A title rename during autosave preserves both updates in the library', async () => {
+  await withMockProjectMenuApp({}, async ({ app, doc, adapter, libraryStore }) => {
+    doc.getElementById('btn-menu-new-project').click();
+    doc.getElementById('input-new-project-name').value = 'Sword';
+    await app.projectMenu.submitNewProject();
+    const id = app.projectSession.activeProjectId;
+    const title = doc.getElementById('active-project-name');
+    const put = adapter.put.bind(adapter);
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    adapter.put = async record => {
+      if (record.name === 'Sword') await gate;
+      return put(record);
+    };
+    app.engine.addLayer();
+    const save = app.projectSession.flushAutoSave();
+    await flushMicrotasks();
+    title.dispatchEvent({ type: 'dblclick' });
+    doc.activeElement.value = 'Dagger';
+    doc.activeElement.blur();
+    await flushMicrotasks();
+    release();
+    await save;
+    await app.returnToProjectMenu();
+    const saved = await libraryStore.getProject(id);
+    assert.equal(saved.name, 'Dagger');
+    assert.equal(saved.layerCount, 2);
+    assert.equal(title.textContent, saved.name);
   });
 });
 

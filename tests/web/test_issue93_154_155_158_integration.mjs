@@ -496,6 +496,12 @@ class MockElement {
     return child;
   }
 
+  before(child) {
+    const parent = this.parentNode;
+    child.parentNode = parent;
+    parent.children.splice(parent.children.indexOf(this), 0, child);
+  }
+
   prepend(child) {
     if (child.parentNode && child.parentNode !== this) {
       child.parentNode.removeChild(child);

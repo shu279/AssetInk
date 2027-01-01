@@ -238,6 +238,7 @@ export class ProjectSessionCoordinator {
     this._autoSaveTimerId = null;
     this._inFlightSavePromise = null;
     this._autoSaveCount = 0;
+    this._libraryWrites = Promise.resolve();
 
     this._inFlightRequests = new Map();
     this._cancelledRequestIds = new Set();
@@ -630,11 +631,13 @@ export class ProjectSessionCoordinator {
               ? thumbnailDataUrl
               : this.captureCurrentThumbnail();
 
-          const saved = await this._library.saveProject(targetProjectId, {
-            name: pass === 0 ? name : undefined,
-            projectData: payload,
-            thumbnailDataUrl: thumb,
-          });
+          const saved = await this._queueLibraryWrite(() =>
+            this._library.saveProject(targetProjectId, {
+              name: pass === 0 ? name : undefined,
+              projectData: payload,
+              thumbnailDataUrl: thumb,
+            })
+          );
 
           if (
             this._destroyed ||
@@ -1646,8 +1649,17 @@ export class ProjectSessionCoordinator {
     return this._library.listProjects(options);
   }
 
+  // Both saves and renames read and replace a complete record. Preserve their order so
+  // overlapping writes cannot restore an older title or overwrite the most recent stroke.
+  _queueLibraryWrite(write) {
+    const result = this._libraryWrites.then(write);
+    // The caller handles the error. A failed write must not block subsequent writes.
+    this._libraryWrites = result.catch(() => {});
+    return result;
+  }
+
   async renameProject(projectId, newName) {
-    const updated = await this._library.renameProject(projectId, newName);
+    const updated = await this._queueLibraryWrite(() => this._library.renameProject(projectId, newName));
     if (projectId === this._activeProjectId) {
       this._activeProjectName = updated.name;
     }
