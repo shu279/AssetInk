@@ -1516,10 +1516,11 @@ test('Startup scratch QuotaExceededError surfaces "Save failed" (never "Saved") 
       assert.equal(btnMenuRetry.classList.contains('is-hidden'), false);
       assert.equal(btnMenuBackup.classList.contains('is-hidden'), false);
 
-      // Dispatch Tab while focused inside #project-menu-view -> Editor chrome MUST NOT toggle underneath
-      const tabEv = win.dispatchKeyDown({ key: 'Tab', code: 'Tab' });
-      assert.equal(tabEv.defaultPrevented, false, 'Tab must not toggle hidden Editor chrome when Main Menu has focus');
-      assert.equal(app.isChromeHidden(), false);
+      // Dispatch tool shortcut while focused inside #project-menu-view -> Editor tool MUST NOT switch underneath
+      const prevTool = app.engine.activeTool;
+      const toolEv = win.dispatchKeyDown({ key: 'e', code: 'KeyE' });
+      assert.equal(toolEv.defaultPrevented, false, 'Editor shortcuts must not fire when Main Menu has focus');
+      assert.equal(app.engine.activeTool, prevTool);
 
       // 3. Free storage and click Main Menu Retry -> saves scratch project, transitions to Saved, renders card!
       shouldFailPut = false;

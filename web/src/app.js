@@ -124,10 +124,6 @@ export function createAssetInkApp(root = document, options = {}) {
   const btnZoomIn = root.getElementById('btn-zoom-in');
   const btnZoomFit = root.getElementById('btn-zoom-fit');
   const btnToggleDiag = root.getElementById('btn-toggle-diagnostics');
-  const btnToggleChrome = root.getElementById('btn-toggle-chrome');
-  const btnToggleSidebar = root.getElementById('btn-toggle-sidebar');
-  const btnRestoreUi = root.getElementById('btn-restore-ui');
-  const btnStatusTabHint = root.getElementById('btn-status-tab-hint');
 
   const workspaceEl = typeof root.querySelector === 'function' ? root.querySelector('.workspace') : null;
   const sidebarEl =
@@ -136,7 +132,6 @@ export function createAssetInkApp(root = document, options = {}) {
   const sidebarBackdrop = root.getElementById('sidebar-backdrop');
   const studioDockEl = root.getElementById('studio-dock-rail');
   const studioHeaderTitleEl = root.getElementById('studio-panel-header-title');
-  const btnStudioCollapse = root.getElementById('btn-studio-collapse');
   const dockLayersBadge = root.getElementById('dock-layers-badge');
   let activeSelectionMode = null;
 
@@ -557,10 +552,6 @@ export function createAssetInkApp(root = document, options = {}) {
     if (sidebarBackdrop) {
       sidebarBackdrop.classList.toggle('is-hidden', !sidebarOpen);
     }
-    if (btnToggleSidebar) {
-      btnToggleSidebar.classList.toggle('is-active', sidebarOpen);
-      btnToggleSidebar.setAttribute('aria-expanded', String(sidebarOpen));
-    }
     if (workspaceChrome) {
       workspaceChrome.syncDockUi();
     }
@@ -572,26 +563,18 @@ export function createAssetInkApp(root = document, options = {}) {
 
   setSidebarOpen(sidebarOpen, { reason: 'sidebar-init', syncViewport: false });
 
-  // Workspace chrome (Tab / Shift+Tab toggle + Studio Dock tabs)
+  // Studio Dock tabs controller
   workspaceChrome = createWorkspaceChrome({
     root,
-    appEl,
     sidebarEl,
     studioDockEl,
     studioHeaderTitleEl,
-    btnStudioCollapse,
-    btnToggleChrome,
-    btnRestoreUi,
-    btnStatusTabHint,
     isSidebarOpen: () => sidebarOpen,
     setSidebarOpen: (open, opts) => {
       sidebarUserToggled = true;
       return setSidebarOpen(open, opts);
     },
-    isDiagnosticsOpen,
-    setDiagnosticsOpen,
-    onViewportChange: (reason) => scheduleViewportSync(reason),
-    tooltip,
+    isNarrowViewport,
     initialTab: STUDIO_TABS.ESSENTIALS,
   });
 
@@ -610,18 +593,6 @@ export function createAssetInkApp(root = document, options = {}) {
   }
   if (railSwatchBtn) {
     railSwatchBtn.addEventListener('click', openBrushColorPanel);
-  }
-
-  if (btnToggleSidebar) {
-    btnToggleSidebar.addEventListener('click', () => {
-      sidebarUserToggled = true;
-      if (workspaceChrome.isChromeHidden()) {
-        workspaceChrome.setChromeHidden(false, { reason: 'sidebar-button-restore', syncViewport: false });
-        setSidebarOpen(true, { reason: 'sidebar-toggle' });
-        return;
-      }
-      setSidebarOpen(!sidebarOpen, { reason: 'sidebar-toggle' });
-    });
   }
 
   if (sidebarBackdrop) {
@@ -761,17 +732,6 @@ export function createAssetInkApp(root = document, options = {}) {
     if (newCanvasDialog.open || menuDialogOpen || isTextInputFocused(doc) || focusInMenu) return;
 
     const mod = e.metaKey || e.ctrlKey;
-
-    // Photoshop workspace toggle: Tab (all panels) / Shift+Tab (right studio panels only)
-    if (e.key === 'Tab' && !mod && !e.altKey) {
-      e.preventDefault();
-      if (e.shiftKey) {
-        workspaceChrome.handleShiftTabToggle();
-      } else {
-        workspaceChrome.toggleChromeHidden({ reason: 'tab-key' });
-      }
-      return;
-    }
 
     if (mod && e.key.toLowerCase() === 'z') {
       e.preventDefault();
@@ -916,9 +876,6 @@ export function createAssetInkApp(root = document, options = {}) {
     setDiagnosticsOpen,
     setSidebarOpen,
     isSidebarOpen: () => sidebarOpen,
-    setChromeHidden: (hidden, opts) => workspaceChrome.setChromeHidden(hidden, opts),
-    toggleChromeHidden: (opts) => workspaceChrome.toggleChromeHidden(opts),
-    isChromeHidden: () => workspaceChrome.isChromeHidden(),
     setStudioTab: (tab, opts) => workspaceChrome.setStudioTab(tab, opts),
     getStudioTab: () => workspaceChrome.getStudioTab(),
     /**
