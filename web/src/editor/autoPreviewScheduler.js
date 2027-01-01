@@ -19,6 +19,7 @@
  */
 
 import { decodePngBase64 } from '../canvas/layerStore.js';
+import { computeMaterialReferenceFingerprint } from '../canvas/materialReferenceHelper.js';
 import { generateRequestId } from '../api/client.js';
 
 export const DEFAULT_INTERVAL_MS = 5000;
@@ -74,13 +75,15 @@ export function computeLayerSettingsFingerprint(layer, paletteStore, generationS
       }
     : null;
 
+  let presentMaterials = [];
   let matSigs = [];
   if (layer && layer.semanticMask && typeof layer.semanticMask.getPresentMaskIndices === 'function') {
     const present = layer.semanticMask.getPresentMaskIndices();
     if (present.size > 0) {
-      matSigs = paletteStore
+      presentMaterials = paletteStore
         .getMaterials()
-        .filter((m) => present.has(m.maskIndex))
+        .filter((m) => present.has(m.maskIndex));
+      matSigs = presentMaterials
         .map((m) => ({
           id: m.id,
           name: m.name,
@@ -93,11 +96,18 @@ export function computeLayerSettingsFingerprint(layer, paletteStore, generationS
     }
   }
 
+  const matRefRegistry =
+    typeof paletteStore.getMaterialReferenceRegistry === 'function'
+      ? paletteStore.getMaterialReferenceRegistry()
+      : null;
+  const matRefFp = computeMaterialReferenceFingerprint(presentMaterials, matRefRegistry);
+
   return JSON.stringify({
     g: paletteStore.globalPrompt || '',
     n: paletteStore.negativePrompt || '',
     r: refSig,
     m: matSigs,
+    mr: matRefFp,
     gs: strengthOverride,
   });
 }
@@ -353,6 +363,7 @@ export class AutoPreviewScheduler {
             'global:prompt',
             'global:negative',
             'global:reference',
+            'palette:material-reference',
             'material:update',
             'material:delete',
             'palette:restore',

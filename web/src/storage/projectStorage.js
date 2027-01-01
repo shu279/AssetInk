@@ -261,6 +261,10 @@ export function saveProjectFile(
       materialCount: paletteStore.getMaterials().length,
       hasRegionMask: Boolean(app.lassoTool && app.lassoTool.hasSelection()),
       hasReferenceImage: Boolean(paletteStore.referenceImage && paletteStore.referenceImage.image_png_base64),
+      materialReferenceCount:
+        typeof paletteStore.getMaterialReferenceRegistry === 'function'
+          ? paletteStore.getMaterialReferenceRegistry().listMaterialIds().length
+          : 0,
     },
   };
 }
@@ -477,6 +481,10 @@ export async function loadProjectIntoApp(
       materialCount: app.paletteStore.getMaterials().length,
       hasRegionMask: Boolean(decoded.regionMaskPngBase64),
       hasReferenceImage: Boolean(decoded.palette.referenceImage),
+      materialReferenceCount:
+        typeof app.paletteStore.getMaterialReferenceRegistry === 'function'
+          ? app.paletteStore.getMaterialReferenceRegistry().listMaterialIds().length
+          : 0,
       savedAt: decoded.savedAt,
     },
   };

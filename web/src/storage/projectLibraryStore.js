@@ -312,6 +312,26 @@ export function assertRecordContainsNoSecrets(record) {
  * the allowlisted validated output of `validateAndParseProject()`.
  */
 function buildCanonicalProjectObject(validated, { savedAt = null } = {}) {
+  const rawMatRefsById =
+    validated.palette.materialReferences &&
+    isPlainObject(validated.palette.materialReferences.byMaterialId)
+      ? validated.palette.materialReferences.byMaterialId
+      : null;
+  const canonicalMatRefsById = {};
+  if (rawMatRefsById) {
+    for (const matId of Object.keys(rawMatRefsById).sort()) {
+      const ref = rawMatRefsById[matId];
+      if (ref && typeof ref.image_png_base64 === 'string' && ref.image_png_base64) {
+        canonicalMatRefsById[matId] = {
+          image_png_base64: ref.image_png_base64,
+          mode: ref.mode,
+          weight: ref.weight,
+        };
+      }
+    }
+  }
+  const hasCanonicalMatRefs = Object.keys(canonicalMatRefsById).length > 0;
+
   const canonical = {
     format: PROJECT_FORMAT,
     schema_version: PROJECT_SCHEMA_VERSION,
@@ -357,6 +377,9 @@ function buildCanonicalProjectObject(validated, { savedAt = null } = {}) {
         palette_colors: m.paletteColors.slice(),
         opacity: m.opacity,
       })),
+      ...(hasCanonicalMatRefs
+        ? { materialReferences: { version: 1, byMaterialId: canonicalMatRefsById } }
+        : {}),
     },
   };
 

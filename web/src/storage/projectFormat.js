@@ -19,6 +19,12 @@
 import { validateCanvasDimensions, MIN_CANVAS_SIZE, MAX_CANVAS_SIZE } from '../canvas/coordinates.js';
 import { MAX_LAYERS, stripPngDataUrlPrefix, decodePngBase64 } from '../canvas/layerStore.js';
 import { MAX_MATERIALS, normalizeHexColor } from '../canvas/paletteStore.js';
+import {
+  DEFAULT_MATERIAL_REFERENCE_MODE,
+  DEFAULT_MATERIAL_REFERENCE_WEIGHT,
+  VALID_MATERIAL_REFERENCE_MODES,
+  inspectMaterialReferencePngBase64,
+} from '../canvas/materialReferenceHelper.js';
 import { SemanticMaskBuffer } from '../canvas/semanticMask.js';
 
 export const PROJECT_FORMAT = 'assetink-project';
@@ -415,6 +421,31 @@ export function serializeProject(app, { savedAt = null } = {}) {
     opacity: m.opacity,
   }));
 
+  const materialIdSet = new Set(materials.map((m) => m.id));
+  const rawMatRefsById =
+    rawPalette.materialReferences &&
+    isPlainObject(rawPalette.materialReferences.byMaterialId)
+      ? rawPalette.materialReferences.byMaterialId
+      : null;
+  const serializedMatRefsById = {};
+  if (rawMatRefsById) {
+    for (const id of Object.keys(rawMatRefsById).sort()) {
+      if (!materialIdSet.has(id)) continue;
+      const entry = rawMatRefsById[id];
+      if (entry && typeof entry.image_png_base64 === 'string' && entry.image_png_base64) {
+        serializedMatRefsById[id] = {
+          image_png_base64: String(entry.image_png_base64),
+          mode: String(entry.mode || DEFAULT_MATERIAL_REFERENCE_MODE),
+          weight: Number(entry.weight ?? DEFAULT_MATERIAL_REFERENCE_WEIGHT),
+        };
+      }
+    }
+  }
+  const serializedMaterialReferences =
+    Object.keys(serializedMatRefsById).length > 0
+      ? { version: 1, byMaterialId: serializedMatRefsById }
+      : null;
+
   const manualFinishScope =
     app.manualFinish && typeof app.manualFinish.getState === 'function'
       ? app.manualFinish.getState().scope
@@ -453,6 +484,7 @@ export function serializeProject(app, { savedAt = null } = {}) {
       referenceImage: refImg,
       activeMaterialId: rawPalette.activeMaterialId || (materials[0] ? materials[0].id : null),
       materials,
+      ...(serializedMaterialReferences ? { materialReferences: serializedMaterialReferences } : {}),
     },
     settings: {
       manual_finish_scope: manualFinishScope === 'lasso' ? 'lasso' : 'whole',
@@ -646,6 +678,102 @@ function validatePaletteObject(rawPalette) {
     };
   }
 
+  const validMatRefModeSet = new Set(VALID_MATERIAL_REFERENCE_MODES);
+  const validateSingleMaterialReference = (matId, rawMatRef) => {
+    if (rawMatRef === null || rawMatRef === undefined) return null;
+    if (!isPlainObject(rawMatRef)) {
+      throw new ProjectValidationError(
+        'INVALID_MATERIAL_REFERENCE',
+        `Material "${matId}" reference image has an invalid format.`
+      );
+    }
+    const check = inspectMaterialReferencePngBase64(rawMatRef.image_png_base64, {
+      minSize: 1,
+      maxSize: MAX_REFERENCE_IMAGE_SIZE,
+      requireRgba8Bit: true,
+    });
+    if (!check.ok) {
+      throw new ProjectValidationError(
+        'INVALID_MATERIAL_REFERENCE',
+        `Material "${matId}" reference image PNG is invalid (${check.message}).`
+      );
+    }
+    const mode =
+      typeof rawMatRef.mode === 'string'
+        ? rawMatRef.mode.trim().toLowerCase()
+        : DEFAULT_MATERIAL_REFERENCE_MODE;
+    if (!validMatRefModeSet.has(mode)) {
+      throw new ProjectValidationError(
+        'INVALID_MATERIAL_REFERENCE',
+        `Material "${matId}" reference image mode (${String(rawMatRef.mode)}) is invalid.`
+      );
+    }
+    const weight =
+      rawMatRef.weight === undefined ? DEFAULT_MATERIAL_REFERENCE_WEIGHT : rawMatRef.weight;
+    if (typeof weight !== 'number' || !Number.isFinite(weight) || weight < 0 || weight > 1) {
+      throw new ProjectValidationError(
+        'INVALID_MATERIAL_REFERENCE',
+        `Material "${matId}" reference image strength (weight) is out of range (0–1).`
+      );
+    }
+    return {
+      image_png_base64: rawMatRef.image_png_base64,
+      mode,
+      weight,
+    };
+  };
+
+  const normalizedMaterialReferences = {};
+  for (const m of rawPalette.materials) {
+    if (!isPlainObject(m) || typeof m.id !== 'string') continue;
+    const id = m.id.trim();
+    const inlineRef =
+      m.referenceImage !== undefined
+        ? m.referenceImage
+        : m.reference_image !== undefined
+          ? m.reference_image
+          : m.reference;
+    if (inlineRef !== null && inlineRef !== undefined) {
+      normalizedMaterialReferences[id] = validateSingleMaterialReference(id, inlineRef);
+    }
+  }
+
+  if (rawPalette.materialReferences !== null && rawPalette.materialReferences !== undefined) {
+    const rawMatRefs = rawPalette.materialReferences;
+    if (!isPlainObject(rawMatRefs)) {
+      throw new ProjectValidationError(
+        'INVALID_MATERIAL_REFERENCE',
+        'Per-material references (palette.materialReferences) have an invalid format.'
+      );
+    }
+    if (rawMatRefs.version !== undefined && rawMatRefs.version !== 1) {
+      throw new ProjectValidationError(
+        'INVALID_MATERIAL_REFERENCE',
+        `Unsupported palette.materialReferences version (${String(rawMatRefs.version)}).`
+      );
+    }
+    const byIdSource =
+      rawMatRefs.byMaterialId !== undefined ? rawMatRefs.byMaterialId : rawMatRefs;
+    if (!isPlainObject(byIdSource)) {
+      throw new ProjectValidationError(
+        'INVALID_MATERIAL_REFERENCE',
+        'palette.materialReferences.byMaterialId must be an object.'
+      );
+    }
+    for (const [rawId, rawMatRef] of Object.entries(byIdSource)) {
+      if (rawMatRefs.byMaterialId === undefined && rawId === 'version') continue;
+      if (rawMatRef === null || rawMatRef === undefined) continue;
+      const matId = String(rawId).trim();
+      if (!seenIds.has(matId)) {
+        throw new ProjectValidationError(
+          'INVALID_MATERIAL_REFERENCE',
+          `Material reference "${matId}" does not match any material in palette.materials.`
+        );
+      }
+      normalizedMaterialReferences[matId] = validateSingleMaterialReference(matId, rawMatRef);
+    }
+  }
+
   const idSeq =
     Number.isInteger(rawPalette.idSeq) && rawPalette.idSeq >= 0
       ? rawPalette.idSeq
@@ -664,6 +792,10 @@ function validatePaletteObject(rawPalette) {
     referenceImage: normalizedRef,
     activeMaterialId: rawPalette.activeMaterialId,
     materials: normalizedMaterials,
+    materialReferences: {
+      version: 1,
+      byMaterialId: normalizedMaterialReferences,
+    },
   };
 }
 
@@ -1131,6 +1263,38 @@ export async function decodeValidatedProject(
         'INVALID_REFERENCE_IMAGE',
         'Reference image dimensions are invalid.'
       );
+    }
+  }
+
+  if (
+    validatedProject.palette.materialReferences &&
+    isPlainObject(validatedProject.palette.materialReferences.byMaterialId)
+  ) {
+    for (const [matId, matRef] of Object.entries(
+      validatedProject.palette.materialReferences.byMaterialId
+    )) {
+      let decodedMatRefImg;
+      try {
+        decodedMatRefImg = await decodePng(matRef.image_png_base64);
+      } catch {
+        throw new ProjectValidationError(
+          'PNG_DECODE_FAILED',
+          `Failed to decode reference image PNG for material "${matId}".`
+        );
+      }
+      const mDims = getDecodedDimensions(decodedMatRefImg);
+      if (
+        !mDims ||
+        mDims.width < 1 ||
+        mDims.height < 1 ||
+        mDims.width > MAX_REFERENCE_IMAGE_SIZE ||
+        mDims.height > MAX_REFERENCE_IMAGE_SIZE
+      ) {
+        throw new ProjectValidationError(
+          'INVALID_MATERIAL_REFERENCE',
+          `Reference image dimensions for material "${matId}" are invalid.`
+        );
+      }
     }
   }
 
