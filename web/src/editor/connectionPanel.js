@@ -105,9 +105,15 @@ export function mountEditorPanels({
   lassoTool = null,
   manualFinish = null,
   paletteStore = null,
+  generationSettings = null,
   root = document,
 }) {
   const doc = (root && (root.ownerDocument || root)) || document;
+  const genSettings =
+    generationSettings ||
+    (manager && typeof manager.getGenerationSettings === 'function'
+      ? manager.getGenerationSettings()
+      : null);
 
   const svgNS = 'http://www.w3.org/2000/svg';
   function createSvgIcon(paths, size = 15) {
@@ -591,6 +597,72 @@ export function mountEditorPanels({
 
   panelEl.appendChild(controlsStack);
 
+  // --- Generation Strength Control (Issue #74 — strictly separate from Style Reference) ---
+  const genStrengthSection = createEl(doc, 'div', {
+    id: 'editor-gen-strength-section',
+    className: `editor-controls-stack${genSettings ? '' : ' is-hidden'}`,
+  });
+  const genStrengthHead = createEl(doc, 'div', { className: 'editor-banner-head editor-subhead' });
+  genStrengthHead.appendChild(createEl(doc, 'span', { text: 'Generation Strength' }));
+  const btnGenStrengthReset = createEl(doc, 'button', {
+    id: 'editor-btn-gen-strength-reset',
+    className: 'btn btn-xs btn-subtle',
+    text: 'Reset',
+    attrs: { type: 'button', disabled: 'disabled' },
+  });
+  setTooltipAttrs(btnGenStrengthReset, {
+    title: 'Reset Generation Strength',
+    desc: 'Restore server default strength for preview and finish',
+    disabledDesc: 'Using server default',
+    placement: 'left',
+  });
+  genStrengthHead.appendChild(btnGenStrengthReset);
+
+  const genStrengthRow = createEl(doc, 'div', {
+    id: 'editor-gen-strength-row',
+    className: 'editor-opacity-row',
+  });
+  const inputGenStrength = createEl(doc, 'input', {
+    id: 'editor-input-gen-strength',
+    attrs: {
+      type: 'range',
+      min: '0.05',
+      max: '1.00',
+      step: '0.01',
+      value: '0.55',
+      'aria-label': 'Generation Strength',
+    },
+  });
+  setTooltipAttrs(inputGenStrength, {
+    title: 'Generation Strength',
+    desc: 'Lower preserves original drawing; higher adds AI detail (independent of Style Reference)',
+    placement: 'left',
+  });
+  const genStrengthValueEl = createEl(doc, 'span', {
+    id: 'editor-gen-strength-value',
+    className: 'editor-mono',
+    text: '0.55',
+  });
+  genStrengthRow.appendChild(inputGenStrength);
+  genStrengthRow.appendChild(genStrengthValueEl);
+
+  const genStrengthStepsBadge = createEl(doc, 'div', {
+    id: 'editor-gen-strength-steps',
+    className: 'badge badge-muted editor-mono',
+    text: 'Default · Preview 3/6 · Finish 13/25 steps',
+  });
+  const genStrengthWarnEl = createEl(doc, 'p', {
+    id: 'editor-gen-strength-warn',
+    className: 'editor-inline-note is-hidden',
+    text: 'Effective steps < 1; raise strength.',
+  });
+
+  genStrengthSection.appendChild(genStrengthHead);
+  genStrengthSection.appendChild(genStrengthRow);
+  genStrengthSection.appendChild(genStrengthStepsBadge);
+  genStrengthSection.appendChild(genStrengthWarnEl);
+  panelEl.appendChild(genStrengthSection);
+
   // --- Manual Finish Generation & Candidate Confirmation (Issue #13) ---
   const finishSection = createEl(doc, 'div', {
     id: 'editor-finish-section',
@@ -1051,6 +1123,46 @@ export function mountEditorPanels({
     manager.clearPreview();
   });
 
+  // --- Issue #74 Generation Strength bindings (strictly separate from Reference Image) ---
+  inputGenStrength.addEventListener('input', () => {
+    if (!genSettings) return;
+    genSettings.setStrength(Number(inputGenStrength.value));
+  });
+
+  btnGenStrengthReset.addEventListener('click', () => {
+    if (!genSettings) return;
+    genSettings.reset();
+  });
+
+  function renderGenStrengthState(gsState) {
+    if (!genSettings || !gsState) return;
+    const limits = gsState.sliderLimits;
+    inputGenStrength.setAttribute('min', limits.min.toFixed(2));
+    inputGenStrength.setAttribute('max', limits.max.toFixed(2));
+
+    const prev = gsState.preview;
+    const fin = gsState.finish;
+    const sliderVal = gsState.isDefault ? prev.resolvedStrength : gsState.strengthOverride;
+    inputGenStrength.value = sliderVal.toFixed(2);
+
+    if (gsState.isDefault) {
+      genStrengthValueEl.textContent =
+        prev.resolvedStrength === fin.resolvedStrength
+          ? prev.resolvedStrength.toFixed(2)
+          : `${prev.resolvedStrength.toFixed(2)}/${fin.resolvedStrength.toFixed(2)}`;
+    } else {
+      genStrengthValueEl.textContent = gsState.strengthOverride.toFixed(2);
+    }
+
+    const modeTag = gsState.isDefault ? 'Default' : 'Custom';
+    genStrengthStepsBadge.textContent =
+      `${modeTag} · Preview ${prev.effectiveSteps}/${prev.defaultSteps} · Finish ${fin.effectiveSteps}/${fin.defaultSteps} steps`;
+
+    btnGenStrengthReset.disabled = gsState.isDefault;
+    const lowSteps = prev.effectiveSteps < 1 || fin.effectiveSteps < 1;
+    genStrengthWarnEl.classList.toggle('is-hidden', !lowSteps);
+  }
+
   // --- Issue #13 Manual Finish & Reference Image bindings ---
   let lastRenderedFinishReqId = null;
   let lastRenderedRefSig = null;
@@ -1235,9 +1347,13 @@ export function mountEditorPanels({
         cand.timings && Number.isFinite(cand.timings.total_ms)
           ? `${cand.timings.total_ms.toFixed(1)} ms`
           : '-';
+      const appliedStrength =
+        cand.appliedSettings && Number.isFinite(cand.appliedSettings.strength)
+          ? ` · strength: ${cand.appliedSettings.strength.toFixed(2)}`
+          : '';
       finishMetaEl.textContent = [
         `${cand.layerId} · rev ${cand.baseEditRevision} · ${scopeLabel} · ${cand.width}×${cand.height}`,
-        `req: ${cand.requestId} · latency: ${totalMs}`,
+        `req: ${cand.requestId}${appliedStrength} · latency: ${totalMs}`,
       ].join('\n');
 
       finishStaleBanner.classList.toggle('is-hidden', !cand.stale);
@@ -1620,10 +1736,14 @@ export function mountEditorPanels({
         preview.timings && Number.isFinite(preview.timings.gpu_ms)
           ? `${preview.testServer ? 'simulated' : 'gpu'} ${preview.timings.gpu_ms.toFixed(1)} ms`
           : '';
+      const appliedStrength =
+        preview.appliedSettings && Number.isFinite(preview.appliedSettings.strength)
+          ? ` · strength: ${preview.appliedSettings.strength.toFixed(2)}`
+          : '';
       previewMeta.textContent = [
         ...(preview.testServer ? ['Test Result (Simulated · No AI)'] : []),
         `${preview.layerId} · rev ${preview.editRevision} · ${preview.mode} · ${preview.width}×${preview.height}`,
-        `req: ${preview.requestId}`,
+        `req: ${preview.requestId}${appliedStrength}`,
         `latency: ${totalMs}${gpuMs ? ` (${gpuMs})` : ''}`,
       ].join('\n');
       inputOverlayVisible.checked = state.previewOverlayVisible;
@@ -1638,6 +1758,9 @@ export function mountEditorPanels({
 
   const unsub = manager.subscribe((st) => {
     renderState(st);
+    if (genSettings) {
+      renderGenStrengthState(genSettings.getState());
+    }
     if (autoPreview) {
       renderAutoPreviewState(autoPreview.getState());
     }
@@ -1648,6 +1771,7 @@ export function mountEditorPanels({
       renderReferenceState();
     }
   });
+  const unsubGenSettings = genSettings ? genSettings.subscribe(renderGenStrengthState) : null;
   const unsubAutoPreview = autoPreview ? autoPreview.subscribe(renderAutoPreviewState) : null;
   const unsubFinish = manualFinish ? manualFinish.subscribe(renderFinishState) : null;
   const unsubLasso =
@@ -1657,6 +1781,9 @@ export function mountEditorPanels({
   const unsubPaletteRef = paletteStore ? paletteStore.subscribe(() => renderReferenceState()) : null;
 
   renderState(manager.getState());
+  if (genSettings) {
+    renderGenStrengthState(genSettings.getState());
+  }
   if (autoPreview) {
     renderAutoPreviewState(autoPreview.getState());
   }
@@ -1688,6 +1815,7 @@ export function mountEditorPanels({
     destroy() {
       if (metricsFeedbackTimer) clearTimeout(metricsFeedbackTimer);
       unsub();
+      if (unsubGenSettings) unsubGenSettings();
       if (unsubAutoPreview) unsubAutoPreview();
       if (unsubFinish) unsubFinish();
       if (unsubLasso) unsubLasso();

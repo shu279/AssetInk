@@ -183,7 +183,11 @@ export function markAutoPreviewClean(app) {
   const validIds = new Set();
   for (const layer of layerStore.getLayers()) {
     validIds.add(layer.id);
-    const fp = computeLayerSettingsFingerprint(layer, paletteStore);
+    const fp = computeLayerSettingsFingerprint(
+      layer,
+      paletteStore,
+      app && app.generationSettings ? app.generationSettings : null
+    );
     const key = `${layer.editRevision}|${fp}`;
     let tracker = trackers.get(layer.id);
     if (!tracker) {
@@ -418,6 +422,20 @@ export async function loadProjectIntoApp(
       typeof app.manualFinish.setScope === 'function'
     ) {
       app.manualFinish.setScope(decoded.settings.manualFinishScope);
+    }
+  }
+
+  if (app.generationSettings) {
+    const savedStrength =
+      decoded.settings && decoded.settings.generationStrength !== undefined
+        ? decoded.settings.generationStrength
+        : null;
+    if (typeof app.generationSettings.fromJSON === 'function') {
+      app.generationSettings.fromJSON({ generation_strength: savedStrength });
+    } else if (savedStrength === null && typeof app.generationSettings.reset === 'function') {
+      app.generationSettings.reset();
+    } else if (savedStrength !== null && typeof app.generationSettings.setStrength === 'function') {
+      app.generationSettings.setStrength(savedStrength);
     }
   }
 

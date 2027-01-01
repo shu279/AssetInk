@@ -154,6 +154,7 @@ export class ConnectionManager {
   constructor({
     engine = null,
     layerStore = null,
+    generationSettings = null,
     apiClient = null,
     fetchImpl = null,
     timeouts = null,
@@ -165,6 +166,7 @@ export class ConnectionManager {
   } = {}) {
     this._engine = engine;
     this._layerStore = layerStore || (engine ? engine.layerStore : null);
+    this._generationSettings = generationSettings;
     this._api = apiClient || new AssetInkApiClient({ fetchImpl, timeouts: timeouts || {} });
     this._storage = storage === undefined ? getDefaultStorage() : storage;
     this._storageKey = storageKey;
@@ -202,6 +204,7 @@ export class ConnectionManager {
     this._servers = [];
     this.selectedServerId = null;
     this._loadPersistedState();
+    this._syncGenerationCapabilities({ silent: true });
 
     // Register non-destructive canvas overlay & document-reset watcher
     this._unsubLayerStore = null;
@@ -331,6 +334,29 @@ export class ConnectionManager {
 
   isAutoPreviewPaused() {
     return this.autoPreviewPaused;
+  }
+
+  getGenerationSettings() {
+    return this._generationSettings;
+  }
+
+  resolveGenerationSettings(mode = 'preview', explicitSettings = undefined) {
+    if (
+      this._generationSettings &&
+      typeof this._generationSettings.buildRequestSettings === 'function'
+    ) {
+      return this._generationSettings.buildRequestSettings(mode, explicitSettings);
+    }
+    return explicitSettings ? { ...explicitSettings } : undefined;
+  }
+
+  _syncGenerationCapabilities({ silent = false } = {}) {
+    if (
+      this._generationSettings &&
+      typeof this._generationSettings.syncCapabilities === 'function'
+    ) {
+      this._generationSettings.syncCapabilities(this.capabilities, { silent });
+    }
   }
 
   getActiveJobs() {
@@ -1181,8 +1207,9 @@ export class ConnectionManager {
       payload.reference_image = layerInput.reference_image;
     }
 
-    if (spec.settings) {
-      payload.settings = spec.settings;
+    const resolvedSettings = this.resolveGenerationSettings(spec.mode, spec.settings);
+    if (resolvedSettings) {
+      payload.settings = resolvedSettings;
     }
     if (spec.mock) {
       payload.mock = spec.mock;
@@ -1320,6 +1347,7 @@ export class ConnectionManager {
   }
 
   _emitState() {
+    this._syncGenerationCapabilities();
     this._emit('state', this.getState());
   }
 
