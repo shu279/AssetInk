@@ -352,7 +352,7 @@ export class PaletteStore {
     return { ok: true, material: this._cloneMaterial(mat) };
   }
 
-  deleteMaterial(id) {
+  deleteMaterial(id, { nextActiveId = null } = {}) {
     if (this.materials.length <= 1) {
       return { ok: false, reason: 'min_materials_reached', id };
     }
@@ -361,15 +361,105 @@ export class PaletteStore {
     const [removed] = this.materials.splice(idx, 1);
     this._materialReferences.clear(removed.id);
     if (this.activeMaterialId === removed.id) {
-      const nextIdx = Math.min(idx, this.materials.length - 1);
-      this.activeMaterialId = this.materials[nextIdx].id;
+      if (nextActiveId && this.getMaterial(nextActiveId)) {
+        this.activeMaterialId = nextActiveId;
+      } else {
+        const nextIdx = Math.min(idx, this.materials.length - 1);
+        this.activeMaterialId = this.materials[nextIdx].id;
+      }
     }
     this._emit('material:delete', {
       id: removed.id,
       maskIndex: removed.maskIndex,
       activeMaterialId: this.activeMaterialId,
     });
-    return { ok: true, removed: this._cloneMaterial(removed), activeMaterialId: this.activeMaterialId };
+    return {
+      ok: true,
+      removed: this._cloneMaterial(removed),
+      removedIndex: idx,
+      activeMaterialId: this.activeMaterialId,
+    };
+  }
+
+  /**
+   * Re-insert a previously removed material preserving its exact immutable `id` and
+   * `maskIndex` (used for atomic Undo/Redo of auto-registered materials such as Place Image).
+   */
+  restoreMaterial(
+    materialRecord,
+    index = null,
+    { select = true, nextActiveId = null, reference = null } = {}
+  ) {
+    if (!materialRecord || typeof materialRecord !== 'object') {
+      return { ok: false, reason: 'invalid_material' };
+    }
+    if (this.materials.length >= this.maxMaterials) {
+      return { ok: false, reason: 'max_materials_reached', maxMaterials: this.maxMaterials };
+    }
+
+    const finalId =
+      typeof materialRecord.id === 'string' && materialRecord.id.trim()
+        ? materialRecord.id.trim()
+        : null;
+    if (!finalId) {
+      return { ok: false, reason: 'invalid_id' };
+    }
+    if (this.getMaterial(finalId)) {
+      return { ok: false, reason: 'duplicate_id', id: finalId };
+    }
+
+    const finalMaskIndex = materialRecord.maskIndex;
+    if (!Number.isInteger(finalMaskIndex) || finalMaskIndex < 1 || finalMaskIndex > 65535) {
+      return { ok: false, reason: 'invalid_mask_index', maskIndex: finalMaskIndex };
+    }
+    if (this.getMaterialByMaskIndex(finalMaskIndex)) {
+      return { ok: false, reason: 'duplicate_mask_index', maskIndex: finalMaskIndex };
+    }
+    if (finalMaskIndex > this._maskIndexSeq) {
+      this._maskIndexSeq = finalMaskIndex;
+    }
+
+    const normColor = normalizeHexColor(materialRecord.color, '#8B5A2B');
+    const normPalette = dedupeHexList(materialRecord.paletteColors, normColor);
+    const normOpacity = clamp(
+      Number.isFinite(Number(materialRecord.opacity)) ? Number(materialRecord.opacity) : 1.0,
+      0.01,
+      1.0
+    );
+    const finalName =
+      String(materialRecord.name || '').trim() || `Material ${this.materials.length + 1}`;
+
+    const record = {
+      id: finalId,
+      maskIndex: finalMaskIndex,
+      name: finalName,
+      prompt: String(materialRecord.prompt ?? ''),
+      color: normColor,
+      paletteColors: normPalette,
+      opacity: normOpacity,
+    };
+
+    const insertIndex = Number.isInteger(index)
+      ? clamp(index, 0, this.materials.length)
+      : this.materials.length;
+    this.materials.splice(insertIndex, 0, record);
+
+    if (reference) {
+      this._materialReferences.set(record.id, reference);
+    }
+
+    if (nextActiveId && this.getMaterial(nextActiveId)) {
+      this.activeMaterialId = nextActiveId;
+    } else if (select || !this.activeMaterialId) {
+      this.activeMaterialId = record.id;
+    }
+
+    this._emit('material:add', {
+      material: this._cloneMaterial(record),
+      index: insertIndex,
+      restored: true,
+    });
+    return { ok: true, material: this._cloneMaterial(record), index: insertIndex };
   }
 
   // --- Per-Material Reference Images (Issue #79, strictly keyed by material.id) ---

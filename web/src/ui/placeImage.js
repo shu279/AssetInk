@@ -29,6 +29,8 @@ export function mountPlaceImage(app, root) {
     clearTimeout(timeout);
     if (reason === 'max_layers_reached') {
       error.textContent = 'Layer limit reached. Remove a layer to place an image.';
+    } else if (reason === 'max_materials_reached') {
+      error.textContent = 'Object palette limit reached. Remove an object to place an image.';
     } else if (reason === 'busy') {
       error.textContent = 'Finish the current edit before placing an image.';
     } else if (reason === 'empty_image') {
@@ -41,12 +43,19 @@ export function mountPlaceImage(app, root) {
   }
 
   function sync(state) {
-    const full = state.layerCount >= state.maxLayers;
-    const disabled = Boolean(pending || full || state.transform.active || state.isDrawing);
+    const layersFull = state.layerCount >= state.maxLayers;
+    const materialsFull = state.materialCount >= state.maxMaterials;
+    const disabled = Boolean(
+      pending || layersFull || materialsFull || state.transform.active || state.isDrawing
+    );
     if (button.disabled !== disabled) {
       button.disabled = disabled;
     }
-    const hint = full ? 'Layer limit reached' : '';
+    const hint = layersFull
+      ? 'Layer limit reached'
+      : materialsFull
+        ? 'Object palette limit reached'
+        : '';
     if (button.getAttribute('data-tooltip-disabled-desc') !== hint) {
       button.setAttribute('data-tooltip-disabled-desc', hint);
     }
