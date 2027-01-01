@@ -731,8 +731,8 @@ def parse_suggest_prompts_request(
             "Request body must be a JSON object",
         )
 
-    unknown_keys = sorted(set(payload.keys()) - ALLOWED_PROMPT_SUGGESTION_KEYS)
-    if unknown_keys:
+    if not ALLOWED_PROMPT_SUGGESTION_KEYS.issuperset(payload.keys()):
+        unknown_keys = sorted(set(payload.keys()) - ALLOWED_PROMPT_SUGGESTION_KEYS)
         raise ApiError(
             422,
             "UNSUPPORTED_SETTING",
@@ -892,8 +892,8 @@ def parse_generate_request(
     raw_req_id = payload.get("request_id")
     early_req_id = raw_req_id if isinstance(raw_req_id, str) and raw_req_id else None
 
-    unknown_top = sorted(set(payload.keys()) - ALLOWED_GENERATE_TOP_KEYS)
-    if unknown_top:
+    if not ALLOWED_GENERATE_TOP_KEYS.issuperset(payload.keys()):
+        unknown_top = sorted(set(payload.keys()) - ALLOWED_GENERATE_TOP_KEYS)
         raise ApiError(
             422,
             "UNSUPPORTED_SETTING",
@@ -1078,8 +1078,8 @@ def parse_generate_request(
                     details={"field": prefix},
                     request_id=request_id,
                 )
-            unknown_mat = sorted(set(item.keys()) - ALLOWED_MATERIAL_KEYS)
-            if unknown_mat:
+            if not ALLOWED_MATERIAL_KEYS.issuperset(item.keys()):
+                unknown_mat = sorted(set(item.keys()) - ALLOWED_MATERIAL_KEYS)
                 raise ApiError(
                     422,
                     "UNSUPPORTED_SETTING",
@@ -1274,8 +1274,8 @@ def parse_generate_request(
                 details={"field": "reference_image"},
                 request_id=request_id,
             )
-        unknown_ref = sorted(set(raw_ref.keys()) - ALLOWED_REFERENCE_KEYS)
-        if unknown_ref:
+        if not ALLOWED_REFERENCE_KEYS.issuperset(raw_ref.keys()):
+            unknown_ref = sorted(set(raw_ref.keys()) - ALLOWED_REFERENCE_KEYS)
             raise ApiError(
                 422,
                 "UNSUPPORTED_SETTING",
@@ -1341,8 +1341,8 @@ def parse_generate_request(
             details={"field": "settings"},
             request_id=request_id,
         )
-    unknown_settings = sorted(set(raw_settings.keys()) - ALLOWED_SETTINGS_KEYS)
-    if unknown_settings:
+    if not ALLOWED_SETTINGS_KEYS.issuperset(raw_settings.keys()):
+        unknown_settings = sorted(set(raw_settings.keys()) - ALLOWED_SETTINGS_KEYS)
         raise ApiError(
             422,
             "UNSUPPORTED_SETTING",
@@ -1514,8 +1514,8 @@ def parse_generate_request(
                 request_id=request_id,
             )
         raw_mock_dict = raw_mock or {}
-        unknown_mock = sorted(set(raw_mock_dict.keys()) - ALLOWED_MOCK_KEYS)
-        if unknown_mock:
+        if not ALLOWED_MOCK_KEYS.issuperset(raw_mock_dict.keys()):
+            unknown_mock = sorted(set(raw_mock_dict.keys()) - ALLOWED_MOCK_KEYS)
             raise ApiError(
                 422,
                 "UNSUPPORTED_SETTING",

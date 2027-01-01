@@ -200,6 +200,43 @@ class FastPngEncodeTests(unittest.TestCase):
             self.assertEqual(decode_png_rgba(b1).pixels, img.pixels)
             self.assertLess(ms_l1, ms_l6)
 
+    def test_filtered_512_decode_zero_lsb_parity(self) -> None:
+        width, height = 512, 16
+        row_bytes = width * 4
+        img = _make_rich_rgba_image(width, height)
+        for ftype in (1, 2):
+            raw = bytearray()
+            prev = bytes(row_bytes)
+            for y in range(height):
+                row = img.pixels[y * row_bytes : (y + 1) * row_bytes]
+                raw.append(ftype)
+                if ftype == 1:
+                    for i in range(row_bytes):
+                        left = row[i - 4] if i >= 4 else 0
+                        raw.append((row[i] - left) & 0xFF)
+                else:
+                    for i in range(row_bytes):
+                        raw.append((row[i] - prev[i]) & 0xFF)
+                prev = row
+            ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+            idat = zlib.compress(bytes(raw), 1)
+            png_bytes = (
+                PNG_SIGNATURE
+                + struct.pack(">I", len(ihdr))
+                + b"IHDR"
+                + ihdr
+                + struct.pack(">I", zlib.crc32(ihdr, zlib.crc32(b"IHDR")) & 0xFFFFFFFF)
+                + struct.pack(">I", len(idat))
+                + b"IDAT"
+                + idat
+                + struct.pack(">I", zlib.crc32(idat, zlib.crc32(b"IDAT")) & 0xFFFFFFFF)
+                + struct.pack(">I", 0)
+                + b"IEND"
+                + struct.pack(">I", zlib.crc32(b"", zlib.crc32(b"IEND")) & 0xFFFFFFFF)
+            )
+            decoded = decode_png_rgba(png_bytes)
+            self.assertEqual(decoded.pixels, img.pixels, f"0-LSB mismatch on filter={ftype}")
+
 
 if __name__ == "__main__":
     unittest.main()
