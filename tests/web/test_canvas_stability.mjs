@@ -987,10 +987,12 @@ test('Sidecar pen lift: capture loss shortly before up preserves the endpoint an
       send('pointerup', 250, { pointerId: 7, pressure: 0 });
       t.mock.timers.tick(i === 6 ? 2 : 3);
     }
-    send('pointerup', 160, { pressure: 0 }, i === 5 ? mockWindow : displayCanvas);
+    // A fast Sidecar lift moved ~18 px in reverse after contact ended.
+    const fastLift = i === 5;
+    send('pointerup', fastLift ? 140 : 160, { pressure: 0 }, fastLift ? mockWindow : displayCanvas);
     assert.equal(engine.getState().isDrawing, false);
     const img = engine.getActiveLayerImageData();
-    assert.ok(getPixel(img, 159, y)[3] > 0, 'lift endpoint was painted');
+    assert.ok(getPixel(img, fastLift ? 149 : 159, y)[3] > 0, 'last reliable point was painted');
     assert.equal(getPixel(img, 211, y)[3], 0, 'hover never painted');
   }
   t.mock.timers.tick(100);
@@ -1009,7 +1011,7 @@ test('Sidecar pen lift: missing, late or distant up cannot connect strokes or do
   t.after(() => h.cleanup());
   const { engine, displayCanvas } = h;
   const send = (type, x, extra = {}) => displayCanvas.dispatchEvent(
-    makePointerEvent(type, { clientX: x, clientY: 80, pressure: 0, ...extra })
+    { ...makePointerEvent(type, { clientX: x, clientY: 80, pressure: 0, ...extra }), timeStamp: extra.timeStamp ?? 10 }
   );
   const start = (pointerType = 'pen') => {
     send('pointerdown', 20, { pressure: 0.5, pointerType });
@@ -1022,6 +1024,10 @@ test('Sidecar pen lift: missing, late or distant up cannot connect strokes or do
   send('pointerup', 21);
   start();
   send('pointerup', 200);
+  assert.equal(engine.diagnostics.getSnapshot().pointerStats.pen.strokes.endedNormal, 1);
+  assert.equal(getPixel(engine.getActiveLayerImageData(), 100, 80)[3], 0, 'no tail on distant release');
+  start();
+  send('pointerup', 21, { timeStamp: 65 }); // queued event while the main thread was busy
   start();
   send('pointercancel', 20);
   start();
@@ -1037,9 +1043,9 @@ test('Sidecar pen lift: missing, late or distant up cannot connect strokes or do
   start();
   h.cleanup();
   t.mock.timers.tick(50);
-  assert.equal(engine.history.undoCount, 8);
+  assert.equal(engine.history.undoCount, 9);
   const pen = engine.diagnostics.getSnapshot().pointerStats.pen;
-  assert.equal(pen.strokes.endedNormal, 1);
+  assert.equal(pen.strokes.endedNormal, 2);
   assert.equal(pen.strokes.endedInterrupted, 6);
   assert.equal(pen.upAfterInterruptCount, 2);
 });

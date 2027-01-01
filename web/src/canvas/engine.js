@@ -1350,9 +1350,7 @@ export class CanvasEngine {
 
     const lift = this._pendingPenLift;
     if (lift && e.pointerId === this._activePointerId) {
-      const distance = Math.hypot(e.clientX - lift.x, e.clientY - lift.y);
-      if (e.pointerType !== 'pen' || distance > PEN_LIFT_RADIUS_PX ||
-          e.timeStamp - lift.timeStamp > PEN_LIFT_WAIT_MS) {
+      if (e.pointerType !== 'pen' || e.timeStamp - lift.timeStamp > PEN_LIFT_WAIT_MS) {
         this.interruptActiveStroke('lostpointercapture');
       }
     }
@@ -1377,13 +1375,17 @@ export class CanvasEngine {
 
     const canvasPos = this.screenToCanvas(e.clientX, e.clientY);
     this._hoverCanvasPos = canvasPos;
-    this._activeStroke.addPoint(this.strokeCtx, {
-      x: canvasPos.x,
-      y: canvasPos.y,
-      pressure: e.pressure,
-      pointerType: e.pointerType || 'mouse',
-      isLift: true,
-    });
+    // A fast lift can move well beyond the last contact. The up still ends the
+    // stroke normally, but a distant airborne coordinate must not draw a tail.
+    if (!lift || Math.hypot(e.clientX - lift.x, e.clientY - lift.y) <= PEN_LIFT_RADIUS_PX) {
+      this._activeStroke.addPoint(this.strokeCtx, {
+        x: canvasPos.x,
+        y: canvasPos.y,
+        pressure: e.pressure,
+        pointerType: e.pointerType || 'mouse',
+        isLift: true,
+      });
+    }
 
     const pointerId = e.pointerId;
     const strokeId = this._currentStrokeMeta ? this._currentStrokeMeta.strokeId : null;
