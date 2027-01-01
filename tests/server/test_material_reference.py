@@ -19,6 +19,7 @@ import struct
 import threading
 import types
 import unittest
+import warnings
 import zlib
 from typing import Any
 
@@ -790,6 +791,7 @@ class _FakeResidentPipe:
         self.pipe_to_count = 0
         self.last_load_kwargs: dict[str, Any] = {}
         self.current_scale: Any = None
+        self.scale_calls: list[Any] = []
         self.fail_on_load = fail_on_load
         self.fail_on_scale = fail_on_scale
 
@@ -838,8 +840,8 @@ class _FakeResidentPipe:
         self.register_to_config(encoder_hid_dim_type="ip_image_proj")
         self.set_attn_processor(
             {
-                "down.0.attn2.processor": types.SimpleNamespace(kind="ip", idx=0),
-                "up.0.attn2.processor": types.SimpleNamespace(kind="ip", idx=1),
+                "down.0.attn2.processor": types.SimpleNamespace(kind="ip", idx=0, scale=[1.0]),
+                "up.0.attn2.processor": types.SimpleNamespace(kind="ip", idx=1, scale=[1.0]),
             }
         )
 
@@ -853,7 +855,15 @@ class _FakeResidentPipe:
     def set_ip_adapter_scale(self, scale: Any) -> None:
         if self.fail_on_scale and scale != 0.0:
             raise RuntimeError("Simulated scale failure")
+        self.scale_calls.append(scale)
         self.current_scale = scale
+        for proc in self._procs.values():
+            if hasattr(proc, "scale"):
+                if isinstance(proc.scale, list):
+                    val = float(scale) if isinstance(scale, (int, float)) else 1.0
+                    proc.scale = [val] * len(proc.scale)
+                else:
+                    proc.scale = float(scale) if isinstance(scale, (int, float)) else 1.0
 
     def prepare_ip_adapter_image_embeds(
         self,
@@ -970,12 +980,18 @@ class TestResidentIpAdapterAndEmbedCache(unittest.TestCase):
                 self.assertIs(pipe.attn_processors[k], bp)
             self.assertIsNone(pipe.encoder_hid_proj)
             self.assertIsNone(pipe.config["encoder_hid_dim_type"])
-            self.assertEqual(pipe.current_scale, 0.0)
+            # Detached IP processors have their `.scale` zeroed directly without
+            # invoking a redundant `pipe.set_ip_adapter_scale(0.0)` walk on detach.
+            assert mgr._ip_attn_processors is not None
+            for ip_proc in mgr._ip_attn_processors.values():
+                self.assertEqual(ip_proc.scale, [0.0])
 
         self.assertEqual(pipe.load_count, 1)
         self.assertEqual(pipe.unload_count, 0)
         self.assertEqual(pipe.encode_count, 1)
         self.assertEqual(pipe.pipe_to_count, 0)
+        self.assertEqual(len(pipe.scale_calls), 12)
+        self.assertNotIn(0.0, pipe.scale_calls)
         self.assertTrue(pipe.last_load_kwargs["low_cpu_mem_usage"])
         self.assertEqual(guard.cache_hits, 11)
         self.assertEqual(guard.cache_misses, 1)
@@ -1245,6 +1261,312 @@ class TestResidentIpAdapterAndEmbedCache(unittest.TestCase):
         self.assertIsNone(silent_pipe.unet.config.encoder_hid_dim_type)
         silent_mgr.attach(silent_pipe, 0.6)
         self.assertEqual(silent_pipe.unet.config.encoder_hid_dim_type, "ip_image_proj")
+
+    def test_configmixin_getattr_never_triggered_and_detach_skips_scale_walk(self) -> None:
+        """Regression test for Issue #149 Wave 3 v2 findings on Diffusers 0.33.1.
+
+        1. Verifies zero `ConfigMixin.__getattr__` deprecation warnings/calls when
+           `unet.config` is present across `ensure_loaded -> attach -> detach -> attach -> detach`
+           and full `MaterialReferenceIsolationGuard.isolate` cycles.
+        2. Verifies `ResidentIpAdapterManager.detach()` skips the redundant
+           `pipe.set_ip_adapter_scale(0.0)` walk when base UNet processors are swapped back,
+           while directly zeroing `.scale` (preserving list length for Diffusers
+           `IPAdapterAttnProcessor2_0`) and falling back to `pipe.set_ip_adapter_scale(0.0)`
+           only if restoring base processors raises.
+        3. Verifies non-`ConfigMixin` UNets (no `config` object) and UNets with a direct
+           `unet.__dict__["encoder_hid_dim_type"]` still synchronize cleanly.
+        """
+
+        class _DiffusersFrozenDict(dict):
+            def __setitem__(self, key: Any, value: Any) -> None:
+                raise TypeError("FrozenDict does not support item assignment")
+
+            def __getattr__(self, name: str) -> Any:
+                if name in self:
+                    return self[name]
+                raise AttributeError(f"FrozenDict has no attribute {name!r}")
+
+        class _ConfigMixinUNetStub:
+            """Mirrors Diffusers 0.33.1 `ConfigMixin.__getattr__` FutureWarning behavior."""
+
+            def __init__(self, *, fail_on_base_restore: bool = False) -> None:
+                self.base_procs = {
+                    "down_blocks.1.attentions.0.attn2.processor": types.SimpleNamespace(
+                        kind="base", idx=0
+                    ),
+                    "mid_block.attentions.0.attn2.processor": types.SimpleNamespace(
+                        kind="base", idx=1
+                    ),
+                    "up_blocks.0.attentions.0.attn2.processor": types.SimpleNamespace(
+                        kind="base", idx=2
+                    ),
+                }
+                self._procs = dict(self.base_procs)
+                self.encoder_hid_proj: Any = None
+                self._internal_dict = _DiffusersFrozenDict(encoder_hid_dim_type=None)
+                self.deprecated_getattr_calls: list[str] = []
+                self.fail_on_base_restore = fail_on_base_restore
+
+            @property
+            def config(self) -> _DiffusersFrozenDict:
+                return self._internal_dict
+
+            @property
+            def attn_processors(self) -> dict[str, Any]:
+                return dict(self._procs)
+
+            def register_to_config(self, **kwargs: Any) -> None:
+                merged = dict(self._internal_dict)
+                merged.update(kwargs)
+                self._internal_dict = _DiffusersFrozenDict(merged)
+
+            def set_attn_processor(self, processor: dict[str, Any]) -> None:
+                if self.fail_on_base_restore and any(
+                    v is bp for v in processor.values() for bp in self.base_procs.values()
+                ):
+                    raise RuntimeError("Simulated base processor restore failure")
+                new_procs = {}
+                for k in list(self._procs.keys()):
+                    new_procs[k] = processor.pop(k)
+                self._procs = new_procs
+
+            def __getattr__(self, name: str) -> Any:
+                internal = self.__dict__.get("_internal_dict")
+                if internal is not None and name in internal:
+                    self.deprecated_getattr_calls.append(name)
+                    warnings.warn(
+                        f"Accessing config attribute `{name}` directly via "
+                        f"'{type(self).__name__}' object attribute is deprecated.",
+                        FutureWarning,
+                        stacklevel=2,
+                    )
+                    return internal[name]
+                raise AttributeError(
+                    f"'{type(self).__name__}' object has no attribute '{name}'"
+                )
+
+        class _ConfigMixinPipeStub:
+            def __init__(self, *, fail_on_base_restore: bool = False) -> None:
+                self.unet = _ConfigMixinUNetStub(fail_on_base_restore=fail_on_base_restore)
+                self.image_encoder: Any = None
+                self.load_count = 0
+                self.encode_count = 0
+                self.scale_calls: list[Any] = []
+                self.ip_procs: dict[str, Any] = {}
+
+            def load_ip_adapter(
+                self,
+                repo: str,
+                *,
+                subfolder: str = "",
+                weight_name: str = "",
+                local_files_only: bool = False,
+                low_cpu_mem_usage: bool = False,
+            ) -> None:
+                self.load_count += 1
+                self.image_encoder = types.SimpleNamespace(
+                    kind="clip", device="cuda:0", dtype="bf16"
+                )
+                self.unet.encoder_hid_proj = types.SimpleNamespace(
+                    kind="ip_proj", device="cuda:0", dtype="bf16"
+                )
+                setattr(self.unet.config, "encoder_hid_dim_type", "ip_image_proj")
+                self.ip_procs = {
+                    # List scale (Diffusers IPAdapterAttnProcessor2_0 contract) + scalar + base shared
+                    "down_blocks.1.attentions.0.attn2.processor": types.SimpleNamespace(
+                        kind="ip", scale=[1.0]
+                    ),
+                    "mid_block.attentions.0.attn2.processor": types.SimpleNamespace(
+                        kind="ip", scale=[1.0, 0.5]
+                    ),
+                    "up_blocks.0.attentions.0.attn2.processor": types.SimpleNamespace(
+                        kind="ip_scalar", scale=1.0
+                    ),
+                }
+                self.unet.set_attn_processor(dict(self.ip_procs))
+
+            def set_ip_adapter_scale(self, scale: Any) -> None:
+                self.scale_calls.append(scale)
+                for proc in self.unet.attn_processors.values():
+                    if not hasattr(proc, "scale"):
+                        continue
+                    if isinstance(proc.scale, list):
+                        # Mirror Diffusers 0.33.1 length check: len(proc.scale) must survive detach!
+                        if len(proc.scale) < 1:
+                            raise ValueError("Corrupted empty IP-Adapter scale list")
+                        if isinstance(scale, (int, float)):
+                            proc.scale = [float(scale)] * len(proc.scale)
+                        elif isinstance(scale, dict):
+                            proc.scale = [0.55] * len(proc.scale)
+                    elif isinstance(scale, (int, float)):
+                        proc.scale = float(scale)
+
+            def prepare_ip_adapter_image_embeds(
+                self,
+                ip_adapter_image: Any,
+                ip_adapter_image_embeds: Any,
+                device: Any,
+                num_images_per_prompt: int,
+                do_classifier_free_guidance: bool,
+            ) -> list[_FakeResidentTensor]:
+                self.encode_count += 1
+                return [_FakeResidentTensor(f"cm-emb-{self.encode_count}", size_bytes=512)]
+
+            def __call__(self, *, ip_adapter_image_embeds: Any = None) -> None:
+                return None
+
+        # 0) Sanity-check the stub itself: direct getattr/hasattr MUST raise FutureWarning
+        #    under error filter, proving the regression test is non-vacuous.
+        canary_unet = _ConfigMixinUNetStub()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            with self.assertRaises(FutureWarning):
+                _ = getattr(canary_unet, "encoder_hid_dim_type", None)
+            with self.assertRaises(FutureWarning):
+                _ = hasattr(canary_unet, "encoder_hid_dim_type")
+        self.assertEqual(
+            canary_unet.deprecated_getattr_calls,
+            ["encoder_hid_dim_type", "encoder_hid_dim_type"],
+        )
+
+        # 1) Full ResidentIpAdapterManager lifecycle under strict FutureWarning -> error filter
+        pipe = _ConfigMixinPipeStub()
+        mgr = ResidentIpAdapterManager()
+        mgr.bind_pipeline(pipe)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("error", FutureWarning)
+
+            supported, _ = mgr.ensure_loaded(pipe, device="cuda:0", torch_dtype="bf16")
+            self.assertTrue(supported)
+            self.assertEqual(pipe.unet.config.encoder_hid_dim_type, "ip_image_proj")
+
+            # attach #1 -> detach #1 -> attach #2 -> detach #2
+            mgr.attach(pipe, 0.75)
+            self.assertEqual(
+                pipe.ip_procs["down_blocks.1.attentions.0.attn2.processor"].scale, [0.75]
+            )
+            self.assertEqual(
+                pipe.ip_procs["mid_block.attentions.0.attn2.processor"].scale, [0.75, 0.75]
+            )
+            self.assertEqual(
+                pipe.ip_procs["up_blocks.0.attentions.0.attn2.processor"].scale, 0.75
+            )
+
+            mgr.detach(pipe)
+            self.assertIsNone(pipe.unet.config.encoder_hid_dim_type)
+            self.assertIsNone(pipe.unet.config.get("encoder_hid_dim_type"))
+            self.assertIsNone(pipe.unet.encoder_hid_proj)
+            for k, bp in pipe.unet.base_procs.items():
+                self.assertIs(pipe.unet.attn_processors[k], bp)
+            # Scales zeroed directly in-place while preserving list lengths
+            self.assertEqual(
+                pipe.ip_procs["down_blocks.1.attentions.0.attn2.processor"].scale, [0.0]
+            )
+            self.assertEqual(
+                pipe.ip_procs["mid_block.attentions.0.attn2.processor"].scale, [0.0, 0.0]
+            )
+            self.assertEqual(
+                pipe.ip_procs["up_blocks.0.attentions.0.attn2.processor"].scale, 0.0
+            )
+
+            mgr.attach(pipe, {"up": {"block_0": [0.0, 0.55, 0.0]}})
+            self.assertEqual(pipe.unet.config.encoder_hid_dim_type, "ip_image_proj")
+            self.assertEqual(
+                pipe.ip_procs["down_blocks.1.attentions.0.attn2.processor"].scale, [0.55]
+            )
+
+            mgr.detach(pipe)
+            self.assertIsNone(pipe.unet.config.encoder_hid_dim_type)
+            self.assertIsNone(pipe.unet.config.get("encoder_hid_dim_type"))
+            self.assertEqual(
+                pipe.ip_procs["down_blocks.1.attentions.0.attn2.processor"].scale, [0.0]
+            )
+            self.assertEqual(
+                pipe.ip_procs["mid_block.attentions.0.attn2.processor"].scale, [0.0, 0.0]
+            )
+            self.assertEqual(
+                pipe.ip_procs["up_blocks.0.attentions.0.attn2.processor"].scale, 0.0
+            )
+
+        self.assertEqual(caught, [])
+        self.assertEqual(pipe.unet.deprecated_getattr_calls, [])
+        self.assertNotIn("encoder_hid_dim_type", pipe.unet.__dict__)
+        # `set_ip_adapter_scale` called ONLY on the 2 attach() calls — never on detach()!
+        self.assertEqual(
+            pipe.scale_calls,
+            [0.75, {"up": {"block_0": [0.0, 0.55, 0.0]}}],
+        )
+
+        # 2) Full MaterialReferenceIsolationGuard passes under strict FutureWarning -> error filter
+        guard_pipe = _ConfigMixinPipeStub()
+        guard_mgr = ResidentIpAdapterManager()
+        guard_mgr.bind_pipeline(guard_pipe)
+        ref_spec = MaterialReferenceSpec(
+            image=_make_rgba_image(8, 8, (180, 90, 45, 255)),
+            mode="style",
+            weight=0.6,
+        )
+        res_ref = ResolvedRegionReference(region_id="mat_wood", source="material", reference=ref_spec)
+        res_none = ResolvedRegionReference(region_id="mat_plain", source="none", reference=None)
+        guard = prepare_material_reference_isolation_guard(
+            guard_pipe,
+            method="instantstyle",
+            resident_manager=guard_mgr,
+            device="cuda:0",
+            torch_dtype="bf16",
+            dtype_key="bf16",
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            for step_ref in (res_ref, res_ref, res_none, res_ref):
+                with guard.isolate(step_ref) as ctx:
+                    if step_ref.source == "none":
+                        self.assertIsNone(guard_pipe.unet.config.encoder_hid_dim_type)
+                    else:
+                        self.assertEqual(
+                            guard_pipe.unet.config.encoder_hid_dim_type, "ip_image_proj"
+                        )
+                        guard_pipe(**ctx.call_kwargs())
+        self.assertEqual(guard_pipe.unet.deprecated_getattr_calls, [])
+        self.assertNotIn("encoder_hid_dim_type", guard_pipe.unet.__dict__)
+        self.assertEqual(len(guard_pipe.scale_calls), 3)
+        self.assertNotIn(0.0, guard_pipe.scale_calls)
+
+        # 3) Defensive fallback: if restoring base processors raises during detach(),
+        #    detach() falls back to `pipe.set_ip_adapter_scale(0.0)` before re-raising.
+        broken_pipe = _ConfigMixinPipeStub(fail_on_base_restore=True)
+        broken_mgr = ResidentIpAdapterManager()
+        broken_mgr.ensure_loaded(broken_pipe, device="cuda:0", torch_dtype="bf16")
+        broken_mgr.attach(broken_pipe, 0.8)
+        with self.assertRaises(RuntimeError):
+            broken_mgr.detach(broken_pipe)
+        self.assertEqual(broken_pipe.scale_calls, [0.8, 0.0])
+
+        # 4) Non-ConfigMixin UNets (no `config` object) & UNets with direct instance attr
+        #    in `unet.__dict__` still synchronize cleanly without warnings.
+        no_cfg_unet = types.SimpleNamespace(encoder_hid_dim_type=None)
+        mat_ref_mod._set_encoder_hid_dim_type(no_cfg_unet, "ip_image_proj")
+        self.assertEqual(mat_ref_mod._get_encoder_hid_dim_type(no_cfg_unet), "ip_image_proj")
+        self.assertEqual(no_cfg_unet.encoder_hid_dim_type, "ip_image_proj")
+        mat_ref_mod._set_encoder_hid_dim_type(no_cfg_unet, None)
+        self.assertIsNone(mat_ref_mod._get_encoder_hid_dim_type(no_cfg_unet))
+        self.assertIsNone(no_cfg_unet.encoder_hid_dim_type)
+
+        direct_unet = _ConfigMixinUNetStub()
+        direct_unet.__dict__["encoder_hid_dim_type"] = "legacy_direct"
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            self.assertEqual(
+                mat_ref_mod._get_encoder_hid_dim_type(direct_unet), "legacy_direct"
+            )
+            mat_ref_mod._set_encoder_hid_dim_type(direct_unet, "ip_image_proj")
+            self.assertEqual(direct_unet.__dict__["encoder_hid_dim_type"], "ip_image_proj")
+            self.assertEqual(direct_unet.config.encoder_hid_dim_type, "ip_image_proj")
+            mat_ref_mod._set_encoder_hid_dim_type(direct_unet, None)
+            self.assertIsNone(direct_unet.__dict__["encoder_hid_dim_type"])
+            self.assertIsNone(direct_unet.config.encoder_hid_dim_type)
+        self.assertEqual(direct_unet.deprecated_getattr_calls, [])
 
 
 if __name__ == "__main__":

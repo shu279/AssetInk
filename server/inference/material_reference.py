@@ -718,17 +718,34 @@ def _pipe_supports_embed_cache(pipe: Any) -> bool:
     return _pipe_accepts_kwarg(pipe, "ip_adapter_image_embeds")
 
 
+def _get_instance_dict(obj: Any) -> Mapping[str, Any] | None:
+    try:
+        raw_dict = object.__getattribute__(obj, "__dict__")
+    except Exception:
+        return None
+    return raw_dict if isinstance(raw_dict, Mapping) else None
+
+
+def _get_unet_internal_dict(
+    unet: Any, raw_unet_dict: Mapping[str, Any] | None = None
+) -> Any:
+    if raw_unet_dict is not None:
+        if "_internal_dict" in raw_unet_dict:
+            return raw_unet_dict["_internal_dict"]
+        if hasattr(type(unet), "_internal_dict"):
+            return getattr(unet, "_internal_dict", None)
+        return None
+    return getattr(unet, "_internal_dict", None)
+
+
 def _get_encoder_hid_dim_type(unet: Any) -> Any:
     cfg = getattr(unet, "config", None)
     if cfg is not None:
         attr_val = getattr(cfg, "encoder_hid_dim_type", None)
         if attr_val is not None:
             return attr_val
-        try:
-            cfg_dict = object.__getattribute__(cfg, "__dict__")
-        except Exception:
-            cfg_dict = None
-        if isinstance(cfg_dict, Mapping):
+        cfg_dict = _get_instance_dict(cfg)
+        if cfg_dict is not None:
             dict_attr_val = cfg_dict.get("encoder_hid_dim_type")
             if dict_attr_val is not None:
                 return dict_attr_val
@@ -736,16 +753,14 @@ def _get_encoder_hid_dim_type(unet: Any) -> Any:
             map_val = cfg.get("encoder_hid_dim_type")
             if map_val is not None:
                 return map_val
-    internal_dict = getattr(unet, "_internal_dict", None)
+    raw_unet_dict = _get_instance_dict(unet)
+    internal_dict = _get_unet_internal_dict(unet, raw_unet_dict)
     if internal_dict is not None and internal_dict is not cfg:
         attr_val = getattr(internal_dict, "encoder_hid_dim_type", None)
         if attr_val is not None:
             return attr_val
-        try:
-            raw_internal_dict = object.__getattribute__(internal_dict, "__dict__")
-        except Exception:
-            raw_internal_dict = None
-        if isinstance(raw_internal_dict, Mapping):
+        raw_internal_dict = _get_instance_dict(internal_dict)
+        if raw_internal_dict is not None:
             dict_attr_val = raw_internal_dict.get("encoder_hid_dim_type")
             if dict_attr_val is not None:
                 return dict_attr_val
@@ -753,7 +768,14 @@ def _get_encoder_hid_dim_type(unet: Any) -> Any:
             map_val = internal_dict.get("encoder_hid_dim_type")
             if map_val is not None:
                 return map_val
-    return getattr(unet, "encoder_hid_dim_type", None)
+    # Only read a direct UNet attribute when it is actually stored in `unet.__dict__`
+    # or when `unet` has no config object at all; never invoke Diffusers
+    # `ConfigMixin.__getattr__` (which emits a FutureWarning on direct config access).
+    if raw_unet_dict is not None and "encoder_hid_dim_type" in raw_unet_dict:
+        return raw_unet_dict["encoder_hid_dim_type"]
+    if cfg is None and internal_dict is None:
+        return getattr(unet, "encoder_hid_dim_type", None)
+    return None
 
 
 def _sync_config_obj_encoder_hid_dim_type(obj: Any, value: Any) -> None:
@@ -788,11 +810,21 @@ def _set_encoder_hid_dim_type(unet: Any, value: Any) -> None:
     cfg = getattr(unet, "config", None)
     _sync_config_obj_encoder_hid_dim_type(cfg, value)
 
-    internal_dict = getattr(unet, "_internal_dict", None)
+    raw_unet_dict = _get_instance_dict(unet)
+    internal_dict = _get_unet_internal_dict(unet, raw_unet_dict)
     if internal_dict is not None and internal_dict is not cfg:
         _sync_config_obj_encoder_hid_dim_type(internal_dict, value)
 
-    if hasattr(unet, "encoder_hid_dim_type"):
+    # Never call `hasattr(unet, "encoder_hid_dim_type")` when `unet.config` is present:
+    # Diffusers `ConfigMixin.__getattr__` intercepts it and emits a FutureWarning.
+    has_direct_attr = (
+        raw_unet_dict is not None and "encoder_hid_dim_type" in raw_unet_dict
+    )
+    if has_direct_attr or (
+        cfg is None
+        and internal_dict is None
+        and hasattr(unet, "encoder_hid_dim_type")
+    ):
         try:
             setattr(unet, "encoder_hid_dim_type", value)
         except Exception:
@@ -815,6 +847,52 @@ def _set_encoder_hid_dim_type(unet: Any, value: Any) -> None:
                 "Failed to update unet.config['encoder_hid_dim_type']: "
                 f"expected {value!r}, got {_get_encoder_hid_dim_type(unet)!r}"
             )
+
+
+def _zero_detached_ip_processor_scales(
+    base_procs: Mapping[str, Any] | None,
+    ip_procs: Mapping[str, Any] | None,
+) -> None:
+    """Zero `.scale` on detached IP-Adapter processors in O(N) without Diffusers' recursive walk.
+
+    Preserves `list[float]` length on Diffusers `IPAdapterAttnProcessor2_0` so subsequent
+    `pipe.set_ip_adapter_scale(scale)` calls always see the expected adapter count.
+    """
+    if not ip_procs:
+        return
+    base_ids = {id(proc) for proc in base_procs.values()} if base_procs else set()
+    seen_ids: set[int] = set()
+    for proc in ip_procs.values():
+        pid = id(proc)
+        if pid in base_ids or pid in seen_ids:
+            continue
+        seen_ids.add(pid)
+        raw_dict = _get_instance_dict(proc)
+        if raw_dict is not None and "scale" in raw_dict:
+            cur = raw_dict["scale"]
+        elif hasattr(type(proc), "scale") or (
+            raw_dict is None and hasattr(proc, "scale")
+        ):
+            cur = getattr(proc, "scale", None)
+        else:
+            continue
+        try:
+            if isinstance(cur, list):
+                if all(
+                    isinstance(item, (int, float)) and not isinstance(item, bool)
+                    for item in cur
+                ):
+                    proc.scale = [0.0] * len(cur)
+            elif isinstance(cur, tuple):
+                if all(
+                    isinstance(item, (int, float)) and not isinstance(item, bool)
+                    for item in cur
+                ):
+                    proc.scale = tuple(0.0 for _ in cur)
+            elif isinstance(cur, (int, float)) and not isinstance(cur, bool):
+                proc.scale = 0.0
+        except Exception:
+            pass
 
 
 def _devices_match(actual: Any, target: Any) -> bool:
@@ -1383,16 +1461,13 @@ class ResidentIpAdapterManager:
                     # encoder_hid_proj without exposing encoder_hid_dim_type.
                     for candidate in (
                         getattr(unet, "config", None),
-                        getattr(unet, "_internal_dict", None),
+                        _get_unet_internal_dict(unet, _get_instance_dict(unet)),
                         unet,
                     ):
                         if candidate is None:
                             continue
-                        try:
-                            raw_dict = object.__getattribute__(candidate, "__dict__")
-                        except Exception:
-                            raw_dict = None
-                        if isinstance(raw_dict, Mapping):
+                        raw_dict = _get_instance_dict(candidate)
+                        if raw_dict is not None:
                             found = raw_dict.get("encoder_hid_dim_type")
                             if found is not None:
                                 ip_dim_type = found
@@ -1449,7 +1524,23 @@ class ResidentIpAdapterManager:
                 self._attached = False
                 return 0.0
             t0 = time.perf_counter()
+            unet = pipe.unet
             try:
+                # Swap directly back to untouched base UNet processors (zero IP-Adapter
+                # weights) without running Diffusers' ~50ms recursive
+                # `pipe.set_ip_adapter_scale(0.0)` module walk, then zero `.scale` on
+                # the detached IP processors directly in O(N) (<0.1ms). `attach()`
+                # always sets the per-pass scale explicitly before every IP pass.
+                unet.set_attn_processor(dict(self._base_attn_processors))
+                unet.encoder_hid_proj = self._base_encoder_hid_proj
+                _set_encoder_hid_dim_type(unet, self._base_encoder_hid_dim_type)
+                _zero_detached_ip_processor_scales(
+                    self._base_attn_processors, self._ip_attn_processors
+                )
+                self._attached = False
+            except BaseException:
+                # Defensive fallback: if restoring base UNet processors fails while
+                # attached, zero scale via the pipeline API before propagating.
                 if (
                     self._attached
                     and hasattr(pipe, "set_ip_adapter_scale")
@@ -1459,12 +1550,7 @@ class ResidentIpAdapterManager:
                         pipe.set_ip_adapter_scale(0.0)
                     except Exception:
                         pass
-            finally:
-                unet = pipe.unet
-                unet.set_attn_processor(dict(self._base_attn_processors))
-                unet.encoder_hid_proj = self._base_encoder_hid_proj
-                _set_encoder_hid_dim_type(unet, self._base_encoder_hid_dim_type)
-                self._attached = False
+                raise
             return (time.perf_counter() - t0) * 1000.0
 
     def preload(
