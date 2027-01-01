@@ -25,6 +25,7 @@ Implements:
 
 from __future__ import annotations
 
+import ast
 from collections import deque
 from dataclasses import dataclass, field
 import json
@@ -80,25 +81,147 @@ _CLAUSE_SPLIT_RE = re.compile(r"[、。，．,.;；/\／\n\r\t・]+")
 _PUNCT_STRIP_RE = re.compile(
     r"[\s、。，．,.;；:：!！?？/\／\\\-‐‑–—―・'\"「」『』【】（）()\[\]{}]+",
 )
-_LEADING_BULLET_RE = re.compile(r"^\s*(?:[-*•・]|[0-9]+[.)．、:：])\s*")
+_LEADING_BULLET_RE = re.compile(r"^\s*(?:[-*•・▪▸]|(?:\d{1,2}|[①-⑨])[.)．、:：])\s*")
+_LIST_ITEM_LINE_RE = re.compile(
+    r"^\s*(?:(?:[-*•▪▸]\s+)|(?:・\s*)|(?:\d{1,2}[.)．、]\s*)|(?:[①-⑨]\s*))(.+?)\s*$"
+)
+_QUOTED_LINE_RE = re.compile(
+    r'^\s*(?:"([^"]+)"|\'([^\']+)\'|「([^」]+)」|『([^』]+)』)\s*[,、，]?\s*$'
+)
 _WORD_TOKEN_RE = re.compile(r"[a-z0-9]+|[\u3040-\u309f\u30a0-\u30ff\u4e00-\u9fff]{1,2}")
+_PROSE_EXPLANATION_RE = re.compile(
+    r"(?:"
+    r"説明\s*[:：]|理由\s*[:：]|提案\s*[:：]|候補\s*[:：]|注意\s*[:：]|解説\s*[:：]|"
+    r"(?:です|ます|でしょう|ください|できます|なります|おすすめ|と思います|しましょう)(?:[。．!！?？]?$)|"
+    r"ための表現|がおすすめ|すると良い|を強調する|という印象|例えば|たとえば|"
+    r"\b(?:explanation|reason|suggestion|note|example|json)\s*:|"
+    r"\b(?:because|therefore|however|should|would|could|please|sorry|cannot|can't|"
+    r"here\s+are|you\s+can|you\s+should|this\s+will|this\s+adds|consider|i\s+suggest|"
+    r"i\s+recommend|for\s+example|hope\s+this|avoid|don't|do\s+not|never\s+use|"
+    r"make\s+sure|try\s+to|try\s+adding)\b"
+    r")",
+    re.IGNORECASE,
+)
 
-# Paired conflict sets: if `current_text` matches side A, candidates matching side B
-# are rejected as contradictions (and vice versa).
+# Frosted / matte glass vs bare transparent / crystal-clear / see-through glass.
+# Uses negative lookbehind on Japanese `透明` and English `transparent` so
+# `不透明な` (opaque), `半透明` (translucent), and `non-transparent` do not false-positive,
+# while `ぼんやり透ける` / `softly diffused` remain explicitly allowed.
+_FROSTED_GLASS_CUES: tuple[str, ...] = (
+    "すりガラス",
+    "曇りガラス",
+    "フロストガラス",
+    "マットガラス",
+    "マットなガラス",
+    "frosted glass",
+    "frosted",
+    "etched glass",
+    "sandblasted",
+    "matte glass",
+)
+_CLEAR_TRANSPARENT_GLASS_RE = re.compile(
+    r"(?<![不半])透明(?:な|の|感|ガラス)"
+    r"|透き通|クリアな|クリアガラス|澄んだガラス|鏡のような|鏡面"
+    r"|(?<!non-)(?<!non )(?<!semi-)(?<!semi )\btransparent\b"
+    r"|\bcrystal[\s-]+clear\b"
+    r"|\bclear\s+glass\b"
+    r"|\bsee[\s-]+through\b"
+    r"|\bmirror[\s-]+polished\b",
+    re.IGNORECASE,
+)
+
+# Material-family exclusivity rules (preventing vessel/body material drift such as
+# glass -> ceramic/wood/plastic/metal, wood -> metal/glass/ceramic, fabric/lace -> metal/stone/ceramic).
+_MATERIAL_FAMILY_PATTERNS: dict[str, re.Pattern[str]] = {
+    "glass": re.compile(
+        r"ガラス|硝子|クリスタル|水晶"
+        r"|\b(?:blown\s+glass|frosted\s+glass|etched\s+glass|sandblasted\s+glass|"
+        r"clear\s+glass|thick\s+glass|stained\s+glass|matte\s+glass|glass)\b"
+        r"|\bcrystal\b(?!\s*[- ]?\s*clear\b)",
+        re.IGNORECASE,
+    ),
+    "ceramic": re.compile(
+        r"陶器|磁器|陶磁器|セラミック|素焼き|粘土|土器|焼き?物"
+        r"|\b(?:ceramic|porcelain|stoneware|earthenware|terracotta|clay|pottery)\b",
+        re.IGNORECASE,
+    ),
+    "wood": re.compile(
+        r"木製|木材|木目|天然木|古木|白木|木箱|丸太|木の|木彫|合板|竹製|杉材?|檜|桧|ウォールナット|オーク|^木$"
+        r"|\b(?:wooden|wood\s+vial|wooden\s+flask|wood|timber|oak|walnut|mahogany|"
+        r"birch|cedar|pine|maple|plywood|hardwood|driftwood|rosewood)\b",
+        re.IGNORECASE,
+    ),
+    "plastic": re.compile(
+        r"プラスチック|プラ製|樹脂製|アクリル製|ビニール|ポリカーボネート"
+        r"|\b(?:plastic|acrylic|resin|vinyl|pvc|polymer|polycarbonate)\b",
+        re.IGNORECASE,
+    ),
+    "metal": re.compile(
+        r"金属製|鉄製|鋼製|真鍮製|青銅製|銅製|アルミ製|ステンレス製|銀製|金製|"
+        r"金属|メタリック|鋼鉄|スチール|アルミ|ステンレス|鍛鉄|アイアン|真鍮|青銅|鉄の|鋼の|鉄板"
+        r"|\b(?:metallic|metal|steel|iron|forged\s+iron|cast\s+iron|brass|bronze|"
+        r"copper|aluminum|aluminium|titanium|pewter|chrome|stainless)\b",
+        re.IGNORECASE,
+    ),
+    "fabric_lace": re.compile(
+        r"レース|布地|布製|生地|織物|シルク|絹|ベルベット|サテン|リネン|コットン|綿生地|ウール|羊毛|チュール|シフォン|フリル|(?<![配塗分財])布"
+        r"|\b(?:lace|fabric|cloth|textile|silk|velvet|linen|cotton|wool|chiffon|tulle|muslin|brocade)\b"
+        r"|\bsatin\b(?!\s+(?:sheen|finish|gloss|matte|surface))",
+        re.IGNORECASE,
+    ),
+    "stone": re.compile(
+        r"石材|岩石|岩肌|大理石|御影石|花崗岩|砂岩|石造|石壁|石畳|レンガ|煉瓦|石の|岩の|^石$|^岩$"
+        r"|\b(?:stone|marble|granite|slate|limestone|sandstone|concrete|brick|masonry|rock)\b",
+        re.IGNORECASE,
+    ),
+}
+
+# Small metal fittings/hardware (e.g. "brass clasp", "slender metallic prong setting",
+# "tarnished dark metal filigree trim") remain allowed on glass/wood/fabric unless the
+# candidate also describes a conflicting primary vessel/body material.
+_METAL_ACCESSORY_CUE_RE = re.compile(
+    r"留め具|金具|縁飾り|バックル|留め金|キャップ|口金|爪|枠|チェーン|鋲|リベット|蝶番"
+    r"|\b(?:clasp|buckle|hinge|prong|setting|filigree|trim|rim|cap|lid|collar|chain|"
+    r"ring|mount|fastener|hardware|stud|rivet|latch|catch|wire|frame)\b",
+    re.IGNORECASE,
+)
+_METAL_PRIMARY_BODY_RE = re.compile(
+    r"瓶|小瓶|薬瓶|壺|器|本体|表面|質感|仕上げ|棚|机|箱|杖|鎧|甲冑|剣|刃|盾|布|生地|ドレス|壁|板"
+    r"|\b(?:bottle|vial|flask|jar|jug|vessel|container|cup|mug|bowl|pot|vase|plate|"
+    r"armor|armour|blade|sword|shield|body|surface|finish|texture|wall|floor|shelf|"
+    r"table|box|chest|staff|handle|fabric|cloth|dress|gown|lace|curtain|sheet|mesh)\b",
+    re.IGNORECASE,
+)
+
+_MATERIAL_FAMILY_CONFLICTS: dict[str, frozenset[str]] = {
+    "glass": frozenset({"ceramic", "wood", "plastic", "metal", "stone"}),
+    "wood": frozenset({"metal", "glass", "ceramic", "plastic", "stone"}),
+    "fabric_lace": frozenset({"metal", "stone", "ceramic", "glass", "plastic", "wood"}),
+    "ceramic": frozenset({"glass", "wood", "fabric_lace", "metal", "plastic"}),
+    "metal": frozenset({"glass", "wood", "fabric_lace", "ceramic", "plastic"}),
+    "stone": frozenset({"fabric_lace", "glass", "wood", "plastic"}),
+    "plastic": frozenset({"glass", "wood", "fabric_lace", "ceramic", "metal", "stone"}),
+}
+
+# Paired conflict sets: if `current_text` (or `material_name`) matches side A,
+# candidates matching side B are rejected as contradictions (and vice versa).
 _CONTRADICTION_PAIRS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
     # Frosted / matte glass vs crystal-clear / mirror-glossy transparent glass
     (
-        ("すりガラス", "曇りガラス", "フロストガラス", "frosted glass", "frosted", "etched glass", "sandblasted"),
+        _FROSTED_GLASS_CUES,
         (
             "透明なガラス",
             "透き通ったガラス",
             "澄んだガラス",
             "クリアガラス",
+            "クリアな",
             "鏡のような",
             "鏡面",
             "clear glass",
             "crystal clear",
+            "crystal-clear",
             "transparent glass",
+            "see-through",
             "mirror-polished",
         ),
     ),
@@ -283,22 +406,104 @@ def _jaccard_similarity(a: str, b: str) -> float:
     return len(ta & tb) / len(union)
 
 
-def has_contradiction(candidate: str, current_text: str) -> bool:
-    """Return True if `candidate` contradicts explicit constraints in `current_text`."""
-    cand_norm = unicodedata.normalize("NFKC", candidate or "").lower()
-    text_norm = unicodedata.normalize("NFKC", current_text or "").lower()
-    if not cand_norm or not text_norm:
+def _is_metal_accessory_only(text_norm: str) -> bool:
+    """Return True when a metal cue describes only small fittings/hardware, not a vessel/body."""
+    return bool(_METAL_ACCESSORY_CUE_RE.search(text_norm)) and not bool(
+        _METAL_PRIMARY_BODY_RE.search(text_norm)
+    )
+
+
+def _detect_material_families(
+    text_norm: str,
+    *,
+    allow_metal_accessory_exemption: bool = False,
+) -> set[str]:
+    if not text_norm:
+        return set()
+    families: set[str] = set()
+    for family, pattern in _MATERIAL_FAMILY_PATTERNS.items():
+        if pattern.search(text_norm):
+            if (
+                family == "metal"
+                and allow_metal_accessory_exemption
+                and _is_metal_accessory_only(text_norm)
+            ):
+                continue
+            families.add(family)
+    return families
+
+
+def _resolve_active_material_families(text_norm: str, mat_norm: str) -> set[str]:
+    text_families = _detect_material_families(text_norm, allow_metal_accessory_exemption=True)
+    mat_families = _detect_material_families(mat_norm, allow_metal_accessory_exemption=False)
+    active = set(text_families)
+    for mf in mat_families:
+        # Let explicit material cues in current_text override conflicting cues in material_name.
+        if not any(mf in _MATERIAL_FAMILY_CONFLICTS.get(tf, frozenset()) for tf in text_families):
+            active.add(mf)
+    return active
+
+
+def has_contradiction(
+    candidate: str,
+    current_text: str,
+    material_name: str = "",
+) -> bool:
+    """Return True if `candidate` contradicts explicit constraints in `current_text` or `material_name`."""
+    cand_norm = unicodedata.normalize("NFKC", candidate or "").lower().strip()
+    text_norm = unicodedata.normalize("NFKC", current_text or "").lower().strip()
+    mat_norm = unicodedata.normalize("NFKC", material_name or "").lower().strip()
+    if not cand_norm or (not text_norm and not mat_norm):
         return False
 
+    # 1. Dedicated frosted/matte glass vs bare transparency check (regex-safe against 不透明/半透明).
+    text_frosted = any(term in text_norm for term in _FROSTED_GLASS_CUES)
+    text_clear = bool(_CLEAR_TRANSPARENT_GLASS_RE.search(text_norm))
+    mat_frosted = any(term in mat_norm for term in _FROSTED_GLASS_CUES)
+    mat_clear = bool(_CLEAR_TRANSPARENT_GLASS_RE.search(mat_norm))
+    cand_frosted = any(term in cand_norm for term in _FROSTED_GLASS_CUES)
+    cand_clear = bool(_CLEAR_TRANSPARENT_GLASS_RE.search(cand_norm))
+
+    if text_frosted and cand_clear and not text_clear:
+        return True
+    if text_clear and cand_frosted and not text_frosted:
+        return True
+    if mat_frosted and cand_clear and not mat_clear and not text_clear:
+        return True
+    if mat_clear and cand_frosted and not mat_frosted and not text_frosted:
+        return True
+
+    # 2. General paired constraint conflicts (matte/glossy, plain/patterned, opaque/sheer, styles).
     for group_a, group_b in _CONTRADICTION_PAIRS:
         text_has_a = any(term in text_norm for term in group_a)
         text_has_b = any(term in text_norm for term in group_b)
+        mat_has_a = any(term in mat_norm for term in group_a)
+        mat_has_b = any(term in mat_norm for term in group_b)
         cand_has_a = any(term in cand_norm for term in group_a)
         cand_has_b = any(term in cand_norm for term in group_b)
         if text_has_a and cand_has_b and not text_has_b:
             return True
         if text_has_b and cand_has_a and not text_has_a:
             return True
+        if mat_has_a and cand_has_b and not mat_has_b and not text_has_b:
+            return True
+        if mat_has_b and cand_has_a and not mat_has_a and not text_has_a:
+            return True
+
+    # 3. Symmetric material-family exclusivity (e.g., glass vs ceramic/wood/plastic/metal,
+    #    wood vs metal/glass/ceramic, fabric/lace vs metal/stone/ceramic).
+    active_families = _resolve_active_material_families(text_norm, mat_norm)
+    if active_families:
+        cand_families = _detect_material_families(
+            cand_norm,
+            allow_metal_accessory_exemption=True,
+        )
+        for ctx_family in active_families:
+            conflicting = _MATERIAL_FAMILY_CONFLICTS.get(ctx_family, frozenset())
+            for cand_family in cand_families:
+                if cand_family in conflicting and cand_family not in active_families:
+                    return True
+
     return False
 
 
@@ -351,10 +556,11 @@ def _clean_candidate_phrase(raw: str, *, max_length: int = 36) -> str | None:
         return None
     text = unicodedata.normalize("NFKC", raw).strip()
     text = _LEADING_BULLET_RE.sub("", text).strip()
+    text = re.sub(r"^\*\*(.+?)\*\*$", r"\1", text).strip()
     text = text.strip("\"'`「」『』[]()")
     text = re.sub(r"\s+", " ", text).strip()
     text = text.rstrip("、。,.!！?？;；")
-    if not text:
+    if len(text) < 2:
         return None
     if len(text) > max_length:
         return None
@@ -376,69 +582,273 @@ def _clean_candidate_phrase(raw: str, *, max_length: int = 36) -> str | None:
         )
     ):
         return None
+    if _PROSE_EXPLANATION_RE.search(text):
+        return None
     return text
 
 
-def parse_llm_suggestion_json(raw_text: str) -> list[str]:
-    """Strictly parse a JSON array of short strings from local LLM output.
-
-    Strips optional markdown code fences and locates the first balanced JSON
-    array if surrounded by incidental whitespace/tokens. Returns a list of raw
-    string items (empty list if unparseable).
-    """
-    if not isinstance(raw_text, str) or not raw_text.strip():
-        return []
-
-    text = raw_text.strip()
-    # Strip fenced markdown block if present (```json ... ```)
-    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", text, re.IGNORECASE)
-    if fence_match:
-        text = fence_match.group(1).strip()
-
-    parsed: Any = None
-    try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError:
-        # Locate first balanced `[ ... ]` JSON array substring.
-        start = text.find("[")
-        if start != -1:
-            depth = 0
-            in_str = False
-            escape = False
-            end = -1
-            for idx in range(start, len(text)):
-                ch = text[idx]
-                if escape:
-                    escape = False
-                    continue
-                if ch == "\\" and in_str:
-                    escape = True
-                    continue
-                if ch == '"':
-                    in_str = not in_str
-                    continue
-                if in_str:
-                    continue
-                if ch == "[":
-                    depth += 1
-                elif ch == "]":
-                    depth -= 1
-                    if depth == 0:
-                        end = idx
-                        break
-            if end != -1:
-                try:
-                    parsed = json.loads(text[start : end + 1])
-                except json.JSONDecodeError:
-                    parsed = None
-
+def _extract_string_list(parsed: Any) -> list[str]:
     if not isinstance(parsed, list):
         return []
-
     items: list[str] = []
     for entry in parsed:
         if isinstance(entry, str) and entry.strip():
             items.append(entry.strip())
+    return items
+
+
+def _iter_balanced_bracket_substrings(text: str) -> list[str]:
+    """Return balanced `[...]` substrings from `text`, respecting single & double quotes."""
+    results: list[str] = []
+    search_pos = 0
+    n = len(text)
+    while search_pos < n:
+        start = text.find("[", search_pos)
+        if start == -1:
+            break
+        depth = 0
+        in_str: str | None = None
+        escape = False
+        end = -1
+        for idx in range(start, n):
+            ch = text[idx]
+            if escape:
+                escape = False
+                continue
+            if ch == "\\" and in_str is not None:
+                escape = True
+                continue
+            if in_str is not None:
+                if ch == in_str:
+                    in_str = None
+                continue
+            if ch in ('"', "'"):
+                in_str = ch
+                continue
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    end = idx
+                    break
+        if end != -1:
+            results.append(text[start : end + 1])
+            search_pos = end + 1
+        else:
+            search_pos = start + 1
+    return results
+
+
+def _normalize_array_syntax(bracket_text: str) -> str:
+    """Repair common minor LLM JSON array syntax quirks (smart quotes, JP commas, trailing commas)."""
+    s = bracket_text.strip()
+    s = s.replace("\u201c", '"').replace("\u201d", '"')
+    s = s.replace("\u2018", "'").replace("\u2019", "'")
+    # Convert Japanese corner-bracket array entries `[「a」, 「b」]` -> `["a", "b"]`
+    s = re.sub(r"([\[,、，]\s*)「([^」]+)」", r'\1"\2"', s)
+    # Convert Japanese commas between quoted items to ASCII JSON commas
+    s = re.sub(r'(["\'])\s*[、，]\s*(["\'])', r"\1, \2", s)
+    # Remove trailing commas immediately before closing `]`
+    s = re.sub(r",\s*\]", "]", s)
+    return s
+
+
+def _try_parse_repaired_array(bracket_text: str) -> list[str]:
+    """Attempt strict JSON, repaired JSON, and safe `ast.literal_eval` on an array substring."""
+    try:
+        items = _extract_string_list(json.loads(bracket_text))
+        if items:
+            return items
+    except json.JSONDecodeError:
+        pass
+
+    normalized = _normalize_array_syntax(bracket_text)
+    if normalized != bracket_text:
+        try:
+            items = _extract_string_list(json.loads(normalized))
+            if items:
+                return items
+        except json.JSONDecodeError:
+            pass
+
+    # Safely parse single-quoted / Python-style string list literals (e.g. ['a', 'b', 'c',]).
+    for candidate in (normalized, bracket_text):
+        try:
+            lit = ast.literal_eval(candidate)
+        except (SyntaxError, ValueError):
+            continue
+        if isinstance(lit, list) and lit and all(isinstance(x, str) for x in lit):
+            items = [x.strip() for x in lit if x.strip()]
+            if items:
+                return items
+    return []
+
+
+def _try_parse_truncated_array(text: str) -> list[str]:
+    """Recover items when an LLM JSON array was truncated before its closing `]`."""
+    start = text.find("[")
+    if start == -1:
+        return []
+    tail = text[start:].strip()
+    if "]" in tail:
+        return []
+    # Attempt 1: simply close the array after trimming trailing comma/whitespace.
+    closed = tail.rstrip(",、， \t\n\r") + "]"
+    items = _try_parse_repaired_array(closed)
+    if items:
+        return items
+    # Attempt 2: drop an incomplete trailing item after the last separator and close `]`.
+    for sep in (",", "、", "，"):
+        cut = tail.rfind(sep)
+        if cut > 1:
+            items = _try_parse_repaired_array(tail[:cut].rstrip() + "]")
+            if items:
+                return items
+    return []
+
+
+def _is_clean_recovered_list_item(raw_item: str) -> str | None:
+    """Validate an item extracted from a numbered/bulleted list, rejecting prose/explanations."""
+    item = unicodedata.normalize("NFKC", raw_item).strip()
+    item = re.sub(r"^\*\*(.+?)\*\*$", r"\1", item).strip()
+    item = item.rstrip(",、，").strip()
+    item = item.strip("\"'`「」『』").strip()
+    item = re.sub(r"\s+", " ", item).strip()
+    if not item or len(item) > 48:
+        return None
+    # Reject internal multi-sentence prose (`Sentence one. Sentence two`).
+    if re.search(r"[。.!?！？]\s*\S", item):
+        return None
+    # Reject labeled explanations (`Texture: ...`) or dash-separated commentary (`item - explanation`).
+    if ":" in item or "：" in item or re.search(r"\s+[-–—]\s+", item):
+        return None
+    if _PROSE_EXPLANATION_RE.search(item):
+        return None
+    if len(item.split()) > 8:
+        return None
+    cleaned = item.rstrip("、。,.!！?？;；").strip()
+    return cleaned if cleaned else None
+
+
+def _try_parse_clean_list_lines(text: str) -> list[str]:
+    """Recover a clean 2-5 line numbered/bulleted or quoted list when valid JSON is absent.
+
+    Strictly rejects multi-line prose paragraphs, explanatory sentences, or long essays.
+    """
+    raw_lines = [
+        ln.strip()
+        for ln in text.splitlines()
+        if ln.strip() and not ln.strip().startswith("```")
+    ]
+    if len(raw_lines) < 2 or len(raw_lines) > 6:
+        return []
+
+    # Case A: Clean quoted lines without surrounding brackets (all lines quoted).
+    quoted_items: list[str] = []
+    if all(_QUOTED_LINE_RE.match(ln) for ln in raw_lines):
+        for ln in raw_lines:
+            m = _QUOTED_LINE_RE.match(ln)
+            assert m is not None
+            val = next(g for g in m.groups() if g is not None)
+            cleaned = _is_clean_recovered_list_item(val)
+            if cleaned is None:
+                return []
+            quoted_items.append(cleaned)
+        return quoted_items if len(quoted_items) >= 2 else []
+
+    # Case B: Numbered or bulleted list with at most 1 short intro line BEFORE the list
+    # and zero interleaved or trailing prose lines.
+    first_item_idx = -1
+    for idx, ln in enumerate(raw_lines):
+        if _LIST_ITEM_LINE_RE.match(ln):
+            first_item_idx = idx
+            break
+    if first_item_idx == -1 or first_item_idx > 1:
+        return []
+    if first_item_idx == 1 and len(raw_lines[0]) > 64:
+        return []
+
+    list_lines = raw_lines[first_item_idx:]
+    if len(list_lines) < 2 or len(list_lines) > 5:
+        return []
+
+    recovered: list[str] = []
+    for ln in list_lines:
+        m = _LIST_ITEM_LINE_RE.match(ln)
+        if not m:
+            # Interleaved or trailing non-list prose -> reject as non-structured text.
+            return []
+        cleaned = _is_clean_recovered_list_item(m.group(1))
+        if cleaned is not None:
+            recovered.append(cleaned)
+
+    return recovered if len(recovered) >= 2 else []
+
+
+def parse_llm_suggestions_with_repair(raw_text: str) -> tuple[list[str], bool]:
+    """Parse local LLM suggestions into `(items, json_repaired)`.
+
+    - Returns `(items, False)` when `raw_text` is directly valid strict JSON array of strings.
+    - Returns `(items, True)` when minor formatting quirks were safely repaired
+      (markdown fences, prose-wrapped `[...]`, trailing commas, single-quoted Python list
+      literals, smart quotes / Japanese commas, truncated closing `]`, or clean numbered /
+      bulleted lists when valid JSON is absent).
+    - Returns `([], False)` for JSON objects, arbitrary prose, explanations, or empty output.
+    """
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        return [], False
+
+    stripped = raw_text.strip()
+
+    # 1. Strict JSON fast path (`json_repaired=False`).
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        parsed = None
+    else:
+        if isinstance(parsed, list):
+            return _extract_string_list(parsed), False
+        # Valid non-list JSON (e.g. `{"not": "an array"}`) is explicitly rejected.
+        return [], False
+
+    # 2. Markdown code fence extraction (`json_repaired=True`).
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", stripped, re.IGNORECASE)
+    candidate_sources: list[str] = []
+    if fence_match:
+        fenced_inner = fence_match.group(1).strip()
+        if fenced_inner:
+            items = _try_parse_repaired_array(fenced_inner)
+            if items:
+                return items, True
+            candidate_sources.append(fenced_inner)
+    candidate_sources.append(stripped)
+
+    # 3. Balanced `[...]` extraction + minor syntax repair (trailing commas, single quotes, etc.).
+    for src in candidate_sources:
+        for bracket_sub in _iter_balanced_bracket_substrings(src):
+            items = _try_parse_repaired_array(bracket_sub)
+            if items:
+                return items, True
+
+    # 4. Truncated array missing its closing `]`.
+    for src in candidate_sources:
+        items = _try_parse_truncated_array(src)
+        if items:
+            return items, True
+
+    # 5. Clean 2-5 line numbered/bulleted/quoted list fallback (strictly rejecting prose).
+    for src in candidate_sources:
+        items = _try_parse_clean_list_lines(src)
+        if items:
+            return items, True
+
+    return [], False
+
+
+def parse_llm_suggestion_json(raw_text: str) -> list[str]:
+    """Parse a JSON array (or safely repaired structured list) of short strings from local LLM output."""
+    items, _ = parse_llm_suggestions_with_repair(raw_text)
     return items
 
 
@@ -534,6 +944,7 @@ class PromptSuggestionResult:
     fallback_used: bool = False
     fallback_reason: str | None = None
     raw_candidate_count: int = SUGGESTION_COUNT
+    json_repaired: bool = False
 
     def __post_init__(self) -> None:
         if len(self.suggestions) != SUGGESTION_COUNT:
@@ -560,18 +971,119 @@ class PromptSuggestionResult:
             "fallback_used": bool(self.fallback_used),
             "fallback_reason": self.fallback_reason,
             "raw_candidate_count": int(self.raw_candidate_count),
+            "json_repaired": bool(self.json_repaired),
         }
+
+
+def _build_llm_constraints(request: PromptSuggestionRequest, target_lang: str) -> list[str]:
+    """Build concise, context-specific guardrails for local instruct LLMs (Qwen2.5-1.5B/3B)."""
+    is_ja = target_lang == "ja"
+    constraints: list[str] = [
+        (
+            f"前置き・説明・番号・コードブロックなしで、そのまま追記できる短い日本語表現3件（各{request.max_phrase_length}文字以内）のJSON配列だけを返す。"
+            if is_ja
+            else f"Return ONLY a raw JSON array of 3 short appendable English phrases (2-5 words, <= {request.max_phrase_length} chars each) with no preamble, bullets, markdown, or explanations."
+        )
+    ]
+
+    if request.current_text.strip() or request.previous_suggestions:
+        constraints.append(
+            "current_textやprevious_suggestionsの重複・言い換えを避け、異なる3観点の新しい細部を加える。"
+            if is_ja
+            else "Do not repeat or paraphrase current_text or previous_suggestions; provide 3 distinct facets."
+        )
+
+    if request.field_kind == "global":
+        if not request.current_text.strip():
+            constraints.append(
+                "特定の物や場面を書かず、互いに異なる画風だけを3つ提案する。"
+                if is_ja
+                else "Suggest 3 distinct art styles only without mentioning specific objects or scenes."
+            )
+        else:
+            constraints.append(
+                "既存の画風と矛盾させず、光・色調・陰影・筆致・質感など別の観点を掘り下げる。"
+                if is_ja
+                else "Keep the existing art style and deepen lighting, color palette, shading, brushwork, or surface grain."
+            )
+        return constraints
+
+    # Material field finish & material-family consistency constraints.
+    text_norm = unicodedata.normalize("NFKC", request.current_text or "").lower()
+    mat_norm = unicodedata.normalize("NFKC", request.material_name or "").lower()
+    combined = f"{text_norm} {mat_norm}".strip()
+
+    if any(cue in combined for cue in _FROSTED_GLASS_CUES):
+        constraints.append(
+            "すりガラス・曇りガラスの質感を保ち、「透明な」「透き通った」「クリアな」「鏡面」など矛盾する表現は使わない（ぼんやり透ける質感は可）。"
+            if is_ja
+            else "Keep frosted/matte glass finish; never suggest transparent, crystal-clear, clear glass, see-through, or mirror-polished (softly diffused glow is allowed)."
+        )
+    elif any(k in combined for k in ("マット", "つや消し", "ツヤ消し", "光沢なし", "matte", "non-reflective")):
+        constraints.append(
+            "マット・つや消しの質感を保ち、光沢・ツヤ・鏡面を提案しない。"
+            if is_ja
+            else "Keep matte finish; never suggest glossy, shiny, or mirror sheen."
+        )
+
+    if any(k in combined for k in ("無地", "模様なし", "柄なし", "unpatterned", "plain solid", "no pattern")):
+        constraints.append(
+            "無地・模様なしを保ち、花柄・刺繍・チェックなどの模様を提案しない。"
+            if is_ja
+            else "Keep unpatterned surface; never suggest floral, embroidered, or ornate patterns."
+        )
+
+    if any(k in combined for k in ("不透明", "透けない", "opaque")):
+        constraints.append(
+            "不透明を保ち、半透明・透け感・シアーを提案しない。"
+            if is_ja
+            else "Keep opaque finish; never suggest translucent, sheer, or see-through."
+        )
+
+    active_families = _resolve_active_material_families(text_norm, mat_norm)
+    family_hints_ja: dict[str, str] = {
+        "glass": "主材質のガラスを変えない（陶器・磁器・木製・プラスチック・金属製の本体は不可）。コルク栓・紙ラベル・麻紐・封蝋・真鍮の留め具などの付属品は可。",
+        "wood": "主材質の木を変えない（金属・ガラス・陶器・プラスチック製の本体は不可）。",
+        "fabric_lace": "主材質の布・レースを変えない（金属・石・陶器・ガラス・木に変えない）。",
+        "ceramic": "主材質の陶器・磁器を変えない（ガラス・木・金属・プラスチックに変えない）。",
+        "metal": "主材質の金属を変えない（木・ガラス・布・陶器に変えない）。",
+        "stone": "主材質の石材を変えない（布・レース・木・プラスチックに変えない）。",
+        "plastic": "主材質のプラスチックを変えない（ガラス・木・陶器・金属に変えない）。",
+    }
+    family_hints_en: dict[str, str] = {
+        "glass": "Preserve glass as the primary material (never switch to ceramic, porcelain, stoneware, clay, wooden, plastic, or metallic vessel). Accessories like cork stopper, parchment label, twine, wax seal, or brass clasp are allowed.",
+        "wood": "Preserve wood as the primary material (never switch to metal, glass, ceramic, or plastic).",
+        "fabric_lace": "Preserve fabric/lace as the primary material (never switch to metal, stone, ceramic, glass, or wood).",
+        "ceramic": "Preserve ceramic/porcelain as the primary material (never switch to glass, wood, metal, or plastic).",
+        "metal": "Preserve metal as the primary material (never switch to wood, glass, fabric, or ceramic).",
+        "stone": "Preserve stone as the primary material (never switch to fabric, lace, wood, or plastic).",
+        "plastic": "Preserve plastic as the primary material (never switch to glass, wood, ceramic, or metal).",
+    }
+    hints_map = family_hints_ja if is_ja else family_hints_en
+    for fam in sorted(active_families):
+        if fam in hints_map:
+            constraints.append(hints_map[fam])
+
+    return constraints
 
 
 def build_suggestion_messages(request: PromptSuggestionRequest) -> list[dict[str, str]]:
     """Build chat messages for a local instruct LLM using the Issue #158 template."""
     target_lang = request.resolved_language()
+    output_format = (
+        f'JSON文字列配列のみ3件（前置き・説明不要、各{request.max_phrase_length}文字以内の短い日本語）: ["案1", "案2", "案3"]'
+        if target_lang == "ja"
+        else f'Raw JSON array of exactly 3 short English strings (<= {request.max_phrase_length} chars, no preamble/markdown): ["idea 1", "idea 2", "idea 3"]'
+    )
     user_payload: dict[str, Any] = {
         "field_kind": request.field_kind,
         "current_text": request.current_text,
         "previous_suggestions": list(request.previous_suggestions),
         "user_language": request.user_language,
         "target_language": target_lang,
+        "max_phrase_length": request.max_phrase_length,
+        "output_format": output_format,
+        "constraints": _build_llm_constraints(request, target_lang),
     }
     if request.field_kind == "material":
         user_payload["material_name"] = request.material_name
@@ -1169,7 +1681,11 @@ def _select_three_diverse(
             low = cleaned.lower()
             if any(noun in low for noun in _FORBIDDEN_EMPTY_GLOBAL_NOUNS):
                 return False
-        if has_contradiction(cleaned, request.current_text):
+        if has_contradiction(
+            cleaned,
+            request.current_text,
+            material_name=request.material_name,
+        ):
             return False
         if is_duplicate_or_paraphrase(
             cleaned,
@@ -1216,6 +1732,7 @@ def sanitize_and_select_suggestions(
     is_empty_global = (
         request.field_kind == "global" and not request.current_text.strip()
     )
+    target_lang = request.resolved_language()
     chosen: list[str] = []
     for raw in candidates:
         if len(chosen) >= SUGGESTION_COUNT:
@@ -1223,11 +1740,20 @@ def sanitize_and_select_suggestions(
         cleaned = _clean_candidate_phrase(raw, max_length=request.max_phrase_length)
         if not cleaned:
             continue
+        is_jp = contains_japanese(cleaned)
+        if target_lang == "ja" and not is_jp:
+            continue
+        if target_lang == "en" and (is_jp or not _LATIN_CHAR_RE.search(cleaned)):
+            continue
         if is_empty_global and any(
             noun in cleaned.lower() for noun in _FORBIDDEN_EMPTY_GLOBAL_NOUNS
         ):
             continue
-        if has_contradiction(cleaned, request.current_text):
+        if has_contradiction(
+            cleaned,
+            request.current_text,
+            material_name=request.material_name,
+        ):
             continue
         if is_duplicate_or_paraphrase(
             cleaned,
@@ -1719,7 +2245,7 @@ class LocalTransformersPromptSuggester:
             prompt_text = self._format_prompt(messages)
             raw_text, latency_ms, vram_mb = self._generate_raw_text(prompt_text)
 
-        raw_items = parse_llm_suggestion_json(raw_text)
+        raw_items, json_repaired = parse_llm_suggestions_with_repair(raw_text)
         suggestions, fallback_used, fallback_reason = sanitize_and_select_suggestions(
             raw_items,
             request,
@@ -1736,6 +2262,7 @@ class LocalTransformersPromptSuggester:
             fallback_used=fallback_used,
             fallback_reason=fallback_reason,
             raw_candidate_count=len(raw_items),
+            json_repaired=json_repaired,
         )
 
 
@@ -1779,7 +2306,13 @@ def evaluate_suggestion_quality(
         seen_keys.add(key)
 
     contradiction_count = sum(
-        1 for phrase in items if has_contradiction(phrase, request.current_text)
+        1
+        for phrase in items
+        if has_contradiction(
+            phrase,
+            request.current_text,
+            material_name=request.material_name,
+        )
     )
 
     lang_matches = 0

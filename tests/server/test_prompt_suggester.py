@@ -26,6 +26,7 @@ from server.inference.prompt_suggester import (
     has_contradiction,
     is_duplicate_or_paraphrase,
     parse_llm_suggestion_json,
+    parse_llm_suggestions_with_repair,
     sanitize_and_select_suggestions,
 )
 
@@ -106,6 +107,8 @@ class TestPromptSuggestionContracts(unittest.TestCase):
         )
         self.assertEqual(len(res.to_dict()["suggestions"]), 3)
         self.assertIsNone(res.to_dict()["vram_mb"])
+        self.assertFalse(res.json_repaired)
+        self.assertIs(res.to_dict()["json_repaired"], False)
 
         with self.assertRaises(ValueError):
             PromptSuggestionResult(
@@ -200,6 +203,397 @@ class TestPromptSuggestionContracts(unittest.TestCase):
         )
         self.assertEqual(parse_llm_suggestion_json('{"not": "an array"}'), [])
         self.assertEqual(parse_llm_suggestion_json("not json at all"), [])
+
+    def test_wave3_frosted_glass_bare_transparency_contradictions_and_allowed_details(
+        self,
+    ) -> None:
+        # Exact Wave 3 Finding #1: bare `透明な` under `すりガラス`
+        self.assertTrue(has_contradiction("薬瓶の透明な内側", "すりガラス"))
+        self.assertTrue(
+            has_contradiction("薬瓶の透明な内側", "すりガラス", material_name="薬瓶")
+        )
+        # Also caught when frosted glass is specified in material_name with empty current_text
+        self.assertTrue(
+            has_contradiction("薬瓶の透明な内側", "", material_name="すりガラスの小瓶")
+        )
+
+        jp_frosted_contexts = ("すりガラス", "曇りガラス")
+        jp_clear_candidates = (
+            "薬瓶の透明な内側",
+            "透明のガラス肌",
+            "透明感のある質感",
+            "透き通る液面",
+            "透き通った瓶",
+            "クリアな表面",
+        )
+        for ctx in jp_frosted_contexts:
+            for cand in jp_clear_candidates:
+                with self.subTest(ctx=ctx, cand=cand):
+                    self.assertTrue(has_contradiction(cand, ctx))
+
+        en_frosted_contexts = ("frosted", "frosted glass", "etched glass", "sandblasted")
+        en_clear_candidates = (
+            "transparent inner wall",
+            "crystal clear interior",
+            "clear glass bottle neck",
+            "crystal-clear finish",
+            "see-through glass wall",
+        )
+        for ctx in en_frosted_contexts:
+            for cand in en_clear_candidates:
+                with self.subTest(ctx=ctx, cand=cand):
+                    self.assertTrue(has_contradiction(cand, ctx))
+
+        # Softly diffused / hazy frosted details MUST remain allowed
+        for cand, ctx in (
+            ("ぼんやり透ける液面", "すりガラス"),
+            ("ぼんやり透ける", "曇りガラス"),
+            ("表面の細かな凹凸", "すりガラス"),
+            ("乾いたコルクの栓", "すりガラス"),
+            ("softly diffused liquid glow", "frosted glass"),
+            ("softly diffused", "etched glass"),
+            ("fine sandblasted texture", "sandblasted"),
+            ("半透明の柔らかい光", "すりガラス"),
+            ("透明な色の重なり", "淡い水彩画"),
+        ):
+            with self.subTest(allowed_cand=cand, ctx=ctx):
+                self.assertFalse(has_contradiction(cand, ctx))
+
+    def test_wave3_glass_material_drift_rejected_while_accessories_allowed(
+        self,
+    ) -> None:
+        # Exact Wave 3 Finding #2: glass -> ceramic / wood drift
+        self.assertTrue(
+            has_contradiction(
+                "ceramic flask with gold accents",
+                "thick blown glass",
+                material_name="potion bottle",
+            )
+        )
+        self.assertTrue(
+            has_contradiction(
+                "wooden vial with intricate carvings",
+                "thick blown glass",
+                material_name="potion bottle",
+            )
+        )
+
+        # Glass in either current_text or material_name blocks conflicting primary vessel materials
+        glass_contexts = (
+            ("thick blown glass", "potion bottle"),
+            ("すりガラス", "薬瓶"),
+            ("", "ガラスの薬瓶"),
+            ("", "吹き硝子の小瓶"),
+            ("", "glass potion bottle"),
+            ("faceted crystal", "amulet"),
+        )
+        conflicting_materials = (
+            "ceramic flask with gold accents",
+            "porcelain apothecary jar",
+            "stoneware bottle body",
+            "hand-thrown clay vial",
+            "wooden vial with intricate carvings",
+            "wood vial",
+            "wooden flask",
+            "plastic squeeze bottle",
+            "metallic bottle",
+            "metallic flask with brass clasp",
+            "brushed metallic surface",
+            "陶器の薬瓶",
+            "磁器の小瓶",
+            "木製のボトル",
+            "プラスチックの容器",
+            "金属製の瓶",
+        )
+        for cur_text, mat_name in glass_contexts:
+            for cand in conflicting_materials:
+                with self.subTest(cur_text=cur_text, mat_name=mat_name, cand=cand):
+                    self.assertTrue(
+                        has_contradiction(cand, cur_text, material_name=mat_name)
+                    )
+
+        # Legitimate glass-bottle accessories MUST remain allowed
+        allowed_accessories = (
+            "cork stopper",
+            "tapered cork stopper",
+            "parchment label",
+            "handwritten parchment label",
+            "twine",
+            "twine tied around the neck",
+            "wax seal",
+            "cracked red wax seal",
+            "brass clasp",
+            "slender metallic prong setting",
+            "コルクの栓",
+            "手書きのラベル",
+            "首に巻いた麻紐",
+            "赤い封蝋の跡",
+            "細身の金属爪による留め具",
+        )
+        for cur_text, mat_name in glass_contexts:
+            for cand in allowed_accessories:
+                with self.subTest(cur_text=cur_text, mat_name=mat_name, allowed=cand):
+                    self.assertFalse(
+                        has_contradiction(cand, cur_text, material_name=mat_name)
+                    )
+
+    def test_symmetric_material_family_exclusivity_wood_and_fabric_lace(self) -> None:
+        # Wood vs metal / glass / ceramic (both directions)
+        for cand in (
+            "metallic plate",
+            "brushed steel body",
+            "blown glass vessel",
+            "ceramic glaze",
+            "porcelain trim",
+            "金属製の棚",
+            "ガラスの板",
+            "陶器製",
+        ):
+            with self.subTest(wood_reject=cand):
+                self.assertTrue(
+                    has_contradiction(cand, "weathered oak wood", material_name="shelf")
+                )
+                self.assertTrue(has_contradiction(cand, "", material_name="木の棚"))
+        self.assertFalse(
+            has_contradiction("flowing natural wood grain", "weathered oak wood")
+        )
+        self.assertFalse(
+            has_contradiction("antique brass hinge", "weathered oak wood")
+        )
+
+        # Metal vs wood / glass / ceramic / fabric (and satin sheen is NOT satin fabric!)
+        for cand in ("wooden blade", "blown glass", "ceramic pot", "silk cloth", "木製", "ガラス"):
+            with self.subTest(metal_reject=cand):
+                self.assertTrue(has_contradiction(cand, "brushed steel", material_name="sword"))
+        self.assertFalse(
+            has_contradiction("fine brushed satin sheen", "brushed steel", material_name="sword")
+        )
+
+        # Fabric / lace vs metal / stone / ceramic (both directions)
+        for cand in (
+            "metallic armor",
+            "forged steel plate",
+            "stone wall",
+            "rough granite surface",
+            "ceramic vase",
+            "porcelain figurine",
+            "金属板",
+            "石材",
+            "大理石",
+            "陶器",
+            "磁器",
+        ):
+            with self.subTest(fabric_reject=cand):
+                self.assertTrue(
+                    has_contradiction(cand, "delicate silk fabric", material_name="floral lace")
+                )
+                self.assertTrue(has_contradiction(cand, "", material_name="花柄レース"))
+        for cand in (
+            "sheer delicate openwork mesh",
+            "fine floral thread embroidery",
+            "scalloped lace border trim",
+            "brass clasp",
+        ):
+            with self.subTest(fabric_allow=cand):
+                self.assertFalse(
+                    has_contradiction(cand, "delicate floral lace", material_name="lace")
+                )
+
+        # Stone / ceramic vs fabric / lace
+        self.assertTrue(has_contradiction("delicate lace trim", "carved marble", material_name="pillar"))
+        self.assertTrue(has_contradiction("silk fabric", "glazed ceramic", material_name="vase"))
+
+        # Explicit multi-material context allows both mentioned materials while still blocking others
+        self.assertFalse(
+            has_contradiction("flowing wood grain", "oak cabinet with frosted glass door")
+        )
+        self.assertFalse(
+            has_contradiction("softly diffused glass panel", "oak cabinet with frosted glass door")
+        )
+        self.assertTrue(
+            has_contradiction("plastic frame", "oak cabinet with frosted glass door")
+        )
+        self.assertTrue(
+            has_contradiction("ceramic body", "oak cabinet with frosted glass door")
+        )
+
+        # Explicit current_text overrides conflicting material_name constraint
+        self.assertTrue(
+            has_contradiction("花柄の刺繍", "無地", material_name="花柄レース")
+        )
+
+    def test_evaluate_suggestion_quality_detects_wave3_defects_and_passes_valid(
+        self,
+    ) -> None:
+        # Wave 3 Finding #1: `jp_mat_edit_frosted_glass`
+        req_frosted = PromptSuggestionRequest(
+            field_kind="material",
+            material_name="薬瓶",
+            current_text="すりガラス",
+            user_language="ja",
+        )
+        q_bad_frosted = evaluate_suggestion_quality(
+            req_frosted,
+            ("表面の細かな凹凸", "薬瓶の透明な内側", "瓶の肩に広がる淡い反射"),
+        )
+        self.assertEqual(q_bad_frosted["contradiction_count"], 1)
+        self.assertFalse(q_bad_frosted["passed"])
+
+        q_good_frosted = evaluate_suggestion_quality(
+            req_frosted,
+            ("表面の細かな凹凸", "ぼんやり透ける液面", "乾いたコルクの栓"),
+        )
+        self.assertEqual(q_good_frosted["contradiction_count"], 0)
+        self.assertTrue(q_good_frosted["passed"])
+
+        # Wave 3 Finding #2: `en_mat_tap_thick_glass`
+        req_glass = PromptSuggestionRequest(
+            field_kind="material",
+            material_name="potion bottle",
+            current_text="thick blown glass",
+            user_language="en",
+        )
+        q_bad_glass = evaluate_suggestion_quality(
+            req_glass,
+            (
+                "ceramic flask with gold accents",
+                "wooden vial with intricate carvings",
+                "tiny trapped air bubbles",
+            ),
+        )
+        self.assertEqual(q_bad_glass["contradiction_count"], 2)
+        self.assertFalse(q_bad_glass["passed"])
+
+        q_good_glass = evaluate_suggestion_quality(
+            req_glass,
+            ("tapered cork stopper", "handwritten parchment label", "brass clasp"),
+        )
+        self.assertEqual(q_good_glass["contradiction_count"], 0)
+        self.assertTrue(q_good_glass["passed"])
+
+        # Material-name-only glass context with empty current_text
+        req_mat_glass = PromptSuggestionRequest(
+            field_kind="material",
+            material_name="ガラスの薬瓶",
+            current_text="",
+            user_language="ja",
+        )
+        q_bad_mat = evaluate_suggestion_quality(
+            req_mat_glass,
+            ("陶器の薬瓶", "コルクの栓", "手書きのラベル"),
+        )
+        self.assertEqual(q_bad_mat["contradiction_count"], 1)
+        self.assertFalse(q_bad_mat["passed"])
+
+    def test_parse_llm_suggestions_with_repair_and_prose_rejection(self) -> None:
+        # 1. Strict JSON -> json_repaired=False
+        items, repaired = parse_llm_suggestions_with_repair(
+            '["底に小さな気泡", "瓶口の丸い縁", "光が屈折する厚い底"]'
+        )
+        self.assertEqual(items, ["底に小さな気泡", "瓶口の丸い縁", "光が屈折する厚い底"])
+        self.assertFalse(repaired)
+
+        # 2. Single-quoted list literal -> json_repaired=True
+        items, repaired = parse_llm_suggestions_with_repair(
+            "['tiny trapped air bubbles', 'rounded bottle lip', 'refractive heavy base']"
+        )
+        self.assertEqual(
+            items,
+            ["tiny trapped air bubbles", "rounded bottle lip", "refractive heavy base"],
+        )
+        self.assertTrue(repaired)
+
+        # 3. Trailing comma -> json_repaired=True
+        items, repaired = parse_llm_suggestions_with_repair(
+            '["表面の細かな凹凸", "ぼんやり透ける液面", "乾いたコルクの栓",]'
+        )
+        self.assertEqual(
+            items,
+            ["表面の細かな凹凸", "ぼんやり透ける液面", "乾いたコルクの栓"],
+        )
+        self.assertTrue(repaired)
+
+        # 4. Smart quotes + Japanese commas -> json_repaired=True
+        items, repaired = parse_llm_suggestions_with_repair(
+            "[“底に小さな気泡”、“瓶口の丸い縁”、“コルクの栓”]"
+        )
+        self.assertEqual(items, ["底に小さな気泡", "瓶口の丸い縁", "コルクの栓"])
+        self.assertTrue(repaired)
+
+        # 5. Truncated array missing closing bracket -> json_repaired=True
+        items, repaired = parse_llm_suggestions_with_repair(
+            '["表面の細かな凹凸", "ぼんやり透ける液面", "乾いたコルクの栓"'
+        )
+        self.assertEqual(
+            items,
+            ["表面の細かな凹凸", "ぼんやり透ける液面", "乾いたコルクの栓"],
+        )
+        self.assertTrue(repaired)
+
+        # 6. Clean numbered & bulleted lists (with or without short 1-line intro) -> json_repaired=True
+        items, repaired = parse_llm_suggestions_with_repair(
+            "1. 表面の細かな凹凸\n2. ぼんやり透ける液面\n3. 乾いたコルクの栓"
+        )
+        self.assertEqual(
+            items,
+            ["表面の細かな凹凸", "ぼんやり透ける液面", "乾いたコルクの栓"],
+        )
+        self.assertTrue(repaired)
+
+        items, repaired = parse_llm_suggestions_with_repair(
+            "Here are 3 suggestions:\n- tiny trapped air bubbles\n- **rounded bottle lip**\n- refractive heavy base"
+        )
+        self.assertEqual(
+            items,
+            ["tiny trapped air bubbles", "rounded bottle lip", "refractive heavy base"],
+        )
+        self.assertTrue(repaired)
+
+        items, repaired = parse_llm_suggestions_with_repair(
+            "・底に小さな気泡\n・瓶口の丸い縁\n・手書きのラベル"
+        )
+        self.assertEqual(items, ["底に小さな気泡", "瓶口の丸い縁", "手書きのラベル"])
+        self.assertTrue(repaired)
+
+        # 7. Clean quoted lines without surrounding brackets -> json_repaired=True
+        items, repaired = parse_llm_suggestions_with_repair(
+            '"tapered cork stopper",\n"handwritten parchment label",\n"brass clasp"'
+        )
+        self.assertEqual(
+            items,
+            ["tapered cork stopper", "handwritten parchment label", "brass clasp"],
+        )
+        self.assertTrue(repaired)
+
+        # 8. Strict rejection of prose, explanations, and non-list JSON -> ([], False)
+        rejected_inputs = (
+            "",
+            '{"not": "an array"}',
+            "not json at all",
+            "Sorry, I cannot output JSON.",
+            "Frosted glass diffuses light softly.\nAvoid clear highlights.\nTry subtle grain instead.",
+            (
+                "1. Explanation: Use frosted grain because transparent glass clashes.\n"
+                "2. Reason: A cork stopper matches the vintage apothecary look.\n"
+                "3. Note: Keep the wording concise."
+            ),
+            (
+                "1. 表面の細かな凹凸がおすすめです\n"
+                "2. ぼんやり透ける液面にしてみてください\n"
+                "3. 乾いたコルクの栓が良いと思います"
+            ),
+            (
+                "- tiny trapped air bubbles\n"
+                "- rounded bottle lip\n"
+                "- refractive heavy base\n"
+                "Hope these suggestions help with your illustration!"
+            ),
+        )
+        for bad in rejected_inputs:
+            with self.subTest(rejected=bad):
+                got_items, got_repaired = parse_llm_suggestions_with_repair(bad)
+                self.assertEqual(got_items, [])
+                self.assertFalse(got_repaired)
 
 
 class TestHeuristicLocalPromptSuggester(unittest.TestCase):
@@ -434,6 +828,7 @@ class TestLocalTransformersPromptSuggester(unittest.TestCase):
         res = sug.suggest(req)
         self.assertEqual(res.backend, "transformers")
         self.assertFalse(res.fallback_used)
+        self.assertFalse(res.json_repaired)
         self.assertEqual(res.model_revision, sha)
         self.assertEqual(
             res.suggestions,
@@ -493,6 +888,178 @@ class TestLocalTransformersPromptSuggester(unittest.TestCase):
         )
         with self.assertRaises(EngineLoadError):
             sug.suggest(PromptSuggestionRequest(field_kind="global", current_text=""))
+
+    def test_build_suggestion_messages_includes_material_constraints_and_valid_json(
+        self,
+    ) -> None:
+        req_frosted = PromptSuggestionRequest(
+            field_kind="material",
+            material_name="薬瓶",
+            current_text="すりガラス",
+            user_language="ja",
+        )
+        msgs_jp = build_suggestion_messages(req_frosted)
+        self.assertEqual(msgs_jp[0]["content"], ISSUE_158_SYSTEM_PROMPT)
+        payload_jp = json.loads(msgs_jp[1]["content"])
+        self.assertEqual(payload_jp["target_language"], "ja")
+        self.assertEqual(payload_jp["max_phrase_length"], 36)
+        self.assertIn("output_format", payload_jp)
+        joined_jp = " ".join(payload_jp["constraints"])
+        self.assertIn("すりガラス", joined_jp)
+        self.assertIn("透明な", joined_jp)
+        self.assertIn("ガラス", joined_jp)
+
+        req_glass = PromptSuggestionRequest(
+            field_kind="material",
+            material_name="potion bottle",
+            current_text="thick blown glass",
+            user_language="en",
+        )
+        msgs_en = build_suggestion_messages(req_glass)
+        self.assertEqual(msgs_en[0]["content"], ISSUE_158_SYSTEM_PROMPT)
+        payload_en = json.loads(msgs_en[1]["content"])
+        self.assertEqual(payload_en["target_language"], "en")
+        joined_en = " ".join(payload_en["constraints"]).lower()
+        self.assertIn("glass", joined_en)
+        self.assertIn("ceramic", joined_en)
+        self.assertIn("cork stopper", joined_en)
+
+        req_global = PromptSuggestionRequest(
+            field_kind="global",
+            current_text="",
+            user_language="en",
+        )
+        payload_glob = json.loads(build_suggestion_messages(req_global)[1]["content"])
+        self.assertIn("art styles", " ".join(payload_glob["constraints"]).lower())
+
+    def test_local_llm_json_repaired_flag_and_wave3_sanitization(self) -> None:
+        cfg = LocalTransformersSuggesterConfig(device="cpu", enforce_gpu_policy=False)
+
+        # 1. Single-quoted / trailing-comma / numbered-list outputs recover cleanly WITHOUT fallback
+        for label, raw_output, req in (
+            (
+                "single_quoted_en",
+                "['tapered cork stopper', 'handwritten parchment label', 'brass clasp']",
+                PromptSuggestionRequest(
+                    field_kind="material",
+                    material_name="potion bottle",
+                    current_text="thick blown glass",
+                    user_language="en",
+                ),
+            ),
+            (
+                "trailing_comma_jp",
+                '["表面の細かな凹凸", "ぼんやり透ける液面", "乾いたコルクの栓",]',
+                PromptSuggestionRequest(
+                    field_kind="material",
+                    material_name="薬瓶",
+                    current_text="すりガラス",
+                    user_language="ja",
+                ),
+            ),
+            (
+                "numbered_list_jp",
+                "1. 表面の細かな凹凸\n2. ぼんやり透ける液面\n3. 乾いたコルクの栓",
+                PromptSuggestionRequest(
+                    field_kind="material",
+                    material_name="薬瓶",
+                    current_text="すりガラス",
+                    user_language="ja",
+                ),
+            ),
+            (
+                "bulleted_list_en",
+                "- tiny trapped air bubbles\n- rounded bottle lip\n- refractive heavy base",
+                PromptSuggestionRequest(
+                    field_kind="material",
+                    material_name="potion bottle",
+                    current_text="thick blown glass",
+                    user_language="en",
+                ),
+            ),
+        ):
+            with self.subTest(case=label):
+                sug = LocalTransformersPromptSuggester(
+                    cfg,
+                    model=_FakeLocalModel(raw_output),
+                    tokenizer=_FakeTokenizer(),
+                )
+                sug.load()
+                res = sug.suggest(req)
+                self.assertFalse(res.fallback_used)
+                self.assertTrue(res.json_repaired)
+                self.assertIs(res.to_dict()["json_repaired"], True)
+                qual = evaluate_suggestion_quality(req, res.suggestions)
+                self.assertTrue(qual["passed"], f"{label} failed quality: {qual}")
+
+        # 2. Wave 3 Finding #1 end-to-end: bare `透明な` rejected & replaced cleanly
+        req_w3_jp = PromptSuggestionRequest(
+            field_kind="material",
+            material_name="薬瓶",
+            current_text="すりガラス",
+            user_language="ja",
+        )
+        sug_w3_jp = LocalTransformersPromptSuggester(
+            cfg,
+            model=_FakeLocalModel(
+                '["表面の細かな凹凸", "薬瓶の透明な内側", "乾いたコルクの栓"]'
+            ),
+            tokenizer=_FakeTokenizer(),
+        )
+        sug_w3_jp.load()
+        res_w3_jp = sug_w3_jp.suggest(req_w3_jp)
+        self.assertFalse(res_w3_jp.json_repaired)
+        self.assertTrue(res_w3_jp.fallback_used)
+        self.assertEqual(res_w3_jp.fallback_reason, "partial_llm_output_2_of_3")
+        self.assertNotIn("薬瓶の透明な内側", res_w3_jp.suggestions)
+        self.assertEqual(res_w3_jp.suggestions[:2], ("表面の細かな凹凸", "乾いたコルクの栓"))
+        self.assertTrue(evaluate_suggestion_quality(req_w3_jp, res_w3_jp.suggestions)["passed"])
+
+        # 3. Wave 3 Finding #2 end-to-end: ceramic & wood material drift rejected & replaced cleanly
+        req_w3_en = PromptSuggestionRequest(
+            field_kind="material",
+            material_name="potion bottle",
+            current_text="thick blown glass",
+            user_language="en",
+        )
+        sug_w3_en = LocalTransformersPromptSuggester(
+            cfg,
+            model=_FakeLocalModel(
+                json.dumps(
+                    [
+                        "ceramic flask with gold accents",
+                        "wooden vial with intricate carvings",
+                        "tiny trapped air bubbles",
+                    ]
+                )
+            ),
+            tokenizer=_FakeTokenizer(),
+        )
+        sug_w3_en.load()
+        res_w3_en = sug_w3_en.suggest(req_w3_en)
+        self.assertFalse(res_w3_en.json_repaired)
+        self.assertTrue(res_w3_en.fallback_used)
+        self.assertEqual(res_w3_en.fallback_reason, "partial_llm_output_1_of_3")
+        self.assertEqual(res_w3_en.suggestions[0], "tiny trapped air bubbles")
+        for bad in ("ceramic flask with gold accents", "wooden vial with intricate carvings"):
+            self.assertNotIn(bad, res_w3_en.suggestions)
+        self.assertTrue(evaluate_suggestion_quality(req_w3_en, res_w3_en.suggestions)["passed"])
+
+        # 4. Wrong-language LLM output is rejected so returned suggestions match target_language
+        sug_wrong_lang = LocalTransformersPromptSuggester(
+            cfg,
+            model=_FakeLocalModel(
+                '["tiny trapped air bubbles", "rounded bottle lip", "cork stopper"]'
+            ),
+            tokenizer=_FakeTokenizer(),
+        )
+        sug_wrong_lang.load()
+        res_wrong_lang = sug_wrong_lang.suggest(req_w3_jp)
+        self.assertTrue(res_wrong_lang.fallback_used)
+        self.assertEqual(res_wrong_lang.fallback_reason, "empty_or_invalid_llm_output")
+        qual_lang = evaluate_suggestion_quality(req_w3_jp, res_wrong_lang.suggestions)
+        self.assertTrue(qual_lang["language_match"])
+        self.assertTrue(qual_lang["passed"])
 
 
 class TestGpuShareArbitrator(unittest.TestCase):
