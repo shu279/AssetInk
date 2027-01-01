@@ -21,7 +21,7 @@ Key guarantees:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import gc
 import hashlib
 import inspect
@@ -94,13 +94,22 @@ from server.inference.preview_accel import (
 )
 from server.inference.prompt_i18n import (
     DEFAULT_FALLBACK_STYLE_PROMPT,
+    contains_japanese,
     merge_negative_prompts,
     translate_prompt_to_english,
 )
 from server.inference.regional import (
+    MaterialRegionPlan,
     RegionalConditioningPlan,
     build_regional_conditioning_plan,
     composite_regional_rgb,
+)
+from server.inference.scene_cohesion import (
+    CLIP_MAX_TOKENS,
+    SceneCohesionPlan,
+    SceneObjectInput,
+    build_scene_cohesion_plan,
+    fit_prompt_to_clip_budget,
 )
 from server.inference.silhouette import (
     analyze_silhouette_context,
@@ -230,6 +239,233 @@ def _apply_reference_color_tone_blend(
     out[1::3] = rgb_bytes[1::3].translate(luts[1])
     out[2::3] = rgb_bytes[2::3].translate(luts[2])
     return bytes(out)
+
+
+def _split_clauses_lower(text: str) -> set[str]:
+    return {
+        " ".join(part.split()).strip(" \t\r\n.,;:").lower()
+        for part in (text or "").split(",")
+        if part.strip(" \t\r\n.,;:")
+    }
+
+
+def _should_enrich_with_scene_cohesion(
+    req: GenerateRequest,
+    cohesion_plan: SceneCohesionPlan,
+) -> bool:
+    """Return True when scene-level lighting/style or cross-layer category cohesion should enrich prompts.
+
+    Preserves 100% lossless passthrough for blank `global_prompt` (#73 material-only workflows),
+    zero-material requests, and generic English style prompts with no scene lighting/style/setting
+    cues, no shared same-category objects, and no frosted-glass finish override.
+    """
+    if not req.global_prompt.strip() or not req.materials:
+        return False
+    lighting = cohesion_plan.lighting
+    has_lighting_or_setting = bool(
+        lighting.direction_explicit
+        or lighting.temperature_explicit
+        or lighting.hardness_explicit
+        or lighting.shadow_explicit
+        or lighting.scene_setting
+    )
+    has_explicit_scene_style = bool(
+        lighting.art_style_explicit
+        and (
+            lighting.art_style != "stylized game background illustration"
+            or any(t in ("ゲーム背景", "game background") for t in lighting.matched_terms)
+        )
+    )
+    has_shared_category = bool(cohesion_plan.category_cohesion)
+    has_frosted_override = any(
+        "frosted" in obj.overrides_applied for obj in cohesion_plan.objects.values()
+    )
+    return (
+        has_lighting_or_setting
+        or has_explicit_scene_style
+        or has_shared_category
+        or has_frosted_override
+    )
+
+
+def _build_scene_cohesion_context(
+    req: GenerateRequest,
+    *,
+    ref_supported: bool,
+) -> tuple[SceneCohesionPlan, bool, dict[str, Any]]:
+    cohesion_objects = [
+        SceneObjectInput(
+            object_id=m.id,
+            name=m.name,
+            prompt=m.prompt,
+            color=m.color,
+            layer_id=req.layer_id,
+            palette_colors=m.palette_colors,
+            opacity=m.opacity,
+        )
+        for m in req.materials
+    ]
+    cohesion_plan = build_scene_cohesion_plan(
+        req.global_prompt,
+        cohesion_objects,
+        negative_prompt=req.negative_prompt,
+        global_reference=(req.reference_image if ref_supported else None),
+    )
+    enrichment_active = _should_enrich_with_scene_cohesion(req, cohesion_plan)
+    summary = cohesion_plan.to_applied_settings()
+    summary["enrichment_applied"] = enrichment_active
+    return cohesion_plan, enrichment_active, summary
+
+
+def _enrich_regional_plan_with_scene_cohesion(
+    plan: RegionalConditioningPlan,
+    cohesion_plan: SceneCohesionPlan,
+    *,
+    raw_global_prompt: str,
+    silhouette_positive_cue: str = "",
+    silhouette_negative_cue: str = "",
+) -> RegionalConditioningPlan:
+    """Enrich a `RegionalConditioningPlan` with scene lighting & cross-layer cohesion within 77 CLIP tokens."""
+    global_pos_clauses: list[tuple[int, str]] = [(1, cohesion_plan.global_compiled_prompt)]
+    if silhouette_positive_cue:
+        global_pos_clauses.append((7, silhouette_positive_cue))
+    enriched_global_pos, _, _ = fit_prompt_to_clip_budget(
+        global_pos_clauses,
+        max_tokens=CLIP_MAX_TOKENS,
+    )
+
+    global_neg_clauses: list[tuple[int, str]] = []
+    if cohesion_plan.global_negative_prompt:
+        global_neg_clauses.append((1, cohesion_plan.global_negative_prompt))
+    if plan.negative_prompt:
+        global_neg_clauses.append((2, plan.negative_prompt))
+    if silhouette_negative_cue:
+        global_neg_clauses.append((3, silhouette_negative_cue))
+    enriched_global_neg = (
+        fit_prompt_to_clip_budget(global_neg_clauses, max_tokens=CLIP_MAX_TOKENS)[0]
+        if global_neg_clauses
+        else ""
+    )
+    global_neg_seen = _split_clauses_lower(enriched_global_neg)
+
+    enriched_regions: list[MaterialRegionPlan] = []
+    for region in plan.regions:
+        obj = cohesion_plan.objects.get(region.material_id)
+        if obj is None:
+            enriched_regions.append(region)
+            continue
+
+        pos_clauses: list[tuple[int, str]] = [(1, obj.compiled_prompt)]
+        if silhouette_positive_cue:
+            pos_clauses.append((7, silhouette_positive_cue))
+        enriched_combined, _, _ = fit_prompt_to_clip_budget(
+            pos_clauses,
+            max_tokens=CLIP_MAX_TOKENS,
+        )
+
+        obj_neg_clauses: list[tuple[int, str]] = []
+        if enriched_global_neg:
+            obj_neg_clauses.append((1, enriched_global_neg))
+        if obj.compiled_negative_prompt:
+            obj_neg_clauses.append((2, obj.compiled_negative_prompt))
+        if region.negative_prompt_hints:
+            obj_neg_clauses.append((2, ", ".join(region.negative_prompt_hints)))
+
+        if obj_neg_clauses:
+            fitted_full_neg, _, _ = fit_prompt_to_clip_budget(
+                obj_neg_clauses,
+                max_tokens=CLIP_MAX_TOKENS,
+            )
+            region_only_hints: list[str] = []
+            seen_reg = set(global_neg_seen)
+            for raw_sub in fitted_full_neg.split(","):
+                sub = " ".join(raw_sub.split()).strip(" \t\r\n.,;:")
+                if not sub:
+                    continue
+                key = sub.lower()
+                if key not in seen_reg:
+                    seen_reg.add(key)
+                    region_only_hints.append(sub)
+            new_neg_hints = tuple(region_only_hints)
+        else:
+            new_neg_hints = ()
+
+        eff_mat_en = obj.profile.english_description or region.effective_material_prompt
+        if contains_japanese(eff_mat_en):
+            eff_mat_en = obj.category.replace("_", " ")
+        mat_was_jp = contains_japanese(region.original_material_prompt)
+
+        enriched_regions.append(
+            replace(
+                region,
+                combined_prompt=enriched_combined,
+                translated_prompt=(
+                    eff_mat_en
+                    if (region.translated_prompt is not None or mat_was_jp)
+                    else region.translated_prompt
+                ),
+                prompt_translated=bool(region.prompt_translated or mat_was_jp),
+                negative_prompt_hints=new_neg_hints,
+            )
+        )
+
+    raw_g = raw_global_prompt.strip()
+    global_was_jp = contains_japanese(raw_g)
+    return replace(
+        plan,
+        global_prompt=enriched_global_pos,
+        negative_prompt=enriched_global_neg,
+        regions=tuple(enriched_regions),
+        original_global_prompt=(
+            raw_g if (global_was_jp and not plan.original_global_prompt) else plan.original_global_prompt
+        ),
+        global_prompt_translated=bool(plan.global_prompt_translated or global_was_jp),
+    )
+
+
+def _enrich_layout_plan_with_scene_cohesion(
+    obj_plan: Any,
+    cohesion_plan: SceneCohesionPlan,
+    *,
+    neg_allowed: bool,
+) -> Any:
+    """Enrich `layout_guided` per-object prompts with scene lighting & cohesion within 77 CLIP tokens."""
+    updated_items = []
+    for item in obj_plan.items:
+        obj = cohesion_plan.objects.get(item.material_id)
+        if obj is None:
+            updated_items.append(item)
+            continue
+
+        pos_clauses: list[tuple[int, str]] = []
+        missing_shapes = [
+            sc for sc in obj.profile.shape_cues if sc.lower() not in obj.compiled_prompt.lower()
+        ]
+        if missing_shapes:
+            pos_clauses.append((1, ", ".join(missing_shapes)))
+        pos_clauses.append((1, obj.compiled_prompt))
+        if item.positive_prompt:
+            pos_clauses.append((7, item.positive_prompt))
+        new_pos, _, _ = fit_prompt_to_clip_budget(pos_clauses, max_tokens=CLIP_MAX_TOKENS)
+
+        if neg_allowed:
+            neg_clauses: list[tuple[int, str]] = []
+            if obj.compiled_negative_prompt:
+                neg_clauses.append((1, obj.compiled_negative_prompt))
+            if item.negative_prompt:
+                neg_clauses.append((2, item.negative_prompt))
+            new_neg = (
+                fit_prompt_to_clip_budget(neg_clauses, max_tokens=CLIP_MAX_TOKENS)[0]
+                if neg_clauses
+                else ""
+            )
+        else:
+            new_neg = ""
+
+        updated_items.append(
+            replace(item, positive_prompt=new_pos, negative_prompt=new_neg)
+        )
+    return replace(obj_plan, items=tuple(updated_items))
 
 
 @dataclass(frozen=True)
@@ -902,6 +1138,8 @@ class DiffusersInferenceEngine:
         mode_preset = self._presets.finish if req.mode == "finish" else self._presets.preview
         is_refine = self._config.silhouette_mode == "refine"
 
+        sil_pos_cue = ""
+        sil_neg_cue = ""
         if is_refine:
             backdrop_rgb = select_studio_backdrop_rgb(req.image)
             sil_ctx = analyze_silhouette_context(req.image, req.region_mask_weights)
@@ -925,6 +1163,14 @@ class DiffusersInferenceEngine:
                 is_interior_only_region=sil_ctx.is_interior_only_region,
                 is_full_bleed=sil_ctx.is_full_bleed,
             )
+            sil_pos_cue, sil_neg_cue = build_silhouette_refinement_prompts(
+                "",
+                "",
+                backdrop_rgb,
+                has_region_mask=req.region_mask_weights is not None,
+                is_interior_only_region=sil_ctx.is_interior_only_region,
+                is_full_bleed=sil_ctx.is_full_bleed,
+            )
             plan = build_regional_conditioning_plan(
                 req,
                 silhouette_mode="refine",
@@ -943,6 +1189,19 @@ class DiffusersInferenceEngine:
             refinement_margin_px = 0
             plan = build_regional_conditioning_plan(req, silhouette_mode="preserve")
             rgb_in = composite_rgba_over_rgb(req.image, backdrop_rgb)
+
+        ref_supported = self._presets.reference_style.method != "disabled"
+        scene_cohesion_plan, scene_cohesion_active, scene_cohesion_summary = (
+            _build_scene_cohesion_context(req, ref_supported=ref_supported)
+        )
+        if scene_cohesion_active:
+            plan = _enrich_regional_plan_with_scene_cohesion(
+                plan,
+                scene_cohesion_plan,
+                raw_global_prompt=req.global_prompt,
+                silhouette_positive_cue=sil_pos_cue,
+                silhouette_negative_cue=sil_neg_cue,
+            )
 
         warnings: list[str] = []
         neg_allowed = mode_preset.supports_negative_prompt and req.settings.guidance_scale > 1.0
@@ -1214,6 +1473,8 @@ class DiffusersInferenceEngine:
                     "region_mask_applied": False,
                     "material_ids_applied": [m.id for m in req.materials],
                     **plan_applied,
+                    "scene_cohesion_applied": scene_cohesion_active,
+                    "scene_cohesion": scene_cohesion_summary,
                     "regional_pass_count": 1,
                     "regional_feather_radius_px": self._config.regional_feather_radius_px,
                     "active_vae": self._active_vae,
@@ -1284,7 +1545,6 @@ class DiffusersInferenceEngine:
         )
 
         # Resolve per-material & global references with strict priority and unsupported-server guard
-        ref_supported = self._presets.reference_style.method != "disabled"
         ref_resolution = resolve_regional_references(
             {m.id: m.reference for m in req.materials},
             req.reference_image,
@@ -1532,6 +1792,12 @@ class DiffusersInferenceEngine:
                     global_reference=req.reference_image if ref_supported else None,
                     mode=req.mode,
                 )
+                if scene_cohesion_active:
+                    obj_plan = _enrich_layout_plan_with_scene_cohesion(
+                        obj_plan,
+                        scene_cohesion_plan,
+                        neg_allowed=neg_allowed,
+                    )
 
         supports_tensor_inputs = self._pipe_accepts_kwarg(
             pipe, "callback_on_step_end_tensor_inputs"
@@ -2055,9 +2321,15 @@ class DiffusersInferenceEngine:
                     if (neg_allowed and reg_obj is not None)
                     else effective_neg
                 )
-                detail_prompt = (
-                    f"{mat.prompt}, crisp fine detail" if mat.prompt else "crisp fine detail"
-                )
+                if scene_cohesion_active and mat.prompt:
+                    detail_prompt = fit_prompt_to_clip_budget(
+                        [(1, mat.prompt), (2, "crisp fine detail")],
+                        max_tokens=CLIP_MAX_TOKENS,
+                    )[0]
+                else:
+                    detail_prompt = (
+                        f"{mat.prompt}, crisp fine detail" if mat.prompt else "crisp fine detail"
+                    )
                 c_rgb, c_ms, c_steps = _run_pass_with_resolved_ref(
                     detail_prompt,
                     negative_prompt_text=c_neg,
@@ -2194,6 +2466,8 @@ class DiffusersInferenceEngine:
             "region_mask_applied": req.region_mask_weights is not None,
             "material_ids_applied": [m.id for m in req.materials],
             **plan_applied,
+            "scene_cohesion_applied": scene_cohesion_active,
+            "scene_cohesion": scene_cohesion_summary,
             "regional_pass_count": pass_count,
             "regional_feather_radius_px": self._config.regional_feather_radius_px,
             "active_vae": self._active_vae,
