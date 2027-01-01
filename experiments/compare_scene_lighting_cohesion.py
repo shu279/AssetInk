@@ -100,6 +100,7 @@ from server.inference.scene_cohesion import (
     composite_roi_patch_into_canvas,
     downsample_roi_patch_from_sdxl,
     extract_global_reference_cue,
+    suppress_translucent_glass_interior_stain,
     upscale_roi_patch_for_sdxl,
 )
 from server.png_codec import RgbaImage
@@ -1631,6 +1632,13 @@ class DiffusersSceneCohesionBackend:
         )
         outside_base = preserve_outside_image if preserve_outside_image is not None else base_image
         final_rgba = compose_output_rgba(outside_base, merged_rgb, region_mask_weights)
+        final_rgba = suppress_translucent_glass_interior_stain(
+            final_rgba,
+            masks,
+            bboxes,
+            plan,
+            region_mask_weights=region_mask_weights,
+        )
 
         peak_alloc_mb = round(int(torch_mod.cuda.max_memory_allocated(0)) / (1024.0 * 1024.0), 2)
         peak_resv_mb = round(int(torch_mod.cuda.max_memory_reserved(0)) / (1024.0 * 1024.0), 2)
