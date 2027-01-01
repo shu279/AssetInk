@@ -586,7 +586,6 @@ test('All primary topbar, tool-rail, studio-dock, and extension icon buttons car
       'btn-transform-cancel',
       'btn-transform-apply',
       'btn-zoom-fit',
-      'btn-toggle-diagnostics',
       'btn-help',
       'tool-brush',
       'tool-eraser',
@@ -640,6 +639,25 @@ test('All primary topbar, tool-rail, studio-dock, and extension icon buttons car
       assert.ok((el.getAttribute('data-tooltip-title') || '').trim().length > 0, `#${id} needs data-tooltip-title`);
       assert.ok((el.getAttribute('data-tooltip-desc') || '').trim().length > 0, `#${id} needs data-tooltip-desc`);
     }
+  });
+});
+
+test('Palette ends with a text-only Diagnostics button that toggles the pen panel', async () => {
+  await withMockStudioApp({}, async ({ doc }) => {
+    const button = doc.getElementById('btn-toggle-diagnostics');
+    assert.equal(doc.querySelectorAll('#btn-toggle-diagnostics').length, 1);
+    assert.equal(doc.getElementById('brush-panel').children.at(-1).id, button.id);
+    // The mock HTML parser skips text nodes, so check the visible label in the markup.
+    assert.match(
+      readText(INDEX_HTML_PATH),
+      /<button\b[^>]*\bid="btn-toggle-diagnostics"[^>]*>\s*Diagnostics\s*<\/button>/
+    );
+    assert.equal(button.querySelector('svg'), null);
+
+    button.click();
+    assert.equal(button.getAttribute('aria-expanded'), 'true');
+    button.click();
+    assert.equal(button.getAttribute('aria-expanded'), 'false');
   });
 });
 

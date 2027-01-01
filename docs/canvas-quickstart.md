@@ -30,7 +30,7 @@ python3 -m http.server 4173 --bind 127.0.0.1 --directory web
 ## 3. Sidecar + iPad Apple Pencil 実機確認手順（Chrome / Safari）
 
 1. Mac で Chrome または Safari に `http://127.0.0.1:4173/` を表示します。
-2. 右上の「ペン診断」ボタンを押して診断パネルを開きます。
+2. 右側の「Palette」を開き、一番下の「Diagnostics」を押します。
 3. macOS の Sidecar でブラウザウインドウを iPad に移動し、診断パネルの DPR（`devicePixelRatio`）や表示サイズが自動追従することを確認します。
 4. Apple Pencil で筆圧や傾きを変えながら線を引き、次の項目を確認します。
    - 診断パネルの `pointerType`（`pen` か `mouse` か）
