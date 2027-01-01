@@ -1334,10 +1334,12 @@ def _detect_translucent_target_opacity(
     """Detect intentionally translucent painted regions (`1 <= orig_alpha < 220`) and build target opacity map.
 
     Distinguishes genuine translucent strokes/materials (e.g., 50% opacity glass/ghost)
-    from isolated 1-pixel anti-aliasing on the boundary of an opaque stroke:
-    a translucent region exists when there are translucent pixels that are NOT simply
-    1-pixel transitions touching both `orig_alpha == 0` and `orig_alpha >= 245`, OR when
-    translucent pixels account for >= 25% of all painted pixels.
+    from normal HTML5-Canvas 1-2 px anti-aliasing rims on opaque strokes by dilating
+    both `orig_alpha == 0` (bg) and `orig_alpha >= 245` (opaque interior) by Chebyshev
+    radius 2 (`_dilate_box_bytes(..., radius=2)`): any translucent pixel within 2 px of
+    BOTH background and opaque interior is an AA rim pixel, NOT an intentional translucent
+    region. Standalone translucent strokes (no `>= 245` nearby) and genuine translucent
+    regions (`> 2 px` interior) remain cleanly detected.
     """
     n = width * height
     if _NP is not None:
@@ -1351,25 +1353,15 @@ def _detect_translucent_target_opacity(
         if trans_cnt == 0:
             return None
 
-        # Check whether translucent pixels are interior / standalone vs mere 1px AA edge
-        opaque = a >= 245
-        bg = a == 0
-        adj_bg = _NP.zeros_like(bg)
-        adj_op = _NP.zeros_like(opaque)
-        if width > 1:
-            adj_bg[:, 1:] |= bg[:, :-1]
-            adj_bg[:, :-1] |= bg[:, 1:]
-            adj_op[:, 1:] |= opaque[:, :-1]
-            adj_op[:, :-1] |= opaque[:, 1:]
-        if height > 1:
-            adj_bg[1:, :] |= bg[:-1, :]
-            adj_bg[:-1, :] |= bg[1:, :]
-            adj_op[1:, :] |= opaque[:-1, :]
-            adj_op[:-1, :] |= opaque[1:, :]
+        # Exclude 1-2 px HTML5-Canvas AA rims (Chebyshev radius 2 from BOTH bg and opaque)
+        bg_ff = _NP.where(a == 0, _NP.uint8(255), _NP.uint8(0)).tobytes()
+        op_ff = _NP.where(a >= 245, _NP.uint8(255), _NP.uint8(0)).tobytes()
+        adj_bg = _NP.frombuffer(_dilate_box_bytes(bg_ff, width, height, 2), dtype=_NP.uint8).reshape(height, width) > 0
+        adj_op = _NP.frombuffer(_dilate_box_bytes(op_ff, width, height, 2), dtype=_NP.uint8).reshape(height, width) > 0
 
-        # Intentional translucent seeds: translucent pixels NOT sandwiched 1px between bg and opaque
+        # Intentional translucent seeds: translucent pixels NOT part of an opaque stroke's AA rim
         intentional = trans & (~(adj_bg & adj_op))
-        if not bool(intentional.any()) and (trans_cnt / float(painted_cnt)) < 0.25:
+        if not bool(intentional.any()):
             return None
 
         # Build target opacity map (255 for opaque regions, orig_alpha for intentional translucent)
@@ -1405,7 +1397,7 @@ def _detect_translucent_target_opacity(
             target = cur_val
         return target.tobytes()
 
-    # Stdlib path
+    # Stdlib path (exact parity with NumPy via Chebyshev radius-2 box dilation)
     painted_cnt = n - orig_alpha.count(0)
     if painted_cnt == 0:
         return None
@@ -1416,12 +1408,12 @@ def _detect_translucent_target_opacity(
 
     bg_ff = orig_alpha.translate(_ZERO_TO_FF)
     op_ff = orig_alpha.translate(_GE_245_TO_FF)
-    adj_bg_i = int.from_bytes(_dilate4_bytes(bg_ff, width, height), "little")
-    adj_op_i = int.from_bytes(_dilate4_bytes(op_ff, width, height), "little")
+    adj_bg_i = int.from_bytes(_dilate_box_bytes(bg_ff, width, height, 2), "little")
+    adj_op_i = int.from_bytes(_dilate_box_bytes(op_ff, width, height, 2), "little")
     all_m = int.from_bytes(b"\xff" * n, "little")
     trans_i = int.from_bytes(trans_ff, "little")
     intentional_i = trans_i & (all_m ^ (adj_bg_i & adj_op_i))
-    if intentional_i == 0 and (trans_cnt / float(painted_cnt)) < 0.25:
+    if intentional_i == 0:
         return None
 
     intentional_b = intentional_i.to_bytes(n, "little")
@@ -1847,7 +1839,7 @@ def extract_refined_foreground_alpha(
         fr, fg_c, fb = best_fg
         if in_fg and (
             u_sq >= best_v_sq * 0.985
-            or (best_perp_sq > 36.0 * 36.0 and p_dist > bg_high)
+            or (best_perp_sq > 52.0 * 52.0 and p_dist > bg_high)
         ):
             ref_r[pos], ref_g[pos], ref_b[pos], ref_a[pos] = pr, pg, pb, 255
             rpos = edge_roi_ff.find(255, rpos + 1)
@@ -1925,12 +1917,13 @@ def extract_refined_foreground_alpha(
                     ref_a[idx] = 1 if (mv == 0 and to_v > 0) else mv
     else:
         # Preserve exact straight alpha for static semi-transparent edge pixels (`1 <= orig_alpha <= 254`)
-        # that remain on the refined boundary (NOT swallowed deep inside solid_fg and NOT erased to bg).
+        # ONLY when the pixel itself is still semi-transparent on the refined boundary (`32 <= ref_a <= 245`),
+        # so solid +1..2px expanded pixels (`ref_a == 255`) are NEVER downgraded into ghost rings.
         semi_orig_ff = orig_alpha.translate(_SEMI_1_TO_254)
         if b"\xff" in semi_orig_ff:
             p = semi_orig_ff.find(255, 0)
             while p != -1:
-                if solid_fg_ff[p] == 0 and ref_a[p] >= 32:
+                if solid_fg_ff[p] == 0 and 32 <= ref_a[p] <= 245:
                     ref_a[p] = orig_alpha[p]
                 p = semi_orig_ff.find(255, p + 1)
 

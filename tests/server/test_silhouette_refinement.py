@@ -531,6 +531,61 @@ class TestSilhouetteExtractionCoreScenarios(unittest.TestCase):
         self.assertEqual(out.get_pixel(30, 64)[3], 128)  # expanded 2 px outside original [32..96)
         self.assertEqual(out.get_pixel(0, 0), (0, 0, 0, 0))
 
+    def test_html5_antialiased_opaque_circle_and_square_expanded_2px_no_ghost_holes(self) -> None:
+        w, h = 128, 128
+        fg_rgb = (180, 95, 55)
+
+        # 1) Opaque circle with 1.5px HTML5-Canvas AA rim expanded by +2px (r=30 -> r=32)
+        aa_circle = _render_smooth_circle_rgba(w, h, 64.0, 64.0, 30.0, fg_rgb, aa_width=1.5)
+        fg_dummy = b"\xff" * (w * h)
+        # Must NOT false-positive as an intentionally translucent stroke!
+        self.assertIsNone(
+            sil_mod._detect_translucent_target_opacity(aa_circle.pixels[3::4], w, h, fg_dummy)
+        )
+        expanded_circle = _render_smooth_circle_rgba(w, h, 64.0, 64.0, 32.0, fg_rgb, aa_width=1.5)
+        gen_circle_rgb = _composite_rgba_over_rgb_with_noise(expanded_circle, DEFAULT_LIGHT_BACKDROP_RGB)
+        out_circle = extract_refined_foreground_alpha(aa_circle, gen_circle_rgb, DEFAULT_LIGHT_BACKDROP_RGB)
+
+        # ZERO pixels with alpha < 255 strictly inside the expanded solid interior (d <= 30.5, covering old AA rim!)
+        interior_holes = 0
+        for y in range(h):
+            for x in range(w):
+                if math.hypot(x + 0.5 - 64.0, y + 0.5 - 64.0) <= 30.5:
+                    if out_circle.get_pixel(x, y)[3] < 255:
+                        interior_holes += 1
+        self.assertEqual(interior_holes, 0, f"Found {interior_holes} ghost-ring holes inside +2px expanded circle")
+
+        # 2) Opaque square with 1.5px AA rim (including diagonal AA corners) expanded by +2px
+        sq_buf = bytearray(w * h * 4)
+        for y in range(34, 94):
+            for x in range(34, 94):
+                dx = min(x - 34, 93 - x)
+                dy = min(y - 34, 93 - y)
+                d_edge = min(dx, dy)
+                if d_edge == 0:
+                    a = 40 if (dx == 0 and dy == 0) else 80  # diagonal corner=40, outer edge=80
+                elif d_edge == 1:
+                    a = 190
+                else:
+                    a = 255
+                off = (y * w + x) * 4
+                sq_buf[off : off + 4] = bytes((*fg_rgb, a))
+        aa_square = RgbaImage(w, h, bytes(sq_buf))
+        self.assertIsNone(
+            sil_mod._detect_translucent_target_opacity(aa_square.pixels[3::4], w, h, fg_dummy)
+        )
+        # Generated solid square expanded by +2px on every side ([32..96) x [32..96))
+        exp_sq_rgba = _make_rect_rgba(w, h, 32, 32, 96, 96, (*fg_rgb, 255))
+        gen_sq_rgb = _composite_rgba_over_rgb_with_noise(exp_sq_rgba, DEFAULT_LIGHT_BACKDROP_RGB)
+        out_sq = extract_refined_foreground_alpha(aa_square, gen_sq_rgb, DEFAULT_LIGHT_BACKDROP_RGB)
+
+        sq_holes = 0
+        for y in range(33, 95):
+            for x in range(33, 95):
+                if out_sq.get_pixel(x, y)[3] < 255:
+                    sq_holes += 1
+        self.assertEqual(sq_holes, 0, f"Found {sq_holes} ghost-ring holes inside +2px expanded square")
+
     def test_dark_ink_outline_and_multiple_user_shapes_preserved(self) -> None:
         w, h = 160, 160
         # 1) Dark ink outline around bright yellow fill stays crisp opaque (not thinned by AA)
