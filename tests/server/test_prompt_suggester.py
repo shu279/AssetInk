@@ -1605,8 +1605,8 @@ class TestGpuShareArbitrator(unittest.TestCase):
 class TestWave6QwenQualityImprovements(unittest.TestCase):
     """Wave 6 Issue #158: 5-to-3 oversampling, JIS/CP932 purity, dangling particle & EN fixes."""
 
-    def test_prompt_requests_five_candidates_for_oversampling(self) -> None:
-        self.assertEqual(LLM_OVERSAMPLE_COUNT, 5)
+    def test_prompt_requests_four_candidates_for_oversampling(self) -> None:
+        self.assertEqual(LLM_OVERSAMPLE_COUNT, 4)
         for req in (
             PromptSuggestionRequest(
                 field_kind="material",
@@ -1624,10 +1624,10 @@ class TestWave6QwenQualityImprovements(unittest.TestCase):
             msgs = build_suggestion_messages(req)
             self.assertEqual(msgs[0]["content"], ISSUE_158_SYSTEM_PROMPT)
             payload = json.loads(msgs[1]["content"])
-            self.assertEqual(payload["candidate_count"], 5)
-            self.assertIn("5", payload["output_format"])
+            self.assertEqual(payload["candidate_count"], 4)
+            self.assertIn("4", payload["output_format"])
             joined = " ".join(payload["constraints"])
-            self.assertIn("5", joined)
+            self.assertIn("4", joined)
             if req.resolved_language() == "en":
                 self.assertIn("English", joined)
                 self.assertIn("no Japanese", joined)
@@ -1832,6 +1832,35 @@ class TestWave6QwenQualityImprovements(unittest.TestCase):
             ("thick blown glass", "tapered cork stopper", "handwritten parchment label"),
         )
         self.assertTrue(evaluate_suggestion_quality(req, res.suggestions)["passed"])
+
+
+class TestWave7LatencyAndEnEmptyMaterial(unittest.TestCase):
+    """Wave 7 Issue #158: 4-to-3 oversampling, max_new_tokens=96, JSON stop & EN empty material."""
+
+    def test_wave7_config_defaults_and_en_empty_material_cue(self) -> None:
+        from server.inference.prompt_suggester import _has_complete_json_array
+
+        self.assertEqual(LLM_OVERSAMPLE_COUNT, 4)
+        self.assertEqual(LocalTransformersSuggesterConfig().max_new_tokens, 96)
+
+        req = PromptSuggestionRequest(
+            field_kind="material",
+            material_name="potion bottle",
+            current_text="",
+            user_language="en",
+        )
+        msgs = build_suggestion_messages(req)
+        payload = json.loads(msgs[1]["content"])
+        self.assertEqual(payload["candidate_count"], 4)
+        joined = " ".join(payload["constraints"])
+        self.assertIn("potion bottle", joined)
+        self.assertIn("English only", joined)
+
+        self.assertTrue(_has_complete_json_array('["a", "b", "c", "d"]'))
+        self.assertTrue(_has_complete_json_array('```json\n["a [1]", "b"]'))
+        self.assertFalse(_has_complete_json_array('["a", "b"]'.rstrip("]")))
+        self.assertFalse(_has_complete_json_array('["a \\"]", "b"'))
+        self.assertFalse(_has_complete_json_array("plain prose without array"))
 
 
 if __name__ == "__main__":
