@@ -464,6 +464,29 @@ class StageTimings:
         }
 
 
+FAST_PNG_MODES = frozenset({"preview", "stream_preview"})
+FAST_PNG_COMPRESS_LEVEL = 1
+DEFAULT_PNG_COMPRESS_LEVEL = 6
+
+
+def png_compress_level_for_mode(
+    mode: str,
+    compress_level: int | None = None,
+) -> int:
+    """Resolve lossless PNG zlib compression level for a generation mode."""
+    if compress_level is not None:
+        if (
+            isinstance(compress_level, bool)
+            or not isinstance(compress_level, int)
+            or not (0 <= compress_level <= 9)
+        ):
+            raise ValueError(
+                f"compress_level must be an integer in 0..9, got {compress_level!r}"
+            )
+        return compress_level
+    return FAST_PNG_COMPRESS_LEVEL if mode in FAST_PNG_MODES else DEFAULT_PNG_COMPRESS_LEVEL
+
+
 @dataclass(frozen=True)
 class GenerateResponse:
     request_id: str
@@ -476,8 +499,17 @@ class GenerateResponse:
     timings: StageTimings
     warnings: tuple[str, ...] = ()
 
-    def to_dict(self, *, image_png_base64: str | None = None) -> dict[str, Any]:
-        encoded = image_png_base64 if image_png_base64 is not None else self.image.to_base64()
+    def to_dict(
+        self,
+        *,
+        image_png_base64: str | None = None,
+        compress_level: int | None = None,
+    ) -> dict[str, Any]:
+        if image_png_base64 is not None:
+            encoded = image_png_base64
+        else:
+            level = png_compress_level_for_mode(self.mode, compress_level=compress_level)
+            encoded = self.image.to_base64(compress_level=level)
         return {
             "api_version": API_VERSION,
             "request_id": self.request_id,
@@ -1561,14 +1593,20 @@ def parse_generate_request(
     )
 
 
-def serialize_generate_request(req: GenerateRequest, *, include_mock: bool = False) -> dict[str, Any]:
+def serialize_generate_request(
+    req: GenerateRequest,
+    *,
+    include_mock: bool = False,
+    compress_level: int | None = None,
+) -> dict[str, Any]:
     """Serialize a GenerateRequest back into a canonical JSON-compatible dict."""
+    level = png_compress_level_for_mode(req.mode, compress_level=compress_level)
     payload: dict[str, Any] = {
         "request_id": req.request_id,
         "layer_id": req.layer_id,
         "edit_revision": req.edit_revision,
         "mode": req.mode,
-        "image_png_base64": req.image.to_base64(),
+        "image_png_base64": req.image.to_base64(compress_level=level),
         "global_prompt": req.global_prompt,
         "negative_prompt": req.negative_prompt,
         "materials": [
@@ -1579,11 +1617,11 @@ def serialize_generate_request(req: GenerateRequest, *, include_mock: bool = Fal
                 "color": m.color,
                 "palette_colors": list(m.palette_colors),
                 "opacity": m.opacity,
-                "mask_png_base64": m.mask_image.to_base64(),
+                "mask_png_base64": m.mask_image.to_base64(compress_level=level),
                 **(
                     {
                         "reference": {
-                            "image_png_base64": m.reference.image.to_base64(),
+                            "image_png_base64": m.reference.image.to_base64(compress_level=level),
                             "mode": m.reference.mode,
                             "weight": m.reference.weight,
                         }
@@ -1595,11 +1633,13 @@ def serialize_generate_request(req: GenerateRequest, *, include_mock: bool = Fal
             for m in req.materials
         ],
         "region_mask_png_base64": (
-            req.region_mask_image.to_base64() if req.region_mask_image is not None else None
+            req.region_mask_image.to_base64(compress_level=level)
+            if req.region_mask_image is not None
+            else None
         ),
         "reference_image": (
             {
-                "image_png_base64": req.reference_image.image.to_base64(),
+                "image_png_base64": req.reference_image.image.to_base64(compress_level=level),
                 "mode": req.reference_image.mode,
                 "weight": req.reference_image.weight,
             }
