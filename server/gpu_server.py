@@ -808,6 +808,12 @@ class GpuServerRuntime:
             if status == "error"
             else None
         )
+        ip_adapter_load_count = getattr(self._engine, "ip_adapter_load_count", None)
+        if ip_adapter_load_count is None:
+            ip_adapter_mgr = getattr(self._engine, "ip_adapter_manager", None)
+            ip_adapter_load_count = (
+                ip_adapter_mgr.load_count if ip_adapter_mgr is not None else 0
+            )
         body: dict[str, Any] = {
             "api_version": API_VERSION,
             "status": status,
@@ -816,7 +822,7 @@ class GpuServerRuntime:
             "model_loaded": status in ("ready", "busy"),
             "model_load_count": model_load_count,
             "lora_load_count": getattr(self._engine, "lora_load_count", 0),
-            "ip_adapter_load_count": getattr(self._engine, "ip_adapter_load_count", 0),
+            "ip_adapter_load_count": ip_adapter_load_count,
             "preset_id": meta.preset_id if meta is not None else self.capabilities.get("preset_id"),
             "active_jobs": active_jobs,
             "queued_jobs": queued_jobs,
