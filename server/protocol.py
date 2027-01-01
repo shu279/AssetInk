@@ -75,6 +75,20 @@ VALID_INTERIOR_ALPHA_MODES: tuple[str, ...] = (
 VALID_CROP_DETAIL_MODES: tuple[str, ...] = ("off", "auto", "force")
 VALID_SYNTHESIS_MODES: tuple[str, ...] = ("standard", "layout_guided")
 VALID_MATERIAL_REFERENCE_MODES: tuple[str, ...] = ("style", "texture", "pattern")
+VALID_PROMPT_SUGGESTION_FIELD_KINDS: tuple[str, ...] = ("material", "global")
+ALLOWED_PROMPT_SUGGESTION_KEYS = frozenset(
+    {
+        "request_id",
+        "field_kind",
+        "current_text",
+        "material_name",
+        "global_style",
+        "previous_suggestions",
+        "user_language",
+        "detected_language",
+        "max_phrase_length",
+    }
+)
 ALLOWED_SETTINGS_KEYS = frozenset(
     {
         "steps",
@@ -104,7 +118,7 @@ ALLOWED_MOCK_KEYS = frozenset({"delay_ms", "queue_delay_ms", "fault"})
 
 CORS_ALLOW_METHODS = "GET, POST, OPTIONS"
 CORS_ALLOW_HEADERS = (
-    "Content-Type, X-AssetInk-Client, "
+    "Content-Type, X-AssetInk-Client, X-Request-Id, "
     "X-AssetInk-Mock-Delay-Ms, X-AssetInk-Mock-Queue-Delay-Ms, X-AssetInk-Mock-Fault"
 )
 
@@ -177,6 +191,9 @@ def default_mock_capabilities(
     crop_detail_mode: str = "off",
     synthesis_mode: str = "standard",
     enable_stream_preview: bool = False,
+    enable_prompt_suggestions: bool = False,
+    enable_flux3: bool = False,
+    enable_dual_gpu: bool = False,
 ) -> dict[str, Any]:
     """Build a canonical GET /capabilities document."""
     preview_defaults = {
@@ -291,8 +308,19 @@ def default_mock_capabilities(
             "crop_detail_refinement": True,
             "layout_guided_synthesis": True,
             "stream_diffusion": bool(enable_stream_preview),
+            "prompt_suggestions": bool(enable_prompt_suggestions),
+            "flux3": bool(enable_flux3),
+            "dual_gpu": bool(enable_dual_gpu),
         },
     }
+    if enable_prompt_suggestions:
+        caps["prompt_suggestions"] = {
+            "supported": True,
+            "endpoint": "/suggest-prompts",
+            "field_kinds": list(VALID_PROMPT_SUGGESTION_FIELD_KINDS),
+            "suggestion_count": 3,
+            "local_only": True,
+        }
     if enable_stream_preview:
         caps["stream_preview"] = {
             "supported": True,
@@ -368,6 +396,20 @@ class MockFaultSpec:
 
     def is_active(self) -> bool:
         return self.delay_ms > 0 or self.queue_delay_ms > 0 or self.fault is not None
+
+
+@dataclass(frozen=True)
+class SuggestPromptsRequest:
+    """Validated POST /suggest-prompts request payload (Issue #158)."""
+
+    field_kind: str
+    current_text: str = ""
+    material_name: str = ""
+    global_style: str = ""
+    previous_suggestions: tuple[str, ...] = ()
+    user_language: str = "ja"
+    request_id: str | None = None
+    max_phrase_length: int = 36
 
 
 @dataclass(frozen=True)
@@ -626,6 +668,178 @@ def _parse_header_int(raw: str, header_name: str, *, request_id: str | None) -> 
             request_id=request_id,
         )
     return val
+
+
+def parse_suggest_prompts_request(
+    payload: Any,
+    capabilities: dict[str, Any],
+) -> SuggestPromptsRequest:
+    """Validate a POST /suggest-prompts JSON payload into a SuggestPromptsRequest."""
+    early_req_id: str | None = None
+    if isinstance(payload, dict):
+        raw_early = payload.get("request_id")
+        if isinstance(raw_early, str) and raw_early:
+            early_req_id = raw_early
+
+    features = capabilities.get("features", {}) if isinstance(capabilities, dict) else {}
+    if not bool(features.get("prompt_suggestions", False)):
+        raise ApiError(
+            422,
+            "UNSUPPORTED_FEATURE",
+            "Prompt suggestions are disabled on this server (start with --enable-prompt-suggestions)",
+            retryable=False,
+            details={"feature": "prompt_suggestions", "endpoint": "/suggest-prompts"},
+            request_id=early_req_id,
+        )
+
+    if not isinstance(payload, dict):
+        raise ApiError(
+            400,
+            "INVALID_JSON",
+            "Request body must be a JSON object",
+        )
+
+    unknown_keys = sorted(set(payload.keys()) - ALLOWED_PROMPT_SUGGESTION_KEYS)
+    if unknown_keys:
+        raise ApiError(
+            422,
+            "UNSUPPORTED_SETTING",
+            f"Unknown field(s) in /suggest-prompts payload: {', '.join(unknown_keys)}",
+            details={"unknown_fields": unknown_keys},
+            request_id=early_req_id,
+        )
+
+    request_id: str | None = None
+    raw_req_id = payload.get("request_id")
+    if raw_req_id is not None:
+        if not isinstance(raw_req_id, str):
+            raise ApiError(
+                400,
+                "INVALID_FIELD_TYPE",
+                "Field 'request_id' must be a string",
+                details={"field": "request_id", "expected": "string"},
+            )
+        if not raw_req_id.strip() or len(raw_req_id) > 128 or not REQUEST_ID_PATTERN.match(raw_req_id):
+            raise ApiError(
+                400,
+                "INVALID_FIELD_VALUE",
+                "Field 'request_id' may only contain ASCII letters, digits, '.', '_', ':', or '-'",
+                details={"field": "request_id"},
+            )
+        request_id = raw_req_id
+
+    if "field_kind" not in payload or payload["field_kind"] is None:
+        raise ApiError(
+            400,
+            "MISSING_FIELD",
+            "Missing required field 'field_kind'",
+            details={"field": "field_kind"},
+            request_id=request_id,
+        )
+    raw_field_kind = payload["field_kind"]
+    if not isinstance(raw_field_kind, str):
+        raise ApiError(
+            400,
+            "INVALID_FIELD_TYPE",
+            "Field 'field_kind' must be a string",
+            details={"field": "field_kind", "expected": "string"},
+            request_id=request_id,
+        )
+    if raw_field_kind not in VALID_PROMPT_SUGGESTION_FIELD_KINDS:
+        raise ApiError(
+            422,
+            "UNSUPPORTED_SETTING",
+            f"Field 'field_kind' must be one of {list(VALID_PROMPT_SUGGESTION_FIELD_KINDS)}",
+            details={
+                "field": "field_kind",
+                "value": raw_field_kind,
+                "supported_field_kinds": list(VALID_PROMPT_SUGGESTION_FIELD_KINDS),
+            },
+            request_id=request_id,
+        )
+
+    current_text = _optional_str(payload, "current_text", max_len=4000, request_id=request_id)
+    material_name = _optional_str(payload, "material_name", max_len=256, request_id=request_id)
+    global_style = _optional_str(payload, "global_style", max_len=4000, request_id=request_id)
+    user_language = _optional_str(payload, "user_language", max_len=32, request_id=request_id).strip()
+    if not user_language:
+        user_language = "ja"
+
+    # Validate optional client hint field if present (server still resolves language deterministically).
+    _optional_str(payload, "detected_language", max_len=32, request_id=request_id)
+
+    raw_prev = payload.get("previous_suggestions")
+    previous_suggestions: list[str] = []
+    if raw_prev is not None:
+        if not isinstance(raw_prev, list):
+            raise ApiError(
+                400,
+                "INVALID_FIELD_TYPE",
+                "Field 'previous_suggestions' must be an array of strings",
+                details={"field": "previous_suggestions", "expected": "array"},
+                request_id=request_id,
+            )
+        if len(raw_prev) > 64:
+            raise ApiError(
+                422,
+                "UNSUPPORTED_SETTING",
+                "Field 'previous_suggestions' exceeds maximum length of 64 entries",
+                details={"field": "previous_suggestions", "max_items": 64, "received": len(raw_prev)},
+                request_id=request_id,
+            )
+        for idx, item in enumerate(raw_prev):
+            if not isinstance(item, str):
+                raise ApiError(
+                    400,
+                    "INVALID_FIELD_TYPE",
+                    f"Field 'previous_suggestions[{idx}]' must be a string",
+                    details={"field": f"previous_suggestions[{idx}]", "expected": "string"},
+                    request_id=request_id,
+                )
+            if len(item) > 256:
+                raise ApiError(
+                    422,
+                    "UNSUPPORTED_SETTING",
+                    f"Field 'previous_suggestions[{idx}]' exceeds maximum length of 256 characters",
+                    details={"field": f"previous_suggestions[{idx}]", "max_length": 256},
+                    request_id=request_id,
+                )
+            cleaned = item.strip()
+            if cleaned:
+                previous_suggestions.append(cleaned)
+
+    raw_max_len = payload.get("max_phrase_length", 36)
+    if raw_max_len is None:
+        max_phrase_length = 36
+    elif not _is_int(raw_max_len):
+        raise ApiError(
+            400,
+            "INVALID_FIELD_TYPE",
+            "Field 'max_phrase_length' must be an integer",
+            details={"field": "max_phrase_length", "expected": "integer"},
+            request_id=request_id,
+        )
+    elif not (8 <= int(raw_max_len) <= 120):
+        raise ApiError(
+            422,
+            "UNSUPPORTED_SETTING",
+            "Field 'max_phrase_length' must be between 8 and 120",
+            details={"field": "max_phrase_length", "value": raw_max_len, "min": 8, "max": 120},
+            request_id=request_id,
+        )
+    else:
+        max_phrase_length = int(raw_max_len)
+
+    return SuggestPromptsRequest(
+        field_kind=raw_field_kind,
+        current_text=current_text,
+        material_name=material_name,
+        global_style=global_style,
+        previous_suggestions=tuple(previous_suggestions),
+        user_language=user_language,
+        request_id=request_id,
+        max_phrase_length=max_phrase_length,
+    )
 
 
 def parse_generate_request(

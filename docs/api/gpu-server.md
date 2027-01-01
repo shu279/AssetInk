@@ -39,6 +39,35 @@ python3 -m venv .venv-gpu
 - `--reference-image-mode {instantstyle,ip_adapter,disabled}`: 参考画像の反映方式を切り替える。`disabled` を選ぶと文章のみ生成へ固定し、参考画像付きリクエストを `422` で拒否する。
 - `--regional-feather-radius 1`: 隣り合う素材領域の境界を滑らかに合成するフェザー幅（0〜4 px、既定 1 px）。
 
+Issue #158 のローカルプロンプト提案（`POST /suggest-prompts`）を有効にする場合は、次の起動オプションを指定する。既定では無効であり、`GET /capabilities` は `features.prompt_suggestions: false`、`POST /suggest-prompts` は HTTP `422`（`UNSUPPORTED_FEATURE`）を返す。
+
+- `--enable-prompt-suggestions`: `POST /suggest-prompts` を有効化し、`GpuShareArbitrator` を通じて画像生成と調停する。実行中の手動 `finish` は中断せず、待機中の自動プレビューより最新の提案要求を優先する。
+- `--prompt-suggester-backend {heuristic,local_llm}`: 提案バックエンドを選ぶ。既定は外部依存不要の `heuristic` である。GPU 上でローカル LLM を常駐させる場合は `local_llm` を指定する。
+- `--prompt-suggester-model Qwen/Qwen2.5-1.5B-Instruct`: `local_llm` 利用時に読み込む Hugging Face モデル ID を指定する。外部 LLM API へは一切送信しない。
+- `--prompt-suggester-quantization {none,4bit,8bit}`: `local_llm` の量子化方式を選ぶ（既定 `none`）。
+
+Issue #159 の FLUX 3 バックエンドおよび 2 基 GPU 並列実行を有効にする場合は、次の起動オプションを指定する。既定は 1 基 GPU の SDXL 構成をそのまま維持する。
+
+- `--backend {diffusers,flux3,stub}`: `flux3` を選ぶと FLUX 3 Image Klein（既定モデル `black-forest-labs/flux-3-image-klein`）を使う。専用の仮想環境（例: `.venv-flux3`）や CUDA が不足している環境ではクラッシュせず、`GET /health` が HTTP `503`（`error.code: "FLUX3_DEPENDENCY_MISSING"`）で対処手順を返す。
+- `--dual-gpu`: 2 基の常駐エンジンを `DualGpuInferenceScheduler` で並列運用する。GPU 0 が連続プレビュー（`preview`・`stream_preview`）、GPU 1 がペン上げ後の高精細プレビューと手動 `finish` を担当する。片系 GPU が停止しても残る 1 基へ自動フェイルオーバーし、その状態を `GET /health` の `dual_gpu` ブロックで公開する。
+- `--dual-gpu-devices cuda:0,cuda:1`: `--dual-gpu` で割り当てる 2 基の CUDA デバイスをカンマ区切りで指定する。
+- `--dual-gpu-object-sharding`: 2 基とも正常稼働しているときに、重ならない複数素材の領域を GPU 0 と GPU 1 へ分割並列実行する（既定無効）。
+
+2x H100 環境で FLUX 3 と 2 基並列、ローカルプロンプト提案を組み合わせて起動する例を次に示す。
+
+```sh
+.venv-flux3/bin/python -m server.gpu_server \
+  --host 127.0.0.1 \
+  --port 8000 \
+  --backend flux3 \
+  --dual-gpu \
+  --dual-gpu-devices cuda:0,cuda:1 \
+  --enable-prompt-suggestions \
+  --prompt-suggester-backend local_llm \
+  --prompt-suggester-model Qwen/Qwen2.5-1.5B-Instruct \
+  --prompt-suggester-quantization 4bit
+```
+
 ### 2-2. GPU なしの環境でスタブ起動する
 
 Python 3.12 標準ライブラリのみで同じ HTTP API・キュー・キャンセル処理を検証できる。
@@ -130,4 +159,4 @@ python3 -m server.inference.swap_diagnostic --base-url http://127.0.0.1:18000
 - 推論サーバーの停止: GPU VM 上の `server.gpu_server` を `Ctrl+C`（`SIGINT`）で終了する。待機中および実行中のジョブへ停止信号を送り、HTTP サーバーとワーカースレッドを閉じる。
 - SSH トンネルの停止: 手元の `gcloud compute ssh ... -L` プロセスを `Ctrl+C` で終了する。
 - 一時 VM の削除: 計測結果と画像を回収した後、作成時の記録（ID・名前・ラベル・ディスク）を照合してから一時 VM を削除する。
-- 秘密情報と画像の非出力: サーバーの標準エラーログには `request_id`、`layer_id`、`edit_revision`、段階別の所要時間、最大 VRAM といった運用指標のみを出力する。認証ヘッダー、トークン、プロンプト本文、Base64 画像データは出力しない。
+- 秘密情報と画像の非出力: サーバーの標準エラーログには `request_id`、`layer_id`、`edit_revision`、段階別の所要時間、最大 VRAM といった運用指標のみを出力する。認証ヘッダー、トークン、プロンプト本文、`POST /suggest-prompts` の入力文や提案候補、Base64 画像データは出力しない。
