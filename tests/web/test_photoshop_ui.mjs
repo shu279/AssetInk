@@ -7,7 +7,7 @@
  * 3. Rich hover & focus tooltip controller (#ui-tooltip): show/hide, disabled-button hover,
  *    shortcut badge, and strict viewport clamping at Sidecar (1069x744) & narrow (768x600).
  * 4. Panel hide/toggle removal verification (Tab / Shift+Tab pass through without hijacking focus).
- * 5. Far-right Studio Dock icon tabs, status-pill AI jump, live layer count badge, Lasso topbar sync,
+ * 5. Far-right Studio Dock icon tabs, status-pill AI jump, live layer count badge, active tool highlighting,
  *    and CSS z-index / tab-filtering invariants.
  */
 
@@ -583,8 +583,6 @@ test('All primary topbar, tool-rail, studio-dock, and extension icon buttons car
     const iconButtonIds = [
       'btn-undo',
       'btn-redo',
-      'btn-size-dec',
-      'btn-size-inc',
       'btn-transform-cancel',
       'btn-transform-apply',
       'btn-zoom-fit',
@@ -667,15 +665,30 @@ test('The toolbar keeps the zoom percentage and Fit to Screen without magnifier 
   });
 });
 
-test('The canvas has no bottom readouts and the toolbar still reflects brush settings', async () => {
-  await withMockStudioApp({ width: 1069, height: 744 }, async ({ app, doc }) => {
-    for (const selector of ['.stage-statusbar', '#canvas-status-chip', '#rail-swatch-widget', '#rail-size-indicator']) {
-      assert.equal(doc.querySelector(selector), null, selector);
+test('Brush settings live in the sidebar, with size shortcuts and no duplicate readouts', async () => {
+  await withMockStudioApp({ width: 1069, height: 744 }, async ({ app, doc, win }) => {
+    for (const selector of [
+      '.stage-statusbar', '#canvas-status-chip', '#rail-swatch-widget', '#rail-size-indicator',
+      '#topbar-color-btn', '#topbar-color-swatch', '#topbar-tool-name', '#topbar-size-readout',
+      '#btn-size-dec', '#btn-size-inc', '#topbar-opacity-readout',
+    ]) {
+      assert.ok(!doc.querySelector(selector), selector);
     }
-    app.engine.setBrushColor('#245A80');
-    app.engine.setBrushSize(24);
-    assert.equal(doc.getElementById('topbar-color-swatch').style.backgroundColor, '#245A80');
-    assert.equal(doc.getElementById('topbar-size-readout').textContent, '24px');
+
+    const size = doc.getElementById('input-size');
+    const opacity = doc.getElementById('input-opacity');
+    size.value = '24';
+    size.dispatchEvent({ type: 'input' });
+    opacity.value = '45';
+    opacity.dispatchEvent({ type: 'input' });
+    assert.equal(app.engine.brushSize, 24);
+    assert.equal(app.engine.brushOpacity, 0.45);
+    assert.equal(doc.getElementById('input-opacity-num').value, '45');
+
+    win.dispatchKeyDown({ key: ']' });
+    assert.equal(size.value, '26');
+    win.dispatchKeyDown({ key: '[' });
+    assert.equal(doc.getElementById('input-size-num').value, '24');
   });
 });
 
@@ -694,8 +707,7 @@ test('Object Palette owns brush and fill colors and adds swatches without replac
     assert.equal(initial.length, 3);
     assert.equal(add.disabled, true);
     byId('dock-tab-layers').click();
-    byId('topbar-color-btn').click();
-    assert.equal(doc.activeElement, picker);
+    byId('dock-tab-essentials').click();
     assert.equal(app.getStudioTab(), 'essentials');
 
     app.engine.setTool('fill');
@@ -726,7 +738,7 @@ test('Object Palette owns brush and fill colors and adds swatches without replac
     assert.equal(app.engine.brushColor, initial[1]);
     assert.equal(app.engine.brushOpacity, 0.45);
     assert.equal(swatches()[1].getAttribute('aria-pressed'), 'true');
-    assert.equal(byId('topbar-color-swatch').style.backgroundColor, initial[1]);
+    assert.equal(picker.value.toUpperCase(), initial[1]);
 
     app.engine.selectMaterial('mat_metal');
     assert.equal(colors().length, 3);
@@ -907,8 +919,6 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
     const dockAll = doc.getElementById('dock-tab-all');
     const dockLayersBadge = doc.getElementById('dock-layers-badge');
     const topbarStatus = doc.getElementById('editor-topbar-status');
-    const topbarToolName = doc.getElementById('topbar-tool-name');
-    const topbarSwatch = doc.getElementById('topbar-color-swatch');
 
     // All Panels dock tab is removed; the 5 focused studio tabs exist in exact order
     assert.equal(dockAll, null, '#dock-tab-all must be removed from the studio dock');
@@ -971,35 +981,13 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
     assert.equal(dockLayersBadge.textContent, '2');
     assert.equal(dockLayersBadge.classList.contains('is-hidden'), false);
 
-    // Activating Rect Marquee (M), Lasso (L), and Paint Bucket (G) syncs topbar contextual tool indicator
-    win.dispatchKeyDown({ key: 'm' });
-    assert.equal(app.lassoTool.isActive(), true);
-    assert.equal(topbarToolName.textContent, 'Rect');
-    assert.equal(topbarSwatch.classList.contains('is-rect'), true);
-    assert.equal(topbarSwatch.classList.contains('is-lasso'), false);
-
-    win.dispatchKeyDown({ key: 'l' });
-    assert.equal(app.lassoTool.isActive(), true);
-    assert.equal(topbarToolName.textContent, 'Lasso');
-    assert.equal(topbarSwatch.classList.contains('is-lasso'), true);
-    assert.equal(topbarSwatch.classList.contains('is-rect'), false);
-
-    win.dispatchKeyDown({ key: 'g' });
-    assert.equal(app.lassoTool.isActive(), false);
-    assert.equal(topbarToolName.textContent, 'Fill');
-    assert.equal(topbarSwatch.classList.contains('is-lasso'), false);
-    assert.equal(topbarSwatch.classList.contains('is-rect'), false);
-
-    win.dispatchKeyDown({ key: 'v' });
-    assert.equal(app.lassoTool.isActive(), false);
-    assert.equal(topbarToolName.textContent, 'Move');
-    assert.equal(topbarSwatch.classList.contains('is-move'), true);
-
-    win.dispatchKeyDown({ key: 'b' });
-    assert.equal(app.lassoTool.isActive(), false);
-    assert.equal(topbarToolName.textContent, 'Brush');
-    assert.equal(topbarSwatch.classList.contains('is-lasso'), false);
-    assert.equal(topbarSwatch.classList.contains('is-move'), false);
+    // Only the active tool is highlighted on the rail, including selection tools.
+    for (const [key, tool] of [['m', 'rect-select'], ['l', 'lasso'], ['g', 'fill'], ['v', 'move'], ['b', 'brush']]) {
+      win.dispatchKeyDown({ key });
+      assert.equal(app.lassoTool.isActive(), key === 'm' || key === 'l');
+      const active = doc.querySelectorAll('.tool-btn').filter((btn) => btn.classList.contains('is-active'));
+      assert.deepEqual(active.map((btn) => btn.id), [`tool-${tool}`]);
+    }
   });
 });
 

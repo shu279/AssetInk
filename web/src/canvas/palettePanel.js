@@ -1136,10 +1136,6 @@ export function createPalettePanel(
 
   return {
     element: wrapper,
-    focusColorPicker() {
-      colorChip.focus();
-      colorInfoRow.scrollIntoView?.({ block: 'center' });
-    },
     destroy() {
       destroyed = true;
       if (feedbackTimer) clearTimeout(feedbackTimer);
