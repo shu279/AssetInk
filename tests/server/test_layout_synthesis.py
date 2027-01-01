@@ -1,0 +1,999 @@
+"""Comprehensive unit, invariant, parity, and CLI tests for Issue #86 layout-guided object synthesis.
+
+Verifies all 4 steps and safety invariants:
+- Step 1: Same-color distinct `material.id` separation, jagged-contour smoothing invariance,
+  multi-color coarse distribution preservation, padded `generation_box` clamping & region-mask
+  intersection, and automatic dark-slate backdrop selection for bright white subjects.
+- Step 2: Two-phase coarse color guidance schedule (early steps active & tapered, late steps
+  strictly 0 mutation), painted base color priority over conflicting-color reference photo
+  (with 3D highlight/shadow preservation), prompt-blank fallback to `name`, and Japanese
+  translation via `server.inference.prompt_i18n.translate_material_prompt` + shape enrichment.
+- Step 3: Protruding cork/neck outside rough blob preserved in straight-alpha extraction
+  (contrasted with legacy `preserve` stencil clipping), interior handle-hole carving without
+  Swiss-cheese holes on interior white specular highlights, adjacent same-color object
+  isolation (0 pixel bleed between potion bottle & crystal), selective regeneration protection
+  of confirmed siblings (including protruding parts), strict 0-pixel outside-lasso invariance,
+  and NumPy/stdlib parity.
+- Step 4: Deterministic sibling-independent fingerprints (`compute_object_layout_fingerprints`,
+  `diff_dirty_object_ids`), preview/finish layout metadata identity, and A100/H100 GPU guard.
+- CLI: End-to-end `--dry-run` execution of `experiments/compare_layout_synthesis.py` across
+  3 seeds `[42, 101, 202]` and both `preview` and `finish` modes.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+import tempfile
+import threading
+import types
+import unittest
+from typing import Any
+
+from experiments import compare_layout_synthesis as cli_mod
+from experiments.compare_layout_synthesis import (
+    JP_CRYSTAL_PROMPT,
+    JP_MUG_PROMPT,
+    JP_POTION_PROMPT,
+    LIGHT_BLUE_HEX,
+    LIGHT_BLUE_RGB,
+    PINK_HEX,
+    PINK_RGB,
+    build_floral_reference_image,
+    build_rect_region_mask,
+    build_red_conflict_reference_image,
+    build_vertical_stripes_reference_image,
+    compute_mean_l1_rgb_bytes,
+    compute_mean_l1_rgba,
+    count_changed_outside_mask,
+    count_invalid_transparent_pixels,
+    make_material_spec,
+    measure_foreground_stats,
+    merge_rgba_layers,
+    render_rough_circle_blob,
+)
+from server.inference import layout_synthesis as ls_mod
+from server.inference.base import GpuPolicyError, compose_output_rgba, composite_rgba_over_rgb
+from server.inference.layout_synthesis import (
+    CoarseColorGuidanceConfig,
+    ConflictResolutionPolicy,
+    DiffusersLayoutObjectSynthesizer,
+    ObjectSynthesisResult,
+    StubLayoutObjectSynthesizer,
+    blend_coarse_color_guidance,
+    blend_latent_coarse_guidance,
+    build_object_synthesis_plan,
+    compose_object_synthesis_results,
+    compute_coarse_guidance_weight,
+    compute_object_layout_fingerprints,
+    diff_dirty_object_ids,
+    diff_object_layout_changes,
+    extract_object_foreground_rgba,
+    extract_object_layouts,
+    run_layout_guided_synthesis,
+)
+from server.inference.silhouette import DEFAULT_DARK_BACKDROP_RGB, DEFAULT_LIGHT_BACKDROP_RGB
+from server.png_codec import RgbaImage, mask_weights_to_rgba_image
+from server.protocol import MaterialSpec, ReferenceImageSpec
+
+
+def _make_two_tone_blob(
+    width: int,
+    height: int,
+    cx: float,
+    cy: float,
+    radius: float,
+    top_rgb: tuple[int, int, int],
+    bot_rgb: tuple[int, int, int],
+) -> tuple[RgbaImage, bytes]:
+    px = bytearray(width * height * 4)
+    mask = bytearray(width * height)
+    for y in range(height):
+        dy = (y + 0.5) - cy
+        row = y * width
+        for x in range(width):
+            dx = (x + 0.5) - cx
+            if math.hypot(dx, dy) <= radius:
+                idx = row + x
+                o = idx * 4
+                rgb = top_rgb if dy < 0 else bot_rgb
+                px[o], px[o + 1], px[o + 2], px[o + 3] = rgb[0], rgb[1], rgb[2], 255
+                mask[idx] = 255
+    return RgbaImage(width, height, bytes(px)), bytes(mask)
+
+
+class TestStep1CoarseLayoutExtraction(unittest.TestCase):
+    def test_same_color_distinct_material_ids_strictly_separated(self) -> None:
+        w, h = 160, 160
+        img_l, mask_l = render_rough_circle_blob(w, h, 46.0, 96.0, 20.0, LIGHT_BLUE_RGB)
+        img_r, mask_r = render_rough_circle_blob(w, h, 114.0, 96.0, 20.0, LIGHT_BLUE_RGB)
+        canvas = merge_rgba_layers(w, h, (img_l, img_r))
+
+        mat_a = make_material_spec("mat_potion", "薬瓶", JP_POTION_PROMPT, LIGHT_BLUE_HEX, mask_l, w, h)
+        mat_b = make_material_spec("mat_crystal", "水晶", JP_CRYSTAL_PROMPT, LIGHT_BLUE_HEX, mask_r, w, h)
+
+        layouts = extract_object_layouts(canvas, (mat_a, mat_b))
+        self.assertEqual(len(layouts), 2)
+        self.assertEqual([l.material_id for l in layouts], ["mat_potion", "mat_crystal"])
+
+        la, lb = layouts
+        self.assertAlmostEqual(la.centroid[0], 46.0, delta=1.0)
+        self.assertAlmostEqual(lb.centroid[0], 114.0, delta=1.0)
+        self.assertAlmostEqual(la.centroid[1], 96.0, delta=1.0)
+        self.assertAlmostEqual(lb.centroid[1], 96.0, delta=1.0)
+        # Same exact painted RGB color on both, yet isolated masks & seeds!
+        self.assertEqual(la.dominant_rgb, LIGHT_BLUE_RGB)
+        self.assertEqual(lb.dominant_rgb, LIGHT_BLUE_RGB)
+        self.assertAlmostEqual(la.spread[0], 20.0, delta=2.0)
+        self.assertAlmostEqual(lb.spread[0], 20.0, delta=2.0)
+        # Generation boxes are expanded beyond tight bboxes for protruding parts
+        self.assertLess(la.generation_box[1], la.bbox[1])
+        self.assertGreater(la.generation_box[2], la.bbox[2])
+        # Each crop_seed_rgba strictly contains only its own material pixels
+        la_stats = measure_foreground_stats(la.crop_seed_rgba)
+        lb_stats = measure_foreground_stats(lb.crop_seed_rgba)
+        self.assertEqual(la_stats["pixel_count"], la.pixel_count)
+        self.assertEqual(lb_stats["pixel_count"], lb.pixel_count)
+
+    def test_jagged_contour_smoothing_destroys_high_frequency_brush_bumps(self) -> None:
+        w, h = 160, 160
+        img_clean, mask_clean = render_rough_circle_blob(w, h, 72.0, 96.0, 24.0, LIGHT_BLUE_RGB)
+        img_jagged, mask_jagged = render_rough_circle_blob(
+            w, h, 72.0, 96.0, 24.0, LIGHT_BLUE_RGB, jagged_amp=0.14, jagged_freq=11
+        )
+        mat_c = make_material_spec("mat_obj", "薬瓶", JP_POTION_PROMPT, LIGHT_BLUE_HEX, mask_clean, w, h)
+        mat_j = make_material_spec("mat_obj", "薬瓶", JP_POTION_PROMPT, LIGHT_BLUE_HEX, mask_jagged, w, h)
+
+        lc = extract_object_layouts(img_clean, (mat_c,))[0]
+        lj = extract_object_layouts(img_jagged, (mat_j,))[0]
+
+        # Moment-based centroid, spread, and dominant color stay nearly invariant
+        self.assertLess(math.hypot(lc.centroid[0] - lj.centroid[0], lc.centroid[1] - lj.centroid[1]), 1.5)
+        self.assertLess(abs(lc.spread[0] - lj.spread[0]) / lc.spread[0], 0.08)
+        self.assertLess(abs(lc.spread[1] - lj.spread[1]) / lc.spread[1], 0.08)
+        self.assertEqual(lc.dominant_rgb, lj.dominant_rgb)
+
+        # Measure raw sketch RGB L1 vs smoothed coarse guide RGB L1 on their shared intersection box
+        ix0 = max(lc.generation_box[0], lj.generation_box[0])
+        iy0 = max(lc.generation_box[1], lj.generation_box[1])
+        ix1 = min(lc.generation_box[2], lj.generation_box[2])
+        iy1 = min(lc.generation_box[3], lj.generation_box[3])
+
+        raw_clean_rgb = composite_rgba_over_rgb(img_clean, lc.backdrop_rgb)
+        raw_jag_rgb = composite_rgba_over_rgb(img_jagged, lj.backdrop_rgb)
+
+        raw_diff = 0
+        guide_diff = 0
+        cnt = 0
+        for y in range(iy0, iy1):
+            for x in range(ix0, ix1):
+                ro = (y * w + x) * 3
+                raw_diff += (
+                    abs(raw_clean_rgb[ro] - raw_jag_rgb[ro])
+                    + abs(raw_clean_rgb[ro + 1] - raw_jag_rgb[ro + 1])
+                    + abs(raw_clean_rgb[ro + 2] - raw_jag_rgb[ro + 2])
+                )
+                oc = ((y - lc.generation_box[1]) * lc.generation_width + (x - lc.generation_box[0])) * 3
+                oj = ((y - lj.generation_box[1]) * lj.generation_width + (x - lj.generation_box[0])) * 3
+                guide_diff += (
+                    abs(lc.coarse_guide_rgb[oc] - lj.coarse_guide_rgb[oj])
+                    + abs(lc.coarse_guide_rgb[oc + 1] - lj.coarse_guide_rgb[oj + 1])
+                    + abs(lc.coarse_guide_rgb[oc + 2] - lj.coarse_guide_rgb[oj + 2])
+                )
+                cnt += 1
+
+        raw_l1 = raw_diff / float(cnt)
+        guide_l1 = guide_diff / float(cnt)
+        self.assertGreater(raw_l1, 5.0)
+        self.assertLess(guide_l1, 4.0)
+        self.assertLess(guide_l1, raw_l1 * 0.35)
+
+    def test_multi_color_coarse_distribution_preserved_in_guide(self) -> None:
+        w, h = 128, 128
+        gold = (240, 195, 60)
+        blue = (70, 165, 240)
+        img, mask = _make_two_tone_blob(w, h, 64.0, 64.0, 24.0, top_rgb=gold, bot_rgb=blue)
+        mat = make_material_spec("mat_two", "二色瓶", JP_POTION_PROMPT, "#46A5F0", mask, w, h)
+
+        lay = extract_object_layouts(img, (mat,))[0]
+        self.assertEqual(len(lay.coarse_color_grid), lay.coarse_grid_size * lay.coarse_grid_size)
+        self.assertGreaterEqual(len(lay.color_swatches), 2)
+
+        # Sample top interior vs bottom interior of smoothed coarse guide
+        gx0, gy0, _, _ = lay.generation_box
+        cx_l = int(round(lay.centroid[0] - gx0))
+        top_y = max(0, int(round((lay.centroid[1] - 12.0) - gy0)))
+        bot_y = min(lay.generation_height - 1, int(round((lay.centroid[1] + 12.0) - gy0)))
+        ot = (top_y * lay.generation_width + cx_l) * 3
+        ob = (bot_y * lay.generation_width + cx_l) * 3
+        top_px = (lay.coarse_guide_rgb[ot], lay.coarse_guide_rgb[ot + 1], lay.coarse_guide_rgb[ot + 2])
+        bot_px = (lay.coarse_guide_rgb[ob], lay.coarse_guide_rgb[ob + 1], lay.coarse_guide_rgb[ob + 2])
+        # Top is warmer gold (R > B); bottom is cooler blue (B > R)
+        self.assertGreater(top_px[0], top_px[2] + 35)
+        self.assertGreater(bot_px[2], bot_px[0] + 35)
+
+    def test_generation_box_clamps_to_canvas_and_intersects_region_mask_and_white_backdrop(self) -> None:
+        w, h = 128, 128
+        # Blob near top-left corner + second white cloud blob near right
+        img_c, mask_c = render_rough_circle_blob(w, h, 14.0, 14.0, 12.0, LIGHT_BLUE_RGB)
+        img_w, mask_w = render_rough_circle_blob(w, h, 96.0, 64.0, 16.0, (252, 250, 248))
+        canvas = merge_rgba_layers(w, h, (img_c, img_w))
+        mat_c = make_material_spec("mat_corner", "角", "bottle", LIGHT_BLUE_HEX, mask_c, w, h)
+        mat_w = make_material_spec("mat_cloud", "雲", "fluffy white cloud", "#FCFAF8", mask_w, w, h)
+
+        all_layouts = extract_object_layouts(canvas, (mat_c, mat_w))
+        self.assertEqual(len(all_layouts), 2)
+        lc, lw = all_layouts
+        self.assertEqual(lc.generation_box[0], 0)
+        self.assertEqual(lc.generation_box[1], 0)
+        self.assertLessEqual(lc.generation_box[2], w)
+        self.assertLessEqual(lc.generation_box[3], h)
+        self.assertEqual(lc.backdrop_rgb, DEFAULT_LIGHT_BACKDROP_RGB)
+        self.assertEqual(lw.backdrop_rgb, DEFAULT_DARK_BACKDROP_RGB)
+
+        # Region mask restricts generation_box strictly and skips mat_cloud outside lasso
+        lasso = build_rect_region_mask(w, h, 0, 0, 40, 40)
+        rm_layouts = extract_object_layouts(canvas, (mat_c, mat_w), region_mask_weights=lasso)
+        self.assertEqual([l.material_id for l in rm_layouts], ["mat_corner"])
+        self.assertLessEqual(rm_layouts[0].generation_box[2], 40)
+        self.assertLessEqual(rm_layouts[0].generation_box[3], 40)
+        self.assertIsNotNone(rm_layouts[0].allowed_crop_mask)
+
+
+class TestStep2GuidanceScheduleAndPlanner(unittest.TestCase):
+    def test_two_phase_schedule_early_active_and_late_zero_mutation(self) -> None:
+        cfg = CoarseColorGuidanceConfig(guidance_end_ratio=0.40, early_blend_strength=0.36)
+        w0 = compute_coarse_guidance_weight(0.0, cfg)
+        w2 = compute_coarse_guidance_weight(0.20, cfg)
+        w4 = compute_coarse_guidance_weight(0.40, cfg)
+        w41 = compute_coarse_guidance_weight(0.41, cfg)
+        w9 = compute_coarse_guidance_weight(0.90, cfg)
+
+        self.assertAlmostEqual(w0, 0.36, places=4)
+        self.assertGreater(w0, w2)
+        self.assertGreater(w2, w4)
+        self.assertGreater(w4, 0.0)
+        self.assertEqual(w41, 0.0)
+        self.assertEqual(w9, 0.0)
+
+        # Verify pixel-space blend_coarse_color_guidance
+        w, h = 16, 16
+        cur_rgb = bytes((220, 40, 40)) * (w * h)
+        guide_rgb = bytes((110, 205, 245)) * (w * h)
+        # Mask covers only left half; right half (protruding cork zone) has mask == 0
+        env = bytearray(w * h)
+        for y in range(h):
+            for x in range(w // 2):
+                env[y * w + x] = 255
+        env_b = bytes(env)
+
+        # Late step -> byte-for-byte identical
+        late_out = blend_coarse_color_guidance(
+            cur_rgb, guide_rgb, w, h, step_ratio=0.45, config=cfg, layout_envelope_mask=env_b
+        )
+        self.assertEqual(late_out, cur_rgb)
+
+        # Early step -> left half pulled toward light-blue, right half untouched!
+        early_out = blend_coarse_color_guidance(
+            cur_rgb,
+            guide_rgb,
+            w,
+            h,
+            step_ratio=0.10,
+            config=cfg,
+            layout_envelope_mask=env_b,
+            painted_base_rgb=LIGHT_BLUE_RGB,
+        )
+        self.assertNotEqual(early_out, cur_rgb)
+        for y in range(h):
+            for x in range(w // 2, w):
+                o = (y * w + x) * 3
+                self.assertEqual(early_out[o : o + 3], cur_rgb[o : o + 3])
+
+        # Verify latent-space generic mixer
+        lat_cur = [1.0, 2.0, 3.0]
+        lat_gde = [5.0, 6.0, 7.0]
+        lat_early, lw_e = blend_latent_coarse_guidance(lat_cur, lat_gde, step_ratio=0.0, config=cfg)
+        self.assertGreater(lw_e, 0.0)
+        self.assertGreater(lat_early[0], 1.0)
+        lat_late, lw_l = blend_latent_coarse_guidance(lat_cur, lat_gde, step_ratio=0.55, config=cfg)
+        self.assertEqual(lw_l, 0.0)
+        self.assertIs(lat_late, lat_cur)
+
+    def test_painted_base_color_overrides_conflicting_red_reference_keeping_shading(self) -> None:
+        w, h = 12, 12
+        # Build red-tinted bottle candidate with 3 luminance bands: dark shadow, midtone, bright highlight
+        cur = bytearray(w * h * 3)
+        for y in range(h):
+            for x in range(w):
+                o = (y * w + x) * 3
+                if y < 4:
+                    cur[o : o + 3] = bytes((250, 175, 175))  # bright red-tinted highlight
+                elif y < 8:
+                    cur[o : o + 3] = bytes((215, 55, 55))  # red midtone
+                else:
+                    cur[o : o + 3] = bytes((115, 25, 25))  # dark red shadow
+        guide = bytes(LIGHT_BLUE_RGB) * (w * h)
+        env = b"\xff" * (w * h)
+        policy = ConflictResolutionPolicy()
+        cfg = CoarseColorGuidanceConfig(guidance_end_ratio=0.40, early_blend_strength=0.38)
+
+        # Apply 3 early denoising guidance steps
+        state = bytes(cur)
+        for sr in (0.0, 0.15, 0.30):
+            state = blend_coarse_color_guidance(
+                state,
+                guide,
+                w,
+                h,
+                step_ratio=sr,
+                config=cfg,
+                layout_envelope_mask=env,
+                painted_base_rgb=LIGHT_BLUE_RGB,
+                reference_dominant_rgb=(225, 42, 42),
+                policy=policy,
+            )
+
+        def _px(x: int, y: int) -> tuple[int, int, int]:
+            o = (y * w + x) * 3
+            return (state[o], state[o + 1], state[o + 2])
+
+        def _luma(c: tuple[int, int, int]) -> int:
+            return (77 * c[0] + 150 * c[1] + 29 * c[2]) >> 8
+
+        hi = _px(6, 2)
+        mid = _px(6, 6)
+        sh = _px(6, 10)
+        # Painted light-blue base color beats conflicting red reference (B > R on midtone!)
+        self.assertGreater(mid[2], mid[0] + 40)
+        # 3D shading luminance hierarchy (highlight > midtone > shadow) strictly preserved!
+        self.assertGreater(_luma(hi), _luma(mid) + 25)
+        self.assertGreater(_luma(mid), _luma(sh) + 25)
+
+    def test_prompt_blank_falls_back_to_name_and_translates_japanese(self) -> None:
+        w, h = 128, 128
+        img_l, mask_l = render_rough_circle_blob(w, h, 40.0, 72.0, 18.0, LIGHT_BLUE_RGB)
+        img_r, mask_r = render_rough_circle_blob(w, h, 90.0, 72.0, 18.0, LIGHT_BLUE_RGB)
+        canvas = merge_rgba_layers(w, h, (img_l, img_r))
+
+        # mat_1 has Japanese prompt; mat_2 has BLANK prompt and Japanese name!
+        mat_1 = make_material_spec("mat_1", "アイテム1", JP_POTION_PROMPT, LIGHT_BLUE_HEX, mask_l, w, h)
+        mat_2 = make_material_spec("mat_2", JP_CRYSTAL_PROMPT, "", LIGHT_BLUE_HEX, mask_r, w, h)
+
+        red_ref = build_red_conflict_reference_image(64)
+        plan = build_object_synthesis_plan(
+            canvas,
+            (mat_1, mat_2),
+            per_material_references={"mat_1": red_ref},
+        )
+        self.assertEqual(len(plan.items), 2)
+        i1, i2 = plan.items
+
+        self.assertEqual(i1.prompt_source, "prompt")
+        self.assertTrue(i1.translated_prompt.translated)
+        self.assertIn("bottle", i1.positive_prompt.lower())
+        self.assertIn("cork", i1.positive_prompt.lower())
+        self.assertIn("glass", i1.positive_prompt.lower())
+        self.assertTrue(i1.has_reference_color_conflict)
+        self.assertEqual(plan.conflict_policy.base_color_priority, "painted_over_reference")
+        self.assertEqual(plan.conflict_policy.object_identity_priority, "text_over_reference")
+
+        # mat_2 fell back to name cleanly and did NOT inherit mat_1's reference image!
+        self.assertEqual(i2.prompt_source, "name")
+        self.assertEqual(i2.raw_prompt, JP_CRYSTAL_PROMPT)
+        self.assertTrue(i2.translated_prompt.translated)
+        self.assertIn("hexagonal", i2.positive_prompt.lower())
+        self.assertIn("crystal", i2.positive_prompt.lower())
+        self.assertIsNone(i2.reference_image)
+        self.assertFalse(i2.has_reference_color_conflict)
+
+        # Single-word Japanese name fallback (unmatched in base prompt_i18n) also translates!
+        mat_short = make_material_spec("mat_s", "薬瓶", "   ", LIGHT_BLUE_HEX, mask_l, w, h)
+        plan_s = build_object_synthesis_plan(img_l, (mat_short,))
+        self.assertEqual(plan_s.items[0].prompt_source, "name")
+        self.assertIn("bottle", plan_s.items[0].positive_prompt.lower())
+
+
+class TestStep3IsolatedCompositionAndInvariants(unittest.TestCase):
+    def test_protruding_cork_and_neck_preserved_unlike_legacy_preserve_stencil(self) -> None:
+        w, h = 160, 160
+        img, mask = render_rough_circle_blob(w, h, 72.0, 102.0, 22.0, LIGHT_BLUE_RGB)
+        mat = make_material_spec("mat_bottle", "薬瓶", JP_POTION_PROMPT, LIGHT_BLUE_HEX, mask, w, h)
+
+        composed, plan, _ = run_layout_guided_synthesis(img, (mat,), mode="finish", seed=42, steps=10)
+        prot = composed.protruding_pixel_counts["mat_bottle"]
+        self.assertGreater(prot, 40, "Protruding bottle neck + cork outside rough circle must be preserved")
+
+        # Check directly above rough circle top (y ~ cy - 1.45*r = 70) -> cork stopper is opaque!
+        cork_px = composed.image.get_pixel(72, 70)
+        self.assertEqual(cork_px[3], 255)
+        self.assertEqual(img.get_pixel(72, 70)[3], 0)  # Strictly outside original rough circle!
+
+        # Legacy `preserve` mode stencil-clips that exact protruding cork pixel to (0,0,0,0)
+        legacy = compose_output_rgba(img, composite_rgba_over_rgb(composed.image, (255, 255, 255)))
+        self.assertEqual(legacy.get_pixel(72, 70), (0, 0, 0, 0))
+
+        # Interior specular highlight inside bottle body must NOT become a Swiss-cheese hole!
+        hl_x = int(round(72.0 - 0.34 * 20.5))
+        hl_y = int(round(102.0 - 0.32 * 20.5))
+        self.assertEqual(composed.image.get_pixel(hl_x, hl_y)[3], 255)
+        self.assertEqual(count_invalid_transparent_pixels(composed.image), 0)
+
+    def test_interior_handle_hole_carved_cleanly_while_body_stays_opaque(self) -> None:
+        w, h = 160, 160
+        img, mask = render_rough_circle_blob(w, h, 64.0, 88.0, 22.0, LIGHT_BLUE_RGB)
+        mat = make_material_spec("mat_mug", "マグカップ", JP_MUG_PROMPT, LIGHT_BLUE_HEX, mask, w, h)
+
+        composed, _, _ = run_layout_guided_synthesis(img, (mat,), mode="finish", seed=42, steps=10)
+        self.assertGreater(
+            composed.carved_hole_pixel_counts["mat_mug"],
+            15,
+            "Enclosed interior handle loop hole must be carved to transparent",
+        )
+        # Center of mug body stays opaque
+        self.assertEqual(composed.image.get_pixel(64, 88)[3], 255)
+        # Center of protruding right handle loop (outside rough circle) is carved transparent!
+        self.assertEqual(composed.image.get_pixel(90, 88), (0, 0, 0, 0))
+        # Outer arch of handle further right is opaque!
+        self.assertGreater(composed.image.get_pixel(99, 88)[3], 200)
+        self.assertEqual(count_invalid_transparent_pixels(composed.image), 0)
+
+    def test_adjacent_same_color_objects_zero_bleed_across_reference_swap(self) -> None:
+        w, h = 180, 160
+        img_l, mask_l = render_rough_circle_blob(w, h, 56.0, 96.0, 22.0, LIGHT_BLUE_RGB)
+        img_r, mask_r = render_rough_circle_blob(w, h, 124.0, 96.0, 22.0, LIGHT_BLUE_RGB)
+        canvas = merge_rgba_layers(w, h, (img_l, img_r))
+
+        mat_p = make_material_spec("mat_potion", "薬瓶", JP_POTION_PROMPT, LIGHT_BLUE_HEX, mask_l, w, h)
+        mat_c = make_material_spec("mat_crystal", "水晶", JP_CRYSTAL_PROMPT, LIGHT_BLUE_HEX, mask_r, w, h)
+        ref_floral = build_floral_reference_image(64)
+        ref_stripes = build_vertical_stripes_reference_image(64)
+
+        out_f, plan_f, _ = run_layout_guided_synthesis(
+            canvas,
+            (mat_p, mat_c),
+            per_material_references={"mat_potion": ref_floral},
+            mode="finish",
+            seed=42,
+            steps=8,
+        )
+        out_s, _, _ = run_layout_guided_synthesis(
+            canvas,
+            (mat_p, mat_c),
+            per_material_references={"mat_potion": ref_stripes},
+            mode="finish",
+            seed=42,
+            steps=8,
+        )
+
+        potion_l1, potion_changed = compute_mean_l1_rgba(
+            out_f.image, out_s.image, region_box=plan_f.items[0].layout.generation_box
+        )
+        crystal_l1, crystal_changed = compute_mean_l1_rgba(
+            out_f.image, out_s.image, mask=mask_r
+        )
+        self.assertGreater(potion_l1, 1.0)
+        self.assertGreater(potion_changed, 100)
+        self.assertEqual(crystal_l1, 0.0)
+        self.assertEqual(crystal_changed, 0)
+
+    def test_selective_regeneration_protects_confirmed_sibling_and_its_protruding_parts(self) -> None:
+        w, h = 180, 160
+        # Place objects close enough that padded generation boxes overlap!
+        img_l, mask_l = render_rough_circle_blob(w, h, 64.0, 96.0, 20.0, LIGHT_BLUE_RGB)
+        img_r, mask_r = render_rough_circle_blob(w, h, 114.0, 96.0, 20.0, LIGHT_BLUE_RGB)
+        canvas = merge_rgba_layers(w, h, (img_l, img_r))
+
+        mat_p = make_material_spec("mat_potion", "薬瓶", JP_POTION_PROMPT, LIGHT_BLUE_HEX, mask_l, w, h)
+        mat_c = make_material_spec("mat_crystal", "水晶", JP_CRYSTAL_PROMPT, LIGHT_BLUE_HEX, mask_r, w, h)
+        ref_floral = build_floral_reference_image(64)
+        ref_stripes = build_vertical_stripes_reference_image(64)
+
+        # Pass 1: confirm both objects (mat_crystal grows protruding apex above its rough circle!)
+        confirmed, plan1, _ = run_layout_guided_synthesis(
+            canvas,
+            (mat_p, mat_c),
+            per_material_references={"mat_potion": ref_floral},
+            mode="finish",
+            seed=42,
+            steps=8,
+        )
+        # Confirm generation boxes genuinely overlap
+        gb_p = plan1.items[0].layout.generation_box
+        gb_c = plan1.items[1].layout.generation_box
+        self.assertGreater(gb_p[2], gb_c[0], "Test setup should exercise overlapping generation boxes")
+        self.assertGreater(confirmed.protruding_pixel_counts["mat_crystal"], 0)
+
+        # Pass 2: change ONLY mat_potion's reference to vertical stripes; keep confirmed_image
+        updated, plan2, res2 = run_layout_guided_synthesis(
+            canvas,
+            (mat_p, mat_c),
+            per_material_references={"mat_potion": ref_stripes},
+            confirmed_image=confirmed.image,
+            previous_fingerprints=plan1.fingerprints,
+            mode="finish",
+            seed=42,
+            steps=8,
+        )
+        self.assertEqual(plan2.dirty_material_ids, ("mat_potion",))
+        self.assertEqual(plan2.protected_material_ids, ("mat_crystal",))
+        self.assertEqual(list(res2.keys()), ["mat_potion"])
+
+        # ZERO changed pixels across the entire confirmed crystal body AND its protruding spire!
+        crystal_box = plan1.items[1].layout.generation_box
+        # Check every pixel in confirmed.image inside crystal_box that wasn't part of mat_potion's mask
+        for y in range(crystal_box[1], crystal_box[3]):
+            for x in range(crystal_box[0], crystal_box[2]):
+                idx = y * w + x
+                if mask_l[idx] == 0 and confirmed.image.get_pixel(x, y)[3] > 0:
+                    self.assertEqual(
+                        updated.image.get_pixel(x, y),
+                        confirmed.image.get_pixel(x, y),
+                        f"Protected confirmed crystal pixel ({x}, {y}) must not change",
+                    )
+
+    def test_strict_zero_pixel_outside_lasso_and_feathered_transition(self) -> None:
+        w, h = 160, 160
+        img_l, mask_l = render_rough_circle_blob(w, h, 48.0, 96.0, 20.0, LIGHT_BLUE_RGB)
+        img_r, mask_r = render_rough_circle_blob(w, h, 114.0, 96.0, 20.0, LIGHT_BLUE_RGB)
+        canvas = merge_rgba_layers(w, h, (img_l, img_r))
+
+        mat_p = make_material_spec("mat_potion", "薬瓶", JP_POTION_PROMPT, LIGHT_BLUE_HEX, mask_l, w, h)
+        mat_c = make_material_spec("mat_crystal", "水晶", JP_CRYSTAL_PROMPT, LIGHT_BLUE_HEX, mask_r, w, h)
+
+        # Lasso covering x in [0..82) with a semi-transparent feathered transition at x=80..81
+        lasso_buf = bytearray(build_rect_region_mask(w, h, 0, 0, 80, h))
+        for y in range(h):
+            lasso_buf[y * w + 80] = 128
+            lasso_buf[y * w + 81] = 64
+        lasso = bytes(lasso_buf)
+
+        out, plan, _ = run_layout_guided_synthesis(
+            canvas,
+            (mat_p, mat_c),
+            region_mask_weights=lasso,
+            mode="finish",
+            seed=42,
+            steps=8,
+        )
+        self.assertEqual([i.material_id for i in plan.items], ["mat_potion"])
+        self.assertEqual(count_changed_outside_mask(canvas, out.image, lasso), 0)
+        self.assertEqual(count_invalid_transparent_pixels(out.image), 0)
+
+    def test_numpy_and_stdlib_parity(self) -> None:
+        w, h = 96, 96
+        img, mask = _make_two_tone_blob(w, h, 48.0, 56.0, 16.0, (240, 185, 70), LIGHT_BLUE_RGB)
+        mat = make_material_spec("mat_p", "薬瓶", JP_POTION_PROMPT, LIGHT_BLUE_HEX, mask, w, h)
+        red_ref = build_red_conflict_reference_image(32)
+        lasso = bytearray(build_rect_region_mask(w, h, 0, 0, 68, h))
+        for y in range(h):
+            lasso[y * w + 68] = 128
+        lasso_b = bytes(lasso)
+
+        if ls_mod._NP is None:
+            # Pure-stdlib environment: verify complete pipeline executes deterministically
+            out1, plan1, _ = run_layout_guided_synthesis(
+                img,
+                (mat,),
+                per_material_references={"mat_p": red_ref},
+                region_mask_weights=lasso_b,
+                mode="finish",
+                seed=42,
+                steps=6,
+            )
+            out2, plan2, _ = run_layout_guided_synthesis(
+                img,
+                (mat,),
+                per_material_references={"mat_p": red_ref},
+                region_mask_weights=lasso_b,
+                mode="finish",
+                seed=42,
+                steps=6,
+            )
+            self.assertEqual(out1.image.pixels, out2.image.pixels)
+            self.assertEqual(plan1.fingerprints, plan2.fingerprints)
+            self.assertEqual(count_changed_outside_mask(img, out1.image, lasso_b), 0)
+            return
+
+        # When NumPy is installed, verify exact bit-for-bit NumPy <-> stdlib parity
+        np_out, np_plan, _ = run_layout_guided_synthesis(
+            img,
+            (mat,),
+            per_material_references={"mat_p": red_ref},
+            region_mask_weights=lasso_b,
+            mode="finish",
+            seed=42,
+            steps=6,
+        )
+        saved_np = ls_mod._NP
+        try:
+            ls_mod._NP = None
+            std_out, std_plan, _ = run_layout_guided_synthesis(
+                img,
+                (mat,),
+                per_material_references={"mat_p": red_ref},
+                region_mask_weights=lasso_b,
+                mode="finish",
+                seed=42,
+                steps=6,
+            )
+        finally:
+            ls_mod._NP = saved_np
+
+        self.assertEqual(np_plan.fingerprints, std_plan.fingerprints)
+        self.assertEqual(np_plan.items[0].layout.coarse_guide_rgb, std_plan.items[0].layout.coarse_guide_rgb)
+        self.assertEqual(np_plan.items[0].layout.coarse_alpha_mask, std_plan.items[0].layout.coarse_alpha_mask)
+        self.assertEqual(np_out.image.pixels, std_out.image.pixels)
+
+
+class TestStep4SelectiveFingerprintsAndGpuPolicy(unittest.TestCase):
+    def test_fingerprints_detect_only_changed_objects_across_all_edit_types(self) -> None:
+        w, h = 160, 160
+        img_l, mask_l = render_rough_circle_blob(w, h, 46.0, 96.0, 18.0, LIGHT_BLUE_RGB)
+        img_r, mask_r = render_rough_circle_blob(w, h, 114.0, 96.0, 18.0, LIGHT_BLUE_RGB)
+        canvas = merge_rgba_layers(w, h, (img_l, img_r))
+
+        mat_p = make_material_spec("mat_potion", "薬瓶", JP_POTION_PROMPT, LIGHT_BLUE_HEX, mask_l, w, h)
+        mat_c = make_material_spec("mat_crystal", "水晶", JP_CRYSTAL_PROMPT, LIGHT_BLUE_HEX, mask_r, w, h)
+        ref_f = build_floral_reference_image(32)
+        ref_s = build_vertical_stripes_reference_image(32)
+
+        fp_base = compute_object_layout_fingerprints(
+            canvas, (mat_p, mat_c), per_material_references={"mat_potion": ref_f}
+        )
+        # 1. No change -> empty dirty tuple
+        self.assertEqual(diff_dirty_object_ids(fp_base, fp_base), ())
+
+        # 2. Change ONLY mat_potion prompt
+        mat_p_prompt = make_material_spec("mat_potion", "薬瓶", "丸い魔法の瓶", LIGHT_BLUE_HEX, mask_l, w, h)
+        fp_p = compute_object_layout_fingerprints(
+            canvas, (mat_p_prompt, mat_c), per_material_references={"mat_potion": ref_f}
+        )
+        self.assertEqual(diff_dirty_object_ids(fp_base, fp_p), ("mat_potion",))
+        self.assertEqual(fp_base["mat_crystal"], fp_p["mat_crystal"])
+
+        # 3. Change ONLY mat_potion reference image
+        fp_ref = compute_object_layout_fingerprints(
+            canvas, (mat_p, mat_c), per_material_references={"mat_potion": ref_s}
+        )
+        self.assertEqual(diff_dirty_object_ids(fp_base, fp_ref), ("mat_potion",))
+        self.assertEqual(fp_base["mat_crystal"], fp_ref["mat_crystal"])
+
+        # 4. Move & recolor ONLY mat_potion
+        img_l_moved, mask_l_moved = render_rough_circle_blob(w, h, 46.0, 44.0, 18.0, PINK_RGB)
+        canvas_moved = merge_rgba_layers(w, h, (img_l_moved, img_r))
+        mat_p_moved = make_material_spec("mat_potion", "薬瓶", JP_POTION_PROMPT, PINK_HEX, mask_l_moved, w, h)
+        fp_mv = compute_object_layout_fingerprints(
+            canvas_moved, (mat_p_moved, mat_c), per_material_references={"mat_potion": ref_f}
+        )
+        self.assertEqual(diff_dirty_object_ids(fp_base, fp_mv), ("mat_potion",))
+        self.assertEqual(fp_base["mat_crystal"], fp_mv["mat_crystal"])
+
+        # 5. Global prompt change marks BOTH objects dirty
+        fp_glob = compute_object_layout_fingerprints(
+            canvas,
+            (mat_p, mat_c),
+            global_prompt="watercolor fairytale style",
+            per_material_references={"mat_potion": ref_f},
+        )
+        self.assertEqual(diff_dirty_object_ids(fp_base, fp_glob), ("mat_potion", "mat_crystal"))
+
+        # 6. Adding a 3rd object marks only the new object added/dirty
+        img_n, mask_n = render_rough_circle_blob(w, h, 80.0, 36.0, 14.0, PINK_RGB)
+        canvas_3 = merge_rgba_layers(w, h, (img_l, img_r, img_n))
+        mat_n = make_material_spec("mat_new", "鍵", "鍵", PINK_HEX, mask_n, w, h)
+        fp_3 = compute_object_layout_fingerprints(
+            canvas_3, (mat_p, mat_c, mat_n), per_material_references={"mat_potion": ref_f}
+        )
+        diff3 = diff_object_layout_changes(fp_base, fp_3)
+        self.assertEqual(diff3.added_ids, ("mat_new",))
+        self.assertEqual(diff3.modified_ids, ())
+        self.assertEqual(diff3.unchanged_ids, ("mat_potion", "mat_crystal"))
+        self.assertEqual(diff3.dirty_ids, ("mat_new",))
+
+    def test_preview_and_finish_share_identical_layout_metadata_and_fingerprints(self) -> None:
+        w, h = 128, 128
+        img, mask = render_rough_circle_blob(w, h, 44.0, 82.0, 18.0, LIGHT_BLUE_RGB)
+        mat = make_material_spec("mat_p", "薬瓶", JP_POTION_PROMPT, LIGHT_BLUE_HEX, mask, w, h)
+
+        p_prev = build_object_synthesis_plan(img, (mat,), mode="preview")
+        p_fin = build_object_synthesis_plan(img, (mat,), mode="finish")
+
+        self.assertEqual(p_prev.fingerprints, p_fin.fingerprints)
+        lp = p_prev.items[0].layout
+        lf = p_fin.items[0].layout
+        self.assertEqual(lp.bbox, lf.bbox)
+        self.assertEqual(lp.centroid, lf.centroid)
+        self.assertEqual(lp.spread, lf.spread)
+        self.assertEqual(lp.dominant_rgb, lf.dominant_rgb)
+        self.assertEqual(lp.generation_box, lf.generation_box)
+        self.assertEqual(lp.coarse_guide_rgb, lf.coarse_guide_rgb)
+        self.assertEqual(lp.coarse_alpha_mask, lf.coarse_alpha_mask)
+
+    def test_diffusers_synthesizer_enforces_a100_h100_gpu_policy(self) -> None:
+        with self.assertRaises(GpuPolicyError):
+            DiffusersLayoutObjectSynthesizer(device="cpu")
+
+        fake_cuda_bad = types.SimpleNamespace(
+            is_available=lambda: True,
+            get_device_name=lambda idx: "NVIDIA Tesla T4",
+        )
+        fake_torch_bad = types.SimpleNamespace(cuda=fake_cuda_bad)
+        synth_bad = DiffusersLayoutObjectSynthesizer(
+            device="cuda",
+            torch_module=fake_torch_bad,
+            diffusers_module=types.SimpleNamespace(),
+            pil_image_module=types.SimpleNamespace(),
+        )
+        with self.assertRaises(GpuPolicyError):
+            synth_bad.load()
+
+        # Verify A100 passes policy check and loads pipeline cleanly
+        fake_pipe = types.SimpleNamespace(to=lambda dev: fake_pipe)
+        fake_torch_ok = types.SimpleNamespace(
+            bfloat16="bf16",
+            float16="fp16",
+            float32="fp32",
+            cuda=types.SimpleNamespace(
+                is_available=lambda: True,
+                get_device_name=lambda idx: "NVIDIA A100-SXM4-80GB",
+            ),
+        )
+        fake_diffusers_ok = types.SimpleNamespace(
+            StableDiffusionXLPipeline=types.SimpleNamespace(
+                from_pretrained=lambda *a, **kw: fake_pipe
+            )
+        )
+        synth_ok = DiffusersLayoutObjectSynthesizer(
+            device="cuda",
+            torch_module=fake_torch_ok,
+            diffusers_module=fake_diffusers_ok,
+            pil_image_module=types.SimpleNamespace(),
+        )
+        info = synth_ok.load()
+        self.assertEqual(info["gpu_policy_matched"], "A100")
+        self.assertTrue(info["real_gpu_verified"])
+
+    def test_diffusers_synthesizer_callback_guidance_and_ip_adapter_cleanup(self) -> None:
+        # Exercise full mocked-CUDA synthesize_object: early-vs-late step guidance,
+        # next_timestep alignment, IP-Adapter try/finally unload, and peak VRAM telemetry.
+        class _FakeTensor:
+            def __init__(self, val: float, shape: tuple[int, ...] = (1,), dtype: str = "bf16") -> None:
+                self.val = float(val)
+                self.shape = shape
+                self.dtype = dtype
+                self.device = "cuda"
+                self.ndim = len(shape)
+
+            def reshape(self, *s: int) -> "_FakeTensor":
+                return _FakeTensor(self.val, s, self.dtype)
+
+            def permute(self, *dims: int) -> "_FakeTensor":
+                return self
+
+            def to(self, *, device: str = "cuda", dtype: str = "bf16") -> "_FakeTensor":
+                return _FakeTensor(self.val, self.shape, dtype)
+
+            def __mul__(self, other: Any) -> "_FakeTensor":
+                ov = other.val if isinstance(other, _FakeTensor) else float(other)
+                return _FakeTensor(self.val * ov, self.shape, self.dtype)
+
+            def __rmul__(self, other: Any) -> "_FakeTensor":
+                return self.__mul__(other)
+
+            def __add__(self, other: Any) -> "_FakeTensor":
+                ov = other.val if isinstance(other, _FakeTensor) else float(other)
+                return _FakeTensor(self.val + ov, self.shape, self.dtype)
+
+            def __rsub__(self, other: Any) -> "_FakeTensor":
+                ov = other.val if isinstance(other, _FakeTensor) else float(other)
+                return _FakeTensor(ov - self.val, self.shape, self.dtype)
+
+        class _FakePilImg:
+            def __init__(self, mode: str, size: tuple[int, int], data: bytes) -> None:
+                self.mode = mode
+                self.size = size
+                self._data = data
+
+            def resize(self, new_size: tuple[int, int], resample: Any = None) -> "_FakePilImg":
+                ch = 3 if self.mode == "RGB" else 1
+                return _FakePilImg(self.mode, new_size, bytes([128]) * (new_size[0] * new_size[1] * ch))
+
+            def convert(self, mode: str) -> "_FakePilImg":
+                return self
+
+            def tobytes(self) -> bytes:
+                return self._data
+
+        trace: dict[str, Any] = {"add_noise_ts": [], "ip_events": []}
+
+        class _FakePipe:
+            def __init__(self) -> None:
+                self.vae = types.SimpleNamespace(
+                    dtype="fp32",
+                    config=types.SimpleNamespace(scaling_factor=0.13025),
+                    encode=lambda t: types.SimpleNamespace(
+                        latent_dist=types.SimpleNamespace(mean=_FakeTensor(10.0, (1, 4, 8, 8), "fp32"))
+                    ),
+                )
+                self.unet = types.SimpleNamespace(dtype="bf16")
+                self.scheduler = types.SimpleNamespace(
+                    timesteps=[900, 700, 500, 300, 100],
+                    add_noise=lambda lat, eps, ts: (
+                        trace["add_noise_ts"].append(ts),
+                        _FakeTensor(lat.val + 1.0, lat.shape, lat.dtype),
+                    )[1],
+                )
+
+            def to(self, dev: str) -> "_FakePipe":
+                return self
+
+            def load_ip_adapter(self, *a: Any, **kw: Any) -> None:
+                trace["ip_events"].append("load")
+
+            def set_ip_adapter_scale(self, scale: float) -> None:
+                trace["ip_events"].append(f"scale:{round(scale, 2)}")
+
+            def unload_ip_adapter(self) -> None:
+                trace["ip_events"].append("unload")
+
+            def __call__(self, **kw: Any) -> Any:
+                cb = kw["callback_on_step_end"]
+                lat = _FakeTensor(0.0, (1, 4, 8, 8), "bf16")
+                for idx, ts in enumerate(self.scheduler.timesteps):
+                    out_kw = cb(self, idx, ts, {"latents": lat})
+                    lat = out_kw["latents"]
+                trace["final_latent_val"] = lat.val
+                w_p, h_p = kw["width"], kw["height"]
+                return types.SimpleNamespace(
+                    images=[_FakePilImg("RGB", (w_p, h_p), bytes([200]) * (w_p * h_p * 3))]
+                )
+
+        class _NoGrad:
+            def __enter__(self) -> None:
+                return None
+
+            def __exit__(self, *a: Any) -> None:
+                return None
+
+        fake_torch = types.SimpleNamespace(
+            bfloat16="bf16",
+            float16="fp16",
+            float32="fp32",
+            no_grad=lambda: _NoGrad(),
+            tensor=lambda data, device="cuda", dtype="bf16": _FakeTensor(1.0, (len(data),), dtype),
+            randn=lambda shape, generator=None, device="cuda", dtype="bf16": _FakeTensor(0.5, shape, dtype),
+            Generator=lambda device="cuda": types.SimpleNamespace(manual_seed=lambda s: s),
+            cuda=types.SimpleNamespace(
+                is_available=lambda: True,
+                get_device_name=lambda idx: "NVIDIA H100 80GB HBM3",
+                reset_peak_memory_stats=lambda idx: None,
+                Event=lambda enable_timing=True: types.SimpleNamespace(
+                    record=lambda: None,
+                    elapsed_time=lambda other: 42.5,
+                ),
+                synchronize=lambda idx: None,
+                max_memory_allocated=lambda idx: 12 * 1024 * 1024 * 1024,
+                max_memory_reserved=lambda idx: 14 * 1024 * 1024 * 1024,
+            ),
+        )
+        fake_pipe = _FakePipe()
+        fake_diffusers = types.SimpleNamespace(
+            StableDiffusionXLPipeline=types.SimpleNamespace(from_pretrained=lambda *a, **kw: fake_pipe)
+        )
+        fake_pil = types.SimpleNamespace(
+            BILINEAR=2,
+            LANCZOS=1,
+            frombytes=lambda mode, size, data: _FakePilImg(mode, size, data),
+        )
+
+        w, h = 96, 96
+        img, mask = render_rough_circle_blob(w, h, 48.0, 56.0, 14.0, LIGHT_BLUE_RGB)
+        mat = make_material_spec("mat_p", "薬瓶", JP_POTION_PROMPT, LIGHT_BLUE_HEX, mask, w, h)
+        ref_f = build_floral_reference_image(32)
+        plan = build_object_synthesis_plan(img, (mat,), per_material_references={"mat_p": ref_f}, mode="preview")
+
+        synth = DiffusersLayoutObjectSynthesizer(
+            device="cuda",
+            torch_module=fake_torch,
+            diffusers_module=fake_diffusers,
+            pil_image_module=fake_pil,
+        )
+        synth.load()
+        res = synth.synthesize_object(plan.items[0], plan=plan, seed=42, steps=5)
+
+        # With steps=5 and guidance_end_ratio=0.40: step_idx 0 (0.0), 1 (0.2), 2 (0.4) are early,
+        # step_idx 3 (0.6) and 4 (0.8) are late -> add_noise receives next timesteps [700, 500, 300]!
+        self.assertEqual(trace["add_noise_ts"], [700, 500, 300])
+        self.assertGreater(trace["final_latent_val"], 0.0)
+        self.assertEqual(trace["ip_events"][0], "load")
+        self.assertEqual(trace["ip_events"][-1], "unload")
+        self.assertEqual(res.gpu_ms, 42.5)
+        self.assertEqual(res.metadata["peak_vram_allocated_mb"], 12288.0)
+        self.assertTrue(res.metadata["real_gpu_verified"])
+
+    def test_edge_cases_nan_step_ratio_and_empty_or_tiny_inputs(self) -> None:
+        self.assertEqual(compute_coarse_guidance_weight(float("nan")), 0.0)
+        self.assertEqual(compute_coarse_guidance_weight(float("inf")), 0.0)
+        self.assertEqual(extract_object_layouts(RgbaImage.blank(32, 32, (0, 0, 0, 0)), ()), ())
+        tiny = RgbaImage(1, 1, bytes((110, 205, 245, 255)))
+        mat_t = make_material_spec("m1", "瓶", "", LIGHT_BLUE_HEX, b"\xff", 1, 1)
+        lays = extract_object_layouts(tiny, (mat_t,))
+        self.assertEqual(len(lays), 1)
+        self.assertEqual(lays[0].generation_box, (0, 0, 1, 1))
+
+
+class TestCompareLayoutSynthesisCli(unittest.TestCase):
+    def test_cli_dry_run_end_to_end_3_seeds_preview_and_finish(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rc = cli_mod.main(
+                [
+                    "--dry-run",
+                    "--size",
+                    "128",
+                    "--seeds",
+                    "42",
+                    "101",
+                    "202",
+                    "--modes",
+                    "preview",
+                    "finish",
+                    "--output-dir",
+                    tmpdir,
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+            out_path = Path(tmpdir)
+            manifest_path = out_path / "manifest.json"
+            summary_path = out_path / "summary.md"
+            self.assertTrue(manifest_path.is_file())
+            self.assertTrue(summary_path.is_file())
+            self.assertTrue((out_path / "contact_sheet_preview_seed42.png").is_file())
+            self.assertTrue((out_path / "contact_sheet_finish_seed42.png").is_file())
+
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(manifest["execution_mode"], "dry_run")
+            self.assertFalse(manifest["real_gpu_verified"])
+            self.assertEqual(manifest["seeds"], [42, 101, 202])
+            self.assertEqual(set(manifest["results_by_mode"].keys()), {"preview", "finish"})
+            self.assertIsNone(manifest["peak_vram_allocated_mb"])
+
+            inv = manifest["invariants"]
+            self.assertEqual(inv["outside_lasso_max_changed_pixels"], 0)
+            self.assertEqual(inv["neighbor_crystal_max_changed_pixels"], 0)
+            self.assertEqual(inv["protected_sibling_max_changed_pixels"], 0)
+            self.assertEqual(inv["invalid_transparent_max_pixels"], 0)
+            self.assertTrue(inv["all_painted_color_beat_red_ref"])
+            self.assertGreater(inv["min_bottle_protruding_pixels"], 0)
+            self.assertGreater(inv["min_mug_carved_hole_pixels"], 0)
+
+            # Spot-check detailed 4-suite results in finish mode
+            finish_s0 = manifest["results_by_mode"]["finish"]["seeds"][0]
+            self.assertGreater(finish_s0["suite_1_text_contrast"]["bottle_vs_crystal_l1_rgba"], 1.0)
+            self.assertGreater(finish_s0["suite_1_text_contrast"]["legacy_preserve_clipped_pixels"], 0)
+            self.assertGreater(finish_s0["suite_2_reference_contrast"]["potion_floral_vs_stripes_l1_rgba"], 0.5)
+            self.assertEqual(finish_s0["suite_2_reference_contrast"]["neighbor_crystal_changed_pixels"], 0)
+            self.assertGreater(finish_s0["suite_3_hand_drawn_perturbations"]["move_centroid_shift_px"], 30.0)
+            self.assertGreater(finish_s0["suite_3_hand_drawn_perturbations"]["scale_up_output_area_ratio"], 1.3)
+            self.assertLess(
+                finish_s0["suite_3_hand_drawn_perturbations"]["recolor_pink_delta_to_pink"],
+                finish_s0["suite_3_hand_drawn_perturbations"]["recolor_pink_shift_from_blue"],
+            )
+            self.assertLess(
+                finish_s0["suite_3_hand_drawn_perturbations"]["jagged_coarse_guide_l1"],
+                finish_s0["suite_3_hand_drawn_perturbations"]["jagged_raw_sketch_l1"],
+            )
+            self.assertEqual(
+                finish_s0["suite_4_isolation_and_holes"]["selective_regen_dirty_ids"],
+                ["mat_potion"],
+            )
+
+            summary_md = summary_path.read_text(encoding="utf-8")
+            self.assertIn("Issue #86", summary_md)
+            self.assertIn("real_gpu_verified=False", summary_md)
+
+
+if __name__ == "__main__":
+    unittest.main()
