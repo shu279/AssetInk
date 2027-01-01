@@ -48,6 +48,155 @@ export {
   createBeforeAfterCommitSample,
 } from './manualFinishController.js';
 export { mountEditorPanels } from './connectionPanel.js';
+export {
+  ProjectSessionCoordinator,
+  WORKSPACE_VIEWS,
+  UNSAVED_DECISIONS,
+  SAVE_STATUSES,
+  USER_ACTIVITY_SOURCES,
+  DEFAULT_IDLE_TIMEOUT_MS,
+  DEFAULT_AUTO_SAVE_DEBOUNCE_MS,
+} from './projectSessionCoordinator.js';
+
+function parseDurationTextToSeconds(text) {
+  const match = String(text || '').match(/(\d{2,}):(\d{2}):(\d{2})/);
+  if (!match) return null;
+  const h = Number(match[1]);
+  const m = Number(match[2]);
+  const s = Number(match[3]);
+  if (!Number.isFinite(h) || !Number.isFinite(m) || !Number.isFinite(s)) return null;
+  return h * 3600 + m * 60 + s;
+}
+
+function parseUsdText(text) {
+  const match = String(text || '').match(/\$([0-9]+(?:\.[0-9]+)?)/);
+  if (!match) return null;
+  const parsed = Number(match[1]);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * Non-invasive DOM bridge syncing the mounted `#studio-session` widget (if present on 127.0.0.1)
+ * with ProjectSessionCoordinator without altering `studioSession.js` or tearing down the session.
+ */
+function createStudioSessionBridge({ panelEl }) {
+  const listeners = new Set();
+  let observer = null;
+  let lastKey = '';
+  let destroyed = false;
+
+  function findBox() {
+    if (!panelEl || typeof panelEl.querySelector !== 'function') return null;
+    return panelEl.querySelector('#studio-session');
+  }
+
+  function readSnapshot() {
+    const box = findBox();
+    if (!box || box.hidden) return null;
+    const phase = (box.dataset && box.dataset.phase) || box.getAttribute('data-phase') || '';
+    if (!phase) return null;
+
+    const timeEl = box.querySelector('[data-time]');
+    const costEl = box.querySelector('[data-cost]');
+    const noteEl = box.querySelector('[data-note]');
+    const stateEl = box.querySelector('[data-state]');
+    const seconds = parseDurationTextToSeconds(timeEl ? timeEl.textContent : '');
+    const estimatedUsd = parseUsdText(costEl ? costEl.textContent : '');
+    const message = noteEl ? String(noteEl.textContent || '').trim() : '';
+    const stateLabel = stateEl ? String(stateEl.textContent || '').trim() : '';
+
+    let sessionId = null;
+    if (phase !== 'off' && phase !== 'error') {
+      try {
+        sessionId =
+          (typeof window !== 'undefined' &&
+            window.sessionStorage &&
+            window.sessionStorage.getItem('assetink.studio.session')) ||
+          'studio-local';
+      } catch {
+        sessionId = 'studio-local';
+      }
+    }
+
+    return {
+      state: phase,
+      session: sessionId,
+      ...(seconds !== null ? { seconds } : {}),
+      ...(estimatedUsd !== null ? { estimatedUsd } : {}),
+      message,
+      stateLabel,
+    };
+  }
+
+  function notifyIfChanged() {
+    if (destroyed) return;
+    const snap = readSnapshot();
+    const nextKey = snap ? JSON.stringify(snap) : '';
+    if (nextKey === lastKey) return;
+    lastKey = nextKey;
+    if (!snap) return;
+    for (const fn of listeners) {
+      fn(snap);
+    }
+  }
+
+  const box = findBox();
+  if (box && typeof MutationObserver === 'function') {
+    try {
+      observer = new MutationObserver(() => notifyIfChanged());
+      observer.observe(box, {
+        attributes: true,
+        attributeFilter: ['hidden', 'data-phase'],
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
+    } catch {
+      observer = null;
+    }
+  }
+
+  return {
+    isAvailable: () => Boolean(readSnapshot()),
+    getState: () => readSnapshot(),
+    subscribe(listener) {
+      if (typeof listener !== 'function') return () => {};
+      listeners.add(listener);
+      const current = readSnapshot();
+      if (current) listener(current);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    stop({ reason = 'manual' } = {}) {
+      const currentBox = findBox();
+      if (currentBox && !currentBox.hidden) {
+        const stopBtn = currentBox.querySelector('#studio-stop');
+        if (stopBtn && !stopBtn.hidden && !stopBtn.disabled) {
+          if (typeof stopBtn.onclick === 'function') {
+            stopBtn.onclick();
+          } else if (typeof stopBtn.click === 'function') {
+            stopBtn.click();
+          }
+        }
+      }
+      return {
+        state: 'off',
+        session: null,
+        reason,
+      };
+    },
+    destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      if (observer) {
+        observer.disconnect();
+        observer = null;
+      }
+      listeners.clear();
+    },
+  };
+}
 
 /**
  * Initialize ConnectionManager, AutoPreviewScheduler, LassoTool, ManualFinishController,
@@ -118,6 +267,85 @@ export function initEditorConnection(app, options = {}) {
     panel: panels.panelEl, manager, autoPreview, layerStore: app.layerStore,
   });
 
+  const studioBridge = createStudioSessionBridge({ panelEl: panels.panelEl });
+  let destroyed = false;
+
+  /**
+   * Cancel active/queued preview and finish requests belonging to the current project
+   * WITHOUT disconnecting ConnectionManager or stopping the shared Studio GPU session.
+   */
+  async function cancelPendingRequests() {
+    if (destroyed) return { ok: false, cancelledJobCount: 0 };
+    let cancelledJobCount = 0;
+
+    if (
+      manualFinish &&
+      (manualFinish.activeRequest || manualFinish.candidate) &&
+      typeof manualFinish.cancelCandidate === 'function'
+    ) {
+      try {
+        await manualFinish.cancelCandidate();
+        cancelledJobCount += 1;
+      } catch {
+        // Best-effort cancellation must never block project switches.
+      }
+    }
+
+    if (manager && typeof manager.getActiveJobs === 'function') {
+      const activeJobs = manager.getActiveJobs();
+      if (Array.isArray(activeJobs) && activeJobs.length > 0 && typeof manager.stopGeneration === 'function') {
+        try {
+          const stopRes = await manager.stopGeneration();
+          if (stopRes && Number.isFinite(stopRes.count)) {
+            cancelledJobCount = Math.max(cancelledJobCount, stopRes.count);
+          } else {
+            cancelledJobCount = Math.max(cancelledJobCount, activeJobs.length);
+          }
+        } catch {
+          // Best-effort cancellation.
+        }
+      }
+    }
+
+    if (app.engine && typeof app.engine.clearAllPreviews === 'function') {
+      app.engine.clearAllPreviews();
+    }
+    if (manager && typeof manager.clearPreview === 'function') {
+      manager.clearPreview();
+    }
+
+    return { ok: true, cancelledJobCount };
+  }
+
+  /**
+   * Reset project-scoped editor state (pending requests, previews, selection, auto-preview tracker)
+   * when switching projects WITHOUT destroying or disconnecting ConnectionManager or Studio session.
+   */
+  async function resetForProjectSwitch() {
+    if (destroyed) return { ok: false, cancelledJobCount: 0 };
+    const cancelRes = await cancelPendingRequests();
+
+    if (lassoTool) {
+      if (typeof lassoTool.clearSelection === 'function') {
+        lassoTool.clearSelection();
+      }
+      if (typeof lassoTool.deactivate === 'function') {
+        lassoTool.deactivate();
+      }
+    }
+    if (manualFinish && typeof manualFinish.setCompareMode === 'function') {
+      manualFinish.setCompareMode('candidate');
+    }
+    if (autoPreview && typeof autoPreview.markLoadedClean === 'function') {
+      autoPreview.markLoadedClean();
+    }
+
+    return {
+      ok: true,
+      cancelledJobCount: cancelRes.cancelledJobCount,
+    };
+  }
+
   const handle = {
     manager,
     generationSettings,
@@ -126,7 +354,13 @@ export function initEditorConnection(app, options = {}) {
     manualFinish,
     lassoButton,
     panels,
+    studioBridge,
+    cancelPendingRequests,
+    resetForProjectSwitch,
     destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      studioBridge.destroy();
       unmountStudio();
       manualFinish.destroy();
       lassoButton.destroy();

@@ -311,6 +311,7 @@
       </a>
 
       <nav class="help-nav" aria-label="Help sections">
+        <a href="#projects">Projects</a>
         <a href="#workspace">Workspace</a>
         <a href="#tools">Tools</a>
         <a href="#layers-palette">Palette &amp; Layers</a>
@@ -327,6 +328,18 @@
     <section class="help-hero">
       <h1>AssetInk Studio Guide</h1>
       <p>Reference for workspace panels, drawing tools, object material masks, non-destructive AI previews, manual finish commits, and offline project export.</p>
+    </section>
+
+    <section id="projects" class="help-card">
+      <h2>Main Menu Project Library &amp; Auto-Save</h2>
+      <p>AssetInk opens to the Main Menu Project Library so you can organize browser-saved projects and switch between canvases without disconnecting your GPU session.</p>
+      <ul>
+        <li><strong>Returning to the Main Menu</strong>: Click the top-left AssetInk gear icon (or the active project name badge) in the editor top bar. Pending edits flush automatically before switching, and your active GPU session stays connected.</li>
+        <li><strong>Return to Editor</strong>: Click <strong>Return to Editor</strong> in the Main Menu header to resume your active artwork with zero reload and zero data loss.</li>
+        <li><strong>Project Management</strong>: Browse projects sorted newest-first with thumbnails, names, and last updated timestamps. Create a <strong>New Project</strong>, <strong>Open</strong>, <strong>Rename</strong>, <strong>Duplicate</strong>, <strong>Delete</strong> (browser library only—exported <code>.assetink.json</code> files on your computer are never deleted), or <strong>Import</strong> / <strong>Export</strong> <code>.assetink.json</code> backups.</li>
+        <li><strong>Auto-Save Status</strong>: Edits save automatically to the browser library (<code>Saving...</code> &rarr; <code>Saved</code>). If browser storage fails (<code>Save failed</code>), AssetInk keeps your live canvas intact and displays inline <strong>Retry</strong> and <strong>Export .assetink.json</strong> backup controls.</li>
+        <li><strong>Shared GPU Controls</strong>: The Main Menu header mirrors your live GPU connection state, elapsed runtime, estimated cost, and <strong>Stop GPU</strong> button in sync with the Editor&apos;s Server tab. Opening projects or switching views never disconnects an active GPU and never auto-starts a stopped GPU.</li>
+      </ul>
     </section>
 
     <section id="workspace" class="help-card">
