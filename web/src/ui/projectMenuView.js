@@ -1010,6 +1010,8 @@ export function mountProjectMenuView({
           'data-action': 'export',
           'data-project-id': proj.id,
           'aria-label': `Export — ${proj.name}`,
+          'data-tooltip-title': 'Export Project (.assetink.json)',
+          'data-tooltip-placement': 'top',
         },
       });
       const btnDelete = createEl(doc, 'button', {
@@ -1219,7 +1221,23 @@ export function mountProjectMenuView({
           (fileOrText && typeof fileOrText.name === 'string' ? fileOrText.name : '');
         jsonText = await readFileAsText(fileOrText);
       }
-      const created = await libraryStore.importProjectFileJson(jsonText, { name: resolvedName });
+      let thumbnailDataUrl = null;
+      try {
+        const parsed = JSON.parse(jsonText);
+        const layers = Array.isArray(parsed?.layers) ? parsed.layers : [];
+        const topVisible =
+          [...layers].reverse().find((l) => l && l.visible !== false) || layers[layers.length - 1];
+        const b64 = topVisible?.committed_png_base64 || topVisible?.drawing_png_base64 || '';
+        if (typeof b64 === 'string' && b64.length > 0) {
+          thumbnailDataUrl = `data:image/png;base64,${b64}`;
+        }
+      } catch {
+        // Let importProjectFileJson throw the canonical validation error.
+      }
+      const created = await libraryStore.importProjectFileJson(jsonText, {
+        name: resolvedName,
+        thumbnailDataUrl,
+      });
       coordinator.recordUserActivity('menu-action');
       await refreshProjects();
       showFeedback(`Imported "${created.name}" into Project Library.`);
