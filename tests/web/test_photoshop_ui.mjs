@@ -1,0 +1,942 @@
+/**
+ * Executable Node.js (v24+) automated verification suite for AssetInk's
+ * Photoshop-style modern studio UI (Issues #59, #60, #61):
+ *
+ * 1. Compact SVG arrow/icon contract & tooltip metadata coverage across all major controls.
+ * 2. Undo/Redo curved arrow icon preservation + live numeric counter badges.
+ * 3. Rich hover & focus tooltip controller (#ui-tooltip): show/hide, disabled-button hover,
+ *    shortcut badge, and strict viewport clamping at Sidecar (1069x744) & narrow (768x600).
+ * 4. Tab (grouped panel hide/show + #btn-restore-ui + diagnostics state restore + pixel invariance)
+ *    and Shift+Tab (right inspector toggle only), with strict safety inside inputs/dialogs/modifiers.
+ * 5. Far-right Studio Dock icon tabs, status-pill AI jump, live layer count badge, Lasso topbar sync,
+ *    and CSS z-index / tab-filtering invariants.
+ */
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createAssetInkApp } from '../../web/src/app.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const REPO_ROOT = path.resolve(__dirname, '..', '..');
+const INDEX_HTML_PATH = path.join(REPO_ROOT, 'web', 'index.html');
+const STYLES_CSS_PATH = path.join(REPO_ROOT, 'web', 'styles.css');
+
+function readText(filePath) {
+  return fs.readFileSync(filePath, 'utf8');
+}
+
+function createMockClassList(el) {
+  const set = new Set((el._attrs.get('class') || '').split(/\s+/).filter(Boolean));
+  const sync = () => el._attrs.set('class', [...set].join(' '));
+  return {
+    add(...names) {
+      for (const n of names) if (n) set.add(n);
+      sync();
+    },
+    remove(...names) {
+      for (const n of names) set.delete(n);
+      sync();
+    },
+    toggle(name, force) {
+      if (force === undefined) {
+        if (set.has(name)) {
+          set.delete(name);
+          sync();
+          return false;
+        }
+        set.add(name);
+        sync();
+        return true;
+      }
+      if (force) set.add(name);
+      else set.delete(name);
+      sync();
+      return Boolean(force);
+    },
+    contains(name) {
+      return set.has(name);
+    },
+    _resetFromString(str) {
+      set.clear();
+      for (const n of String(str || '').split(/\s+/)) {
+        if (n) set.add(n);
+      }
+      sync();
+    },
+    toString() {
+      return [...set].join(' ');
+    },
+  };
+}
+
+function createFake2dContext(canvas) {
+  const noop = () => {};
+  return {
+    canvas,
+    fillStyle: '#000000',
+    strokeStyle: '#000000',
+    lineWidth: 1,
+    lineCap: 'round',
+    lineJoin: 'round',
+    globalAlpha: 1,
+    globalCompositeOperation: 'source-over',
+    imageSmoothingEnabled: true,
+    save: noop,
+    restore: noop,
+    scale: noop,
+    translate: noop,
+    setTransform: noop,
+    resetTransform: noop,
+    clearRect: noop,
+    fillRect: noop,
+    strokeRect: noop,
+    beginPath: noop,
+    closePath: noop,
+    moveTo: noop,
+    lineTo: noop,
+    rect: noop,
+    arc: noop,
+    quadraticCurveTo: noop,
+    bezierCurveTo: noop,
+    fill: noop,
+    stroke: noop,
+    clip: noop,
+    setLineDash: noop,
+    drawImage: noop,
+    fillText: noop,
+    strokeText: noop,
+    measureText: () => ({ width: 0 }),
+    createPattern: () => ({}),
+    createLinearGradient: () => ({ addColorStop: noop }),
+    createImageData(w, h) {
+      const width = Math.max(1, Math.floor(w || 1));
+      const height = Math.max(1, Math.floor(h || 1));
+      return { width, height, data: new Uint8ClampedArray(width * height * 4) };
+    },
+    getImageData(_x, _y, w, h) {
+      const width = Math.max(1, Math.floor(w || canvas.width || 1));
+      const height = Math.max(1, Math.floor(h || canvas.height || 1));
+      return { width, height, data: new Uint8ClampedArray(width * height * 4) };
+    },
+    putImageData: noop,
+  };
+}
+
+function matchesSimpleSelector(el, selector) {
+  const s = selector.trim();
+  if (s.startsWith('#')) return el.id === s.slice(1);
+  const attrMatch = s.match(/^(\.[A-Za-z0-9_-]+)?\[([A-Za-z0-9_-]+)(?:="([^"]+)")?\]$/);
+  if (attrMatch) {
+    const [, cls, attr, val] = attrMatch;
+    if (cls && !el.classList.contains(cls.slice(1))) return false;
+    if (!el._attrs.has(attr)) return false;
+    if (val !== undefined && el._attrs.get(attr) !== val) return false;
+    return true;
+  }
+  if (s.startsWith('.')) return el.classList.contains(s.slice(1));
+  return el.tagName === s.toUpperCase();
+}
+
+class MockElement {
+  constructor(tagName, ownerDocument, attrs = {}) {
+    this.tagName = String(tagName).toUpperCase();
+    this.ownerDocument = ownerDocument;
+    this._attrs = new Map();
+    for (const [k, v] of Object.entries(attrs)) {
+      this._attrs.set(k, String(v));
+    }
+    this.children = [];
+    this.parentNode = null;
+    this.style = {};
+    this.dataset = {};
+    this._listeners = new Map();
+    this.classList = createMockClassList(this);
+    this.value = this._attrs.get('value') || '';
+    this.checked = this._attrs.has('checked');
+    this.disabled = this._attrs.has('disabled');
+    this.open = this._attrs.has('open');
+    this.title = this._attrs.get('title') || '';
+    this.isContentEditable = this._attrs.get('contenteditable') === 'true';
+    this._textContent = '';
+    this._innerHTML = '';
+    this.scrollTop = 0;
+    this.width = Number(this._attrs.get('width') || 300);
+    this.height = Number(this._attrs.get('height') || 150);
+    this._rect = { left: 40, top: 40, width: 32, height: 32, right: 72, bottom: 72 };
+    this._rectProvider = null;
+
+    for (const [k, v] of this._attrs.entries()) {
+      if (k.startsWith('data-')) {
+        const camel = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+        this.dataset[camel] = v;
+      }
+    }
+  }
+
+  get id() {
+    return this._attrs.get('id') || '';
+  }
+  set id(val) {
+    this._attrs.set('id', String(val));
+    if (this.ownerDocument) this.ownerDocument._indexId(this);
+  }
+
+  get className() {
+    return this.classList.toString();
+  }
+  set className(val) {
+    this.classList._resetFromString(val);
+  }
+
+  get textContent() {
+    if (this.children.length === 0) return this._textContent;
+    return this._textContent + this.children.map((c) => c.textContent).join('');
+  }
+  set textContent(val) {
+    this._textContent = String(val);
+    for (const c of this.children) c.parentNode = null;
+    this.children = [];
+  }
+
+  get innerHTML() {
+    return this._innerHTML;
+  }
+  set innerHTML(val) {
+    this._innerHTML = String(val);
+    if (val === '') {
+      for (const c of this.children) c.parentNode = null;
+      this.children = [];
+    }
+  }
+
+  get clientWidth() {
+    return this.getBoundingClientRect().width;
+  }
+  get clientHeight() {
+    return this.getBoundingClientRect().height;
+  }
+
+  setAttribute(name, value) {
+    const str = String(value);
+    this._attrs.set(name, str);
+    if (name === 'id') this.id = str;
+    else if (name === 'class') this.className = str;
+    else if (name === 'disabled') this.disabled = true;
+    else if (name === 'title') this.title = str;
+    else if (name === 'value') this.value = str;
+    else if (name.startsWith('data-')) {
+      const camel = name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      this.dataset[camel] = str;
+    }
+  }
+
+  getAttribute(name) {
+    return this._attrs.has(name) ? this._attrs.get(name) : null;
+  }
+
+  removeAttribute(name) {
+    this._attrs.delete(name);
+    if (name === 'disabled') this.disabled = false;
+    if (name === 'open') this.open = false;
+    if (name === 'title') this.title = '';
+    if (name.startsWith('data-')) {
+      const camel = name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      delete this.dataset[camel];
+    }
+  }
+
+  appendChild(child) {
+    if (child.parentNode && child.parentNode !== this) {
+      child.parentNode.removeChild(child);
+    }
+    child.parentNode = this;
+    this.children.push(child);
+    if (this.ownerDocument) this.ownerDocument._registerSubtree(child);
+    return child;
+  }
+
+  removeChild(child) {
+    const idx = this.children.indexOf(child);
+    if (idx !== -1) {
+      this.children.splice(idx, 1);
+      child.parentNode = null;
+    }
+    return child;
+  }
+
+  addEventListener(type, fn) {
+    if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+    this._listeners.get(type).add(fn);
+  }
+
+  removeEventListener(type, fn) {
+    const set = this._listeners.get(type);
+    if (set) set.delete(fn);
+  }
+
+  dispatchEvent(ev) {
+    const event = { bubbles: true, defaultPrevented: false, ...ev };
+    if (!event.target) event.target = this;
+    if (!event.preventDefault) {
+      event.preventDefault = () => {
+        event.defaultPrevented = true;
+      };
+    }
+    if (!event.stopPropagation) {
+      event.stopPropagation = () => {
+        event._stopped = true;
+      };
+    }
+
+    let cur = this;
+    while (cur && !event._stopped) {
+      const set = cur._listeners.get(event.type);
+      if (set) {
+        for (const fn of [...set]) fn(event);
+      }
+      if (!event.bubbles) break;
+      cur = cur.parentNode;
+    }
+    return !event.defaultPrevented;
+  }
+
+  focus() {
+    if (this.ownerDocument) {
+      this.ownerDocument.activeElement = this;
+    }
+    this.dispatchEvent({ type: 'focusin', target: this, bubbles: true });
+  }
+
+  blur() {
+    if (this.ownerDocument && this.ownerDocument.activeElement === this) {
+      this.ownerDocument.activeElement = null;
+    }
+    this.dispatchEvent({ type: 'focusout', target: this, bubbles: true });
+  }
+
+  click() {
+    if (this.disabled) return;
+    this.dispatchEvent({ type: 'click', target: this, bubbles: true });
+  }
+
+  closest(selector) {
+    let cur = this;
+    while (cur) {
+      if (matchesSimpleSelector(cur, selector)) return cur;
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+
+  querySelectorAll(selector) {
+    const out = [];
+    const walk = (node) => {
+      for (const c of node.children) {
+        if (matchesSimpleSelector(c, selector)) out.push(c);
+        walk(c);
+      }
+    };
+    walk(this);
+    return out;
+  }
+
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
+  }
+
+  getContext(kind) {
+    if (kind === '2d') {
+      if (!this._ctx2d) this._ctx2d = createFake2dContext(this);
+      return this._ctx2d;
+    }
+    return null;
+  }
+
+  toDataURL() {
+    return 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  }
+
+  getBoundingClientRect() {
+    if (typeof this._rectProvider === 'function') {
+      return this._rectProvider();
+    }
+    return this._rect;
+  }
+
+  showModal() {
+    this.open = true;
+  }
+
+  close() {
+    this.open = false;
+  }
+}
+
+function buildMockDocumentFromHtml(html) {
+  const doc = {
+    _byId: new Map(),
+    _listeners: new Map(),
+    hidden: false,
+    activeElement: null,
+    body: null,
+    _indexId(el) {
+      if (el.id) this._byId.set(el.id, el);
+    },
+    _registerSubtree(el) {
+      this._indexId(el);
+      for (const c of el.children) this._registerSubtree(c);
+    },
+    createElement(tag) {
+      return new MockElement(tag, this);
+    },
+    createElementNS(_ns, tag) {
+      return new MockElement(tag, this);
+    },
+    getElementById(id) {
+      return this._byId.get(id) || null;
+    },
+    querySelectorAll(sel) {
+      return this.body ? this.body.querySelectorAll(sel) : [];
+    },
+    querySelector(sel) {
+      return this.body ? this.body.querySelector(sel) : null;
+    },
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+      this._listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      const set = this._listeners.get(type);
+      if (set) set.delete(fn);
+    },
+  };
+
+  doc.body = new MockElement('body', doc);
+  const bodyMatch = html.match(/<body>([\s\S]*?)<\/body>/i);
+  assert.ok(bodyMatch, 'web/index.html must contain <body>...</body>');
+
+  const voidTags = new Set(['input', 'path', 'br', 'hr', 'img', 'meta', 'link']);
+  const cleaned = bodyMatch[1].replace(/<!--[\s\S]*?-->/g, '');
+  const tagRe = /<(\/?)([a-zA-Z0-9-]+)([^>]*)>/g;
+
+  const stack = [doc.body];
+  let match;
+  while ((match = tagRe.exec(cleaned)) !== null) {
+    const [, isClose, rawTag, rawAttrs] = match;
+    const tag = rawTag.toLowerCase();
+    if (tag === 'script') continue;
+
+    if (isClose) {
+      while (stack.length > 1 && stack[stack.length - 1].tagName.toLowerCase() !== tag) {
+        stack.pop();
+      }
+      if (stack.length > 1) stack.pop();
+      continue;
+    }
+
+    const attrs = {};
+    const attrRe = /([a-zA-Z0-9:-]+)(?:="([^"]*)")?/g;
+    let am;
+    while ((am = attrRe.exec(rawAttrs)) !== null) {
+      if (am[1] === '/') continue;
+      attrs[am[1]] = am[2] !== undefined ? am[2] : '';
+    }
+    const el = new MockElement(tag, doc, attrs);
+    stack[stack.length - 1].appendChild(el);
+    const selfClosing = rawAttrs.trim().endsWith('/') || voidTags.has(tag);
+    if (!selfClosing) {
+      stack.push(el);
+    }
+  }
+
+  return doc;
+}
+
+async function withMockStudioApp({ width = 1069, height = 744, dpr = 2 } = {}, fn) {
+  const html = readText(INDEX_HTML_PATH);
+  const doc = buildMockDocumentFromHtml(html);
+
+  const winListeners = new Map();
+  const storageMap = new Map();
+  const win = {
+    innerWidth: width,
+    innerHeight: height,
+    devicePixelRatio: dpr,
+    localStorage: {
+      getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => storageMap.set(k, String(v)),
+      removeItem: (k) => storageMap.delete(k),
+    },
+    addEventListener(type, fnListener) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fnListener);
+    },
+    removeEventListener(type, fnListener) {
+      const set = winListeners.get(type);
+      if (set) set.delete(fnListener);
+    },
+    dispatchKeyDown(init) {
+      const ev = {
+        type: 'keydown',
+        key: '',
+        code: '',
+        shiftKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        repeat: false,
+        defaultPrevented: false,
+        preventDefault() {
+          this.defaultPrevented = true;
+        },
+        ...init,
+      };
+      const set = winListeners.get('keydown');
+      if (set) {
+        for (const l of [...set]) l(ev);
+      }
+      return ev;
+    },
+    matchMedia(query) {
+      const maxW = query.match(/max-width:\s*(\d+)px/);
+      const matches = maxW ? win.innerWidth <= Number(maxW[1]) : false;
+      return {
+        media: query,
+        matches,
+        addEventListener() {},
+        removeEventListener() {},
+      };
+    },
+  };
+
+  class MockResizeObserver {
+    observe() {}
+    disconnect() {}
+  }
+
+  const appEl = doc.getElementById('app');
+  const viewportEl = doc.getElementById('canvas-viewport');
+  const sidebarEl = doc.getElementById('inspector-sidebar');
+  viewportEl._rectProvider = () => {
+    if (appEl.classList.contains('is-ui-hidden')) {
+      return { left: 0, top: 0, width: win.innerWidth, height: win.innerHeight, right: win.innerWidth, bottom: win.innerHeight };
+    }
+    const railW = win.innerWidth <= 900 ? 44 : win.innerWidth <= 1080 ? 46 : 48;
+    const dockW = win.innerWidth <= 900 ? 36 : win.innerWidth <= 1080 ? 38 : 40;
+    const isDrawer = win.innerWidth <= 960;
+    const sidebarCollapsed = sidebarEl.classList.contains('is-collapsed');
+    const inlineSidebarW = isDrawer || sidebarCollapsed ? 0 : win.innerWidth <= 1180 ? 252 : 288;
+    const topbarH = 40;
+    const statusH = 26;
+    const w = Math.max(1, win.innerWidth - railW - dockW - inlineSidebarW);
+    const h = Math.max(1, win.innerHeight - topbarH - statusH);
+    return { left: railW, top: topbarH, width: w, height: h, right: railW + w, bottom: topbarH + h };
+  };
+
+  const saved = {
+    window: globalThis.window,
+    document: globalThis.document,
+    ResizeObserver: globalThis.ResizeObserver,
+    localStorage: globalThis.localStorage,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    cancelAnimationFrame: globalThis.cancelAnimationFrame,
+    ImageData: globalThis.ImageData,
+  };
+
+  globalThis.window = win;
+  globalThis.document = doc;
+  globalThis.ResizeObserver = MockResizeObserver;
+  globalThis.localStorage = win.localStorage;
+  globalThis.requestAnimationFrame = () => 1;
+  globalThis.cancelAnimationFrame = () => {};
+  globalThis.ImageData = class MockImageData {
+    constructor(dataOrW, wOrH, maybeH) {
+      if (dataOrW instanceof Uint8ClampedArray) {
+        this.data = dataOrW;
+        this.width = wOrH;
+        this.height = maybeH;
+      } else {
+        this.width = dataOrW;
+        this.height = wOrH;
+        this.data = new Uint8ClampedArray(dataOrW * wOrH * 4);
+      }
+    }
+  };
+
+  const app = createAssetInkApp(doc);
+  try {
+    await fn({ app, doc, win });
+  } finally {
+    app.destroy();
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete globalThis[k];
+      else globalThis[k] = v;
+    }
+  }
+}
+
+// =============================================================================
+// 1. Compact SVG Icons & Rich Tooltip Metadata Coverage
+// =============================================================================
+
+test('All primary topbar, tool-rail, studio-dock, and extension icon buttons carry SVG icons and rich tooltip metadata', async () => {
+  await withMockStudioApp({ width: 1440, height: 900 }, async ({ doc }) => {
+    const iconButtonIds = [
+      'btn-new-canvas',
+      'btn-undo',
+      'btn-redo',
+      'btn-clear',
+      'btn-size-dec',
+      'btn-size-inc',
+      'btn-zoom-out',
+      'btn-zoom-in',
+      'btn-zoom-fit',
+      'btn-toggle-diagnostics',
+      'btn-toggle-chrome',
+      'btn-toggle-sidebar',
+      'tool-brush',
+      'tool-eraser',
+      'tool-pan',
+      'tool-lasso',
+      'btn-lasso-clear',
+      'editor-btn-topbar-pause',
+      'editor-btn-topbar-stop',
+      'btn-studio-collapse',
+      'dock-tab-essentials',
+      'dock-tab-layers',
+      'dock-tab-ai',
+      'dock-tab-storage',
+      'dock-tab-all',
+      'btn-restore-ui',
+    ];
+
+    for (const id of iconButtonIds) {
+      const btn = doc.getElementById(id);
+      assert.ok(btn, `Missing icon button #${id}`);
+      assert.ok(btn.querySelector('svg'), `Button #${id} must render an inline <svg> icon`);
+      assert.ok(
+        (btn.getAttribute('data-tooltip-title') || '').trim().length > 0,
+        `Button #${id} must define non-empty data-tooltip-title`
+      );
+      assert.ok(
+        (btn.getAttribute('data-tooltip-desc') || '').trim().length > 0,
+        `Button #${id} must define non-empty data-tooltip-desc`
+      );
+      assert.ok(
+        (btn.getAttribute('aria-label') || '').trim().length > 0,
+        `Button #${id} must define aria-label`
+      );
+      assert.equal(
+        btn.getAttribute('title'),
+        null,
+        `Button #${id} must not leave a duplicate native title attribute alongside custom tooltip`
+      );
+    }
+
+    // Also verify status pill and zoom-reset have rich tooltip metadata
+    for (const id of ['doc-badge', 'layer-badge', 'btn-zoom-reset', 'editor-topbar-status', 'rail-swatch-btn', 'btn-status-tab-hint']) {
+      const el = doc.getElementById(id);
+      assert.ok(el, `Missing control #${id}`);
+      assert.ok((el.getAttribute('data-tooltip-title') || '').trim().length > 0, `#${id} needs data-tooltip-title`);
+      assert.ok((el.getAttribute('data-tooltip-desc') || '').trim().length > 0, `#${id} needs data-tooltip-desc`);
+    }
+  });
+});
+
+// =============================================================================
+// 2. Undo/Redo Curved Arrow Icon Preservation & Count Badges
+// =============================================================================
+
+test('Undo and Redo icon buttons preserve their SVG arrows while updating numeric count badges and tooltips', async () => {
+  await withMockStudioApp({ width: 1069, height: 744 }, async ({ app, doc }) => {
+    const btnUndo = doc.getElementById('btn-undo');
+    const btnRedo = doc.getElementById('btn-redo');
+    const undoCount = doc.getElementById('undo-count');
+    const redoCount = doc.getElementById('redo-count');
+
+    assert.equal(btnUndo.disabled, true);
+    assert.equal(btnRedo.disabled, true);
+    assert.equal(undoCount.classList.contains('is-hidden'), true);
+    assert.equal(redoCount.classList.contains('is-hidden'), true);
+    assert.ok(btnUndo.querySelector('svg'), 'Undo arrow SVG present initially');
+    assert.ok(btnRedo.querySelector('svg'), 'Redo arrow SVG present initially');
+
+    // Push a real undoable history step through CanvasEngine
+    const addRes = app.engine.addLayer();
+    assert.equal(addRes.ok, true);
+    assert.equal(btnUndo.disabled, false);
+    assert.equal(undoCount.textContent, '1');
+    assert.equal(undoCount.classList.contains('is-hidden'), false);
+    assert.ok(btnUndo.querySelector('svg'), 'Undo arrow SVG survives state update');
+    assert.equal(btnUndo.getAttribute('data-tooltip-title'), '元に戻す (1)');
+
+    btnUndo.click();
+    assert.equal(btnUndo.disabled, true);
+    assert.equal(btnRedo.disabled, false);
+    assert.equal(undoCount.classList.contains('is-hidden'), true);
+    assert.equal(redoCount.textContent, '1');
+    assert.equal(redoCount.classList.contains('is-hidden'), false);
+    assert.ok(btnRedo.querySelector('svg'), 'Redo arrow SVG survives state update');
+    assert.equal(btnRedo.getAttribute('data-tooltip-title'), 'やり直す (1)');
+  });
+});
+
+// =============================================================================
+// 3. Rich Hover & Focus Tooltip Display, Disabled Buttons, & Viewport Clamping
+// =============================================================================
+
+test('Hovering and focusing icons displays #ui-tooltip with title, desc, shortcut, disabled-state hint, and clamps inside narrow viewports', async () => {
+  await withMockStudioApp({ width: 768, height: 600 }, async ({ app, doc, win }) => {
+    const tipEl = doc.getElementById('ui-tooltip');
+    const tipTitle = doc.getElementById('ui-tooltip-title');
+    const tipShortcut = doc.getElementById('ui-tooltip-shortcut');
+    const tipDesc = doc.getElementById('ui-tooltip-desc');
+    assert.ok(tipEl, '#ui-tooltip mounted in document');
+    assert.equal(tipEl.classList.contains('is-hidden'), true);
+
+    // 1. Hover Brush tool on left rail
+    const brushBtn = doc.getElementById('tool-brush');
+    brushBtn._rect = { left: 6, top: 52, width: 34, height: 34, right: 40, bottom: 86 };
+    brushBtn.dispatchEvent({ type: 'pointerover', target: brushBtn, bubbles: true });
+
+    assert.equal(app.tooltip.isVisible(), true);
+    assert.equal(tipEl.classList.contains('is-hidden'), false);
+    assert.equal(tipEl.getAttribute('aria-hidden'), 'false');
+    assert.equal(tipTitle.textContent, 'ブラシ');
+    assert.equal(tipShortcut.textContent, 'B');
+    assert.equal(tipShortcut.classList.contains('is-hidden'), false);
+    assert.match(tipDesc.textContent, /キャンバス/);
+
+    // 2. Focus Fit-to-View icon near top-right -> verify clamping inside 768x600
+    const fitBtn = doc.getElementById('btn-zoom-fit');
+    fitBtn._rect = { left: 730, top: 560, width: 28, height: 28, right: 758, bottom: 588 };
+    tipEl._rect = { left: 0, top: 0, width: 220, height: 56, right: 220, bottom: 56 };
+    fitBtn.focus();
+
+    assert.equal(tipTitle.textContent, '画面に合わせる');
+    assert.equal(tipShortcut.textContent, '0');
+    const clampedLeft = parseInt(tipEl.style.left, 10);
+    const clampedTop = parseInt(tipEl.style.top, 10);
+    assert.ok(clampedLeft >= 8 && clampedLeft + 220 <= 768 - 8, `Tooltip left (${clampedLeft}) clamped inside 768px viewport`);
+    assert.ok(clampedTop >= 8 && clampedTop + 56 <= 600 - 8, `Tooltip top (${clampedTop}) clamped inside 600px viewport`);
+
+    // 3. Hovering a DISABLED icon button (#btn-undo) via pointermove on its parent still explains the icon + disabled reason!
+    const btnUndo = doc.getElementById('btn-undo');
+    assert.equal(btnUndo.disabled, true);
+    btnUndo._rect = { left: 260, top: 6, width: 28, height: 28, right: 288, bottom: 34 };
+    const actionsGroup = btnUndo.parentNode;
+    actionsGroup.dispatchEvent({
+      type: 'pointermove',
+      target: actionsGroup,
+      clientX: 274,
+      clientY: 20,
+      bubbles: true,
+    });
+    assert.equal(app.tooltip.isVisible(), true);
+    assert.equal(tipTitle.textContent, '元に戻す');
+    assert.equal(tipShortcut.textContent, '⌘Z');
+    assert.match(tipDesc.textContent, /無効/);
+
+    // 4. Escape hides tooltip cleanly
+    win.dispatchKeyDown({ key: 'Escape' });
+    assert.equal(app.tooltip.isVisible(), false);
+    assert.equal(tipEl.classList.contains('is-hidden'), true);
+    assert.equal(tipEl.getAttribute('aria-hidden'), 'true');
+  });
+});
+
+// =============================================================================
+// 4. Tab & Shift+Tab Panel Group Toggle + Input/Dialog Safety + Pixel Invariance
+// =============================================================================
+
+test('Tab hides and restores all UI panels (including diagnostics HUD & #btn-restore-ui), Shift+Tab toggles right panel only, and inputs/dialogs stay safe', async () => {
+  await withMockStudioApp({ width: 1069, height: 744 }, async ({ app, doc, win }) => {
+    const appEl = doc.getElementById('app');
+    const sidebarEl = doc.getElementById('inspector-sidebar');
+    const restoreBtn = doc.getElementById('btn-restore-ui');
+    const chromeBtn = doc.getElementById('btn-toggle-chrome');
+    const diagPanel = doc.getElementById('diagnostics-panel');
+    const newCanvasDialog = doc.getElementById('new-canvas-dialog');
+
+    const syncReasons = [];
+    const origSync = app.engine.syncViewportSize.bind(app.engine);
+    app.engine.syncViewportSize = (reason, overrides) => {
+      syncReasons.push(reason);
+      return origSync(reason, overrides);
+    };
+
+    // Create 1 real undo step and open diagnostics panel so we verify both survive Tab hide/restore
+    app.engine.addLayer();
+    app.setDiagnosticsOpen(true);
+    assert.equal(diagPanel.classList.contains('is-hidden'), false);
+    assert.equal(app.isChromeHidden(), false);
+    assert.equal(restoreBtn.classList.contains('is-hidden'), true);
+
+    // 1. Press Tab -> hides all panels & diagnostics, shows #btn-restore-ui, expands viewport, keeps 512x512 + history
+    const evHide = win.dispatchKeyDown({ key: 'Tab' });
+    assert.equal(evHide.defaultPrevented, true, 'Tab prevents default focus jump when toggling UI');
+    assert.equal(app.isChromeHidden(), true);
+    assert.equal(appEl.classList.contains('is-ui-hidden'), true);
+    assert.equal(chromeBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal(restoreBtn.classList.contains('is-hidden'), false);
+    assert.equal(restoreBtn.getAttribute('aria-hidden'), 'false');
+    assert.equal(diagPanel.classList.contains('is-hidden'), true, 'Diagnostics HUD hides during Tab focus mode');
+    assert.ok(syncReasons.includes('tab-key'), 'Tab triggers syncViewportSize');
+    assert.equal(app.engine.viewport.viewportWidth, 1069, 'Canvas expands to full viewport width');
+    assert.equal(app.engine.viewport.viewportHeight, 744, 'Canvas expands to full viewport height');
+    assert.equal(app.layerStore.width, 512, 'Canvas pixel width invariant');
+    assert.equal(app.layerStore.height, 512, 'Canvas pixel height invariant');
+    assert.equal(app.history.undoCount, 1, 'Undo history invariant');
+
+    // 2. Press Tab again -> restores UI panels AND previously-open diagnostics HUD
+    const evRestore = win.dispatchKeyDown({ key: 'Tab' });
+    assert.equal(evRestore.defaultPrevented, true);
+    assert.equal(app.isChromeHidden(), false);
+    assert.equal(appEl.classList.contains('is-ui-hidden'), false);
+    assert.equal(restoreBtn.classList.contains('is-hidden'), true);
+    assert.equal(diagPanel.classList.contains('is-hidden'), false, 'Diagnostics HUD restored to open');
+
+    // 3. Hide via topbar button, restore via touch-friendly #btn-restore-ui pill
+    chromeBtn.click();
+    assert.equal(app.isChromeHidden(), true);
+    assert.equal(restoreBtn.classList.contains('is-hidden'), false);
+    restoreBtn.click();
+    assert.equal(app.isChromeHidden(), false);
+    assert.equal(restoreBtn.classList.contains('is-hidden'), true);
+
+    // 4. Shift+Tab toggles ONLY right studio inspector while keeping topbar/tool-rail visible
+    assert.equal(app.isSidebarOpen(), true);
+    const evShift1 = win.dispatchKeyDown({ key: 'Tab', shiftKey: true });
+    assert.equal(evShift1.defaultPrevented, true);
+    assert.equal(app.isChromeHidden(), false);
+    assert.equal(app.isSidebarOpen(), false);
+    assert.equal(sidebarEl.classList.contains('is-collapsed'), true);
+
+    const evShift2 = win.dispatchKeyDown({ key: 'Tab', shiftKey: true });
+    assert.equal(evShift2.defaultPrevented, true);
+    assert.equal(app.isSidebarOpen(), true);
+    assert.equal(sidebarEl.classList.contains('is-collapsed'), false);
+
+    // 5. Safety: Tab inside <input>, <textarea>, <select>, contenteditable, open <dialog>, or Ctrl+Tab MUST NOT toggle UI
+    for (const el of [
+      doc.getElementById('input-size-num'),
+      doc.getElementById('input-global-prompt'),
+      doc.getElementById('editor-server-select'),
+    ]) {
+      assert.ok(el, 'Expected form control');
+      doc.activeElement = el;
+      const evInput = win.dispatchKeyDown({ key: 'Tab' });
+      assert.equal(evInput.defaultPrevented, false, `Tab must not be hijacked inside <${el.tagName}>`);
+      assert.equal(app.isChromeHidden(), false);
+    }
+    doc.activeElement = null;
+
+    newCanvasDialog.showModal();
+    const evDialog = win.dispatchKeyDown({ key: 'Tab' });
+    assert.equal(evDialog.defaultPrevented, false, 'Tab must not toggle UI while modal dialog is open');
+    assert.equal(app.isChromeHidden(), false);
+    newCanvasDialog.close();
+
+    const evCtrlTab = win.dispatchKeyDown({ key: 'Tab', ctrlKey: true });
+    assert.equal(evCtrlTab.defaultPrevented, false, 'Ctrl+Tab must pass through to browser');
+    assert.equal(app.isChromeHidden(), false);
+  });
+});
+
+// =============================================================================
+// 5. Studio Dock Tabs, AI Status Jump, Live Badges, Lasso Sync, & CSS Invariants
+// =============================================================================
+
+test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, and keeps all slots mounted', async () => {
+  await withMockStudioApp({ width: 1440, height: 900 }, async ({ app, doc, win }) => {
+    const sidebarEl = doc.getElementById('inspector-sidebar');
+    const headerTitle = doc.getElementById('studio-panel-header-title');
+    const dockLayers = doc.getElementById('dock-tab-layers');
+    const dockAi = doc.getElementById('dock-tab-ai');
+    const dockStorage = doc.getElementById('dock-tab-storage');
+    const dockAll = doc.getElementById('dock-tab-all');
+    const dockLayersBadge = doc.getElementById('dock-layers-badge');
+    const topbarStatus = doc.getElementById('editor-topbar-status');
+    const topbarToolName = doc.getElementById('topbar-tool-name');
+    const topbarSwatch = doc.getElementById('topbar-color-swatch');
+
+    // Starts on essentials tab
+    assert.equal(app.getStudioTab(), 'essentials');
+    assert.equal(sidebarEl.getAttribute('data-studio-tab'), 'essentials');
+    assert.equal(headerTitle.textContent, '描画・パレット');
+
+    // Switching tabs updates attribute, header title, and keeps all slots mounted
+    dockLayers.click();
+    assert.equal(app.getStudioTab(), 'layers');
+    assert.equal(sidebarEl.getAttribute('data-studio-tab'), 'layers');
+    assert.equal(headerTitle.textContent, 'レイヤー');
+
+    // Clicking active dock tab again collapses sidebar (Photoshop behavior), clicking another re-opens it
+    dockLayers.click();
+    assert.equal(app.isSidebarOpen(), false);
+    dockStorage.click();
+    assert.equal(app.isSidebarOpen(), true);
+    assert.equal(app.getStudioTab(), 'storage');
+    assert.equal(headerTitle.textContent, '保存・PNG 書き出し');
+
+    // Clicking topbar GPU status pill jumps directly to AI tab
+    topbarStatus.click();
+    assert.equal(app.isSidebarOpen(), true);
+    assert.equal(app.getStudioTab(), 'ai');
+    assert.equal(dockAi.classList.contains('is-active'), true);
+    assert.equal(headerTitle.textContent, 'AI 生成・サーバー接続');
+
+    dockAll.click();
+    assert.equal(app.getStudioTab(), 'all');
+    assert.equal(headerTitle.textContent, 'すべてのパネル');
+
+    // All extension mount slots remain mounted in DOM
+    for (const slotId of ['layers-panel-slot', 'palette-panel-slot', 'generation-panel-slot', 'storage-panel-slot']) {
+      const slot = doc.getElementById(slotId);
+      assert.ok(slot && slot.children.length > 0, `#${slotId} remains mounted across tab switches`);
+    }
+
+    // Adding a layer updates live dock badge
+    assert.equal(dockLayersBadge.classList.contains('is-hidden'), true);
+    app.engine.addLayer();
+    assert.equal(dockLayersBadge.textContent, '2');
+    assert.equal(dockLayersBadge.classList.contains('is-hidden'), false);
+
+    // Activating Lasso tool syncs topbar contextual tool indicator
+    win.dispatchKeyDown({ key: 'l' });
+    assert.equal(app.lassoTool.isActive(), true);
+    assert.equal(topbarToolName.textContent, '投げ縄');
+    assert.equal(topbarSwatch.classList.contains('is-lasso'), true);
+
+    win.dispatchKeyDown({ key: 'b' });
+    assert.equal(app.lassoTool.isActive(), false);
+    assert.equal(topbarToolName.textContent, 'ブラシ');
+    assert.equal(topbarSwatch.classList.contains('is-lasso'), false);
+  });
+});
+
+test('CSS defines Tab canvas focus mode, studio tab filtering, and proper overlay z-index hierarchy', () => {
+  const css = readText(STYLES_CSS_PATH);
+
+  // Canvas focus mode hides all chrome groups
+  assert.match(css, /\.app-shell\.is-ui-hidden\s+\.topbar/);
+  assert.match(css, /\.app-shell\.is-ui-hidden\s+\.tool-rail/);
+  assert.match(css, /\.app-shell\.is-ui-hidden\s+\.sidebar/);
+  assert.match(css, /\.app-shell\.is-ui-hidden\s+\.studio-dock-rail/);
+  assert.match(css, /\.app-shell\.is-ui-hidden\s+\.stage-statusbar/);
+
+  // Studio tab filtering rules exist for all specialized tabs
+  for (const tab of ['essentials', 'layers', 'ai', 'storage']) {
+    assert.match(css, new RegExp(`#inspector-sidebar\\[data-studio-tab="${tab}"\\]`));
+  }
+
+  // z-index layering: diagnostics (40) < restore-ui-pill (50) < ui-tooltip (70)
+  const zDiag = Number((css.match(/\.diagnostics-panel\s*\{[\s\S]*?z-index:\s*(\d+)/) || [])[1]);
+  const zRestore = Number((css.match(/\.restore-ui-pill\s*\{[\s\S]*?z-index:\s*(\d+)/) || [])[1]);
+  const zTooltip = Number((css.match(/\.ui-tooltip\s*\{[\s\S]*?z-index:\s*(\d+)/) || [])[1]);
+  assert.ok(zDiag > 0 && zRestore > zDiag && zTooltip > zRestore, `Expected z-index order diag(${zDiag}) < restore(${zRestore}) < tooltip(${zTooltip})`);
+});

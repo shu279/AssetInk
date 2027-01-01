@@ -8,6 +8,7 @@
 
 import { clamp } from './coordinates.js';
 import { hexToHsv, hsvToHex } from './paletteStore.js';
+import { setTooltipAttrs } from '../ui/tooltip.js';
 
 export function createPalettePanel(engine) {
   const paletteStore = engine.paletteStore;
@@ -71,7 +72,11 @@ export function createPalettePanel(engine) {
 
   const overlayLabel = document.createElement('label');
   overlayLabel.className = 'palette-overlay-toggle';
-  overlayLabel.title = '現在レイヤーの素材マスクを色分け表示';
+  setTooltipAttrs(overlayLabel, {
+    title: '素材マスクを重ね表示',
+    desc: '現在レイヤーの各素材領域を色分けして確認します',
+    placement: 'left',
+  });
   const overlayCb = document.createElement('input');
   overlayCb.type = 'checkbox';
   overlayCb.id = 'input-show-semantic-overlay';
@@ -86,6 +91,11 @@ export function createPalettePanel(engine) {
   addBtn.className = 'btn btn-xs btn-primary';
   addBtn.id = 'btn-material-add';
   addBtn.textContent = '+ 素材追加';
+  setTooltipAttrs(addBtn, {
+    title: '新しい素材を追加',
+    desc: '現在の色を基準にオブジェクト素材を新規登録します（最大16件）',
+    placement: 'left',
+  });
 
   headerActions.appendChild(overlayLabel);
   headerActions.appendChild(addBtn);
@@ -442,7 +452,11 @@ export function createPalettePanel(engine) {
       delBtn.type = 'button';
       delBtn.className = 'btn btn-xs layer-del-btn';
       delBtn.textContent = '×';
-      delBtn.title = 'この素材を削除';
+      setTooltipAttrs(delBtn, {
+        title: state.materials.length <= 1 ? '削除できません' : '素材を削除',
+        desc: state.materials.length <= 1 ? '素材は最低1件必要です' : 'この素材をパレットから削除します',
+        placement: 'left',
+      });
       delBtn.disabled = state.materials.length <= 1;
       delBtn.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -497,7 +511,11 @@ export function createPalettePanel(engine) {
       btn.className = 'material-swatch-btn';
       if (hex === active.color) btn.classList.add('is-selected');
       btn.style.backgroundColor = hex;
-      btn.title = `${hex} を選択（右クリックで削除）`;
+      setTooltipAttrs(btn, {
+        title: `保存カラー ${hex}`,
+        desc: 'クリックで選択、右クリックでこの色を削除します',
+        placement: 'top',
+      });
       btn.addEventListener('click', () => {
         engine.selectMaterialPaletteColor(active.id, hex);
       });

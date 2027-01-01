@@ -1,5 +1,5 @@
 /**
- * AssetInk Web Application Bootstrap (Issue #3)
+ * AssetInk Web Application Bootstrap (Issue #3 + Photoshop-style UI #59/#60/#61)
  *
  * Exposes clean modular extension hooks on both the returned app handle and
  * window.AssetInk so downstream issues (#5 layers, #6 object palette & semantic masks,
@@ -13,6 +13,8 @@ import { createPalettePanel } from './canvas/palettePanel.js';
 import { clamp, validateCanvasDimensions } from './canvas/coordinates.js';
 import { initEditorConnection } from './editor/index.js';
 import { initStorage } from './storage/index.js';
+import { createTooltipController, setTooltipAttrs } from './ui/tooltip.js';
+import { createWorkspaceChrome, STUDIO_TABS } from './ui/workspaceChrome.js';
 
 const QUICK_SWATCHES = [
   '#2B6CB0', // cobalt
@@ -25,13 +27,19 @@ const QUICK_SWATCHES = [
   '#1F2937', // charcoal
 ];
 
+const TOOL_LABELS = Object.freeze({
+  [TOOLS.BRUSH]: 'ブラシ',
+  [TOOLS.ERASER]: '消しゴム',
+  [TOOLS.PAN]: '移動',
+});
+
 const NARROW_SIDEBAR_BREAKPOINT_PX = 960;
 
-function isTextInputFocused() {
-  const el = document.activeElement;
+function isTextInputFocused(doc = document) {
+  const el = doc && doc.activeElement;
   if (!el) return false;
   const tag = el.tagName;
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(el.isContentEditable);
 }
 
 function isNarrowViewport() {
@@ -51,6 +59,8 @@ function isNarrowViewport() {
 }
 
 export function createAssetInkApp(root = document) {
+  const doc = (root && (root.ownerDocument || root)) || document;
+  const appEl = root.getElementById('app');
   const displayCanvas = root.getElementById('display-canvas');
   const viewportElement = root.getElementById('canvas-viewport');
 
@@ -61,6 +71,9 @@ export function createAssetInkApp(root = document) {
     height: 512,
   });
 
+  // Rich hover & focus tooltip controller
+  const tooltip = createTooltipController({ root });
+
   // UI elements
   const docBadge = root.getElementById('doc-badge');
   const layerBadge = root.getElementById('layer-badge');
@@ -69,20 +82,42 @@ export function createAssetInkApp(root = document) {
   const btnNewCanvas = root.getElementById('btn-new-canvas');
   const btnUndo = root.getElementById('btn-undo');
   const btnRedo = root.getElementById('btn-redo');
+  const undoCountEl = root.getElementById('undo-count');
+  const redoCountEl = root.getElementById('redo-count');
   const btnClear = root.getElementById('btn-clear');
+
+  const topbarColorBtn = root.getElementById('topbar-color-btn');
+  const topbarColorSwatch = root.getElementById('topbar-color-swatch');
+  const topbarToolName = root.getElementById('topbar-tool-name');
+  const btnSizeDec = root.getElementById('btn-size-dec');
+  const btnSizeInc = root.getElementById('btn-size-inc');
+  const topbarSizeReadout = root.getElementById('topbar-size-readout');
+  const topbarOpacityReadout = root.getElementById('topbar-opacity-readout');
+
+  const railSwatchBtn = root.getElementById('rail-swatch-btn');
+  const railFgColor = root.getElementById('rail-fg-color');
+  const railSizeIndicator = root.getElementById('rail-size-indicator');
 
   const btnZoomOut = root.getElementById('btn-zoom-out');
   const btnZoomReset = root.getElementById('btn-zoom-reset');
   const btnZoomIn = root.getElementById('btn-zoom-in');
   const btnZoomFit = root.getElementById('btn-zoom-fit');
   const btnToggleDiag = root.getElementById('btn-toggle-diagnostics');
+  const btnToggleChrome = root.getElementById('btn-toggle-chrome');
   const btnToggleSidebar = root.getElementById('btn-toggle-sidebar');
+  const btnRestoreUi = root.getElementById('btn-restore-ui');
+  const btnStatusTabHint = root.getElementById('btn-status-tab-hint');
 
   const workspaceEl = typeof root.querySelector === 'function' ? root.querySelector('.workspace') : null;
   const sidebarEl =
     root.getElementById('inspector-sidebar') ||
     (typeof root.querySelector === 'function' ? root.querySelector('.sidebar') : null);
   const sidebarBackdrop = root.getElementById('sidebar-backdrop');
+  const studioDockEl = root.getElementById('studio-dock-rail');
+  const studioHeaderTitleEl = root.getElementById('studio-panel-header-title');
+  const btnStudioCollapse = root.getElementById('btn-studio-collapse');
+  const dockLayersBadge = root.getElementById('dock-layers-badge');
+  let isLassoActive = false;
 
   const toolButtons = Array.from(root.querySelectorAll('.tool-btn[data-tool]'));
 
@@ -131,8 +166,12 @@ export function createAssetInkApp(root = document) {
     btn.type = 'button';
     btn.className = 'swatch-btn';
     btn.style.backgroundColor = hex;
-    btn.title = hex;
     btn.dataset.color = hex.toUpperCase();
+    setTooltipAttrs(btn, {
+      title: `クイックカラー ${hex.toUpperCase()}`,
+      desc: 'クリックしてブラシの描画色をこの色に切り替えます',
+      placement: 'top',
+    });
     btn.addEventListener('click', () => {
       engine.setBrushColor(hex);
       if (engine.tool !== TOOLS.BRUSH) {
@@ -146,13 +185,39 @@ export function createAssetInkApp(root = document) {
   function updateUI(state) {
     docBadge.textContent = `${state.canvasWidth} × ${state.canvasHeight} px`;
     const hiddenSuffix = state.activeLayerVisible ? '' : ' (非表示)';
-    layerBadge.textContent = `${state.activeLayerName || state.activeLayerId} · ${state.activeLayerId} · rev ${state.activeEditRevision}${hiddenSuffix}`;
-    layerBadge.title = layerBadge.textContent;
+    const layerText = `${state.activeLayerName || state.activeLayerId} · ${state.activeLayerId} · rev ${state.activeEditRevision}${hiddenSuffix}`;
+    layerBadge.textContent = layerText;
+    setTooltipAttrs(layerBadge, {
+      title: '選択中のレイヤー',
+      desc: layerText,
+      placement: 'bottom',
+    });
 
     btnUndo.disabled = !state.history.canUndo;
     btnRedo.disabled = !state.history.canRedo;
-    btnUndo.textContent = state.history.undoCount > 0 ? `元に戻す (${state.history.undoCount})` : '元に戻す';
-    btnRedo.textContent = state.history.redoCount > 0 ? `やり直す (${state.history.redoCount})` : 'やり直す';
+    const undoCount = state.history.undoCount;
+    const redoCount = state.history.redoCount;
+
+    if (undoCountEl) {
+      undoCountEl.textContent = String(undoCount);
+      undoCountEl.classList.toggle('is-hidden', undoCount <= 0);
+    }
+    if (redoCountEl) {
+      redoCountEl.textContent = String(redoCount);
+      redoCountEl.classList.toggle('is-hidden', redoCount <= 0);
+    }
+    setTooltipAttrs(btnUndo, {
+      title: undoCount > 0 ? `元に戻す (${undoCount})` : '元に戻す',
+      desc: '直前の描画や生成確定を1ステップ取り消します',
+      shortcut: '⌘Z',
+      placement: 'bottom',
+    });
+    setTooltipAttrs(btnRedo, {
+      title: redoCount > 0 ? `やり直す (${redoCount})` : 'やり直す',
+      desc: '取り消した操作をもう一度やり直します',
+      shortcut: '⇧⌘Z',
+      placement: 'bottom',
+    });
 
     btnZoomReset.textContent = `${Math.round(state.viewport.zoom * 100)}%`;
 
@@ -172,8 +237,9 @@ export function createAssetInkApp(root = document) {
       sb.classList.toggle('is-selected', sb.dataset.color === upperColor);
     }
 
-    inputSize.value = String(Math.round(state.brushSize));
-    inputSizeNum.value = String(Math.round(state.brushSize));
+    const roundedSize = Math.round(state.brushSize);
+    inputSize.value = String(roundedSize);
+    inputSizeNum.value = String(roundedSize);
     const dotPx = clamp(state.brushSize, 4, 24);
     sizePreviewDot.style.width = `${dotPx}px`;
     sizePreviewDot.style.height = `${dotPx}px`;
@@ -183,6 +249,42 @@ export function createAssetInkApp(root = document) {
     inputOpacity.value = String(opacityPct);
     inputOpacityNum.value = String(opacityPct);
     inputPressureSize.checked = state.pressureAffectsSize;
+
+    // Sync Photoshop top options bar, left rail swatch, & studio dock layer count
+    if (topbarColorSwatch) {
+      topbarColorSwatch.classList.toggle('is-lasso', isLassoActive);
+      topbarColorSwatch.style.backgroundColor = isLassoActive
+        ? 'transparent'
+        : state.tool === TOOLS.ERASER
+          ? '#f87171'
+          : state.brushColor;
+    }
+    if (topbarToolName) {
+      topbarToolName.textContent = isLassoActive ? '投げ縄' : TOOL_LABELS[state.tool] || 'ブラシ';
+    }
+    if (dockLayersBadge) {
+      dockLayersBadge.textContent = String(state.layerCount);
+      dockLayersBadge.classList.toggle('is-hidden', state.layerCount <= 1);
+    }
+    if (topbarSizeReadout) {
+      topbarSizeReadout.textContent = `${roundedSize}px`;
+    }
+    if (topbarOpacityReadout) {
+      topbarOpacityReadout.textContent = `${opacityPct}%`;
+    }
+    if (railFgColor) {
+      railFgColor.style.backgroundColor = state.brushColor;
+    }
+    if (railSwatchBtn) {
+      setTooltipAttrs(railSwatchBtn, {
+        title: `現在の描画色 (${upperColor})`,
+        desc: 'クリックしてブラシ・パレットパネルの色設定を開きます',
+        placement: 'right',
+      });
+    }
+    if (railSizeIndicator) {
+      railSizeIndicator.textContent = `${roundedSize}`;
+    }
 
     const last = engine.diagnostics.lastEvent;
     const coordStr =
@@ -270,6 +372,13 @@ export function createAssetInkApp(root = document) {
   btnRedo.addEventListener('click', () => engine.redo());
   btnClear.addEventListener('click', () => engine.clearActiveLayer());
 
+  if (btnSizeDec) {
+    btnSizeDec.addEventListener('click', () => engine.setBrushSize(engine.brushSize - 2));
+  }
+  if (btnSizeInc) {
+    btnSizeInc.addEventListener('click', () => engine.setBrushSize(engine.brushSize + 2));
+  }
+
   btnZoomOut.addEventListener('click', () => engine.zoomOut());
   btnZoomReset.addEventListener('click', () => engine.resetZoom100());
   btnZoomIn.addEventListener('click', () => engine.zoomIn());
@@ -290,6 +399,10 @@ export function createAssetInkApp(root = document) {
   );
 
   // Diagnostics HUD controls
+  function isDiagnosticsOpen() {
+    return !diagPanel.classList.contains('is-hidden');
+  }
+
   function setDiagnosticsOpen(open) {
     diagPanel.classList.toggle('is-hidden', !open);
     btnToggleDiag.classList.toggle('is-active', open);
@@ -313,6 +426,7 @@ export function createAssetInkApp(root = document) {
   let sidebarOpen = !isNarrowViewport();
   let sidebarUserToggled = false;
   let sidebarSyncRafId = null;
+  let workspaceChrome = null;
 
   function scheduleViewportSync(reason) {
     if (typeof engine.syncViewportSize === 'function') {
@@ -347,6 +461,9 @@ export function createAssetInkApp(root = document) {
       btnToggleSidebar.classList.toggle('is-active', sidebarOpen);
       btnToggleSidebar.setAttribute('aria-expanded', String(sidebarOpen));
     }
+    if (workspaceChrome) {
+      workspaceChrome.syncDockUi();
+    }
     if (syncViewport) {
       scheduleViewportSync(reason);
     }
@@ -355,9 +472,54 @@ export function createAssetInkApp(root = document) {
 
   setSidebarOpen(sidebarOpen, { reason: 'sidebar-init', syncViewport: false });
 
+  // Workspace chrome (Tab / Shift+Tab toggle + Studio Dock tabs)
+  workspaceChrome = createWorkspaceChrome({
+    root,
+    appEl,
+    sidebarEl,
+    studioDockEl,
+    studioHeaderTitleEl,
+    btnStudioCollapse,
+    btnToggleChrome,
+    btnRestoreUi,
+    btnStatusTabHint,
+    isSidebarOpen: () => sidebarOpen,
+    setSidebarOpen: (open, opts) => {
+      sidebarUserToggled = true;
+      return setSidebarOpen(open, opts);
+    },
+    isDiagnosticsOpen,
+    setDiagnosticsOpen,
+    onViewportChange: (reason) => scheduleViewportSync(reason),
+    tooltip,
+    initialTab: STUDIO_TABS.ESSENTIALS,
+  });
+
+  const openBrushColorPanel = () => {
+    workspaceChrome.setStudioTab(STUDIO_TABS.ESSENTIALS, {
+      openSidebar: true,
+      toggleIfSame: false,
+      reason: 'swatch-click',
+    });
+    if (inputColor && typeof inputColor.focus === 'function') {
+      inputColor.focus();
+    }
+  };
+  if (topbarColorBtn) {
+    topbarColorBtn.addEventListener('click', openBrushColorPanel);
+  }
+  if (railSwatchBtn) {
+    railSwatchBtn.addEventListener('click', openBrushColorPanel);
+  }
+
   if (btnToggleSidebar) {
     btnToggleSidebar.addEventListener('click', () => {
       sidebarUserToggled = true;
+      if (workspaceChrome.isChromeHidden()) {
+        workspaceChrome.setChromeHidden(false, { reason: 'sidebar-button-restore', syncViewport: false });
+        setSidebarOpen(true, { reason: 'sidebar-toggle' });
+        return;
+      }
       setSidebarOpen(!sidebarOpen, { reason: 'sidebar-toggle' });
     });
   }
@@ -434,7 +596,7 @@ export function createAssetInkApp(root = document) {
   });
 
   // New canvas modal
-  btnNewCanvas.addEventListener('click', () => {
+  const openNewCanvasDialog = () => {
     inputCanvasWidth.value = String(engine.layerStore.width);
     inputCanvasHeight.value = String(engine.layerStore.height);
     newCanvasError.textContent = '';
@@ -443,7 +605,12 @@ export function createAssetInkApp(root = document) {
     } else {
       newCanvasDialog.setAttribute('open', 'open');
     }
-  });
+  };
+
+  btnNewCanvas.addEventListener('click', openNewCanvasDialog);
+  if (docBadge) {
+    docBadge.addEventListener('click', openNewCanvasDialog);
+  }
 
   btnCancelNewCanvas.addEventListener('click', () => {
     if (typeof newCanvasDialog.close === 'function') {
@@ -482,9 +649,21 @@ export function createAssetInkApp(root = document) {
 
   // Keyboard shortcuts
   function handleKeyDown(e) {
-    if (newCanvasDialog.open || isTextInputFocused()) return;
+    if (newCanvasDialog.open || isTextInputFocused(doc)) return;
 
     const mod = e.metaKey || e.ctrlKey;
+
+    // Photoshop workspace toggle: Tab (all panels) / Shift+Tab (right studio panels only)
+    if (e.key === 'Tab' && !mod && !e.altKey) {
+      e.preventDefault();
+      if (e.shiftKey) {
+        workspaceChrome.handleShiftTabToggle();
+      } else {
+        workspaceChrome.toggleChromeHidden({ reason: 'tab-key' });
+      }
+      return;
+    }
+
     if (mod && e.key.toLowerCase() === 'z') {
       e.preventDefault();
       if (e.shiftKey) engine.redo();
@@ -569,16 +748,24 @@ export function createAssetInkApp(root = document) {
   const layersPanel = createLayersPanel(engine);
   const palettePanel = createPalettePanel(engine);
 
+  let unsubLassoTool = null;
+
   const app = {
     engine,
     layerStore: engine.layerStore,
     paletteStore: engine.paletteStore,
     history: engine.history,
     diagnostics: engine.diagnostics,
+    tooltip,
     slots,
     setDiagnosticsOpen,
     setSidebarOpen,
     isSidebarOpen: () => sidebarOpen,
+    setChromeHidden: (hidden, opts) => workspaceChrome.setChromeHidden(hidden, opts),
+    toggleChromeHidden: (opts) => workspaceChrome.toggleChromeHidden(opts),
+    isChromeHidden: () => workspaceChrome.isChromeHidden(),
+    setStudioTab: (tab, opts) => workspaceChrome.setStudioTab(tab, opts),
+    getStudioTab: () => workspaceChrome.getStudioTab(),
     /**
      * Mount a DOM panel into one of the named extension slots.
      */
@@ -607,6 +794,10 @@ export function createAssetInkApp(root = document) {
         }
         narrowMediaQuery = null;
       }
+      if (unsubLassoTool) {
+        unsubLassoTool();
+        unsubLassoTool = null;
+      }
       if (app.storage) {
         app.storage.destroy();
       }
@@ -615,6 +806,8 @@ export function createAssetInkApp(root = document) {
       }
       palettePanel.destroy();
       layersPanel.destroy();
+      workspaceChrome.destroy();
+      tooltip.destroy();
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
       engine.destroy();
@@ -624,6 +817,15 @@ export function createAssetInkApp(root = document) {
   app.registerPanel('layers', layersPanel.element);
   app.registerPanel('palette', palettePanel.element);
   initEditorConnection(app, { root });
+  if (app.lassoTool && typeof app.lassoTool.subscribe === 'function') {
+    unsubLassoTool = app.lassoTool.subscribe((lassoState) => {
+      const nextActive = Boolean(lassoState && lassoState.active);
+      if (nextActive !== isLassoActive) {
+        isLassoActive = nextActive;
+        updateUI(engine.getState());
+      }
+    });
+  }
   initStorage(app, { root });
 
   return app;

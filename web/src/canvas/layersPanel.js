@@ -3,10 +3,33 @@
  *
  * Displays up to 10 layers top-to-bottom (top-most z-order first) with:
  * - Add layer (with clear non-destructive feedback at 10/10 limit)
- * - Active layer selection, rename (double-click), visibility toggle, z-order up/down, delete
+ * - Active layer selection, rename (double-click), compact eye visibility icon, z-order arrows, delete
  * - Per-layer autoPreviewEnabled toggle (for #12)
  * - Global preview display toggle & clear-all-previews button
  */
+
+import { setTooltipAttrs } from '../ui/tooltip.js';
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function makeSvg(paths, size = 14) {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  for (const d of paths) {
+    const p = document.createElementNS(SVG_NS, 'path');
+    p.setAttribute('d', d);
+    svg.appendChild(p);
+  }
+  return svg;
+}
 
 export function createLayersPanel(engine) {
   const section = document.createElement('section');
@@ -26,6 +49,11 @@ export function createLayersPanel(engine) {
   addBtn.className = 'btn btn-xs btn-primary';
   addBtn.id = 'btn-layer-add';
   addBtn.textContent = '+ 追加';
+  setTooltipAttrs(addBtn, {
+    title: '新規レイヤーを追加',
+    desc: '現在のレイヤーの上に新しい透明レイヤーを作成します（最大10枚）',
+    placement: 'left',
+  });
 
   header.appendChild(title);
   header.appendChild(addBtn);
@@ -50,6 +78,11 @@ export function createLayersPanel(engine) {
   clearPreviewBtn.className = 'btn btn-xs btn-subtle';
   clearPreviewBtn.id = 'btn-clear-previews';
   clearPreviewBtn.textContent = 'プレビュー消去';
+  setTooltipAttrs(clearPreviewBtn, {
+    title: '仮プレビューを消去',
+    desc: '未確定の仮プレビュー表示だけを取り除きます（手描きは消えません）',
+    placement: 'left',
+  });
 
   previewBar.appendChild(previewToggleLabel);
   previewBar.appendChild(clearPreviewBtn);
@@ -122,10 +155,29 @@ export function createLayersPanel(engine) {
 
       const visBtn = document.createElement('button');
       visBtn.type = 'button';
-      visBtn.className = 'btn btn-xs layer-vis-btn';
-      visBtn.title = layer.visible ? 'レイヤーを非表示にする' : 'レイヤーを表示する';
+      visBtn.className = 'btn btn-icon btn-xs layer-vis-btn';
       visBtn.setAttribute('aria-pressed', String(layer.visible));
-      visBtn.textContent = layer.visible ? '表示' : '非表示';
+      visBtn.appendChild(
+        layer.visible
+          ? makeSvg([
+              'M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z',
+              'M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z',
+            ], 14)
+          : makeSvg([
+              'M17.94 17.94A10.94 10.94 0 0 1 12 19c-7 0-11-7-11-7a21.77 21.77 0 0 1 5.06-5.94',
+              'M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19',
+              'M1 1l22 22',
+            ], 14)
+      );
+      const visSr = document.createElement('span');
+      visSr.className = 'sr-only';
+      visSr.textContent = layer.visible ? '表示' : '非表示';
+      visBtn.appendChild(visSr);
+      setTooltipAttrs(visBtn, {
+        title: layer.visible ? 'レイヤーを非表示にする' : 'レイヤーを表示する',
+        desc: layer.visible ? 'このレイヤーのキャンバス表示を隠します' : '非表示のレイヤーを再び表示します',
+        placement: 'left',
+      });
       visBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         engine.setLayerVisible(layer.id, !layer.visible);
@@ -140,7 +192,11 @@ export function createLayersPanel(engine) {
       const nameSpan = document.createElement('span');
       nameSpan.className = 'layer-name';
       nameSpan.textContent = layer.name;
-      nameSpan.title = 'ダブルクリックでレイヤー名を変更';
+      setTooltipAttrs(nameSpan, {
+        title: layer.name,
+        desc: 'ダブルクリックでレイヤー名を変更できます',
+        placement: 'top',
+      });
       nameSpan.addEventListener('dblclick', (e) => {
         e.stopPropagation();
         if (typeof window !== 'undefined' && typeof window.prompt === 'function') {
@@ -156,7 +212,11 @@ export function createLayersPanel(engine) {
         const pvBadge = document.createElement('span');
         pvBadge.className = 'layer-pv-badge';
         pvBadge.textContent = '仮';
-        pvBadge.title = '未確定の仮プレビューを表示中';
+        setTooltipAttrs(pvBadge, {
+          title: '仮プレビュー表示中',
+          desc: '未確定の自動プレビューが重ね表示されています',
+          placement: 'top',
+        });
         nameRow.appendChild(pvBadge);
       }
 
@@ -172,7 +232,11 @@ export function createLayersPanel(engine) {
 
       const autoLabel = document.createElement('label');
       autoLabel.className = 'layer-auto-toggle';
-      autoLabel.title = 'このレイヤーの自動プレビュー ON/OFF (#12)';
+      setTooltipAttrs(autoLabel, {
+        title: 'レイヤー自動プレビュー',
+        desc: 'このレイヤーを5秒ごとの自動プレビュー対象にするか切り替えます',
+        placement: 'left',
+      });
       autoLabel.addEventListener('click', (e) => e.stopPropagation());
       const autoCb = document.createElement('input');
       autoCb.type = 'checkbox';
@@ -188,9 +252,13 @@ export function createLayersPanel(engine) {
 
       const upBtn = document.createElement('button');
       upBtn.type = 'button';
-      upBtn.className = 'btn btn-xs layer-order-btn';
-      upBtn.textContent = '↑';
-      upBtn.title = '前面（上）へ移動';
+      upBtn.className = 'btn btn-icon btn-xs layer-order-btn';
+      upBtn.appendChild(makeSvg(['M12 19V5', 'M5 12l7-7 7 7'], 12));
+      setTooltipAttrs(upBtn, {
+        title: '前面（上）へ移動',
+        desc: 'このレイヤーの重ね順を1つ手前に上げます',
+        placement: 'left',
+      });
       upBtn.disabled = layer.index >= count - 1;
       upBtn.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -199,9 +267,13 @@ export function createLayersPanel(engine) {
 
       const downBtn = document.createElement('button');
       downBtn.type = 'button';
-      downBtn.className = 'btn btn-xs layer-order-btn';
-      downBtn.textContent = '↓';
-      downBtn.title = '背面（下）へ移動';
+      downBtn.className = 'btn btn-icon btn-xs layer-order-btn';
+      downBtn.appendChild(makeSvg(['M12 5v14', 'M19 12l-7 7-7-7'], 12));
+      setTooltipAttrs(downBtn, {
+        title: '背面（下）へ移動',
+        desc: 'このレイヤーの重ね順を1つ奥へ下げます',
+        placement: 'left',
+      });
       downBtn.disabled = layer.index <= 0;
       downBtn.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -210,9 +282,13 @@ export function createLayersPanel(engine) {
 
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
-      delBtn.className = 'btn btn-xs layer-del-btn';
-      delBtn.textContent = '×';
-      delBtn.title = count <= 1 ? '最後の1枚は削除できません' : 'このレイヤーを削除';
+      delBtn.className = 'btn btn-icon btn-xs layer-del-btn';
+      delBtn.appendChild(makeSvg(['M18 6L6 18', 'M6 6l12 12'], 12));
+      setTooltipAttrs(delBtn, {
+        title: count <= 1 ? '削除できません' : 'レイヤーを削除',
+        desc: count <= 1 ? 'レイヤーは最低1枚必要です' : 'このレイヤーと描画内容を削除します',
+        placement: 'left',
+      });
       delBtn.disabled = count <= 1;
       delBtn.addEventListener('click', (e) => {
         e.stopPropagation();

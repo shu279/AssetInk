@@ -15,6 +15,7 @@
 
 import { decodePngBase64 } from '../canvas/layerStore.js';
 import { exportRegionMaskPngBase64 } from '../canvas/semanticMask.js';
+import { setTooltipAttrs } from '../ui/tooltip.js';
 
 function defaultCreateCanvas(width, height) {
   const canvas = document.createElement('canvas');
@@ -647,38 +648,63 @@ export function mountLassoToolButton({ app, lassoTool, root = document }) {
   btnLasso.id = 'tool-lasso';
   btnLasso.className = 'tool-btn';
   btnLasso.type = 'button';
-  btnLasso.title = '投げ縄選択 (L)';
   btnLasso.setAttribute('aria-pressed', 'false');
+  setTooltipAttrs(btnLasso, {
+    title: '投げ縄選択',
+    desc: 'なぞった領域を囲み、部分仕上げの対象範囲を指定します',
+    shortcut: 'L',
+    placement: 'right',
+  });
 
   const svgNS = 'http://www.w3.org/2000/svg';
   const svg = doc.createElementNS(svgNS, 'svg');
   svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('width', '20');
-  svg.setAttribute('height', '20');
+  svg.setAttribute('width', '18');
+  svg.setAttribute('height', '18');
   svg.setAttribute('aria-hidden', 'true');
   const path = doc.createElementNS(svgNS, 'path');
   path.setAttribute('fill', 'none');
   path.setAttribute('stroke', 'currentColor');
-  path.setAttribute('stroke-width', '2');
+  path.setAttribute('stroke-width', '1.85');
+  path.setAttribute('stroke-linecap', 'round');
+  path.setAttribute('stroke-linejoin', 'round');
   path.setAttribute('stroke-dasharray', '3 2');
   path.setAttribute(
     'd',
     'M12 4C6.8 4 3 7.1 3 11c0 2.7 1.9 5 4.8 6.1C7.3 18.8 6.6 20 8.5 20.5c1.8.4 3.2-.7 3.2-2.2 0-.4-.1-.8-.3-1.1.2 0 .4 0 .6 0 5.2 0 9-3.1 9-6.2C21 7.1 17.2 4 12 4z'
   );
   svg.appendChild(path);
-
-  const labelSpan = doc.createElement('span');
-  labelSpan.textContent = '投げ縄';
   btnLasso.appendChild(svg);
-  btnLasso.appendChild(labelSpan);
 
   const btnClear = doc.createElement('button');
   btnClear.id = 'btn-lasso-clear';
-  btnClear.className = 'btn btn-xs btn-subtle editor-lasso-clear-btn';
+  btnClear.className = 'btn btn-icon btn-xs btn-subtle editor-lasso-clear-btn';
   btnClear.type = 'button';
-  btnClear.textContent = '解除';
-  btnClear.title = '投げ縄選択を解除 (Esc)';
   btnClear.disabled = true;
+  setTooltipAttrs(btnClear, {
+    title: '選択範囲を解除',
+    desc: '現在の投げ縄選択マスクをクリアします',
+    disabledDesc: '選択範囲がないため現在は無効です',
+    shortcut: 'Esc',
+    placement: 'right',
+  });
+
+  const clearSvg = doc.createElementNS(svgNS, 'svg');
+  clearSvg.setAttribute('viewBox', '0 0 24 24');
+  clearSvg.setAttribute('width', '14');
+  clearSvg.setAttribute('height', '14');
+  clearSvg.setAttribute('fill', 'none');
+  clearSvg.setAttribute('stroke', 'currentColor');
+  clearSvg.setAttribute('stroke-width', '2');
+  clearSvg.setAttribute('stroke-linecap', 'round');
+  clearSvg.setAttribute('aria-hidden', 'true');
+  const clearP1 = doc.createElementNS(svgNS, 'path');
+  clearP1.setAttribute('d', 'M18 6L6 18');
+  const clearP2 = doc.createElementNS(svgNS, 'path');
+  clearP2.setAttribute('d', 'M6 6l12 12');
+  clearSvg.appendChild(clearP1);
+  clearSvg.appendChild(clearP2);
+  btnClear.appendChild(clearSvg);
 
   wrap.appendChild(btnLasso);
   wrap.appendChild(btnClear);
