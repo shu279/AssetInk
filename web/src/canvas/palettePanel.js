@@ -13,7 +13,10 @@ import { clamp } from './coordinates.js';
 import { MIN_BRUSH_SIZE, MAX_BRUSH_SIZE } from './stroke.js';
 import { hexToHsv, hsvToHex } from './paletteStore.js';
 import { setTooltipAttrs } from '../ui/tooltip.js';
-import { PROMPT_SUGGESTION_STATUS } from '../editor/promptSuggestionController.js';
+import {
+  PROMPT_SUGGESTION_STATUS,
+  applyUndoableTextareaReplacement,
+} from '../editor/promptSuggestionController.js';
 
 const PROMPT_SUGGESTIONS_STYLE_ID = 'assetink-prompt-suggestions-styles';
 const PROMPT_SUGGESTIONS_CSS = `
@@ -838,6 +841,7 @@ export function createPalettePanel(
   let nameEdit = null;
   let promptComposing = false;
   let promptFocused = false;
+  let applyingChipReplacement = false;
   let suggestionController = null;
   let suggestionConnManager = null;
   let suggestionGetProjectContext = null;
@@ -902,8 +906,13 @@ export function createPalettePanel(
     const res = suggestionController.selectSuggestion(index, ctx);
     if (res && res.applied) {
       lastReadyMaterialSnapshot = null;
-      promptInput.value = res.nextText;
-      engine.updateMaterial(active.id, { prompt: res.nextText });
+      applyingChipReplacement = true;
+      try {
+        applyUndoableTextareaReplacement(promptInput, res.nextText, { doc });
+      } finally {
+        applyingChipReplacement = false;
+      }
+      engine.updateMaterial(active.id, { prompt: promptInput.value });
     }
   }
 
@@ -1055,6 +1064,10 @@ export function createPalettePanel(
   }
 
   const handlePromptFocus = () => {
+    if (applyingChipReplacement) {
+      promptFocused = true;
+      return;
+    }
     if (promptFocused) return;
     promptFocused = true;
     if (!suggestionController || !isMaterialSuggestionsEnabled()) {
@@ -1124,6 +1137,7 @@ export function createPalettePanel(
     if (e && e.isComposing) return;
     commitMaterialPrompt();
     lastReadyMaterialSnapshot = null;
+    if (applyingChipReplacement) return;
     if (suggestionController && isMaterialSuggestionsEnabled()) {
       suggestionController.handleInputChange(buildMaterialSuggestionContext());
     } else {

@@ -272,6 +272,247 @@ export function appendSuggestionText(currentText, phrase) {
   return `${trimmedBase}${delimiter}${cleanPhrase}`;
 }
 
+const fallbackUndoStacks = new WeakMap();
+const fallbackUndoBound = new WeakSet();
+const MAX_FALLBACK_UNDO_ENTRIES = 50;
+
+function isHighSurrogate(code) {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code) {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+/**
+ * Compute the minimal replacement range `(replaceStart, replaceEnd, insertedText)`
+ * that transforms `prevValue` into `nextValue`.
+ */
+export function computeMinimalTextReplacement(prevValue, nextValue) {
+  const prev = typeof prevValue === 'string' ? prevValue : '';
+  const next = typeof nextValue === 'string' ? nextValue : '';
+  const minLen = Math.min(prev.length, next.length);
+
+  let prefixLen = 0;
+  while (prefixLen < minLen && prev.charCodeAt(prefixLen) === next.charCodeAt(prefixLen)) {
+    prefixLen += 1;
+  }
+  if (
+    prefixLen > 0 &&
+    isHighSurrogate(prev.charCodeAt(prefixLen - 1)) &&
+    ((prefixLen < prev.length && isLowSurrogate(prev.charCodeAt(prefixLen))) ||
+      (prefixLen < next.length && isLowSurrogate(next.charCodeAt(prefixLen))))
+  ) {
+    prefixLen -= 1;
+  }
+
+  let suffixLen = 0;
+  const maxSuffix = minLen - prefixLen;
+  while (
+    suffixLen < maxSuffix &&
+    prev.charCodeAt(prev.length - 1 - suffixLen) ===
+      next.charCodeAt(next.length - 1 - suffixLen)
+  ) {
+    suffixLen += 1;
+  }
+  if (
+    suffixLen > 0 &&
+    isLowSurrogate(prev.charCodeAt(prev.length - suffixLen)) &&
+    isHighSurrogate(prev.charCodeAt(prev.length - 1 - suffixLen))
+  ) {
+    suffixLen -= 1;
+  }
+
+  return {
+    replaceStart: prefixLen,
+    replaceEnd: prev.length - suffixLen,
+    insertedText: next.slice(prefixLen, next.length - suffixLen),
+  };
+}
+
+function setTextareaSelection(textarea, start, end) {
+  if (!textarea) return;
+  if (typeof textarea.setSelectionRange === 'function') {
+    try {
+      textarea.setSelectionRange(start, end);
+      return;
+    } catch {
+      // Fall through to property assignment for minimal mocks.
+    }
+  }
+  if ('selectionStart' in textarea && 'selectionEnd' in textarea) {
+    textarea.selectionStart = start;
+    textarea.selectionEnd = end;
+  }
+}
+
+function dispatchTextareaInputEvent(textarea) {
+  if (!textarea || typeof textarea.dispatchEvent !== 'function') return;
+  let evt = null;
+  if (typeof Event === 'function') {
+    try {
+      evt = new Event('input', { bubbles: true });
+    } catch {
+      evt = null;
+    }
+  }
+  if (!evt) {
+    evt = { type: 'input', bubbles: true, target: textarea, currentTarget: textarea };
+  }
+  textarea.dispatchEvent(evt);
+}
+
+function recordFallbackUndoEntry(textarea, entry) {
+  let stack = fallbackUndoStacks.get(textarea);
+  if (!stack) {
+    stack = [];
+    fallbackUndoStacks.set(textarea, stack);
+  }
+  stack.push(entry);
+  if (stack.length > MAX_FALLBACK_UNDO_ENTRIES) {
+    stack.shift();
+  }
+
+  if (fallbackUndoBound.has(textarea) || typeof textarea.addEventListener !== 'function') {
+    return;
+  }
+  fallbackUndoBound.add(textarea);
+
+  textarea.addEventListener('keydown', (e) => {
+    if (!e || e.isComposing || e.shiftKey || e.altKey) return;
+    if (!(e.metaKey || e.ctrlKey)) return;
+    if (e.key !== 'z' && e.key !== 'Z') return;
+
+    const currentStack = fallbackUndoStacks.get(textarea);
+    if (!currentStack || currentStack.length === 0) return;
+
+    const top = currentStack[currentStack.length - 1];
+    if (textarea.value !== top.nextValue) return;
+
+    currentStack.pop();
+    if (typeof e.preventDefault === 'function') {
+      e.preventDefault();
+    }
+    textarea.value = top.prevValue;
+    setTextareaSelection(textarea, top.replaceStart, top.replaceStart);
+    dispatchTextareaInputEvent(textarea);
+  });
+}
+
+/**
+ * Replace textarea text through `document.execCommand('insertText', ...)` on the minimal
+ * diff range so Chrome & Safari preserve the native 1-step Undo stack (Cmd+Z and
+ * `document.execCommand('undo')`), falling back cleanly to `setRangeText` / `.value`
+ * with a per-textarea fallback undo stack when `execCommand` is unavailable.
+ */
+export function applyUndoableTextareaReplacement(textarea, nextText, options = {}) {
+  if (!textarea) {
+    return {
+      applied: false,
+      method: 'noop',
+      prevValue: '',
+      nextText: '',
+      replaceStart: 0,
+      replaceEnd: 0,
+      insertedText: '',
+    };
+  }
+
+  const prevValue = typeof textarea.value === 'string' ? textarea.value : '';
+  const targetText = typeof nextText === 'string' ? nextText : '';
+  if (prevValue === targetText) {
+    return {
+      applied: false,
+      method: 'noop',
+      prevValue,
+      nextText: targetText,
+      replaceStart: prevValue.length,
+      replaceEnd: prevValue.length,
+      insertedText: '',
+    };
+  }
+
+  const { replaceStart, replaceEnd, insertedText } = computeMinimalTextReplacement(
+    prevValue,
+    targetText
+  );
+
+  if (typeof textarea.focus === 'function') {
+    try {
+      textarea.focus({ preventScroll: true });
+    } catch {
+      textarea.focus();
+    }
+  }
+  setTextareaSelection(textarea, replaceStart, replaceEnd);
+
+  const doc =
+    (options && options.doc) ||
+    textarea.ownerDocument ||
+    (typeof document !== 'undefined' ? document : null);
+
+  let execCommandApplied = false;
+  if (doc && typeof doc.execCommand === 'function') {
+    try {
+      const ok = doc.execCommand('insertText', false, insertedText);
+      if (ok !== false && textarea.value === targetText) {
+        execCommandApplied = true;
+      }
+    } catch {
+      execCommandApplied = false;
+    }
+  }
+
+  if (execCommandApplied) {
+    return {
+      applied: true,
+      method: 'execCommand',
+      prevValue,
+      nextText: targetText,
+      replaceStart,
+      replaceEnd,
+      insertedText,
+    };
+  }
+
+  let method = 'value';
+  if (typeof textarea.setRangeText === 'function') {
+    try {
+      textarea.setRangeText(insertedText, replaceStart, replaceEnd, 'end');
+      if (textarea.value === targetText) {
+        method = 'setRangeText';
+      }
+    } catch {
+      // Fall through to direct value assignment.
+    }
+  }
+  if (textarea.value !== targetText) {
+    textarea.value = targetText;
+    method = 'value';
+  }
+
+  const caretEnd = replaceStart + insertedText.length;
+  setTextareaSelection(textarea, caretEnd, caretEnd);
+  recordFallbackUndoEntry(textarea, {
+    prevValue,
+    nextValue: targetText,
+    replaceStart,
+    replaceEnd,
+    insertedText,
+  });
+  dispatchTextareaInputEvent(textarea);
+
+  return {
+    applied: true,
+    method,
+    prevValue,
+    nextText: targetText,
+    replaceStart,
+    replaceEnd,
+    insertedText,
+  };
+}
+
 /**
  * Validate and deduplicate a server-returned suggestion list (requires 3 distinct non-empty strings).
  */
