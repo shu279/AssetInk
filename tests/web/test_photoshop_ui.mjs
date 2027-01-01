@@ -709,7 +709,7 @@ test('Zoom feedback appears over the canvas only while zooming, never for a pan'
   });
 });
 
-test('Brush settings live in the sidebar, with size shortcuts and no duplicate readouts', async () => {
+test('Object remembers opacity per object and shares brush size across objects and shortcuts', async () => {
   await withMockStudioApp({ width: 1069, height: 744 }, async ({ app, doc, win }) => {
     for (const selector of [
       '.stage-statusbar', '#canvas-status-chip', '#rail-swatch-widget', '#rail-size-indicator',
@@ -720,19 +720,49 @@ test('Brush settings live in the sidebar, with size shortcuts and no duplicate r
     }
 
     const size = doc.getElementById('input-size');
-    const opacity = doc.getElementById('input-opacity');
+    const sizeNum = doc.getElementById('input-size-num');
+    const opacity = doc.getElementById('input-material-opacity');
+    const opacityNum = doc.getElementById('input-material-opacity-num');
+    // Older projects can restore a separate brush opacity after the palette.
+    app.engine.setBrushOpacity(0.75);
+    assert.equal(opacity.value, '75');
+    assert.equal(opacityNum.value, '75');
+    assert.equal(app.paletteStore.getActiveMaterial().opacity, 1);
     size.value = '24';
     size.dispatchEvent({ type: 'input' });
     opacity.value = '45';
     opacity.dispatchEvent({ type: 'input' });
     assert.equal(app.engine.brushSize, 24);
+    assert.equal(sizeNum.value, '24');
     assert.equal(app.engine.brushOpacity, 0.45);
-    assert.equal(doc.getElementById('input-opacity-num').value, '45');
+    assert.equal(opacityNum.value, '45');
+    assert.equal(app.paletteStore.getActiveMaterial().opacity, 0.45);
+
+    app.engine.selectMaterial('mat_metal');
+    assert.equal(opacity.value, '100');
+    assert.equal(opacityNum.value, '100');
+    assert.equal(app.engine.brushOpacity, 1);
+    assert.equal(size.value, '24');
+    opacityNum.value = '65';
+    opacityNum.dispatchEvent({ type: 'change' });
+    assert.equal(opacity.value, '65');
+    assert.equal(app.engine.brushOpacity, 0.65);
+    assert.equal(app.paletteStore.getActiveMaterial().opacity, 0.65);
+    sizeNum.value = '16';
+    sizeNum.dispatchEvent({ type: 'change' });
+    assert.equal(size.value, '16');
+    assert.equal(app.engine.brushSize, 16);
+
+    app.engine.selectMaterial('mat_wood');
+    assert.equal(app.engine.brushOpacity, 0.45);
+    assert.equal(opacity.value, '45');
+    assert.equal(opacityNum.value, '45');
+    assert.equal(size.value, '16');
 
     win.dispatchKeyDown({ key: ']' });
-    assert.equal(size.value, '26');
+    assert.equal(size.value, '18');
     win.dispatchKeyDown({ key: '[' });
-    assert.equal(doc.getElementById('input-size-num').value, '24');
+    assert.equal(sizeNum.value, '16');
   });
 });
 

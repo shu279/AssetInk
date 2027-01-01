@@ -10,6 +10,8 @@
  */
 
 import { clamp } from './coordinates.js';
+import { TOOLS } from './engine.js';
+import { MIN_BRUSH_SIZE, MAX_BRUSH_SIZE } from './stroke.js';
 import { hexToHsv, hsvToHex } from './paletteStore.js';
 import { setTooltipAttrs } from '../ui/tooltip.js';
 import { PROMPT_SUGGESTION_STATUS } from '../editor/promptSuggestionController.js';
@@ -363,6 +365,60 @@ export function createGlobalPromptPanel(engine) {
   };
 }
 
+function createBrushControl(doc, { id, label, min, max, preview, onChange }) {
+  const block = doc.createElement('div');
+  block.className = 'control-block';
+  const header = doc.createElement('div');
+  header.className = 'control-header';
+  const caption = doc.createElement('label');
+  caption.htmlFor = id;
+  caption.textContent = label;
+  header.appendChild(caption);
+
+  const slider = doc.createElement('input');
+  slider.type = 'range';
+  slider.id = id;
+  const number = doc.createElement('input');
+  number.type = 'number';
+  number.id = `${id}-num`;
+  number.className = 'num-input';
+  number.setAttribute('aria-label', label);
+  for (const input of [slider, number]) {
+    input.min = String(min);
+    input.max = String(max);
+    input.step = '1';
+  }
+
+  if (preview) {
+    const inline = doc.createElement('div');
+    inline.className = 'size-inline';
+    inline.appendChild(preview);
+    inline.appendChild(number);
+    header.appendChild(inline);
+  } else {
+    header.appendChild(number);
+  }
+  block.appendChild(header);
+  block.appendChild(slider);
+
+  slider.addEventListener('input', () => onChange(Number(slider.value)));
+  number.addEventListener('change', () => {
+    const value = number.value === '' ? Number(slider.value) : clamp(Number(number.value), min, max);
+    number.value = String(Math.round(value));
+    onChange(Number(number.value));
+  });
+
+  let lastValue;
+  function sync(value) {
+    const rounded = Math.round(value);
+    if (lastValue === rounded) return;
+    lastValue = rounded;
+    slider.value = String(rounded);
+    number.value = slider.value;
+  }
+  return { block, sync };
+}
+
 export function createPalettePanel(
   engine,
   {
@@ -514,33 +570,29 @@ export function createPalettePanel(
   pickerBlock.appendChild(colorInfoRow);
   pickerBlock.appendChild(matSwatches);
 
-  // Material Opacity slider
-  const opacityBlock = doc.createElement('div');
-  opacityBlock.className = 'control-block';
-  const opacityHead = doc.createElement('div');
-  opacityHead.className = 'control-header';
-  const opacityLabel = doc.createElement('label');
-  opacityLabel.htmlFor = 'input-material-opacity';
-  opacityLabel.textContent = 'Opacity (%)';
-  const opacityNum = doc.createElement('input');
-  opacityNum.type = 'number';
-  opacityNum.id = 'input-material-opacity-num';
-  opacityNum.className = 'num-input';
-  opacityNum.min = '1';
-  opacityNum.max = '100';
-  opacityNum.value = '100';
-  opacityHead.appendChild(opacityLabel);
-  opacityHead.appendChild(opacityNum);
+  const opacity = createBrushControl(doc, {
+    id: 'input-material-opacity',
+    label: 'Opacity (%)',
+    min: 1,
+    max: 100,
+    onChange(percent) {
+      const active = paletteStore.getActiveMaterial();
+      if (active) engine.updateMaterial(active.id, { opacity: percent / 100 });
+    },
+  });
 
-  const opacitySlider = doc.createElement('input');
-  opacitySlider.type = 'range';
-  opacitySlider.id = 'input-material-opacity';
-  opacitySlider.min = '1';
-  opacitySlider.max = '100';
-  opacitySlider.step = '1';
-  opacitySlider.value = '100';
-  opacityBlock.appendChild(opacityHead);
-  opacityBlock.appendChild(opacitySlider);
+  const sizeDot = doc.createElement('span');
+  sizeDot.id = 'size-preview-dot';
+  sizeDot.className = 'size-preview-dot';
+  sizeDot.setAttribute('aria-hidden', 'true');
+  const size = createBrushControl(doc, {
+    id: 'input-size',
+    label: 'Size (px)',
+    min: MIN_BRUSH_SIZE,
+    max: MAX_BRUSH_SIZE,
+    preview: sizeDot,
+    onChange: (px) => engine.setBrushSize(px),
+  });
 
   const overlayLabel = doc.createElement('label');
   overlayLabel.className = 'checkbox-row palette-overlay-toggle';
@@ -561,7 +613,8 @@ export function createPalettePanel(
   editor.appendChild(promptField);
   editor.appendChild(matSuggest.container);
   editor.appendChild(pickerBlock);
-  editor.appendChild(opacityBlock);
+  editor.appendChild(opacity.block);
+  editor.appendChild(size.block);
   editor.appendChild(overlayLabel);
 
   section.appendChild(header);
@@ -1115,19 +1168,6 @@ export function createPalettePanel(
   });
   promptInput.addEventListener('change', commitMaterialPrompt);
 
-  opacitySlider.addEventListener('input', () => {
-    const active = paletteStore.getActiveMaterial();
-    if (active) {
-      engine.updateMaterial(active.id, { opacity: Number(opacitySlider.value) / 100 });
-    }
-  });
-  opacityNum.addEventListener('change', () => {
-    const active = paletteStore.getActiveMaterial();
-    if (active) {
-      engine.updateMaterial(active.id, { opacity: clamp(Number(opacityNum.value), 1, 100) / 100 });
-    }
-  });
-
   overlayCb.addEventListener('change', () => {
     engine.setShowSemanticOverlay(overlayCb.checked);
   });
@@ -1259,10 +1299,6 @@ export function createPalettePanel(
     addSwatchBtn.disabled = false;
     drawSvCanvas();
 
-    const opPct = Math.round(active.opacity * 100);
-    opacitySlider.value = String(opPct);
-    opacityNum.value = String(opPct);
-
     // Multi-color swatches for the active object + single trailing '+' add button
     const hadAddFocus = doc.activeElement === addSwatchBtn;
     matSwatches.innerHTML = '';
@@ -1295,11 +1331,20 @@ export function createPalettePanel(
     }
   }
 
-  const unsubPalette = paletteStore.subscribe(render);
-  const unsubEngine = engine.on('state', () => {
+  function syncBrushControls() {
+    // Older projects can restore a brush opacity override after the palette.
+    opacity.sync(engine.brushOpacity * 100);
+    size.sync(engine.brushSize);
+    const dotPx = clamp(engine.brushSize, 4, 24);
+    sizeDot.style.width = sizeDot.style.height = `${dotPx}px`;
+    sizeDot.style.backgroundColor = engine.tool === TOOLS.ERASER ? '#dc2626' : engine.brushColor;
     overlayCb.checked = engine.showSemanticOverlay;
-  });
+  }
+
+  const unsubPalette = paletteStore.subscribe(render);
+  const unsubEngine = engine.on('state', syncBrushControls);
   render();
+  syncBrushControls();
 
   if (promptSuggestions) {
     attachPromptSuggestions({

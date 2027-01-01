@@ -239,12 +239,6 @@ export function createAssetInkApp(root = document, options = {}) {
 
   const toolButtons = Array.from(root.querySelectorAll('.tool-btn[data-tool]'));
 
-  const inputSize = root.getElementById('input-size');
-  const inputSizeNum = root.getElementById('input-size-num');
-  const sizePreviewDot = root.getElementById('size-preview-dot');
-
-  const inputOpacity = root.getElementById('input-opacity');
-  const inputOpacityNum = root.getElementById('input-opacity-num');
   const inputPressureSize = root.getElementById('input-pressure-size');
   const inputFillTolerance = root.getElementById('input-fill-tolerance');
   const inputFillToleranceNum = root.getElementById('input-fill-tolerance-num');
@@ -321,17 +315,6 @@ export function createAssetInkApp(root = document, options = {}) {
     displayCanvas.classList.toggle('cursor-nesw', axis === 3);
     displayCanvas.classList.toggle('cursor-default', isMoveMode && !moveHit);
 
-    const roundedSize = Math.round(state.brushSize);
-    inputSize.value = String(roundedSize);
-    inputSizeNum.value = String(roundedSize);
-    const dotPx = clamp(state.brushSize, 4, 24);
-    sizePreviewDot.style.width = `${dotPx}px`;
-    sizePreviewDot.style.height = `${dotPx}px`;
-    sizePreviewDot.style.backgroundColor = state.tool === TOOLS.ERASER ? '#dc2626' : state.brushColor;
-
-    const opacityPct = Math.round(state.brushOpacity * 100);
-    inputOpacity.value = String(opacityPct);
-    inputOpacityNum.value = String(opacityPct);
     inputPressureSize.checked = state.pressureAffectsSize;
 
     const fillTol = Math.round(state.fillTolerance);
@@ -522,14 +505,6 @@ export function createAssetInkApp(root = document, options = {}) {
     clearTimeout(zoomTimer);
     zoomTimer = setTimeout(hideZoomIndicator, 600);
   });
-
-  inputSize.addEventListener('input', () => engine.setBrushSize(Number(inputSize.value)));
-  inputSizeNum.addEventListener('change', () => engine.setBrushSize(Number(inputSizeNum.value)));
-
-  inputOpacity.addEventListener('input', () => engine.setBrushOpacity(Number(inputOpacity.value) / 100));
-  inputOpacityNum.addEventListener('change', () =>
-    engine.setBrushOpacity(clamp(Number(inputOpacityNum.value), 1, 100) / 100)
-  );
 
   inputPressureSize.addEventListener('change', () =>
     engine.setPressureAffectsSize(inputPressureSize.checked)

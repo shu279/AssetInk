@@ -864,15 +864,26 @@ test('Object rows omit metadata and the editor labels its fields Name and Descri
   });
 });
 
-test('Show Object Areas follows material opacity and toggles the active layer overlay', async () => {
+test('Object groups Opacity, Size and Show Object Areas in order without duplicate brush controls', async () => {
   await withMockStudioApp({}, async ({ app, doc }) => {
     const panel = doc.getElementById('object-palette-panel');
     const editor = panel.querySelector('.material-editor');
-    const opacity = editor.querySelector('#input-material-opacity').parentNode;
+    const opacity = editor.querySelector('#input-material-opacity')?.parentNode;
+    const size = editor.querySelector('#input-size')?.parentNode;
     const toggle = editor.querySelector('.palette-overlay-toggle');
     const controls = Array.from(editor.children);
-    assert.ok(controls.includes(opacity));
-    assert.equal(controls[controls.indexOf(opacity) + 1], toggle);
+    assert.ok(controls.includes(opacity), 'Opacity must be inside Object');
+    assert.ok(controls.includes(size), 'Size must be inside Object');
+    assert.equal(controls.indexOf(size), controls.indexOf(opacity) + 1);
+    assert.equal(controls.indexOf(toggle), controls.indexOf(size) + 1);
+    assert.ok(opacity.querySelector('#input-material-opacity-num'));
+    assert.ok(size.querySelector('#input-size-num'));
+    assert.ok(size.querySelector('#size-preview-dot'));
+    for (const id of ['input-material-opacity', 'input-material-opacity-num', 'input-size', 'input-size-num']) {
+      assert.equal(doc.querySelectorAll('#' + id).length, 1, id);
+    }
+    assert.equal(doc.getElementById('input-opacity'), null);
+    assert.equal(doc.getElementById('input-opacity-num'), null);
     assert.equal(toggle.tagName, 'LABEL');
     assert.equal(toggle.textContent.trim(), 'Show Object Areas');
     const checkbox = toggle.querySelector('#input-show-semantic-overlay');
