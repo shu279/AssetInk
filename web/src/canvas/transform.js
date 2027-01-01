@@ -1,5 +1,5 @@
 /**
- * Pure Pixel & Semantic-Mask Move / Aspect-Ratio-Scale Engine for AssetInk (Issue #89).
+ * Move, uniform scale and rotation for pixels and material masks (Issue #89).
  *
  * Guarantees:
  * - Selection target rules:
@@ -40,8 +40,60 @@ export const TRANSFORM_HANDLES = Object.freeze({
 
 export const MAX_TRANSFORM_SCALE = 32;
 export const HANDLE_HIT_RADIUS_CSS_PX = 12;
+export const ROTATION_HANDLE_OFFSET = 24;
 export const MIN_BOX_HIT_PAD_CSS_PX = 6;
 const EPSILON = 1e-4;
+
+// Bounds stay in local axes. An optional angle is clockwise in radians around their center.
+export function normalizeAngle(angle) {
+  const turn = Math.PI * 2;
+  let value = angle % turn;
+  if (value > Math.PI) value -= turn;
+  if (value < -Math.PI) value += turn;
+  return Math.abs(value) < 1e-10 ? 0 : value;
+}
+
+function rotatePoint(point, rect, angle) {
+  if (!angle) return point;
+  const cx = rect.x + rect.width / 2;
+  const cy = rect.y + rect.height / 2;
+  const dx = point.x - cx;
+  const dy = point.y - cy;
+  const c = Math.cos(angle);
+  const s = Math.sin(angle);
+  return { x: cx + c * dx - s * dy, y: cy + s * dx + c * dy };
+}
+
+export function computeRotation(rect, start, pointer, snap = false) {
+  const cx = rect.x + rect.width / 2;
+  const cy = rect.y + rect.height / 2;
+  const from = Math.atan2(start.y - cy, start.x - cx);
+  const to = Math.atan2(pointer.y - cy, pointer.x - cx);
+  const angle = (rect.angle || 0) + to - from;
+  const step = Math.PI / 12;
+  return normalizeAngle(snap ? Math.round(angle / step) * step : angle);
+}
+
+// The inverse mapping is shared by pixel resampling and the selection mask. Snap trig
+// near zero so quarter turns never move a sample across an integer pixel boundary.
+function inverseRotation(rect) {
+  const c = Math.cos(rect.angle || 0);
+  const s = Math.sin(rect.angle || 0);
+  return {
+    c: Math.abs(c) < 1e-12 ? 0 : c,
+    s: Math.abs(s) < 1e-12 ? 0 : s,
+    cx: rect.x + rect.width / 2,
+    cy: rect.y + rect.height / 2,
+  };
+}
+
+function enclosingRect(rect) {
+  if (!rect.angle) return rect;
+  const { c, s, cx, cy } = inverseRotation(rect);
+  const width = Math.abs(c) * rect.width + Math.abs(s) * rect.height;
+  const height = Math.abs(s) * rect.width + Math.abs(c) * rect.height;
+  return { x: cx - width / 2, y: cy - height / 2, width, height };
+}
 
 /**
  * Compute the tight bounding box of non-transparent pixels (`drawingA > 0 || committedA > 0`)
@@ -218,10 +270,9 @@ export function computeMovedRect(startRect, startPointer, currentPointer, { snap
   const nextX = startRect.x + dx;
   const nextY = startRect.y + dy;
   return {
+    ...startRect,
     x: snapToInteger ? Math.round(nextX) : nextX,
     y: snapToInteger ? Math.round(nextY) : nextY,
-    width: startRect.width,
-    height: startRect.height,
   };
 }
 
@@ -231,6 +282,18 @@ export function computeMovedRect(startRect, startPointer, currentPointer, { snap
  * Clamps safely to `[minScale, MAX_TRANSFORM_SCALE]` so dimensions never collapse to 0 or NaN.
  */
 export function computeScaledRect(sourceBounds, startRect, handle, pointerPos) {
+  // Scale in box space, then map the new center back so the opposite corner stays fixed.
+  if (startRect.angle) {
+    const local = rotatePoint(pointerPos, startRect, -startRect.angle);
+    const scaled = computeScaledRect(sourceBounds, { ...startRect, angle: 0 }, handle, local);
+    const center = rotatePoint({
+      x: scaled.x + scaled.width / 2, y: scaled.y + scaled.height / 2,
+    }, startRect, startRect.angle);
+    return {
+      ...scaled, angle: startRect.angle,
+      x: center.x - scaled.width / 2, y: center.y - scaled.height / 2,
+    };
+  }
   const sw = Math.max(1, Number(sourceBounds.width));
   const sh = Math.max(1, Number(sourceBounds.height));
   const rw = Math.max(1e-6, Number(startRect.width));
@@ -342,10 +405,10 @@ export function getTransformHandlePositions(boxRect) {
   const x1 = boxRect.x + boxRect.width;
   const y1 = boxRect.y + boxRect.height;
   return {
-    [TRANSFORM_HANDLES.NW]: { x: x0, y: y0 },
-    [TRANSFORM_HANDLES.NE]: { x: x1, y: y0 },
-    [TRANSFORM_HANDLES.SE]: { x: x1, y: y1 },
-    [TRANSFORM_HANDLES.SW]: { x: x0, y: y1 },
+    [TRANSFORM_HANDLES.NW]: rotatePoint({ x: x0, y: y0 }, boxRect, boxRect.angle),
+    [TRANSFORM_HANDLES.NE]: rotatePoint({ x: x1, y: y0 }, boxRect, boxRect.angle),
+    [TRANSFORM_HANDLES.SE]: rotatePoint({ x: x1, y: y1 }, boxRect, boxRect.angle),
+    [TRANSFORM_HANDLES.SW]: rotatePoint({ x: x0, y: y1 }, boxRect, boxRect.angle),
   };
 }
 
@@ -382,6 +445,14 @@ export function hitTestTransformBox(canvasPos, boxRect, zoom = 1) {
     return bestHandle;
   }
 
+  canvasPos = rotatePoint(canvasPos, boxRect, -boxRect.angle);
+  const above = (boxRect.y - canvasPos.y) * safeZoom;
+  const outsideX = (Math.abs(canvasPos.x - boxRect.x - boxRect.width / 2) - boxRect.width / 2) * safeZoom;
+  if (above >= 0 && above <= ROTATION_HANDLE_OFFSET + HANDLE_HIT_RADIUS_CSS_PX &&
+      outsideX <= HANDLE_HIT_RADIUS_CSS_PX) {
+    return 'rotate';
+  }
+
   // Provide small minimum hit padding for tiny 1–4px strokes so they remain easy to grab.
   const padX = boxRect.width * safeZoom < 16 ? MIN_BOX_HIT_PAD_CSS_PX / safeZoom : 0;
   const padY = boxRect.height * safeZoom < 16 ? MIN_BOX_HIT_PAD_CSS_PX / safeZoom : 0;
@@ -404,6 +475,7 @@ export function hitTestTransformBox(canvasPos, boxRect, zoom = 1) {
 export function isTransformDirty(sourceBounds, currentBounds) {
   if (!sourceBounds || !currentBounds) return false;
   return (
+    normalizeAngle(currentBounds.angle || 0) !== 0 ||
     Math.abs(currentBounds.x - sourceBounds.x) > EPSILON ||
     Math.abs(currentBounds.y - sourceBounds.y) > EPSILON ||
     Math.abs(currentBounds.width - sourceBounds.width) > EPSILON ||
@@ -417,6 +489,7 @@ export function isTransformDirty(sourceBounds, currentBounds) {
  */
 export function computeTransformDirtyRect(sourceBounds, dstRect, canvasWidth, canvasHeight) {
   if (!sourceBounds || !dstRect) return null;
+  dstRect = enclosingRect(dstRect);
 
   let minX = Math.max(0, Math.floor(sourceBounds.x));
   let minY = Math.max(0, Math.floor(sourceBounds.y));
@@ -816,6 +889,7 @@ export function composeTransformedLayer({
 
   // Fast, 100% lossless path for pure integer translation (no scaling).
   const isPureIntMove =
+    !dstRect.angle &&
     Math.abs(rw - bw) < EPSILON &&
     Math.abs(rh - bh) < EPSILON &&
     Math.abs(dstRect.x - Math.round(dstRect.x)) < EPSILON &&
@@ -867,36 +941,43 @@ export function composeTransformedLayer({
   }
 
   // Scaled (or sub-pixel) transform path: clipped strictly to canvas pixel bounds [0..w, 0..h).
-  const x0 = Math.max(0, Math.floor(dstRect.x));
-  const y0 = Math.max(0, Math.floor(dstRect.y));
-  const x1 = Math.min(width, Math.ceil(dstRect.x + rw));
-  const y1 = Math.min(height, Math.ceil(dstRect.y + rh));
+  const extent = enclosingRect(dstRect);
+  const x0 = Math.max(0, Math.floor(extent.x));
+  const y0 = Math.max(0, Math.floor(extent.y));
+  const x1 = Math.min(width, Math.ceil(extent.x + extent.width));
+  const y1 = Math.min(height, Math.ceil(extent.y + extent.height));
+  const { c, s, cx, cy } = inverseRotation(dstRect);
 
   const isDownscale = rw < bw - EPSILON || rh < bh - EPSILON;
+  // A quarter turn swaps the axes. With one odd and one even dimension, the new
+  // pixel centers land between samples. Use the mask's nearest texel, not a blend.
+  const exactTurn = c === 0 && rw === bw && rh === bh;
   const invRw = 1 / rw;
   const invRh = 1 / rh;
 
   for (let dy = y0; dy < y1; dy += 1) {
-    const v = (dy + 0.5 - dstRect.y) * invRh;
-    if (v < 0 || v >= 1) continue;
-
-    const sy0 = (dy - dstRect.y) * invRh * bh;
-    const sy1 = (dy + 1 - dstRect.y) * invRh * bh;
-    const fy = v * bh - 0.5;
+    const rowX = rw / 2 + (dy + 0.5 - cy) * s;
+    const rowY = rh / 2 + (dy + 0.5 - cy) * c;
     const dstRowOff = dy * width;
 
     for (let dx = x0; dx < x1; dx += 1) {
-      const u = (dx + 0.5 - dstRect.x) * invRw;
-      if (u < 0 || u >= 1) continue;
-
-      const sx0 = (dx - dstRect.x) * invRw * bw;
-      const sx1 = (dx + 1 - dstRect.x) * invRw * bw;
-      const fx = u * bw - 0.5;
+      const offset = dx + 0.5 - cx;
+      const localX = rowX + offset * c;
+      const localY = rowY - offset * s;
+      if (localX < 0 || localX >= rw || localY < 0 || localY >= rh) continue;
+      const u = (exactTurn ? Math.floor(localX) + 0.5 : localX) * invRw;
+      const v = (exactTurn ? Math.floor(localY) + 0.5 : localY) * invRh;
+      const sx0 = (localX - 0.5) * invRw * bw;
+      const sx1 = (localX + 0.5) * invRw * bw;
+      const sy0 = (localY - 0.5) * invRh * bh;
+      const sy1 = (localY + 0.5) * invRh * bh;
 
       if (isDownscale) {
         sampleAreaBoxPremul(liftedDrawingData, bw, bh, sx0, sx1, sy0, sy1, drawRgba);
         sampleAreaBoxPremul(liftedCommittedData, bw, bh, sx0, sx1, sy0, sy1, commRgba);
       } else {
+        const fx = u * bw - 0.5;
+        const fy = v * bh - 0.5;
         sampleBilinearPremul(liftedDrawingData, bw, bh, fx, fy, drawRgba);
         sampleBilinearPremul(liftedCommittedData, bw, bh, fx, fy, commRgba);
       }
@@ -943,10 +1024,10 @@ export function transformPolygonPoints(points, sourceBounds, dstRect) {
   }
   const scaleX = dstRect.width / Math.max(1e-6, sourceBounds.width);
   const scaleY = dstRect.height / Math.max(1e-6, sourceBounds.height);
-  return points.map((p) => ({
+  return points.map((p) => rotatePoint({
     x: dstRect.x + (p.x - sourceBounds.x) * scaleX,
     y: dstRect.y + (p.y - sourceBounds.y) * scaleY,
-  }));
+  }, dstRect, dstRect.angle));
 }
 
 /**
@@ -970,6 +1051,7 @@ export function transformBinaryMaskData({
   const scaleY = dstRect.height / sourceBounds.height;
   const invScaleX = 1 / scaleX;
   const invScaleY = 1 / scaleY;
+  const { c, s, cx, cy } = inverseRotation(dstRect);
 
   // Narrow destination loop using transformed origBounds when available (exact same result, faster).
   let y0 = 0;
@@ -977,14 +1059,13 @@ export function transformBinaryMaskData({
   let x0 = 0;
   let x1 = width;
   if (origBounds) {
-    const tx0 = dstRect.x + (origBounds.x - sourceBounds.x) * scaleX;
-    const ty0 = dstRect.y + (origBounds.y - sourceBounds.y) * scaleY;
-    const tx1 = dstRect.x + (origBounds.x + origBounds.width - sourceBounds.x) * scaleX;
-    const ty1 = dstRect.y + (origBounds.y + origBounds.height - sourceBounds.y) * scaleY;
-    x0 = Math.max(0, Math.floor(Math.min(tx0, tx1)) - 1);
-    y0 = Math.max(0, Math.floor(Math.min(ty0, ty1)) - 1);
-    x1 = Math.min(width, Math.ceil(Math.max(tx0, tx1)) + 1);
-    y1 = Math.min(height, Math.ceil(Math.max(ty0, ty1)) + 1);
+    const points = transformPolygonPoints(Object.values(getTransformHandlePositions(origBounds)), sourceBounds, dstRect);
+    const xs = points.map((p) => p.x);
+    const ys = points.map((p) => p.y);
+    x0 = Math.max(0, Math.floor(Math.min(...xs)) - 1);
+    y0 = Math.max(0, Math.floor(Math.min(...ys)) - 1);
+    x1 = Math.min(width, Math.ceil(Math.max(...xs)) + 1);
+    y1 = Math.min(height, Math.ceil(Math.max(...ys)) + 1);
   }
 
   let pixelCount = 0;
@@ -994,18 +1075,17 @@ export function transformBinaryMaskData({
   let maxY = -1;
 
   for (let py = y0; py < y1; py += 1) {
-    const origY = sourceBounds.y + (py + 0.5 - dstRect.y) * invScaleY;
-    const oy = Math.floor(origY);
-    if (oy < 0 || oy >= height) continue;
+    const rowX = dstRect.width / 2 + (py + 0.5 - cy) * s;
+    const rowY = dstRect.height / 2 + (py + 0.5 - cy) * c;
     const dstRowOff = py * width;
-    const origRowOff = oy * width;
 
     for (let px = x0; px < x1; px += 1) {
-      const origX = sourceBounds.x + (px + 0.5 - dstRect.x) * invScaleX;
-      const ox = Math.floor(origX);
-      if (ox < 0 || ox >= width) continue;
+      const offset = px + 0.5 - cx;
+      const ox = Math.floor(sourceBounds.x + (rowX + offset * c) * invScaleX);
+      const oy = Math.floor(sourceBounds.y + (rowY - offset * s) * invScaleY);
+      if (ox < 0 || ox >= width || oy < 0 || oy >= height) continue;
 
-      if (origMaskData[(origRowOff + ox) * 4 + 3] >= 128) {
+      if (origMaskData[(oy * width + ox) * 4 + 3] >= 128) {
         const dp = (dstRowOff + px) * 4;
         out[dp] = 255;
         out[dp + 1] = 255;

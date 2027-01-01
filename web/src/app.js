@@ -172,14 +172,14 @@ export function createAssetInkApp(root = document, options = {}) {
       !isPanCursor && !activeSelectionMode && state.tool === TOOLS.FILL
     );
     displayCanvas.classList.toggle('cursor-move', isMoveMode && moveHit === 'move');
-    displayCanvas.classList.toggle(
-      'cursor-nwse',
-      isMoveMode && (moveHit === 'nw' || moveHit === 'se')
-    );
-    displayCanvas.classList.toggle(
-      'cursor-nesw',
-      isMoveMode && (moveHit === 'ne' || moveHit === 'sw')
-    );
+    displayCanvas.classList.toggle('cursor-rotate', isMoveMode && moveHit === 'rotate');
+    const angle = state.transform?.currentBounds?.angle || 0;
+    const diagonal = moveHit === 'nw' || moveHit === 'se' ? 1 : moveHit === 'ne' || moveHit === 'sw' ? 3 : null;
+    const axis = diagonal === null ? -1 : (diagonal + Math.round(angle * 4 / Math.PI) + 4) % 4;
+    displayCanvas.classList.toggle('cursor-ew', axis === 0);
+    displayCanvas.classList.toggle('cursor-nwse', axis === 1);
+    displayCanvas.classList.toggle('cursor-ns', axis === 2);
+    displayCanvas.classList.toggle('cursor-nesw', axis === 3);
     displayCanvas.classList.toggle('cursor-default', isMoveMode && !moveHit);
 
     const roundedSize = Math.round(state.brushSize);
@@ -227,7 +227,10 @@ export function createAssetInkApp(root = document, options = {}) {
       );
       topbarTransformActions.classList.toggle('is-hidden', !showTransformActions);
       if (topbarTransformReadout && showTransformActions) {
-        topbarTransformReadout.textContent = `${Math.round((state.transform.scale || 1) * 100)}%`;
+        const showAngle = moveHit === 'rotate' || (angle && !state.transform.isDragging);
+        topbarTransformReadout.textContent = showAngle
+          ? `${Math.round(angle * 180 / Math.PI)}°`
+          : `${Math.round((state.transform.scale || 1) * 100)}%`;
       }
     }
     if (topbarToolName) {
