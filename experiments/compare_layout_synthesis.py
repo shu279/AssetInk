@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -54,6 +55,7 @@ from typing import Any, Sequence
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from experiments.hf_revision import resolve_hf_commit_hash
 from server.inference.base import (
     DEFAULT_SDXL_MODEL_ID,
     VALID_DTYPES,
@@ -87,6 +89,9 @@ JP_MUG_PROMPT = "取っ手付きの陶器マグカップ"
 
 DEFAULT_SEEDS: tuple[int, ...] = (42, 101, 202)
 DEFAULT_MODES: tuple[str, ...] = ("preview", "finish")
+DEFAULT_IP_ADAPTER_REPO = "h94/IP-Adapter"
+DEFAULT_IP_ADAPTER_SUBFOLDER = "sdxl_models"
+DEFAULT_IP_ADAPTER_WEIGHT_NAME = "ip-adapter_sdxl.bin"
 
 # Minimal 5x7 uppercase bitmap font for zero-dependency contact-sheet titles
 _FONT_5X7: dict[str, tuple[str, ...]] = {
@@ -575,6 +580,55 @@ def _git_info() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def resolve_layout_model_revision(
+    *,
+    backend: str,
+    model_id: str,
+    requested_revision: str | None = None,
+    gpu_info: dict[str, Any] | None = None,
+    synthesizer: Any = None,
+    cache_dir: str | Path | None = None,
+) -> str | None:
+    """Resolve base SDXL commit SHA under `diffusers` CUDA runs (strictly None on CPU stub)."""
+    if backend != "diffusers":
+        return None
+    if isinstance(gpu_info, dict):
+        from_info = gpu_info.get("model_revision")
+        if isinstance(from_info, str) and from_info.strip():
+            return from_info.strip()
+    pipe = getattr(synthesizer, "_pipe", None) if synthesizer is not None else None
+    rev = resolve_hf_commit_hash(
+        model_id,
+        requested_revision=requested_revision,
+        pipe=pipe,
+        cache_dir=cache_dir,
+    )
+    return str(rev) if rev else None
+
+
+def resolve_layout_auxiliary_revisions(
+    *,
+    backend: str,
+    ip_adapter_repo: str = DEFAULT_IP_ADAPTER_REPO,
+    cache_dir: str | Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Resolve auxiliary HF commit SHAs (IP-Adapter) under `diffusers` (None on CPU stub)."""
+    is_diffusers = backend == "diffusers"
+    ip_rev = (
+        resolve_hf_commit_hash(ip_adapter_repo, cache_dir=cache_dir)
+        if (is_diffusers and ip_adapter_repo)
+        else None
+    )
+    return {
+        "ip_adapter": {
+            "repo_id": ip_adapter_repo,
+            "subfolder": DEFAULT_IP_ADAPTER_SUBFOLDER,
+            "weight_name": DEFAULT_IP_ADAPTER_WEIGHT_NAME,
+            "revision": str(ip_rev) if ip_rev else None,
+        }
+    }
+
+
 def _extract_vram(results: dict[str, Any]) -> tuple[float | None, float | None]:
     allocs = [
         float(r.metadata["peak_vram_allocated_mb"])
@@ -664,6 +718,16 @@ def run_layout_synthesis_comparison(
     all_vram_alloc: list[float] = []
     all_vram_resv: list[float] = []
     mode_reports: dict[str, Any] = {}
+    emitted_png_files: list[str] = []
+    artifacts_by_mode: dict[str, dict[str, Any]] = {}
+    artifact_sha256: dict[str, str] = {}
+
+    def _write_png_artifact(filename: str, img: RgbaImage) -> str:
+        png_bytes = img.to_png_bytes()
+        (out_dir / filename).write_bytes(png_bytes)
+        emitted_png_files.append(filename)
+        artifact_sha256[filename] = hashlib.sha256(png_bytes).hexdigest()
+        return filename
 
     for mode in modes:
         mode_steps = 8 if mode == "preview" else 24
@@ -1020,9 +1084,20 @@ def run_layout_synthesis_comparison(
                     ("MUG HOLE", out_mug.image),
                 ]
                 sheet = build_contact_sheet(first_seed_panels, tile_size=min(160, max(96, size // 2)))
-                (out_dir / f"contact_sheet_{mode}_seed{seed}.png").write_bytes(sheet.to_png_bytes())
-                (out_dir / f"out_{mode}_seed{seed}_bottle.png").write_bytes(out_bottle.image.to_png_bytes())
-                (out_dir / f"out_{mode}_seed{seed}_crystal.png").write_bytes(out_crystal.image.to_png_bytes())
+                sheet_name = _write_png_artifact(f"contact_sheet_{mode}_seed{seed}.png", sheet)
+                bottle_name = _write_png_artifact(f"out_{mode}_seed{seed}_bottle.png", out_bottle.image)
+                crystal_name = _write_png_artifact(f"out_{mode}_seed{seed}_crystal.png", out_crystal.image)
+                artifacts_by_mode[mode] = {
+                    "seed": seed,
+                    "contact_sheet_png": sheet_name,
+                    "bottle_png": bottle_name,
+                    "crystal_png": crystal_name,
+                }
+                seed_rec["artifacts"] = {
+                    "contact_sheet_png": sheet_name,
+                    "bottle_png": bottle_name,
+                    "crystal_png": crystal_name,
+                }
 
         mode_reports[mode] = {
             "steps": mode_steps,
@@ -1030,6 +1105,7 @@ def run_layout_synthesis_comparison(
             "latency_wall_ms_p95": _percentile(mode_wall_ms, 95.0),
             "latency_gpu_ms_median": _median(mode_gpu_ms),
             "latency_gpu_ms_p95": _percentile(mode_gpu_ms, 95.0),
+            "artifacts": artifacts_by_mode.get(mode),
             "seeds": seed_reports,
         }
 
@@ -1059,6 +1135,14 @@ def run_layout_synthesis_comparison(
         ),
     }
 
+    resolved_model_revision = resolve_layout_model_revision(
+        backend=backend,
+        model_id=model_id,
+        gpu_info=gpu_info,
+        synthesizer=synthesizer,
+    )
+    auxiliary_model_revisions = resolve_layout_auxiliary_revisions(backend=backend)
+
     manifest: dict[str, Any] = {
         "schema_version": "1.0",
         "issue": "#86 (parent #72)",
@@ -1070,6 +1154,8 @@ def run_layout_synthesis_comparison(
         "device": effective_device,
         "dtype": dtype,
         "model_id": model_id,
+        "model_revision": resolved_model_revision,
+        "auxiliary_model_revisions": auxiliary_model_revisions,
         "gpu_device_name": gpu_info["gpu_device_name"],
         "gpu_policy_matched": gpu_info.get("gpu_policy_matched"),
         "canvas_size": {"width": w, "height": h},
@@ -1090,6 +1176,11 @@ def run_layout_synthesis_comparison(
         "peak_vram_allocated_mb": max(all_vram_alloc) if all_vram_alloc else None,
         "peak_vram_reserved_mb": max(all_vram_resv) if all_vram_resv else None,
         "invariants": invariants,
+        "artifacts": {
+            "png_files": emitted_png_files,
+            "by_mode": artifacts_by_mode,
+            "sha256": artifact_sha256,
+        },
         **_git_info(),
         "python_version": sys.version.split()[0],
         "results_by_mode": mode_reports,
@@ -1104,10 +1195,12 @@ def run_layout_synthesis_comparison(
         "",
         f"- **Execution Mode**: `{execution_mode}` (`real_gpu_verified={manifest['real_gpu_verified']}`)",
         f"- **Backend / Device**: `{backend}` on `{gpu_info['gpu_device_name']}` (`dtype={dtype}`)",
+        f"- **Model**: `{model_id}` (`revision={resolved_model_revision}`)",
         f"- **Canvas**: `{w}x{h}` | **Seeds**: `{list(seeds)}` | **Modes**: `{list(modes)}`",
         f"- **Git SHA**: `{manifest['git_sha']}` (dirty={manifest['git_dirty']})",
         f"- **Latency (wall ms)**: median `{manifest['aggregate_latency_wall_ms']['median']}`, p95 `{manifest['aggregate_latency_wall_ms']['p95']}`",
         f"- **Peak VRAM (MB)**: allocated `{manifest['peak_vram_allocated_mb']}`, reserved `{manifest['peak_vram_reserved_mb']}`",
+        f"- **Saved PNG artifacts**: `{len(emitted_png_files)}` ({', '.join(f'`{p}`' for p in emitted_png_files) if emitted_png_files else 'none'})",
         "",
     ]
     if not manifest["real_gpu_verified"]:

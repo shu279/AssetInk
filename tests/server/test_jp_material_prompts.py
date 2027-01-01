@@ -25,23 +25,30 @@ Verifies:
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import tempfile
 import threading
+import types
 import unittest
+from unittest import mock
 
+from experiments import verify_jp_materials as verify_mod
 from experiments.verify_jp_materials import (
     JP_LACE_FLORAL_PROMPT,
     JP_LACE_PLAIN_PROMPT,
     JP_METAL_PROMPT,
     JP_WOOD_PROMPT,
+    build_arg_parser,
     build_default_conditions,
     build_generate_payload,
     build_issue72_three_material_fixture,
     compute_region_mean_l1_rgb,
     main as verify_cli_main,
+    resolve_auxiliary_model_revisions,
+    run_jp_materials_verification,
 )
-from server.inference.base import InferenceEngineConfig
+from server.inference.base import InferenceEngineConfig, InferenceOutput, ModelMetadata
 from server.inference.presets import build_capabilities_from_presets, load_inference_presets
 from server.inference.prompt_i18n import (
     TranslatedPrompt,
@@ -359,14 +366,208 @@ class Issue73RegionalPipelineTests(unittest.TestCase):
             manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
             self.assertFalse(manifest["real_gpu_verified"])
             self.assertEqual(manifest["execution_mode"], "cpu_stub_dry_run")
+            self.assertEqual(manifest["silhouette_mode"], "preserve")
             self.assertEqual(manifest["global_prompt"], "")
             self.assertEqual(manifest["negative_prompt"], "")
+            self.assertIsNone(manifest["peak_vram_allocated_mb"])
+            self.assertIsNone(manifest["peak_vram_reserved_mb"])
+
+            aux = manifest["auxiliary_model_revisions"]
+            self.assertEqual(set(aux.keys()), {"lcm_lora_sdxl", "taesdxl"})
+            self.assertEqual(aux["lcm_lora_sdxl"]["repo_id"], "latent-consistency/lcm-lora-sdxl")
+            self.assertIsNone(aux["lcm_lora_sdxl"]["revision"])
+            self.assertIs(aux["lcm_lora_sdxl"]["loaded"], False)
+            self.assertEqual(aux["taesdxl"]["repo_id"], "madebyollin/taesdxl")
+            self.assertIsNone(aux["taesdxl"]["revision"])
+            self.assertIs(aux["taesdxl"]["loaded"], False)
 
             for mode in ("preview", "finish"):
-                comp = manifest["modes"][mode]["comparisons"]["jp_i18n_floral_vs_plain_3mat"]
+                mode_data = manifest["modes"][mode]
+                self.assertIsNone(mode_data["peak_vram_allocated_mb"])
+                self.assertIsNone(mode_data["peak_vram_reserved_mb"])
+                for cond_rec in mode_data["conditions"]:
+                    self.assertIn("peak_vram_allocated_mb", cond_rec)
+                    self.assertIn("peak_vram_reserved_mb", cond_rec)
+                    self.assertIsNone(cond_rec["peak_vram_allocated_mb"])
+                    self.assertIsNone(cond_rec["peak_vram_reserved_mb"])
+                comp = mode_data["comparisons"]["jp_i18n_floral_vs_plain_3mat"]
                 self.assertGreater(comp["lace_interior_mean_l1_rgb"], 0.0)
                 self.assertEqual(comp["wood_interior_drift_l1_rgb"], 0.0)
                 self.assertEqual(comp["metal_interior_drift_l1_rgb"], 0.0)
+
+    def test_verify_jp_materials_cli_silhouette_mode_default_and_validation(self) -> None:
+        parser = build_arg_parser()
+        default_args = parser.parse_args([])
+        self.assertEqual(default_args.silhouette_mode, "preserve")
+        refine_args = parser.parse_args(["--silhouette-mode", "refine"])
+        self.assertEqual(refine_args.silhouette_mode, "refine")
+
+        with self.assertRaises(ValueError):
+            run_jp_materials_verification(backend="stub", silhouette_mode="invalid_mode")
+
+    def test_resolve_auxiliary_model_revisions_honest_on_stub_and_unloaded(self) -> None:
+        lcm_sha = "a" * 40
+        tae_sha = "b" * 40
+        with tempfile.TemporaryDirectory() as td:
+            hub_dir = Path(td)
+            lcm_ref = hub_dir / "models--latent-consistency--lcm-lora-sdxl" / "refs" / "main"
+            lcm_ref.parent.mkdir(parents=True, exist_ok=True)
+            lcm_ref.write_text(lcm_sha + "\n", encoding="utf-8")
+            tae_ref = hub_dir / "models--madebyollin--taesdxl" / "refs" / "main"
+            tae_ref.parent.mkdir(parents=True, exist_ok=True)
+            tae_ref.write_text(tae_sha + "\n", encoding="utf-8")
+
+            with mock.patch("experiments.hf_revision._resolve_via_huggingface_hub", return_value=None):
+                # CPU stub MUST stay strictly None even when local HF cache has SHAs
+                stub_aux = resolve_auxiliary_model_revisions(
+                    backend="stub",
+                    lcm_lora_repo="latent-consistency/lcm-lora-sdxl",
+                    taesdxl_repo="madebyollin/taesdxl",
+                    lcm_lora_loaded=True,
+                    taesdxl_loaded=True,
+                    cache_dir=hub_dir,
+                )
+                self.assertIsNone(stub_aux["lcm_lora_sdxl"]["revision"])
+                self.assertIs(stub_aux["lcm_lora_sdxl"]["loaded"], False)
+                self.assertIsNone(stub_aux["taesdxl"]["revision"])
+                self.assertIs(stub_aux["taesdxl"]["loaded"], False)
+
+                # Under diffusers, unloaded auxiliary repo keeps revision=None
+                partial_aux = resolve_auxiliary_model_revisions(
+                    backend="diffusers",
+                    lcm_lora_repo="latent-consistency/lcm-lora-sdxl",
+                    taesdxl_repo="madebyollin/taesdxl",
+                    lcm_lora_loaded=True,
+                    taesdxl_loaded=False,
+                    cache_dir=hub_dir,
+                )
+                self.assertEqual(partial_aux["lcm_lora_sdxl"]["revision"], lcm_sha)
+                self.assertIs(partial_aux["lcm_lora_sdxl"]["loaded"], True)
+                self.assertIsNone(partial_aux["taesdxl"]["revision"])
+                self.assertIs(partial_aux["taesdxl"]["loaded"], False)
+
+    def test_verify_jp_materials_diffusers_records_silhouette_vram_and_aux_revisions(self) -> None:
+        base_sha = "462165984030d82259a11f4367a4eed129e94a7b"
+        lcm_sha = "1" * 40
+        tae_sha = "2" * 40
+        seen_configs: list[InferenceEngineConfig] = []
+
+        class _FakeDiffusersEngine:
+            def __init__(self, cfg: InferenceEngineConfig) -> None:
+                seen_configs.append(cfg)
+                self._cfg = cfg
+                self._stub = StubInferenceEngine(
+                    InferenceEngineConfig(backend="stub", device="cpu", silhouette_mode=cfg.silhouette_mode)
+                )
+                self._tiny_vae_loaded = True
+                self._tiny_vae_mgr = types.SimpleNamespace(
+                    tiny_vae=types.SimpleNamespace(_commit_hash=tae_sha)
+                )
+                self._pipe = types.SimpleNamespace(_commit_hash=base_sha)
+                self._call_idx = 0
+
+            def load(self) -> ModelMetadata:
+                self._stub.load()
+                return ModelMetadata(
+                    backend="diffusers",
+                    model_id=self._cfg.model_id,
+                    model_revision=base_sha,
+                    scheduler="euler",
+                    dtype=self._cfg.dtype,
+                    pipeline_class="FakeSDXLPipeline",
+                    gpu_available=True,
+                    gpu_device_name="NVIDIA A100-SXM4-40GB",
+                    gpu_policy_matched="A100",
+                    vram_total_mb=40440.38,
+                    load_wall_ms=100.0,
+                    model_load_count=1,
+                    real_gpu_verified=True,
+                    lcm_lora_loaded=True,
+                )
+
+            def generate(self, req: object, *, cancel_event: threading.Event) -> InferenceOutput:
+                self._call_idx += 1
+                stub_out = self._stub.generate(req, cancel_event=cancel_event)  # type: ignore[arg-type]
+                alloc = 7200.0 + self._call_idx * 10.25
+                resv = 8300.0 + self._call_idx * 5.5
+                applied = dict(stub_out.applied_settings)
+                applied["silhouette_mode"] = self._cfg.silhouette_mode
+                applied["alpha_preserved"] = self._cfg.silhouette_mode == "preserve"
+                applied["peak_vram_allocated_mb"] = alloc
+                applied["peak_vram_reserved_mb"] = resv
+                return InferenceOutput(
+                    image=stub_out.image,
+                    gpu_ms=1234.567,
+                    timing_method="cuda_event",
+                    peak_vram_allocated_mb=alloc,
+                    peak_vram_reserved_mb=resv,
+                    steps_executed=stub_out.steps_executed,
+                    applied_settings=applied,
+                )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hub_dir = root / "hf_hub"
+            lcm_ref = hub_dir / "models--latent-consistency--lcm-lora-sdxl" / "refs" / "main"
+            lcm_ref.parent.mkdir(parents=True, exist_ok=True)
+            lcm_ref.write_text(lcm_sha + "\n", encoding="utf-8")
+
+            out_preserve = root / "run_preserve"
+            out_refine = root / "run_refine"
+            with (
+                mock.patch.object(verify_mod, "DiffusersInferenceEngine", _FakeDiffusersEngine),
+                mock.patch("experiments.hf_revision._resolve_via_huggingface_hub", return_value=None),
+                mock.patch.dict(os.environ, {"HF_HUB_CACHE": str(hub_dir), "HF_HOME": str(root)}, clear=False),
+            ):
+                res_preserve = run_jp_materials_verification(
+                    backend="diffusers",
+                    device="cuda",
+                    size=64,
+                    modes=("preview",),
+                    output_dir=out_preserve,
+                )
+                res_refine = run_jp_materials_verification(
+                    backend="diffusers",
+                    device="cuda",
+                    silhouette_mode="refine",
+                    size=64,
+                    modes=("preview",),
+                    output_dir=out_refine,
+                )
+
+            self.assertEqual([c.silhouette_mode for c in seen_configs], ["preserve", "refine"])
+
+            m_pres = res_preserve["manifest"]
+            self.assertTrue(m_pres["real_gpu_verified"])
+            self.assertEqual(m_pres["silhouette_mode"], "preserve")
+            self.assertEqual(m_pres["model_revision"], base_sha)
+            self.assertEqual(
+                m_pres["auxiliary_model_revisions"],
+                {
+                    "lcm_lora_sdxl": {
+                        "repo_id": "latent-consistency/lcm-lora-sdxl",
+                        "revision": lcm_sha,
+                        "loaded": True,
+                    },
+                    "taesdxl": {
+                        "repo_id": "madebyollin/taesdxl",
+                        "revision": tae_sha,
+                        "loaded": True,
+                    },
+                },
+            )
+            # 7 conditions -> call_idx 1..7 -> max alloc = 7271.75, max resv = 8338.5
+            self.assertEqual(m_pres["peak_vram_allocated_mb"], 7271.75)
+            self.assertEqual(m_pres["peak_vram_reserved_mb"], 8338.5)
+            prev = m_pres["modes"]["preview"]
+            self.assertEqual(prev["peak_vram_allocated_mb"], 7271.75)
+            self.assertEqual(prev["peak_vram_reserved_mb"], 8338.5)
+            self.assertEqual(prev["conditions"][0]["peak_vram_allocated_mb"], 7210.25)
+            self.assertEqual(prev["conditions"][0]["peak_vram_reserved_mb"], 8305.5)
+            self.assertEqual(prev["conditions"][0]["applied_settings"]["silhouette_mode"], "preserve")
+            self.assertTrue(prev["conditions"][0]["applied_settings"]["alpha_preserved"])
+
+            self.assertEqual(res_refine["manifest"]["silhouette_mode"], "refine")
 
 
 if __name__ == "__main__":

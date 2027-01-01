@@ -22,14 +22,17 @@ Verifies all 4 steps and safety invariants:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import tempfile
 import threading
 import types
 import unittest
 from typing import Any
+from unittest import mock
 
 from experiments import compare_layout_synthesis as cli_mod
 from experiments.compare_layout_synthesis import (
@@ -1314,9 +1317,48 @@ class TestCompareLayoutSynthesisCli(unittest.TestCase):
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             self.assertEqual(manifest["execution_mode"], "dry_run")
             self.assertFalse(manifest["real_gpu_verified"])
+            self.assertIn("model_revision", manifest)
+            self.assertIsNone(manifest["model_revision"])
+            self.assertIn("auxiliary_model_revisions", manifest)
+            self.assertIsNone(manifest["auxiliary_model_revisions"]["ip_adapter"]["revision"])
             self.assertEqual(manifest["seeds"], [42, 101, 202])
             self.assertEqual(set(manifest["results_by_mode"].keys()), {"preview", "finish"})
             self.assertIsNone(manifest["peak_vram_allocated_mb"])
+
+            expected_pngs = [
+                "contact_sheet_preview_seed42.png",
+                "out_preview_seed42_bottle.png",
+                "out_preview_seed42_crystal.png",
+                "contact_sheet_finish_seed42.png",
+                "out_finish_seed42_bottle.png",
+                "out_finish_seed42_crystal.png",
+            ]
+            artifacts = manifest["artifacts"]
+            self.assertEqual(artifacts["png_files"], expected_pngs)
+            self.assertEqual({p.name for p in out_path.glob("*.png")}, set(expected_pngs))
+            for fname in expected_pngs:
+                actual_sha = hashlib.sha256((out_path / fname).read_bytes()).hexdigest()
+                self.assertEqual(artifacts["sha256"][fname], actual_sha)
+            for mode in ("preview", "finish"):
+                self.assertEqual(
+                    artifacts["by_mode"][mode],
+                    {
+                        "seed": 42,
+                        "contact_sheet_png": f"contact_sheet_{mode}_seed42.png",
+                        "bottle_png": f"out_{mode}_seed42_bottle.png",
+                        "crystal_png": f"out_{mode}_seed42_crystal.png",
+                    },
+                )
+                self.assertEqual(manifest["results_by_mode"][mode]["artifacts"], artifacts["by_mode"][mode])
+                self.assertEqual(
+                    manifest["results_by_mode"][mode]["seeds"][0]["artifacts"],
+                    {
+                        "contact_sheet_png": f"contact_sheet_{mode}_seed42.png",
+                        "bottle_png": f"out_{mode}_seed42_bottle.png",
+                        "crystal_png": f"out_{mode}_seed42_crystal.png",
+                    },
+                )
+                self.assertNotIn("artifacts", manifest["results_by_mode"][mode]["seeds"][1])
 
             inv = manifest["invariants"]
             self.assertEqual(inv["outside_lasso_max_changed_pixels"], 0)
@@ -1418,6 +1460,9 @@ class TestCompareLayoutSynthesisCli(unittest.TestCase):
             manifest = json.loads((Path(tmpdir) / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["device"], "cpu")
             self.assertFalse(manifest["real_gpu_verified"])
+            self.assertIsNone(manifest["model_revision"])
+            self.assertEqual(manifest["artifacts"], {"png_files": [], "by_mode": {}, "sha256": {}})
+            self.assertEqual(list(Path(tmpdir).glob("*.png")), [])
             inv = manifest["invariants"]
             self.assertEqual(inv["protected_sibling_max_changed_pixels"], 0)
             self.assertEqual(inv["outside_lasso_max_changed_pixels"], 0)
@@ -1425,6 +1470,119 @@ class TestCompareLayoutSynthesisCli(unittest.TestCase):
             self.assertEqual(inv["invalid_transparent_max_pixels"], 0)
             self.assertGreater(inv["min_bottle_protruding_pixels"], 0)
             self.assertGreater(inv["min_mug_carved_hole_pixels"], 0)
+
+    def test_cli_diffusers_cuda_records_model_revision_aux_revision_and_artifacts(self) -> None:
+        base_sha = "462165984030d82259a11f4367a4eed129e94a7b"
+        ip_sha = "c" * 40
+
+        class _FakeDiffusersLayoutSynth:
+            def __init__(self, **kwargs: Any) -> None:
+                self._model_id = kwargs["model_id"]
+                self._dtype = kwargs["dtype"]
+                self._pipe: Any = None
+                self._stub = StubLayoutObjectSynthesizer()
+
+            def load(self) -> dict[str, Any]:
+                self._pipe = types.SimpleNamespace(_commit_hash=base_sha)
+                return {
+                    "gpu_device_name": "NVIDIA A100-SXM4-40GB",
+                    "gpu_policy_matched": "A100",
+                    "model_id": self._model_id,
+                    "dtype": self._dtype,
+                    "real_gpu_verified": True,
+                }
+
+            def synthesize_object(
+                self,
+                item: Any,
+                *,
+                plan: Any,
+                seed: int = 42,
+                steps: int = 8,
+                cancel_event: threading.Event | None = None,
+            ) -> ObjectSynthesisResult:
+                stub_res = self._stub.synthesize_object(
+                    item, plan=plan, seed=seed, steps=steps, cancel_event=cancel_event
+                )
+                return ObjectSynthesisResult(
+                    material_id=stub_res.material_id,
+                    generated_rgb=stub_res.generated_rgb,
+                    backdrop_rgb=stub_res.backdrop_rgb,
+                    steps_executed=stub_res.steps_executed,
+                    gpu_ms=stub_res.gpu_ms,
+                    metadata={
+                        **stub_res.metadata,
+                        "backend": "diffusers",
+                        "real_gpu_verified": True,
+                        "peak_vram_allocated_mb": 11520.75,
+                        "peak_vram_reserved_mb": 12444.0,
+                    },
+                )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hub_dir = root / "hf_hub"
+            ip_ref = hub_dir / "models--h94--IP-Adapter" / "refs" / "main"
+            ip_ref.parent.mkdir(parents=True, exist_ok=True)
+            ip_ref.write_text(ip_sha + "\n", encoding="utf-8")
+
+            # Stub helper must stay strictly None even when cache has SHAs
+            with mock.patch("experiments.hf_revision._resolve_via_huggingface_hub", return_value=None):
+                self.assertIsNone(
+                    cli_mod.resolve_layout_model_revision(
+                        backend="stub",
+                        model_id="stabilityai/stable-diffusion-xl-base-1.0",
+                        cache_dir=hub_dir,
+                    )
+                )
+                self.assertIsNone(
+                    cli_mod.resolve_layout_auxiliary_revisions(
+                        backend="stub",
+                        cache_dir=hub_dir,
+                    )["ip_adapter"]["revision"]
+                )
+
+            out_dir = root / "cuda_run"
+            with (
+                mock.patch.object(cli_mod, "DiffusersLayoutObjectSynthesizer", _FakeDiffusersLayoutSynth),
+                mock.patch("experiments.hf_revision._resolve_via_huggingface_hub", return_value=None),
+                mock.patch.dict(os.environ, {"HF_HUB_CACHE": str(hub_dir), "HF_HOME": str(root)}, clear=False),
+            ):
+                result = cli_mod.run_layout_synthesis_comparison(
+                    backend="diffusers",
+                    device="cuda",
+                    size=64,
+                    seeds=(42,),
+                    modes=("preview",),
+                    output_dir=out_dir,
+                )
+
+            manifest = result["manifest"]
+            self.assertTrue(manifest["real_gpu_verified"])
+            self.assertEqual(manifest["model_revision"], base_sha)
+            self.assertEqual(
+                manifest["auxiliary_model_revisions"]["ip_adapter"],
+                {
+                    "repo_id": "h94/IP-Adapter",
+                    "subfolder": "sdxl_models",
+                    "weight_name": "ip-adapter_sdxl.bin",
+                    "revision": ip_sha,
+                },
+            )
+            self.assertEqual(manifest["peak_vram_allocated_mb"], 11520.75)
+            self.assertEqual(manifest["peak_vram_reserved_mb"], 12444.0)
+            expected = [
+                "contact_sheet_preview_seed42.png",
+                "out_preview_seed42_bottle.png",
+                "out_preview_seed42_crystal.png",
+            ]
+            self.assertEqual(manifest["artifacts"]["png_files"], expected)
+            for fname in expected:
+                self.assertTrue((out_dir / fname).is_file())
+                self.assertEqual(
+                    manifest["artifacts"]["sha256"][fname],
+                    hashlib.sha256((out_dir / fname).read_bytes()).hexdigest(),
+                )
 
 
 if __name__ == "__main__":
