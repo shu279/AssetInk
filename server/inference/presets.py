@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from server.protocol import default_mock_capabilities
+from server.protocol import VALID_INTERIOR_ALPHA_MODES, default_mock_capabilities
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_PRESETS_PATH = REPO_ROOT / "experiments" / "presets" / "mvp_inference_presets.json"
@@ -185,18 +185,22 @@ def build_capabilities_from_presets(
     server_kind: str = "gpu",
     mock_fault_injection: bool = False,
     silhouette_mode: str = "refine",
+    interior_alpha_mode: str = "preserve",
 ) -> dict[str, Any]:
-    """Build GET /capabilities dynamically reflecting Issue #8/#11/#70 presets and toggles."""
+    """Build GET /capabilities dynamically reflecting Issue #8/#11/#70/#77/#79 presets and toggles."""
     caps = default_mock_capabilities(
         server_kind=server_kind,
         mock_fault_injection=mock_fault_injection,
         preview_supports_negative_prompt=presets.preview.supports_negative_prompt,
+        interior_alpha_mode=interior_alpha_mode,
     )
     ref_supported = presets.reference_style.method != "disabled"
 
     caps["preset_id"] = presets.preset_id
     caps["preset_verification_status"] = presets.verification_status
     caps["silhouette_mode"] = silhouette_mode
+    caps["interior_alpha_mode"] = interior_alpha_mode
+    caps["interior_alpha_modes"] = list(VALID_INTERIOR_ALPHA_MODES)
     caps["switch_strategy"] = {
         "mechanism": presets.switch_mechanism,
         "reloads_base_weights": presets.reloads_base_weights,
@@ -210,6 +214,7 @@ def build_capabilities_from_presets(
         mode_entry["lcm_lora_enabled"] = mp.lcm_lora_enabled
         mode_entry["supports_negative_prompt"] = mp.supports_negative_prompt
         mode_entry["supports_reference_image"] = mp.supports_reference_image
+        mode_entry["supports_per_material_reference"] = mp.supports_reference_image
         mode_entry["supports_region_mask"] = mp.supports_region_mask
         mode_entry["supports_material_masks"] = mp.supports_material_masks
         mode_entry["supports_controlnet"] = mp.supports_controlnet
@@ -222,12 +227,18 @@ def build_capabilities_from_presets(
         mode_entry["recommended_limits"] = copy.deepcopy(mp.recommended_limits)
 
     caps["reference_image"]["supported"] = ref_supported
+    caps["reference_image"]["per_material_supported"] = ref_supported
     caps["reference_image"]["method"] = presets.reference_style.method
     caps["reference_image"]["default_weight"] = presets.reference_style.default_scale
 
+    caps["materials"]["supports_per_material_reference"] = ref_supported
+
     caps["features"]["reference_image"] = ref_supported
+    caps["features"]["supports_reference_image"] = ref_supported
+    caps["features"]["supports_per_material_reference"] = ref_supported
     caps["features"]["regional_materials"] = True
     caps["features"]["lasso_region_mask"] = True
     caps["features"]["single_unet_mode_switch"] = True
     caps["features"]["silhouette_refinement"] = silhouette_mode == "refine"
+    caps["features"]["interior_alpha_translucency"] = True
     return caps

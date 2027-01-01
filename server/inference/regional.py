@@ -359,7 +359,10 @@ def _build_regional_conditioning_plan_numpy(
         unassigned_pixel_count=unassigned_count,
         unassigned_mask_weights=unassigned_bytes,
         has_region_mask=region_mask is not None,
-        has_reference_image=req.reference_image is not None,
+        has_reference_image=(
+            req.reference_image is not None
+            or any(m.reference is not None for m in req.materials)
+        ),
         strategy=strategy,
         original_global_prompt=original_global_prompt,
         original_negative_prompt=original_negative_prompt,
@@ -542,7 +545,10 @@ def _build_regional_conditioning_plan_stdlib(
         unassigned_pixel_count=unassigned_count,
         unassigned_mask_weights=unassigned_bytes,
         has_region_mask=region_mask is not None,
-        has_reference_image=req.reference_image is not None,
+        has_reference_image=(
+            req.reference_image is not None
+            or any(m.reference is not None for m in req.materials)
+        ),
         strategy=strategy,
         original_global_prompt=original_global_prompt,
         original_negative_prompt=original_negative_prompt,

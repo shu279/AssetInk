@@ -38,6 +38,7 @@ from server import API_VERSION
 from server.inference.base import (
     DEFAULT_SDXL_MODEL_ID,
     VALID_DTYPES,
+    VALID_INTERIOR_ALPHA_MODES,
     VALID_SCHEDULERS,
     VALID_SILHOUETTE_MODES,
     EngineLoadError,
@@ -125,6 +126,7 @@ class GpuServerRuntime:
                 server_kind="gpu",
                 mock_fault_injection=False,
                 silhouette_mode=getattr(engine, "silhouette_mode", "preserve"),
+                interior_alpha_mode=getattr(engine, "interior_alpha_mode", "preserve"),
             )
         else:
             self.capabilities = default_mock_capabilities(
@@ -836,6 +838,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Silhouette handling: 'refine' reshapes contours & extracts clean straight-alpha RGBA (default, Issue #70); 'preserve' locks exact input alpha",
     )
     parser.add_argument(
+        "--interior-alpha-mode",
+        choices=VALID_INTERIOR_ALPHA_MODES,
+        default="preserve",
+        help=(
+            "Optional interior material translucency (Issue #77): 'preserve' keeps existing alpha "
+            "(default); 'auto' infers per material (lace_mesh/tinted_glass/preserve); "
+            "'lace_mesh' or 'tinted_glass' forces that translucency mode"
+        ),
+    )
+    parser.add_argument(
         "--disable-preview-tiny-vae",
         action="store_true",
         help="Disable TAESDXL tiny VAE swap in preview mode and use full SDXL AutoencoderKL",
@@ -881,6 +893,7 @@ def main(argv: list[str] | None = None) -> int:
         use_preview_tiny_vae=not args.disable_preview_tiny_vae,
         regional_strategy=args.regional_strategy,
         silhouette_mode=args.silhouette_mode,
+        interior_alpha_mode=args.interior_alpha_mode,
     )
     engine = create_engine_from_config(engine_cfg)
     runtime = GpuServerRuntime(

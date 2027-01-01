@@ -31,6 +31,11 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 
 from server import API_VERSION
+from server.inference.interior_alpha import apply_interior_material_translucency
+from server.inference.material_reference import (
+    compute_average_opaque_rgb,
+    resolve_regional_references,
+)
 from server.png_codec import RgbaImage
 from server.protocol import (
     VALID_HEALTH_STATES,
@@ -80,7 +85,12 @@ def _average_opaque_rgb(img: RgbaImage) -> tuple[int, int, int]:
     return (r_sum // count, g_sum // count, b_sum // count)
 
 
-def stylize_deterministic(req: GenerateRequest) -> RgbaImage:
+def stylize_deterministic(
+    req: GenerateRequest,
+    *,
+    server_supports_reference: bool = True,
+    default_interior_alpha_mode: str = "preserve",
+) -> RgbaImage:
     """Deterministically stylize an RGBA image preserving dimensions, alpha, and mask bounds."""
     src = req.image.pixels
     width = req.image.width
@@ -95,18 +105,42 @@ def stylize_deterministic(req: GenerateRequest) -> RgbaImage:
     global_tag = f"{req.mode}|{req.global_prompt}|{req.negative_prompt}|{req.settings.steps}"
     g_dr, g_dg, g_db = _prompt_tint(global_tag, seed)
 
-    # Precompute per-material color, deterministic texture tint, opacity, and weights.
-    mat_entries: list[tuple[bytes, tuple[int, int, int], tuple[int, int, int], float]] = []
+    ref_resolution = resolve_regional_references(
+        {m.id: m.reference for m in req.materials},
+        req.reference_image,
+        [m.id for m in req.materials],
+        server_supports_reference=server_supports_reference,
+    )
+
+    # Precompute per-material color, deterministic texture tint, opacity, weights, and resolved ref.
+    mat_entries: list[
+        tuple[
+            bytes,
+            tuple[int, int, int],
+            tuple[int, int, int],
+            float,
+            tuple[int, int, int] | None,
+            float,
+        ]
+    ] = []
     for mat in req.materials:
         mat_rgb = _hex_to_rgb(mat.color)
         mat_tint = _prompt_tint(f"{mat.id}|{mat.prompt}|{mat.color}", seed)
-        mat_entries.append((mat.mask_weights, mat_rgb, mat_tint, mat.opacity))
+        resolved = ref_resolution.regions[mat.id]
+        mat_ref_rgb: tuple[int, int, int] | None = None
+        mat_ref_blend = 0.0
+        if resolved.source == "material" and resolved.reference is not None:
+            mat_ref_rgb = compute_average_opaque_rgb(resolved.reference.image)
+            mat_ref_blend = resolved.reference.weight * 0.35
+        mat_entries.append(
+            (mat.mask_weights, mat_rgb, mat_tint, mat.opacity, mat_ref_rgb, mat_ref_blend)
+        )
 
-    ref_rgb: tuple[int, int, int] | None = None
-    ref_blend = 0.0
-    if req.reference_image is not None:
-        ref_rgb = _average_opaque_rgb(req.reference_image.image)
-        ref_blend = req.reference_image.weight * 0.35
+    global_ref_rgb: tuple[int, int, int] | None = None
+    global_ref_blend = 0.0
+    if ref_resolution.global_reference is not None:
+        global_ref_rgb = compute_average_opaque_rgb(ref_resolution.global_reference.image)
+        global_ref_blend = ref_resolution.global_reference.weight * 0.35
 
     # Strength-scaled deterministic tone shift so preview vs finish are clearly distinct.
     mode_scale = 1.0 if is_finish else 0.72
@@ -149,27 +183,43 @@ def stylize_deterministic(req: GenerateRequest) -> RgbaImage:
         tg = g + int(g_dg * eff_strength) + grain
         tb = b + int(g_db * eff_strength) + grain
 
+        px_ref_rgb = global_ref_rgb
+        px_ref_blend = global_ref_blend
+
         if has_materials:
             best_w = 0
-            best_entry: tuple[bytes, tuple[int, int, int], tuple[int, int, int], float] | None = None
+            best_entry: (
+                tuple[
+                    bytes,
+                    tuple[int, int, int],
+                    tuple[int, int, int],
+                    float,
+                    tuple[int, int, int] | None,
+                    float,
+                ]
+                | None
+            ) = None
             for entry in mat_entries:
                 mw = entry[0][px_idx]
                 if mw > best_w:
                     best_w = mw
                     best_entry = entry
             if best_entry is not None and best_w > 0:
-                _, (mr, mg, mb), (mdr, mdg, mdb), mop = best_entry
+                _, (mr, mg, mb), (mdr, mdg, mdb), mop, mref_rgb, mref_blend = best_entry
                 m_factor = (best_w / 255.0) * mop * (0.45 * eff_strength)
                 # Blend toward material palette color + material prompt texture offset
                 tr = int(tr * (1.0 - m_factor) + (mr + mdr) * m_factor)
                 tg = int(tg * (1.0 - m_factor) + (mg + mdg) * m_factor)
                 tb = int(tb * (1.0 - m_factor) + (mb + mdb) * m_factor)
+                if mref_rgb is not None:
+                    px_ref_rgb = mref_rgb
+                    px_ref_blend = mref_blend
 
-        if ref_rgb is not None and ref_blend > 0.0:
-            rr, rg, rb = ref_rgb
-            tr = int(tr * (1.0 - ref_blend) + rr * ref_blend)
-            tg = int(tg * (1.0 - ref_blend) + rg * ref_blend)
-            tb = int(tb * (1.0 - ref_blend) + rb * ref_blend)
+        if px_ref_rgb is not None and px_ref_blend > 0.0:
+            rr, rg, rb = px_ref_rgb
+            tr = int(tr * (1.0 - px_ref_blend) + rr * px_ref_blend)
+            tg = int(tg * (1.0 - px_ref_blend) + rg * px_ref_blend)
+            tb = int(tb * (1.0 - px_ref_blend) + rb * px_ref_blend)
 
         tr = 0 if tr < 0 else (255 if tr > 255 else tr)
         tg = 0 if tg < 0 else (255 if tg > 255 else tg)
@@ -186,7 +236,23 @@ def stylize_deterministic(req: GenerateRequest) -> RgbaImage:
         out[base + 2] = tb
         out[base + 3] = a  # Preserve straight alpha identically
 
-    return RgbaImage(width=width, height=height, pixels=bytes(out))
+    result = RgbaImage(width=width, height=height, pixels=bytes(out))
+    effective_interior = (
+        req.settings.interior_alpha_mode
+        if req.settings.interior_alpha_mode is not None
+        else default_interior_alpha_mode
+    )
+    if effective_interior != "preserve" and req.materials:
+        result = apply_interior_material_translucency(
+            req.image,
+            result,
+            req.materials,
+            backdrop_rgb=(255, 255, 255),
+            region_mask_weights=req.region_mask_weights,
+            mode_overrides=effective_interior,
+            exterior_refined=False,
+        )
+    return result
 
 
 @dataclass
@@ -582,7 +648,25 @@ class MockServerRuntime:
             if fault == "drop_after_delay":
                 return None, None, True
 
-            output_image = stylize_deterministic(req)
+            ref_supported = bool(self.capabilities.get("reference_image", {}).get("supported", True))
+            default_interior_mode = str(self.capabilities.get("interior_alpha_mode", "preserve"))
+            ref_resolution = resolve_regional_references(
+                {m.id: m.reference for m in req.materials},
+                req.reference_image,
+                [m.id for m in req.materials],
+                server_supports_reference=ref_supported,
+            )
+            effective_interior_mode = (
+                req.settings.interior_alpha_mode
+                if req.settings.interior_alpha_mode is not None
+                else default_interior_mode
+            )
+
+            output_image = stylize_deterministic(
+                req,
+                server_supports_reference=ref_supported,
+                default_interior_alpha_mode=default_interior_mode,
+            )
             gpu_ms = (time.perf_counter() - t_gpu_start) * 1000.0
 
             if job.cancel_event.is_set():
@@ -614,10 +698,14 @@ class MockServerRuntime:
                 "strength": req.settings.strength,
                 "guidance_scale": req.settings.guidance_scale,
                 "seed": req.settings.seed,
+                "interior_alpha_mode": effective_interior_mode,
+                "interior_alpha_applied": bool(
+                    effective_interior_mode != "preserve" and req.materials
+                ),
                 "negative_prompt_applied": bool(
                     req.negative_prompt and mode_cap.get("supports_negative_prompt", True)
                 ),
-                "reference_image_applied": req.reference_image is not None,
+                **ref_resolution.to_applied_settings_summary(),
                 "region_mask_applied": req.region_mask_weights is not None,
                 "material_ids_applied": [m.id for m in req.materials],
                 "model_id": "mock-stylizer-v1",
@@ -629,6 +717,7 @@ class MockServerRuntime:
                 encode_ms=encode_ms,
                 total_ms=total_ms,
             )
+            combined_warnings = tuple(list(req.warnings) + list(ref_resolution.warnings))
             response = GenerateResponse(
                 request_id=req.request_id,
                 layer_id=req.layer_id,
@@ -638,7 +727,7 @@ class MockServerRuntime:
                 image=output_image,
                 applied_settings=applied_settings,
                 timings=timings,
-                warnings=req.warnings,
+                warnings=combined_warnings,
             )
             final_state = "completed"
             return response, encoded_b64, False
