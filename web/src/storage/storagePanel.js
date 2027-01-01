@@ -70,7 +70,7 @@ export function mountStoragePanel({ app, root = document, downloadImpl = null, d
     className: 'storage-input',
     attrs: {
       type: 'text',
-      placeholder: 'assetink-project (adds timestamp if blank)',
+      placeholder: 'assetink-project',
       autocomplete: 'off',
       spellcheck: 'false',
     },
@@ -120,13 +120,6 @@ export function mountStoragePanel({ app, root = document, downloadImpl = null, d
   actionsStack.appendChild(btnLoad);
   panelEl.appendChild(actionsStack);
 
-  panelEl.appendChild(
-    createEl(doc, 'p', {
-      className: 'hint-text',
-      text: 'Works offline. Unconfirmed previews, pending candidates, server URLs, and credentials are never saved.',
-    })
-  );
-
   // Status banner (success / progress)
   const statusEl = createEl(doc, 'div', {
     id: 'storage-status',
@@ -154,13 +147,8 @@ export function mountStoragePanel({ app, root = document, downloadImpl = null, d
     id: 'storage-error-message',
     className: 'storage-banner-msg',
   });
-  const errorPreserveHint = createEl(doc, 'p', {
-    className: 'hint-text',
-    text: 'Your current canvas, layers, and settings were left unchanged.',
-  });
   errorBanner.appendChild(errorHead);
   errorBanner.appendChild(errorMsgEl);
-  errorBanner.appendChild(errorPreserveHint);
   panelEl.appendChild(errorBanner);
 
   // Clean slot ready for Issue #15 per-layer transparent PNG export controls
@@ -213,7 +201,7 @@ export function mountStoragePanel({ app, root = document, downloadImpl = null, d
       if (s.hasReferenceImage) extras.push('reference image');
       const extraText = extras.length > 0 ? ` · ${extras.join(' · ')}` : '';
       showStatus(
-        `Project file created: ${res.filename} (${s.width}×${s.height} · ${s.layerCount} layers · ${s.materialCount} materials${extraText} · ${formatByteSize(res.byteLength)}). Check your browser Downloads history before closing this tab.`
+        `Created ${res.filename} (${s.width}×${s.height} · ${s.layerCount} layers · ${s.materialCount} materials${extraText} · ${formatByteSize(res.byteLength)}). Check browser Downloads history.`
       );
       return res;
     } catch (err) {
@@ -259,7 +247,7 @@ export function mountStoragePanel({ app, root = document, downloadImpl = null, d
       if (s.hasReferenceImage) extras.push('reference restored');
       const extraText = extras.length > 0 ? ` · ${extras.join(' · ')}` : '';
       showStatus(
-        `Loaded: ${fileLabel} (${s.width}×${s.height} · ${s.layerCount} layers · ${s.materialCount} materials${extraText} · auto-generation not started)`
+        `Loaded ${fileLabel} (${s.width}×${s.height} · ${s.layerCount} layers · ${s.materialCount} materials${extraText}).`
       );
       return res;
     } finally {

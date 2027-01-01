@@ -147,6 +147,13 @@
             <line x1="15" y1="3" x2="15" y2="21" />
           </svg>
         </button>
+
+        <a id="btn-help" class="btn btn-icon btn-help-circle" href="./help.html" target="_blank" rel="noopener noreferrer" aria-label="Help & Guide" data-tooltip-title="Help & Guide" data-tooltip-desc="Open tools, shortcuts, AI workflow, and export guide" data-tooltip-placement="bottom">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" />
+            <line x1="12" y1="17" x2="12.01" y2="17" />
+          </svg>
+        </a>
       </div>
     </header>
 
@@ -201,7 +208,7 @@
         </div>
         <div class="stage-statusbar" aria-label="Status bar">
           <div id="canvas-status-chip" class="status-chip" aria-live="polite">
-            Pos: (- , -) · Input: - · DPR: 1 · Space+Drag to pan
+            Pos: (- , -) · Input: - · DPR: 1
           </div>
           <button id="btn-status-tab-hint" class="status-tab-hint" type="button" aria-label="Press Tab to toggle UI panels" data-tooltip-title="Canvas Focus Mode" data-tooltip-desc="Press Tab or click here to hide all panels (Shift+Tab toggles right panels only)" data-tooltip-shortcut="Tab" data-tooltip-placement="top">
             <kbd>Tab</kbd>
@@ -250,16 +257,15 @@
 
           <div class="control-block">
             <div class="control-header">
-              <label for="input-opacity">Brush Opacity (%)</label>
+              <label for="input-opacity">Opacity (%)</label>
               <input id="input-opacity-num" class="num-input" type="number" min="1" max="100" value="100">
             </div>
             <input id="input-opacity" type="range" min="1" max="100" step="1" value="100">
-            <p class="hint-text">Eraser always clears pixels to full transparency regardless of opacity.</p>
           </div>
 
-          <label class="checkbox-row">
+          <label class="checkbox-row" data-tooltip-title="Pen Pressure Size" data-tooltip-desc="Scale stroke width by stylus pressure (mouse stays fixed width)" data-tooltip-placement="left">
             <input id="input-pressure-size" type="checkbox">
-            <span>Vary size with pen pressure (stylus only)</span>
+            <span>Pen pressure size</span>
           </label>
         </section>
 
@@ -305,17 +311,6 @@
             <polyline points="7 3 7 8 15 8" />
           </svg>
         </button>
-
-        <div class="dock-divider" aria-hidden="true"></div>
-
-        <button id="dock-tab-all" class="studio-dock-btn" type="button" data-studio-tab="all" aria-pressed="false" aria-label="All Panels" data-tooltip-title="All Panels" data-tooltip-desc="Stack Brush, Layers, Palette, AI Generate, and Save panels vertically" data-tooltip-placement="left">
-          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="3" y="3" width="7" height="7" rx="1" />
-            <rect x="14" y="3" width="7" height="7" rx="1" />
-            <rect x="3" y="14" width="7" height="7" rx="1" />
-            <rect x="14" y="14" width="7" height="7" rx="1" />
-          </svg>
-        </button>
       </nav>
     </main>
 
@@ -353,11 +348,11 @@
 
       <div class="diag-subhead">Summary by pointerType</div>
       <div id="diag-stats-table" class="diag-stats-list">
-        <div class="diag-empty">Draw a stroke on the canvas to record metrics.</div>
+        <div class="diag-empty">No strokes recorded</div>
       </div>
 
       <div class="diag-subhead">DPR &amp; Interruption Log</div>
-      <pre id="diag-log" class="diag-log">(No events recorded yet)</pre>
+      <pre id="diag-log" class="diag-log">(Empty)</pre>
       <div id="diag-copy-feedback" class="copy-feedback" aria-live="polite"></div>
     </section>
   </div>
@@ -366,7 +361,7 @@
   <dialog id="new-canvas-dialog" class="modal-dialog">
     <form id="new-canvas-form" method="dialog" class="modal-form">
       <h2 class="modal-title">New Transparent Canvas</h2>
-      <p class="modal-desc">Specify pixel dimensions (64–4096). Current artwork and undo history will be cleared.</p>
+      <p class="modal-desc">64–4096 px · Clears current canvas &amp; history</p>
 
       <div class="preset-row" id="canvas-presets">
         <button type="button" class="btn btn-xs preset-btn" data-w="512" data-h="512">512 × 512</button>

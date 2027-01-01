@@ -340,6 +340,26 @@ body {
   flex-shrink: 0;
 }
 
+.btn-help-circle {
+  width: 30px;
+  height: 30px;
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0;
+  border-radius: 999px;
+  border-color: var(--border-strong);
+  background: var(--bg-panel);
+  color: var(--text-muted);
+  text-decoration: none;
+  aspect-ratio: 1;
+}
+
+.btn-help-circle:hover {
+  background: var(--accent-soft);
+  border-color: rgba(37, 99, 235, 0.45);
+  color: var(--accent-hover);
+}
+
 .btn-stepper {
   min-width: 24px;
   min-height: 24px;
@@ -792,14 +812,6 @@ body {
   width: 3px;
   border-radius: 3px 0 0 3px;
   background: var(--accent);
-}
-
-.dock-divider {
-  width: 20px;
-  height: 1px;
-  background: var(--border);
-  margin: 2px 0;
-  flex-shrink: 0;
 }
 
 .dock-mini-badge {
@@ -1430,6 +1442,14 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
     padding: 3px;
   }
 
+  .topbar .btn-help-circle {
+    width: 28px;
+    height: 28px;
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0;
+  }
+
   .topbar .btn-stepper {
     min-width: 22px;
     min-height: 22px;
@@ -1570,6 +1590,14 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
     min-width: 26px;
     min-height: 28px;
     padding: 2px;
+  }
+
+  .topbar .btn-help-circle {
+    width: 26px;
+    height: 26px;
+    min-width: 26px;
+    min-height: 26px;
+    padding: 0;
   }
 
   .topbar .btn-zoom-label {

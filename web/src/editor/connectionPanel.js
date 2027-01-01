@@ -299,7 +299,7 @@ export function mountEditorPanels({
   mgmtDetails.appendChild(
     createEl(doc, 'summary', {
       className: 'editor-details-summary',
-      text: 'Manage Server URLs (Add / Edit / Delete)',
+      text: 'Manage Servers',
     })
   );
 
@@ -377,12 +377,6 @@ export function mountEditorPanels({
   serverForm.appendChild(inputServerKind);
   serverForm.appendChild(urlErrorEl);
   serverForm.appendChild(formBtnRow);
-  serverForm.appendChild(
-    createEl(doc, 'p', {
-      className: 'hint-text',
-      text: 'Never embed credentials or tokens in the URL. Use a local mock or SSH port-forwarded address.',
-    })
-  );
   mgmtDetails.appendChild(serverForm);
   panelEl.appendChild(mgmtDetails);
 
@@ -419,7 +413,7 @@ export function mountEditorPanels({
   const negPromptNoteEl = createEl(doc, 'p', {
     id: 'editor-neg-prompt-note',
     className: 'editor-inline-note is-hidden',
-    text: 'Negative prompts are not applied in preview mode on this server.',
+    text: 'Preview ignores negative prompts.',
   });
   infoBox.appendChild(negPromptNoteEl);
   panelEl.appendChild(infoBox);
@@ -435,10 +429,6 @@ export function mountEditorPanels({
   const connErrorCode = createEl(doc, 'code', { id: 'editor-error-connection-code', className: 'editor-banner-code' });
   connErrorHead.appendChild(connErrorCode);
   const connErrorMsg = createEl(doc, 'p', { id: 'editor-error-connection-msg', className: 'editor-banner-msg' });
-  const connErrorHint = createEl(doc, 'p', {
-    className: 'hint-text',
-    text: 'You can keep drawing, erasing, and undoing while offline.',
-  });
   const btnRetryConnection = createEl(doc, 'button', {
     id: 'editor-btn-retry-connection',
     className: 'btn btn-xs',
@@ -447,7 +437,6 @@ export function mountEditorPanels({
   });
   connErrorBanner.appendChild(connErrorHead);
   connErrorBanner.appendChild(connErrorMsg);
-  connErrorBanner.appendChild(connErrorHint);
   connErrorBanner.appendChild(btnRetryConnection);
   panelEl.appendChild(connErrorBanner);
 
@@ -462,10 +451,6 @@ export function mountEditorPanels({
   genErrorHead.appendChild(genErrorCode);
   const genErrorMsg = createEl(doc, 'p', { id: 'editor-error-generation-msg', className: 'editor-banner-msg' });
   const genErrorReqId = createEl(doc, 'p', { id: 'editor-error-generation-reqid', className: 'editor-banner-meta editor-mono' });
-  const genErrorHint = createEl(doc, 'p', {
-    className: 'hint-text',
-    text: 'Your strokes and committed artwork were not affected.',
-  });
   const btnRetryGeneration = createEl(doc, 'button', {
     id: 'editor-btn-retry-generation',
     className: 'btn btn-xs btn-primary',
@@ -475,7 +460,6 @@ export function mountEditorPanels({
   genErrorBanner.appendChild(genErrorHead);
   genErrorBanner.appendChild(genErrorMsg);
   genErrorBanner.appendChild(genErrorReqId);
-  genErrorBanner.appendChild(genErrorHint);
   genErrorBanner.appendChild(btnRetryGeneration);
   panelEl.appendChild(genErrorBanner);
 
@@ -503,11 +487,6 @@ export function mountEditorPanels({
     text: 'Pause Auto-Preview',
     attrs: { type: 'button' },
   });
-  const pauseHint = createEl(doc, 'p', {
-    id: 'editor-pause-hint',
-    className: 'hint-text',
-    text: 'Auto-preview: Active (manual test send remains available while paused)',
-  });
   const btnStopGeneration = createEl(doc, 'button', {
     id: 'editor-btn-stop-generation',
     className: 'btn btn-xs editor-btn-danger editor-btn-full',
@@ -519,7 +498,6 @@ export function mountEditorPanels({
     className: 'editor-active-jobs is-hidden',
   });
   controlsStack.appendChild(btnTogglePause);
-  controlsStack.appendChild(pauseHint);
   controlsStack.appendChild(btnStopGeneration);
   controlsStack.appendChild(activeJobsEl);
 
@@ -606,7 +584,7 @@ export function mountEditorPanels({
     className: `editor-controls-stack${manualFinish ? '' : ' is-hidden'}`,
   });
   finishSection.appendChild(
-    createEl(doc, 'div', { className: 'editor-subhead', text: 'Manual Finish & Commit (Whole / Lasso)' })
+    createEl(doc, 'div', { className: 'editor-subhead', text: 'Manual Finish' })
   );
 
   const scopeRow = createEl(doc, 'div', { className: 'editor-scope-row' });
@@ -629,7 +607,7 @@ export function mountEditorPanels({
   const lassoStatusEl = createEl(doc, 'div', {
     id: 'editor-lasso-status',
     className: 'hint-text editor-mono',
-    text: 'Lasso: none (select Lasso tool or press L to trace a region)',
+    text: 'Lasso: None',
   });
   finishSection.appendChild(lassoStatusEl);
 
@@ -666,12 +644,12 @@ export function mountEditorPanels({
   const finishStaleBanner = createEl(doc, 'p', {
     id: 'editor-finish-stale-banner',
     className: 'editor-inline-note is-hidden',
-    text: 'Artwork changed after generation. This candidate cannot be committed—please regenerate.',
+    text: 'Artwork changed — regenerate to commit.',
   });
   const btnFinishCompare = createEl(doc, 'button', {
     id: 'editor-btn-finish-compare',
     className: 'btn btn-xs editor-btn-full',
-    text: 'Show Original to Compare',
+    text: 'Compare Original',
     attrs: { type: 'button' },
   });
   const finishActionRow = createEl(doc, 'div', { className: 'editor-btn-row' });
@@ -704,7 +682,7 @@ export function mountEditorPanels({
     className: `editor-controls-stack${paletteStore ? '' : ' is-hidden'}`,
   });
   refSection.appendChild(
-    createEl(doc, 'div', { className: 'editor-subhead', text: 'Style Reference Image (Optional)' })
+    createEl(doc, 'div', { className: 'editor-subhead', text: 'Style Reference' })
   );
   const inputRefFile = createEl(doc, 'input', {
     id: 'editor-input-ref-file',
@@ -715,7 +693,7 @@ export function mountEditorPanels({
   const btnRefSelect = createEl(doc, 'button', {
     id: 'editor-btn-ref-select',
     className: 'btn btn-xs editor-btn-grow',
-    text: 'Choose Reference Image',
+    text: 'Choose Image',
     attrs: { type: 'button' },
   });
   const btnRefClear = createEl(doc, 'button', {
@@ -730,7 +708,7 @@ export function mountEditorPanels({
   const refStatusEl = createEl(doc, 'div', {
     id: 'editor-ref-status',
     className: 'hint-text',
-    text: 'No reference image (prompt only)',
+    text: 'None',
   });
   const refThumbStage = createEl(doc, 'div', {
     id: 'editor-ref-thumb-stage',
@@ -762,7 +740,7 @@ export function mountEditorPanels({
   const refUnsupportedNote = createEl(doc, 'p', {
     id: 'editor-ref-unsupported-note',
     className: 'editor-inline-note is-hidden',
-    text: 'Reference images are disabled on this server; generation uses prompts only.',
+    text: 'Not supported on this server.',
   });
 
   refSection.appendChild(inputRefFile);
@@ -775,7 +753,7 @@ export function mountEditorPanels({
 
   // --- Single-Sketch Test Send ---
   panelEl.appendChild(
-    createEl(doc, 'div', { className: 'editor-subhead', text: 'One-Shot Test Send (Manual)' })
+    createEl(doc, 'div', { className: 'editor-subhead', text: 'One-Shot Test' })
   );
 
   const testBlock = createEl(doc, 'div', { className: 'editor-controls-stack' });
@@ -792,7 +770,7 @@ export function mountEditorPanels({
     className: 'editor-input',
     attrs: {
       type: 'text',
-      placeholder: 'Global prompt override (optional, e.g. clean game prop)',
+      placeholder: 'Prompt override (optional)',
       autocomplete: 'off',
     },
   });
@@ -801,7 +779,7 @@ export function mountEditorPanels({
     className: 'editor-input',
     attrs: {
       type: 'text',
-      placeholder: 'Negative prompt override (optional, e.g. blurry, text)',
+      placeholder: 'Negative override (optional)',
       autocomplete: 'off',
     },
   });
@@ -839,7 +817,7 @@ export function mountEditorPanels({
     attrs: { type: 'checkbox', checked: 'checked' },
   });
   overlayToggleRow.appendChild(inputOverlayVisible);
-  overlayToggleRow.appendChild(createEl(doc, 'span', { text: 'Overlay on canvas (non-destructive)' }));
+  overlayToggleRow.appendChild(createEl(doc, 'span', { text: 'Canvas overlay' }));
 
   const opacityRow = createEl(doc, 'div', { className: 'editor-opacity-row' });
   opacityRow.appendChild(createEl(doc, 'span', { text: 'Overlay Opacity' }));
@@ -1098,9 +1076,9 @@ export function mountEditorPanels({
     btnScopeLasso.setAttribute('aria-pressed', String(!isWhole));
 
     if (fState.hasLassoSelection) {
-      lassoStatusEl.textContent = `Lasso: selected (${fState.lassoPixelCount} px)`;
+      lassoStatusEl.textContent = `Lasso: ${fState.lassoPixelCount} px`;
     } else {
-      lassoStatusEl.textContent = 'Lasso: none (select Lasso tool or press L to trace a region)';
+      lassoStatusEl.textContent = 'Lasso: None';
     }
 
     const needLassoMissing = !isWhole && !fState.hasLassoSelection;
@@ -1141,7 +1119,7 @@ export function mountEditorPanels({
       finishStaleBanner.classList.toggle('is-hidden', !cand.stale);
       btnFinishCompare.disabled = Boolean(cand.stale);
       btnFinishCompare.textContent =
-        fState.compareMode === COMPARE_MODES.ORIGINAL ? 'Show Candidate' : 'Show Original to Compare';
+        fState.compareMode === COMPARE_MODES.ORIGINAL ? 'Show Candidate' : 'Compare Original';
       btnFinishConfirm.disabled = !fState.canConfirm;
     } else {
       lastRenderedFinishReqId = null;
@@ -1185,7 +1163,7 @@ export function mountEditorPanels({
       btnRefClear.disabled = true;
       refThumbStage.classList.add('is-hidden');
       refWeightRow.classList.add('is-hidden');
-      refStatusEl.textContent = 'No reference image (prompt only)';
+      refStatusEl.textContent = 'None';
     }
   }
 
@@ -1351,12 +1329,12 @@ export function mountEditorPanels({
     // 3. Server info & capabilities
     infoUrl.textContent = state.selectedServer ? state.selectedServer.url : 'None';
     if (state.connectionState === CONNECTION_STATES.DISCONNECTED) {
-      infoConn.textContent = 'Offline (local drawing available)';
+      infoConn.textContent = 'Offline';
     } else if (state.connectionState === CONNECTION_STATES.CONNECTING) {
-      infoConn.textContent = 'Checking connection...';
+      infoConn.textContent = 'Connecting...';
     } else if (state.connectionState === CONNECTION_STATES.CONNECTED) {
       infoConn.textContent = isTestServer(state.health)
-        ? 'Connected to a test server (no AI generation). Connect to a GPU server for real AI stylization.'
+        ? 'Test Server (No AI)'
         : 'Connected';
     } else {
       infoConn.textContent = 'Connection Error';
@@ -1445,11 +1423,11 @@ export function mountEditorPanels({
     cancelNoticeBanner.classList.toggle('is-hidden', !cancel);
     if (cancel) {
       if (cancel.alreadyFinished) {
-        cancelNoticeMsg.textContent = `Job had already finished when stop was requested (${cancel.requestId}).`;
+        cancelNoticeMsg.textContent = `Already finished (${cancel.requestId}).`;
       } else if (cancel.networkError) {
-        cancelNoticeMsg.textContent = `Stopped locally (server cancel unreachable: ${cancel.requestId}).`;
+        cancelNoticeMsg.textContent = `Stopped locally (${cancel.requestId}).`;
       } else {
-        cancelNoticeMsg.textContent = `Generation stopped (${cancel.requestId} · previous state: ${describePreviousState(cancel.previousState)}).`;
+        cancelNoticeMsg.textContent = `Stopped (${cancel.requestId} · ${describePreviousState(cancel.previousState)}).`;
       }
     }
 
@@ -1458,9 +1436,6 @@ export function mountEditorPanels({
       ? 'Resume Auto-Preview'
       : 'Pause Auto-Preview';
     btnTogglePause.classList.toggle('is-paused', state.autoPreviewPaused);
-    pauseHint.textContent = state.autoPreviewPaused
-      ? 'Auto-preview: Paused (manual one-shot test send still works)'
-      : 'Auto-preview: Active (manual one-shot test send works even while paused)';
 
     activeJobsEl.innerHTML = '';
     if (state.hasActiveJobs) {

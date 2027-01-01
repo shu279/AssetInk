@@ -294,7 +294,7 @@ export function createAssetInkApp(root = document) {
         ? `${last.canvasX.toFixed(1)}, ${last.canvasY.toFixed(1)}`
         : '- , -';
     const typeStr = last ? last.pointerType : '-';
-    statusChip.textContent = `Pos: (${coordStr}) · Input: ${typeStr} · DPR: ${state.viewport.dpr} · Space+Drag to pan`;
+    statusChip.textContent = `Pos: (${coordStr}) · Input: ${typeStr} · DPR: ${state.viewport.dpr}`;
   }
 
   function updateDiagnosticsUI(snapshot) {
@@ -326,7 +326,7 @@ export function createAssetInkApp(root = document) {
       last && last.canvasX !== null
         ? `${last.canvasX.toFixed(1)}, ${last.canvasY.toFixed(1)}`
         : '- , -';
-    statusChip.textContent = `Pos: (${coordStr}) · Input: ${last ? last.pointerType : '-'} · DPR: ${state.viewport.dpr} · Space+Drag to pan`;
+    statusChip.textContent = `Pos: (${coordStr}) · Input: ${last ? last.pointerType : '-'} · DPR: ${state.viewport.dpr}`;
 
     if (diagPanel.classList.contains('is-hidden')) {
       return;
@@ -337,7 +337,7 @@ export function createAssetInkApp(root = document) {
     if (entries.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'diag-empty';
-      empty.textContent = 'Draw a stroke on the canvas to record metrics.';
+      empty.textContent = 'No strokes recorded';
       diagStatsTable.appendChild(empty);
     } else {
       for (const s of entries) {
@@ -362,7 +362,7 @@ export function createAssetInkApp(root = document) {
         );
       }
     }
-    diagLog.textContent = logLines.length > 0 ? logLines.join('\n') : '(No events recorded yet)';
+    diagLog.textContent = logLines.length > 0 ? logLines.join('\n') : '(Empty)';
   }
 
   // Wire buttons & inputs

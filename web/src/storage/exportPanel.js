@@ -99,7 +99,7 @@ export function mountExportPanel({
   directBlock.appendChild(
     createEl(doc, 'div', {
       className: 'storage-subhead',
-      text: 'Direct Export (no regeneration · offline)',
+      text: 'Direct Export',
     })
   );
 
@@ -129,12 +129,6 @@ export function mountExportPanel({
 
   directBlock.appendChild(btnDirectLayer);
   directBlock.appendChild(btnDirectAll);
-  directBlock.appendChild(
-    createEl(doc, 'p', {
-      className: 'hint-text',
-      text: 'Excludes other layers, selection outlines, unconfirmed previews, and checkerboard.',
-    })
-  );
   sectionEl.appendChild(directBlock);
 
   // Mode 2: Regenerate and export
@@ -142,7 +136,7 @@ export function mountExportPanel({
   regenBlock.appendChild(
     createEl(doc, 'div', {
       className: 'storage-subhead',
-      text: 'Regenerate & Export (high-quality finish → confirm)',
+      text: 'Regenerate & Export',
     })
   );
 
@@ -166,7 +160,7 @@ export function mountExportPanel({
   const btnRegenStart = createEl(doc, 'button', {
     id: 'export-btn-regenerate-start',
     className: 'btn storage-btn-full',
-    text: 'Regenerate & Export (Review Finish)',
+    text: 'Regenerate & Export',
     attrs: {
       type: 'button',
       disabled: 'disabled',
@@ -177,8 +171,8 @@ export function mountExportPanel({
   });
   const regenHint = createEl(doc, 'p', {
     id: 'export-regen-hint',
-    className: 'hint-text',
-    text: 'Connect to a GPU server to enable. Direct Export works offline.',
+    className: 'hint-text is-hidden',
+    text: '',
   });
   regenBlock.appendChild(btnRegenStart);
   regenBlock.appendChild(regenHint);
@@ -195,12 +189,12 @@ export function mountExportPanel({
   const pendingStaleNote = createEl(doc, 'p', {
     id: 'export-pending-stale',
     className: 'storage-inline-warn is-hidden',
-    text: 'Artwork changed after generation. This candidate cannot be committed or exported—please regenerate.',
+    text: 'Artwork changed — regenerate to export.',
   });
   const btnPendingCompare = createEl(doc, 'button', {
     id: 'export-btn-pending-compare',
     className: 'btn btn-xs storage-btn-full',
-    text: 'Show Original to Compare',
+    text: 'Compare Original',
     attrs: { type: 'button' },
   });
   const pendingActionRow = createEl(doc, 'div', { className: 'storage-btn-row' });
@@ -252,13 +246,8 @@ export function mountExportPanel({
     id: 'export-error-message',
     className: 'storage-banner-msg',
   });
-  const errorPreserveHint = createEl(doc, 'p', {
-    className: 'hint-text',
-    text: 'Original artwork and existing files were not modified.',
-  });
   errorBanner.appendChild(errorHead);
   errorBanner.appendChild(errorMsgEl);
-  errorBanner.appendChild(errorPreserveHint);
   sectionEl.appendChild(errorBanner);
 
   let selectedLayerId = null;
@@ -291,7 +280,7 @@ export function mountExportPanel({
     statusEl.textContent = msg;
     if (items.length && typeof URL.createObjectURL === 'function') {
       statusEl.appendChild(createEl(doc, 'span', {
-        text: 'Check your browser Downloads history. For any missing file, right-click a link below and choose "Save Link As...".',
+        text: 'Check browser Downloads history or save below:',
       }));
       for (const item of items) {
         const link = createEl(doc, 'a', { className: 'export-save-link', text: item.filename });
@@ -362,17 +351,15 @@ export function mountExportPanel({
     btnDirectAll.disabled = directBusy;
     btnRegenStart.disabled = directBusy || !st.isGeneratable || st.isGenerating || missingLasso;
     btnRegenStart.textContent = st.isGenerating
-      ? 'Generating Finish Candidate...'
-      : 'Regenerate & Export (Review Finish)';
+      ? 'Generating Finish...'
+      : 'Regenerate & Export';
 
-    if (!st.isGeneratable) {
-      regenHint.textContent =
-        'Connect to a GPU server to enable. Direct Export works offline.';
-    } else if (missingLasso) {
-      regenHint.textContent = 'Draw a lasso selection first before running "Inside Lasso".';
+    if (st.isGeneratable && missingLasso) {
+      regenHint.textContent = 'Draw a lasso selection first.';
+      regenHint.classList.remove('is-hidden');
     } else {
-      regenHint.textContent =
-        'Review and confirm the finish candidate before exporting PNG (cancelling leaves artwork unchanged).';
+      regenHint.textContent = '';
+      regenHint.classList.add('is-hidden');
     }
 
     if (st.pending) {
@@ -382,7 +369,7 @@ export function mountExportPanel({
       pendingStaleNote.classList.toggle('is-hidden', !st.pending.stale);
       btnPendingCompare.disabled = Boolean(st.pending.stale);
       btnPendingCompare.textContent =
-        st.compareMode === COMPARE_MODES.ORIGINAL ? 'Show Candidate' : 'Show Original to Compare';
+        st.compareMode === COMPARE_MODES.ORIGINAL ? 'Show Candidate' : 'Compare Original';
       btnPendingConfirm.disabled = !st.canConfirm;
     } else {
       pendingCard.classList.add('is-hidden');
