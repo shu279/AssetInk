@@ -210,8 +210,21 @@ export class ConnectionManager {
     this._unsubLayerStore = null;
     if (this._layerStore && typeof this._layerStore.subscribe === 'function') {
       this._unsubLayerStore = this._layerStore.subscribe((event) => {
-        if (event && event.type === 'document:reset') {
+        if (!event) return;
+        if (event.type === 'document:reset') {
           this._handleDocumentReset();
+          return;
+        }
+        if (
+          event.type === 'layer:revision' &&
+          event.detail &&
+          this.lastPreview &&
+          this.lastPreview.layerId === event.detail.layerId &&
+          this.lastPreview.editRevision !== event.detail.editRevision
+        ) {
+          this.lastPreview = null;
+          this._scheduleEngineRender();
+          this._emitState();
         }
       });
     }
@@ -1050,11 +1063,29 @@ export class ConnectionManager {
 
       let previewCanvas = null;
       if (applyToPreviewOverlay) {
+        const isLayerRevisionStale = () => {
+          if (!this._layerStore || !payload.layer_id || !Number.isInteger(payload.edit_revision)) {
+            return false;
+          }
+          const targetLayer =
+            typeof this._layerStore.getLayer === 'function'
+              ? this._layerStore.getLayer(payload.layer_id)
+              : null;
+          return !targetLayer || targetLayer.editRevision !== payload.edit_revision;
+        };
+
+        if (isLayerRevisionStale()) {
+          this._recordStaleDiscard({ phase: 'generate:stale_revision', requestId, epoch, docEpoch, serverUrl });
+          this._emitState();
+          return { status: 'stale', requestId, epoch };
+        }
+
         previewCanvas = await this._decodePngToCanvas(data.image_png_base64);
 
-        // Re-check epoch, documentEpoch, and cancellation AFTER async PNG decode!
-        if (!this._isEpochCurrent(epoch, serverUrl, docEpoch)) {
+        // Re-check epoch, documentEpoch, cancellation, and layer editRevision AFTER async PNG decode!
+        if (!this._isEpochCurrent(epoch, serverUrl, docEpoch) || isLayerRevisionStale()) {
           this._recordStaleDiscard({ phase: 'decode:stale', requestId, epoch, docEpoch, serverUrl });
+          this._emitState();
           return { status: 'stale', requestId, epoch };
         }
         if (this._cancelledRequestIds.has(requestId)) {

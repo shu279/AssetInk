@@ -18,6 +18,7 @@
 
 import { decodePngBase64 } from '../canvas/layerStore.js';
 import { exportRegionMaskPngBase64 } from '../canvas/semanticMask.js';
+import { transformBinaryMaskData, transformPolygonPoints } from '../canvas/transform.js';
 import { setTooltipAttrs } from '../ui/tooltip.js';
 
 export const SELECTION_MODES = Object.freeze({
@@ -489,9 +490,16 @@ export class LassoTool {
       this.activate(SELECTION_MODES.LASSO);
     } else if (key === 'm') {
       this.activate(SELECTION_MODES.RECT);
-    } else if (key === 'b' || key === 'e' || key === 'g' || key === 'h') {
+    } else if (key === 'b' || key === 'e' || key === 'g' || key === 'v' || key === 'h') {
       if (this.active) this.deactivate();
     } else if (key === 'escape') {
+      if (
+        e.defaultPrevented ||
+        e._assetInkTransformHandled ||
+        (typeof this._engine.hasActiveTransform === 'function' && this._engine.hasActiveTransform())
+      ) {
+        return;
+      }
       if (this.isTracing) {
         this._interruptTrace('escape');
       } else if (this.hasSelection()) {
@@ -842,7 +850,14 @@ export class LassoTool {
     return this._commitRect(rect);
   }
 
-  clearSelection() {
+  clearSelection({ commitTransform = true } = {}) {
+    if (
+      commitTransform &&
+      typeof this._engine.hasActiveTransform === 'function' &&
+      this._engine.hasActiveTransform()
+    ) {
+      this._engine.commitTransform();
+    }
     const hadAny = Boolean(this.maskCanvas || this.points.length > 0 || this._liveRect);
     this.points = [];
     this.selectionShape = null;
@@ -859,6 +874,115 @@ export class LassoTool {
       this._engine.render();
     }
     return hadAny;
+  }
+
+  /**
+   * Capture a deep immutable snapshot of the active selection (shape, polygon vertices,
+   * canonical binary mask canvas, pixel count, and bounds) for Move/Transform cancel & Undo/Redo.
+   */
+  captureSelectionSnapshot() {
+    if (!this.hasSelection()) return null;
+    const maskCanvas = cloneMaskCanvas(this.maskCanvas, { createCanvas: this._createCanvas });
+    const maskData = new Uint8ClampedArray(
+      maskCanvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, maskCanvas.width, maskCanvas.height).data
+    );
+    return {
+      selectionShape: this.selectionShape,
+      points: this.points.map((p) => ({ x: p.x, y: p.y })),
+      maskCanvas,
+      maskData,
+      width: maskCanvas.width,
+      height: maskCanvas.height,
+      maskPixelCount: this.maskPixelCount,
+      maskBounds: this.maskBounds ? { ...this.maskBounds } : null,
+    };
+  }
+
+  /**
+   * Restore a selection snapshot (or clear when `snapshot === null`) without triggering
+   * external transform commits.
+   */
+  restoreSelectionSnapshot(snapshot) {
+    if (!snapshot || !snapshot.maskCanvas || snapshot.maskPixelCount <= 0) {
+      return this.clearSelection({ commitTransform: false });
+    }
+    this._rectStart = null;
+    this._rectCurrent = null;
+    this._rectConstrainSquare = false;
+    this._liveRect = null;
+    this.selectionShape = snapshot.selectionShape || 'imported';
+    this.points = Array.isArray(snapshot.points)
+      ? snapshot.points.map((p) => ({ x: p.x, y: p.y }))
+      : [];
+    this.maskCanvas = cloneMaskCanvas(snapshot.maskCanvas, { createCanvas: this._createCanvas });
+    this.maskPixelCount = snapshot.maskPixelCount;
+    this.maskBounds = snapshot.maskBounds ? { ...snapshot.maskBounds } : null;
+    this._rebuildTintCanvas();
+    this._emitState();
+    this._engine.scheduleRender();
+    return true;
+  }
+
+  /**
+   * Move and/or scale the active selection mask and contour in exact lockstep with
+   * `sourceBounds -> dstRect` from an immutable `baseSnapshot` captured at transform start.
+   */
+  applyTransformedSelection(baseSnapshot, sourceBounds, dstRect) {
+    if (!baseSnapshot || !baseSnapshot.maskData || !sourceBounds || !dstRect) {
+      return false;
+    }
+    const w = this._layerStore.width;
+    const h = this._layerStore.height;
+    const transformed = transformBinaryMaskData({
+      origMaskData: baseSnapshot.maskData,
+      origBounds: baseSnapshot.maskBounds,
+      width: w,
+      height: h,
+      sourceBounds,
+      dstRect,
+    });
+
+    this._rectStart = null;
+    this._rectCurrent = null;
+    this._rectConstrainSquare = false;
+    this._liveRect = null;
+
+    if (transformed.pixelCount <= 0 || !transformed.bounds) {
+      this.points = [];
+      this.selectionShape = null;
+      this.maskCanvas = null;
+      this.maskPixelCount = 0;
+      this.maskBounds = null;
+      this._tintCanvas = null;
+      this._emitState();
+      this._engine.scheduleRender();
+      return false;
+    }
+
+    const canvas = this._createCanvas(w, h);
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const img =
+      typeof ImageData !== 'undefined'
+        ? new ImageData(transformed.data, w, h)
+        : { data: transformed.data, width: w, height: h };
+    ctx.putImageData(img, 0, 0);
+
+    this.selectionShape = baseSnapshot.selectionShape || 'imported';
+    if (this.selectionShape === SELECTION_MODES.RECT) {
+      this.points = this._rectBoundsToPoints(transformed.bounds);
+    } else if (Array.isArray(baseSnapshot.points) && baseSnapshot.points.length >= 3) {
+      this.points = transformPolygonPoints(baseSnapshot.points, sourceBounds, dstRect);
+    } else {
+      this.points = [];
+    }
+
+    this.maskCanvas = canvas;
+    this.maskPixelCount = transformed.pixelCount;
+    this.maskBounds = transformed.bounds;
+    this._rebuildTintCanvas();
+    this._emitState();
+    this._engine.scheduleRender();
+    return true;
   }
 
   getRegionMaskCanvas() {
@@ -998,7 +1122,7 @@ export function mountLassoToolButton({ app, lassoTool, root = document }) {
   btnRect.setAttribute('aria-pressed', 'false');
   setTooltipAttrs(btnRect, {
     title: 'Rectangular Marquee',
-    desc: 'Drag a rectangular selection (hold Shift for a square) for Paint Bucket fill or partial AI finish',
+    desc: 'Drag a rectangular selection (hold Shift for a square) for Move/Transform, Paint Bucket fill, or partial AI finish',
     shortcut: 'M',
     placement: 'right',
   });
@@ -1030,7 +1154,7 @@ export function mountLassoToolButton({ app, lassoTool, root = document }) {
   btnLasso.setAttribute('aria-pressed', 'false');
   setTooltipAttrs(btnLasso, {
     title: 'Lasso Selection',
-    desc: 'Trace a freehand region for Paint Bucket fill or partial AI finish',
+    desc: 'Trace a freehand region for Move/Transform, Paint Bucket fill, or partial AI finish',
     shortcut: 'L',
     placement: 'right',
   });

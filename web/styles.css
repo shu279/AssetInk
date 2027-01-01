@@ -218,6 +218,30 @@ body {
   border-radius: 2px;
 }
 
+.topbar-swatch-dot.is-move {
+  background: rgba(37, 99, 235, 0.16);
+  border: 1.5px solid #2563eb;
+  border-radius: 2px;
+}
+
+.topbar-transform-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding-left: 5px;
+  border-left: 1px solid var(--border);
+}
+
+.topbar-transform-actions.is-hidden {
+  display: none;
+}
+
+.topbar-transform-readout {
+  min-width: 40px;
+  color: var(--accent-hover);
+  font-weight: 500;
+}
+
 .topbar-tool-name {
   font-weight: 500;
   color: var(--text);
@@ -609,6 +633,22 @@ body {
 
 .display-canvas.cursor-fill {
   cursor: crosshair;
+}
+
+.display-canvas.cursor-move {
+  cursor: move;
+}
+
+.display-canvas.cursor-nwse {
+  cursor: nwse-resize;
+}
+
+.display-canvas.cursor-nesw {
+  cursor: nesw-resize;
+}
+
+.display-canvas.cursor-default {
+  cursor: default;
 }
 
 /* Slim Photoshop-style Bottom Status Bar */

@@ -84,6 +84,20 @@
           </button>
         </div>
         <span id="topbar-opacity-readout" class="topbar-chip topbar-opacity-chip" data-tooltip-title="Brush Opacity" data-tooltip-desc="Current brush stroke opacity percentage" data-tooltip-placement="bottom">100%</span>
+        <div id="topbar-transform-actions" class="topbar-transform-actions is-hidden" aria-label="Transform actions">
+          <span id="topbar-transform-readout" class="topbar-readout topbar-transform-readout" data-tooltip-title="Transform Scale" data-tooltip-desc="Current move and scale preview before committing" data-tooltip-placement="bottom">100%</span>
+          <button id="btn-transform-cancel" class="btn btn-icon btn-xs btn-subtle" type="button" aria-label="Cancel Transform (Esc)" data-tooltip-title="Cancel Transform" data-tooltip-desc="Discard the active move or scale and restore original pixels and selection" data-tooltip-shortcut="Esc" data-tooltip-placement="bottom">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
+          <button id="btn-transform-apply" class="btn btn-icon btn-xs btn-primary" type="button" aria-label="Apply Transform (Enter)" data-tooltip-title="Apply Transform" data-tooltip-desc="Commit the active move or scale onto the current layer" data-tooltip-shortcut="Enter" data-tooltip-placement="bottom">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="20 6 9 17 4 12" />
+            </svg>
+          </button>
+        </div>
       </div>
 
       <div class="topbar-group topbar-view" role="toolbar" aria-label="View controls">
@@ -180,7 +194,7 @@
           </svg>
         </button>
 
-        <button id="tool-pan" class="tool-btn" type="button" data-tool="pan" aria-label="Pan / Hand (H)" data-tooltip-title="Hand / Pan" data-tooltip-desc="Drag to pan the canvas viewport (or hold Space + drag)" data-tooltip-shortcut="H" data-tooltip-placement="right">
+        <button id="tool-move" class="tool-btn" type="button" data-tool="move" aria-label="Move / Transform (V)" data-tooltip-title="Move / Transform" data-tooltip-desc="Move or scale the active layer or active selection (hold Space + drag to pan view)" data-tooltip-shortcut="V" data-tooltip-placement="right">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polyline points="5 9 2 12 5 15" />
             <polyline points="9 5 12 2 15 5" />
