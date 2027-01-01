@@ -1005,6 +1005,35 @@ test('Programmatic DOM: iPad Sidecar (1069x744 @ 2x) sidebar toggle, syncViewpor
   });
 });
 
+test('Sidecar diagnostics distinguish finished, active and interrupted strokes from pointer events', async () => {
+  await withMockBrowser({ width: 1069, height: 744, dpr: 2 }, async ({ doc, createAssetInkApp }) => {
+    const app = createAssetInkApp(doc);
+    try {
+      const tracker = app.diagnostics;
+      const table = doc.getElementById('diag-stats-table');
+      const stroke = { pointerId: 7, pointerType: 'pen' };
+      tracker.recordStrokeStart({ ...stroke, strokeId: 1 });
+      tracker.recordStrokeEnd({ ...stroke, strokeId: 1 });
+      doc.getElementById('btn-toggle-diagnostics').click();
+      const summary = () => table.children[0].textContent;
+      assert.match(summary(), /開始:1 通常終了:1 中断:0/);
+
+      tracker.recordStrokeStart({ ...stroke, strokeId: 2 });
+      assert.match(summary(), /開始:2 通常終了:1 中断:0 描画中:1/);
+      tracker.recordStrokeEnd({ ...stroke, strokeId: 2, interrupted: true, reason: 'pointercancel' });
+      assert.match(summary(), /開始:2 通常終了:1 中断:1 .*pointercancel:1/);
+      assert.doesNotMatch(summary(), /描画中/);
+      assert.match(tracker.formatMarkdownReport(), /2\/1\/1 \(pointercancel:1\)/);
+
+      doc.getElementById('btn-diag-reset').click();
+      assert.equal(table.children.length, 1);
+      assert.ok(table.children[0].classList.contains('diag-empty'));
+    } finally {
+      app.destroy();
+    }
+  });
+});
+
 test('Programmatic DOM: Narrow viewport (768x600) starts collapsed as overlay drawer and responds to backdrop & resize', async () => {
   await withMockBrowser({ width: 768, height: 600, dpr: 2 }, async ({ doc, win, createAssetInkApp }) => {
     const app = createAssetInkApp(doc);

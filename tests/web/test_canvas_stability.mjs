@@ -840,7 +840,7 @@ test('2. Fixed brush width invariant (5, 12, 20 px) for mouse, zero/constant pre
   }
 });
 
-test('3. Chrome downCount > upCount cause A: lostpointercapture before (or without) pointerup + bubbling dedupe', () => {
+test('3. Chrome downCount > upCount cause A: in-contact lostpointercapture before (or without) pointerup + bubbling dedupe', () => {
   const h = createEngineHarness({ width: 320, height: 320 });
   try {
     const { engine, displayCanvas } = h;
@@ -892,7 +892,7 @@ test('3. Chrome downCount > upCount cause A: lostpointercapture before (or witho
       );
       // Capture drops BEFORE pointerup!
       displayCanvas.dispatchEvent(
-        makePointerEvent('lostpointercapture', { clientX: 200, clientY: y, pointerId: pid, pointerType: 'pen', pressure: 0, buttons: 0 })
+        makePointerEvent('lostpointercapture', { clientX: 200, clientY: y, pointerId: pid, pointerType: 'pen', pressure: 0.9, buttons: 1 })
       );
       assert.equal(engine.getState().isDrawing, false, 'stroke finalized immediately on lostpointercapture');
 
@@ -920,7 +920,7 @@ test('3. Chrome downCount > upCount cause A: lostpointercapture before (or witho
       makePointerEvent('pointermove', { clientX: 200, clientY: yCoords[5], pointerId: 105, pointerType: 'pen', pressure: 0.7 })
     );
     displayCanvas.dispatchEvent(
-      makePointerEvent('lostpointercapture', { clientX: 200, clientY: yCoords[5], pointerId: 105, pointerType: 'pen', pressure: 0, buttons: 0 })
+      makePointerEvent('lostpointercapture', { clientX: 200, clientY: yCoords[5], pointerId: 105, pointerType: 'pen', pressure: 0.7, buttons: 1 })
     );
 
     // Every single one of the 6 strokes must be painted with ZERO connecting lines between them!
@@ -966,6 +966,82 @@ test('3. Chrome downCount > upCount cause A: lostpointercapture before (or witho
   } finally {
     h.cleanup();
   }
+});
+
+test('Sidecar pen lift: capture loss shortly before up preserves the endpoint and counts each stroke once', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = createEngineHarness({ width: 320, height: 320 });
+  t.after(() => h.cleanup());
+  const { engine, displayCanvas } = h;
+  engine.setBrushSize(4);
+  engine.setPressureAffectsSize(true);
+  for (let i = 1; i <= 6; i++) {
+    const y = i * 40;
+    const send = (type, x, extra = {}, target = displayCanvas) =>
+      target.dispatchEvent(makePointerEvent(type, { pointerId: 2, clientX: x, clientY: y, ...extra }));
+    send('pointerdown', 40, { pressure: 0.1 });
+    send('pointermove', 150, { pressure: 0.8 });
+    if ([1, 3, 5, 6].includes(i)) {
+      send('lostpointercapture', 158, { pressure: 0, bubbles: true });
+      send('pointermove', 250, { buttons: 0, pressure: 0 });
+      send('pointerup', 250, { pointerId: 7, pressure: 0 });
+      t.mock.timers.tick(i === 6 ? 2 : 3);
+    }
+    send('pointerup', 160, { pressure: 0 }, i === 5 ? mockWindow : displayCanvas);
+    assert.equal(engine.getState().isDrawing, false);
+    const img = engine.getActiveLayerImageData();
+    assert.ok(getPixel(img, 159, y)[3] > 0, 'lift endpoint was painted');
+    assert.equal(getPixel(img, 211, y)[3], 0, 'hover never painted');
+  }
+  t.mock.timers.tick(100);
+  const pen = engine.diagnostics.getSnapshot().pointerStats.pen;
+  assert.equal(pen.lostCaptureCount, 4);
+  assert.equal(pen.upAfterInterruptCount, 0);
+  assert.deepEqual([pen.downCount, pen.upCount, engine.history.undoCount], [6, 6, 6]);
+  assert.deepEqual(pen.strokes, {
+    started: 6, endedNormal: 6, endedInterrupted: 0, active: 0, interruptReasons: {},
+  });
+});
+
+test('Sidecar pen lift: missing, late or distant up cannot connect strokes or double commit', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = createEngineHarness();
+  t.after(() => h.cleanup());
+  const { engine, displayCanvas } = h;
+  const send = (type, x, extra = {}) => displayCanvas.dispatchEvent(
+    makePointerEvent(type, { clientX: x, clientY: 80, pressure: 0, ...extra })
+  );
+  const start = (pointerType = 'pen') => {
+    send('pointerdown', 20, { pressure: 0.5, pointerType });
+    send('lostpointercapture', 20, { pointerType });
+  };
+
+  start();
+  t.mock.timers.tick(50);
+  assert.equal(engine.getState().isDrawing, false);
+  send('pointerup', 21);
+  start();
+  send('pointerup', 200);
+  start();
+  send('pointercancel', 20);
+  start();
+  mockWindow.dispatchEvent({ type: 'blur' });
+  start('mouse');
+  assert.equal(engine.getState().isDrawing, false, 'mouse capture loss remains immediate');
+  start();
+  send('pointerdown', 200, { pressure: 0.5 });
+  t.mock.timers.tick(50);
+  assert.equal(engine.getState().isDrawing, true, 'previous timeout cannot end a new stroke');
+  send('pointerup', 205);
+  assert.equal(getPixel(engine.getActiveLayerImageData(), 100, 80)[3], 0);
+  start();
+  h.cleanup();
+  t.mock.timers.tick(50);
+  assert.equal(engine.history.undoCount, 8);
+  const pen = engine.diagnostics.getSnapshot().pointerStats.pen;
+  assert.equal(pen.strokes.endedNormal, 1);
+  assert.equal(pen.strokes.endedInterrupted, 6);
+  assert.equal(pen.upAfterInterruptCount, 2);
 });
 
 test('4. Chrome downCount > upCount cause B: buttons === 0 hover pointermove after missed pointerup', () => {

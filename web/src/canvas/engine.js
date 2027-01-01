@@ -34,6 +34,10 @@ import {
 import { PaletteStore } from './paletteStore.js';
 import { SemanticMaskBuffer } from './semanticMask.js';
 
+// Sidecar on Chrome can release capture 2–3 ms before pointerup, a few CSS pixels apart.
+const PEN_LIFT_WAIT_MS = 24;
+const PEN_LIFT_RADIUS_PX = 8;
+
 export const TOOLS = Object.freeze({
   BRUSH: 'brush',
   ERASER: 'eraser',
@@ -136,6 +140,7 @@ export class CanvasEngine {
     this.showSemanticOverlay = false;
 
     // Active interaction state
+    this._pendingPenLift = null;
     this._activeStroke = null;
     this._activePointerId = null;
     this._activeStrokeSawButtons = false;
@@ -1247,7 +1252,11 @@ export class CanvasEngine {
       return;
     }
 
-    if (!this._activeStroke || e.pointerId !== this._activePointerId) {
+    // Capture has already ended. Never extend a stroke along a hover path.
+    if (this._pendingPenLift && e.pointerId === this._activePointerId && e.buttons > 0) {
+      this.interruptActiveStroke('lostpointercapture');
+    }
+    if (this._pendingPenLift || !this._activeStroke || e.pointerId !== this._activePointerId) {
       this.diagnostics.recordPointerEvent('pointermove', e, topCanvasPos, { isDrawing: false });
       if (this.showCursorPreview) {
         this.scheduleRender();
@@ -1337,6 +1346,15 @@ export class CanvasEngine {
       });
       this._releasePointerCaptureSafe(pid);
       return;
+    }
+
+    const lift = this._pendingPenLift;
+    if (lift && e.pointerId === this._activePointerId) {
+      const distance = Math.hypot(e.clientX - lift.x, e.clientY - lift.y);
+      if (e.pointerType !== 'pen' || distance > PEN_LIFT_RADIUS_PX ||
+          e.timeStamp - lift.timeStamp > PEN_LIFT_WAIT_MS) {
+        this.interruptActiveStroke('lostpointercapture');
+      }
     }
 
     if (!this._activeStroke || e.pointerId !== this._activePointerId) {
@@ -1450,6 +1468,18 @@ export class CanvasEngine {
       role: 'stroke',
       strokeId,
     });
+    // Keep the raw capture-loss event, but let an imminent pen up supply the final
+    // sample. A missing up must still commit exactly once as an interruption.
+    if (this._activeStroke.pointerType === 'pen' && e.pointerType === 'pen' &&
+        e.buttons === 0 && e.pressure === 0) {
+      if (this._pendingPenLift) return;
+      const lift = { x: e.clientX, y: e.clientY, timeStamp: e.timeStamp };
+      this._pendingPenLift = lift;
+      lift.timer = setTimeout(() => {
+        if (this._pendingPenLift === lift) this.interruptActiveStroke('lostpointercapture');
+      }, PEN_LIFT_WAIT_MS);
+      return;
+    }
     this.interruptActiveStroke('lostpointercapture');
   }
 
@@ -1471,6 +1501,10 @@ export class CanvasEngine {
   }
 
   _finalizeActiveStroke(reason, { interrupted = false } = {}) {
+    if (this._pendingPenLift) {
+      clearTimeout(this._pendingPenLift.timer);
+      this._pendingPenLift = null;
+    }
     const stroke = this._activeStroke;
     const meta = this._currentStrokeMeta;
     this._activeStroke = null;
