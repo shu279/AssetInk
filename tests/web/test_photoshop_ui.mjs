@@ -1090,6 +1090,7 @@ test('Rasterize commits the visible, current preview of the active layer in one 
     const button = doc.getElementById('btn-rasterize');
     assert.ok(button?.closest('.topbar'));
     assert.ok(button.classList.contains('btn-icon'));
+    assert.equal(button.classList.contains('btn-primary'), false);
     assert.equal(button.getAttribute('aria-label'), 'Rasterize');
     assert.equal(button.querySelector('svg').getAttribute('aria-hidden'), 'true');
     assert.equal(button.textContent.trim(), '');
