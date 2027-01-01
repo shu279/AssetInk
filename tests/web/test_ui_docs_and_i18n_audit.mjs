@@ -616,6 +616,8 @@ test('Zero stale references to removed panel-toggle controls, status bar, or obs
     'btn-lasso-delete',
     'btn-zoom-in',
     'btn-zoom-out',
+    'btn-zoom-reset',
+    'btn-zoom-fit',
     'editor-btn-ref-choose',
     'btn-ref-choose',
     'btn-material-ref',
@@ -748,7 +750,8 @@ test('web/help.html documents current main tools, Studio tabs, #153-#172 UI upda
     'above the transform frame',
     '15°',
     'trackpad pinch',
-    'Fit to Screen',
+    '<kbd>0</kbd> for Fit to Screen',
+    'zoom percentage appears briefly',
     'Selection Delete',
     'click the <strong>Eraser</strong> button',
     'without dragging to deselect',
@@ -879,10 +882,9 @@ test('web/help.html documents current main tools, Studio tabs, #153-#172 UI upda
     'connectionPanel.js #editor-btn-ref-clear must render top-right "×" button (#155)'
   );
 
-  // #161: Topbar keeps 100% reset and Fit to Screen without zoom-in/zoom-out magnifier buttons
-  assert.match(indexHtml, /id="btn-zoom-reset"/, 'web/index.html must keep #btn-zoom-reset (#161)');
-  assert.match(indexHtml, /id="btn-zoom-fit"/, 'web/index.html must keep #btn-zoom-fit (#161)');
-  assert.equal(/id="btn-zoom-(?:in|out)"/.test(indexHtml), false, 'web/index.html must omit #btn-zoom-in/#btn-zoom-out (#161)');
+  // Zoom feedback belongs to the viewport, not the toolbar.
+  assert.doesNotMatch(indexHtml, /id="btn-zoom-(?:in|out|reset|fit)"/);
+  assert.match(indexHtml, /id="canvas-viewport"[^>]*>\s*<canvas[^>]*><\/canvas>\s*<span id="zoom-indicator"[^>]*hidden/);
 
   // #162 & #165: Brush & Fill and Diagnostics button live inside #inspector-sidebar (Palette), not .topbar
   const topbarSection = indexHtml.match(/<header class="topbar"[\s\S]*?<\/header>/)?.[0] || '';
@@ -947,6 +949,8 @@ test('web/help.html documents current main tools, Studio tabs, #153-#172 UI upda
     'btn-lasso-delete',
     'btn-zoom-in',
     'btn-zoom-out',
+    'btn-zoom-reset',
+    'btn-zoom-fit',
     'editor-btn-ref-choose',
   ];
   for (const stale of forbiddenHelpRefs) {
