@@ -621,7 +621,7 @@ export class ProjectSessionCoordinator {
           const thumb =
             pass === 0 && thumbnailDataUrl !== undefined
               ? thumbnailDataUrl
-              : this._captureCurrentThumbnail();
+              : this.captureCurrentThumbnail();
 
           const saved = await this._library.saveProject(targetProjectId, {
             name: pass === 0 ? name : undefined,
@@ -1031,7 +1031,7 @@ export class ProjectSessionCoordinator {
     );
   }
 
-  _captureCurrentThumbnail() {
+  captureCurrentThumbnail() {
     if (this._captureThumbnail) {
       return this._captureThumbnail({
         projectId: this._activeProjectId,

@@ -1133,7 +1133,7 @@ export function createAssetInkApp(root = document, options = {}) {
         const created = await projectLibrary.createProject({
           name: resolvedName,
           projectData,
-          thumbnailDataUrl: projectSession._captureCurrentThumbnail() || null,
+          thumbnailDataUrl: projectSession.captureCurrentThumbnail() || null,
         });
         scratchSaving = false;
         scratchSaveError = null;

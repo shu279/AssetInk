@@ -8,7 +8,7 @@
  *    (thumbnail, project name, last updated timestamp), New / Open / Rename / Duplicate /
  *    Delete-with-exact-name-confirmation (preserving disk `.assetink.json` files), and
  *    `.assetink.json` import/export + corrupt file error safety.
- * 2. Top-left AssetInk brand button (#btn-project-menu) -> Main Menu -> Return to Editor
+ * 2. Top-left AssetInk brand button (#btn-project-menu) -> Main Menu -> project card
  *    preserving live canvas pixels/layers/prompts, flushing pending edits, and triggering
  *    0 GPU disconnects, 0 stops, and 0 starts/reconnects across Menu <-> Editor & project switches.
  * 3. Auto-save status indicator in Editor topbar & Main Menu (`Saving...` -> `Saved`, and
@@ -893,8 +893,38 @@ test('Main Menu mounts on startup with Editor underneath and supports New, Open,
 });
 
 // =============================================================================
-// 2. Top-Left Brand Button -> Main Menu -> Return to Editor + 0 GPU Disconnects
+// 2. Top-Left Brand Button -> Main Menu -> project card + 0 GPU Disconnects
 // =============================================================================
+
+test('Only a visited canvas gets an Unsaved card, with no blank project created in storage', async () => {
+  await withMockProjectMenuApp({}, async ({ app, doc, libraryStore }) => {
+    const grid = doc.getElementById('project-card-grid');
+    const count = doc.getElementById('menu-project-count');
+    assert.equal(doc.getElementById('btn-menu-return-editor'), null);
+    assert.equal(doc.getElementById('btn-menu-export-backup'), null);
+    assert.equal(count.textContent, '0 projects');
+    assert.ok(doc.getElementById('menu-save-bar').classList.contains('is-hidden'));
+    doc.getElementById('btn-menu-server-settings').click();
+    assert.equal(doc.getElementById('topbar-save-text').textContent, 'Unsaved');
+    await app.returnToProjectMenu();
+    await app.projectMenu.refreshProjects();
+    assert.equal(count.textContent, '1 project');
+    assert.equal(grid.querySelector('.project-card-active-badge').textContent, 'Unsaved');
+    assert.equal(grid.querySelector('.project-card-name').textContent, 'Untitled Project');
+    assert.equal(grid.querySelector('.project-card-updated'), null);
+    assert.ok(doc.getElementById('project-menu-empty').classList.contains('is-hidden'));
+    assert.equal((await libraryStore.listProjects()).length, 0);
+    grid.querySelector('.project-card-actions').querySelector('[data-action="open"]').click();
+    assert.equal(app.projectSession.view, WORKSPACE_VIEWS.EDITOR);
+    app.engine.addLayer();
+    await app.returnToProjectMenu();
+    await app.projectMenu.refreshProjects();
+    assert.equal((await libraryStore.listProjects()).length, 1);
+    assert.equal(count.textContent, '1 project');
+    assert.equal(grid.querySelector('.project-card-active-badge').textContent, 'Active');
+    assert.ok(grid.querySelector('[data-action="rename"]'));
+  });
+});
 
 test('Only the icon needs a library hint; project names and labeled buttons speak for themselves', async () => {
   await withMockProjectMenuApp({}, async ({ app, doc }) => {
@@ -904,7 +934,7 @@ test('Only the icon needs a library hint; project names and labeled buttons spea
     assert.equal(icon.getAttribute('data-tooltip-desc'), null);
 
     for (const id of [
-      'active-project-name', 'btn-menu-return-editor', 'btn-menu-new-project',
+      'active-project-name', 'btn-menu-new-project',
       'btn-menu-import', 'btn-menu-server-settings', 'topbar-save-pill', 'menu-save-pill',
     ]) {
       const control = doc.getElementById(id);
@@ -923,11 +953,12 @@ test('Only the icon needs a library hint; project names and labeled buttons spea
     name.click();
     await flushMicrotasks();
     assert.equal(app.projectSession.view, WORKSPACE_VIEWS.MENU);
-    assert.equal(doc.getElementById('menu-active-project-label').textContent, 'Crystal Sword');
+    assert.equal(doc.querySelector('.project-card-name').textContent, 'Crystal Sword');
+    assert.ok(doc.getElementById('menu-save-bar').classList.contains('is-hidden'));
   });
 });
 
-test('Top-left AssetInk brand icon -> Main Menu -> Return to Editor preserves live artwork and triggers 0 GPU disconnects/stops/starts', async () => {
+test('Top-left AssetInk brand icon -> Main Menu -> project card preserves live artwork and triggers 0 GPU disconnects/stops/starts', async () => {
   let connectCount = 0;
   let disconnectCount = 0;
   let stopGenCount = 0;
@@ -1015,8 +1046,8 @@ test('Top-left AssetInk brand icon -> Main Menu -> Return to Editor preserves li
       assert.equal(conn.isConnected(), true, 'GPU connection remains live on Main Menu');
       assert.equal(conn.getConnectionEpoch(), epochBefore);
 
-      // Click Return to Editor -> resumes live artwork with zero data loss and 0 GPU transitions
-      doc.getElementById('btn-menu-return-editor').click();
+      // Click the thumbnail -> resumes live artwork with zero data loss and 0 GPU transitions
+      doc.querySelector('.project-card-thumb-btn').click();
       assert.equal(app.projectSession.view, WORKSPACE_VIEWS.EDITOR);
       assert.equal(doc.getElementById('project-menu-view').classList.contains('is-hidden'), true);
       assert.equal(app.layerStore.getLayers().length, layerCountBefore);
@@ -1138,6 +1169,21 @@ test('Auto-save indicator shows Saving... -> Saved, and on Save failed NEVER sho
       assert.equal(backupObj.palette.globalPrompt, 'golden phoenix crest shield');
       assert.equal(backupObj.layers.length, 2);
       assert.equal(inspectForForbiddenSecrets(backupObj).clean, true);
+
+      // One live card replaces the older stored version until the write succeeds.
+      const activeId = app.projectSession.activeProjectId;
+      await app.returnToProjectMenu();
+      await app.projectMenu.refreshProjects();
+      const grid = doc.getElementById('project-card-grid');
+      assert.equal(grid.querySelectorAll('.project-card').length, 1);
+      assert.equal(grid.querySelector('.project-card').getAttribute('data-project-id'), activeId);
+      assert.equal(grid.querySelector('.project-card-active-badge').textContent, 'Unsaved');
+      assert.match(grid.querySelector('.project-card-dims').textContent, /2 layers/);
+      assert.equal(grid.querySelector('[data-action="export"]'), null);
+      grid.querySelector('.project-card-thumb-btn').click();
+      assert.equal(app.projectSession.view, WORKSPACE_VIEWS.EDITOR);
+      assert.equal(app.paletteStore.globalPrompt, 'golden phoenix crest shield');
+      assert.equal(app.layerStore.getLayers().length, 2);
 
       // 3. Free storage and click Retry -> recovers cleanly to "Saved" and hides recovery buttons
       shouldFailPut = false;
@@ -1265,7 +1311,8 @@ test('Shared GPU status (starting / connected / stopped, elapsed, cost) and Stop
       doc.getElementById('input-new-project-name').value = 'Offline Gem';
       await app.projectMenu.submitNewProject();
       await app.returnToProjectMenu();
-      doc.getElementById('btn-menu-return-editor').click();
+      doc.querySelector('.project-card-actions').querySelector('[data-action="open"]').click();
+      assert.equal(app.projectSession.view, WORKSPACE_VIEWS.EDITOR);
 
       assert.equal(startCalls, 0, 'Opening projects & switching views must NEVER auto-restart GPU');
       assert.equal(app.connectionManager.connectionState, CONNECTION_STATES.DISCONNECTED);
@@ -1335,7 +1382,7 @@ test('web/src/editor/index.js exposes cancelPendingRequests() & resetForProjectS
 // 6. Startup Scratch Canvas Auto-Create, Cross-Project Guard, & Manual GPU Sync
 // =============================================================================
 
-test('Startup Return to Editor auto-persists first edit on Menu return, isolates identical layer_01 across Potion -> Gem switch, and syncs manual ConnectionManager Stop GPU', async () => {
+test('Startup scratch canvas auto-persists first edit on Menu return, isolates identical layer_01 across Potion -> Gem switch, and syncs manual ConnectionManager Stop GPU', async () => {
   await withMockProjectMenuApp(
     {
       studioSession: null,
@@ -1350,9 +1397,9 @@ test('Startup Return to Editor auto-persists first edit on Menu return, isolates
       },
     },
     async ({ app, doc, libraryStore, advanceClockMs }) => {
-      // 1. Fresh startup: Return to Editor directly -> edit -> click brand icon -> auto-persisted in library!
+      // Open the scratch canvas through the Server tab, then edit and return to the library.
       assert.equal((await libraryStore.listProjects()).length, 0);
-      doc.getElementById('btn-menu-return-editor').click();
+      doc.getElementById('btn-menu-server-settings').click();
       assert.equal(app.projectSession.view, WORKSPACE_VIEWS.EDITOR);
 
       app.paletteStore.setGlobalPrompt('initial scratch sketch');
@@ -1450,7 +1497,7 @@ test('Startup scratch auto-persistence coalesces mid-flight edits during async c
       firstPutGate = { notifyEntered, waitForRelease };
 
       // Enter Editor on fresh startup scratch canvas (activeProjectId === null)
-      doc.getElementById('btn-menu-return-editor').click();
+      doc.getElementById('btn-menu-server-settings').click();
       assert.equal(app.projectSession.view, WORKSPACE_VIEWS.EDITOR);
       assert.equal(app.projectSession.activeProjectId, null);
 
@@ -1513,7 +1560,7 @@ test('Startup scratch QuotaExceededError surfaces "Save failed" (never "Saved") 
       const btnMenuBackup = doc.getElementById('btn-menu-save-backup');
 
       // 1. Enter Editor on startup scratch canvas and edit while storage throws QuotaExceededError
-      doc.getElementById('btn-menu-return-editor').click();
+      doc.getElementById('btn-menu-server-settings').click();
       app.paletteStore.setGlobalPrompt('unsaved scratch artwork');
       await flushMicrotasks();
 
@@ -1557,6 +1604,22 @@ test('Startup scratch QuotaExceededError surfaces "Save failed" (never "Saved") 
       assert.equal(toolEv.defaultPrevented, false, 'Editor shortcuts must not fire when Main Menu has focus');
       assert.equal(app.engine.activeTool, prevTool);
 
+      const grid = doc.getElementById('project-card-grid');
+      assert.equal((await libraryStore.listProjects()).length, 0);
+      assert.equal(doc.getElementById('menu-project-count').textContent, '1 project');
+      assert.equal(grid.querySelector('.project-card-active-badge').textContent, 'Unsaved');
+      assert.match(grid.querySelector('.project-card-thumb').getAttribute('src'), /^data:image\/png/);
+      assert.equal(grid.querySelector('[data-action="delete"]'), null);
+      grid.querySelector('.project-card-thumb-btn').click();
+      assert.equal(app.projectSession.view, WORKSPACE_VIEWS.EDITOR);
+      assert.equal(app.projectSession.activeProjectId, null);
+      assert.equal(app.paletteStore.globalPrompt, 'unsaved scratch artwork');
+      assert.equal(app.layerStore.getLayers().length, 2);
+      await app.returnToProjectMenu();
+      assert.equal(putAttempts, attemptsAfterFirstFail);
+      btnMenuBackup.click();
+      assert.equal(JSON.parse(downloads.at(-1).jsonText).layers.length, 2);
+
       // 3. Free storage and click Main Menu Retry -> saves scratch project, transitions to Saved, renders card!
       shouldFailPut = false;
       btnMenuRetry.click();
@@ -1577,7 +1640,8 @@ test('Startup scratch QuotaExceededError surfaces "Save failed" (never "Saved") 
       const stored = await libraryStore.getProject(list[0].id);
       assert.equal(stored.project.palette.globalPrompt, 'unsaved scratch artwork');
       assert.equal(stored.project.layers.length, 2);
-      assert.equal(doc.getElementById('project-card-grid').querySelectorAll('.project-card').length, 1);
+      assert.equal(grid.querySelectorAll('.project-card').length, 1);
+      assert.equal(grid.querySelector('.project-card-active-badge').textContent, 'Active');
     }
   );
 });
