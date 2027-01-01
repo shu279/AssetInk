@@ -23,7 +23,7 @@ export function confirmation(s) {
   ].join('\n\n');
 }
 
-export function mountStudio({ panel, manager, autoPreview, layerStore }) {
+export function mountStudio({ panel, manager, autoPreview, layerStore, onAvailable }) {
   // Only the bundled, local Python server can opt in to cloud control.
   if (typeof window === 'undefined' || window.location?.hostname !== '127.0.0.1'
       || !panel?.prepend || !window.fetch) return () => {};
@@ -89,9 +89,9 @@ export function mountStudio({ panel, manager, autoPreview, layerStore }) {
     by('[data-time]').textContent = (off && s.seconds ? 'Last ' : '') + duration(s.seconds);
     by('[data-cost]').textContent = `≈ $${s.estimatedUsd.toFixed(2)}`;
     prices.textContent = `GPU ≈ $${s.hourlyUsd.toFixed(2)}/h · Disk ≈ $${s.diskMonthlyUsd}/mo`;
-    let hint = s.cached ? 'Model disk retained. Storage charges continue.' : 'First setup takes about 10 minutes.';
-    if (s.reason === 'idle') hint = 'Stopped after 30 minutes idle. Storage charges continue.';
-    if (s.reason === 'limit') hint = 'Session time limit reached. Storage charges continue.';
+    let hint = s.cached ? '' : 'First setup takes about 10 minutes.';
+    if (s.reason === 'idle') hint = 'Stopped after 30 minutes idle.';
+    if (s.reason === 'limit') hint = 'Session time limit reached.';
     if (!off) hint = 'You can keep drawing during setup.';
     if (ready) hint = `Idle stop in ${duration(s.remaining)} · Limit ${duration(Math.max(0, s.maxMinutes * 60 - s.seconds))}`;
     if (ready && !linked()) hint = attaching ? 'Connecting this canvas…' : 'GPU is running. Connect this canvas or stop the GPU.';
@@ -165,6 +165,7 @@ export function mountStudio({ panel, manager, autoPreview, layerStore }) {
         if (desired || endpoint) release();
       }
       display(s);
+      if (first) onAvailable?.();
       if (s.state === 'ready' && connecting) await attach(s);
     } catch {
       if (!disposed && latest) {

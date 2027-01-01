@@ -261,6 +261,13 @@ class MockElement {
     return child;
   }
 
+  prepend(child) {
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    this.children.unshift(child);
+    if (this.ownerDocument) this.ownerDocument._registerSubtree(child);
+  }
+
   removeChild(child) {
     const idx = this.children.indexOf(child);
     if (idx !== -1) {
@@ -1590,7 +1597,46 @@ test('Circular ? help button links to English white-theme web/help.html and pane
 // 6. Issues #80 & #91: Global Prompt Tab (Global Style Prompts + Style Reference) & Slimmed Server Tab
 // =============================================================================
 
-test('Global Prompt tab mounts #global-prompt-panel above #editor-ref-panel with dropzone, syncs #dock-ref-dot, and slims Server tab via collapsed details', async () => {
+test('Server keeps everyday controls visible and folds developer tools below the generation settings', async () => {
+  await withMockStudioApp({}, async ({ app, doc }) => {
+    const server = doc.getElementById('editor-connection-panel');
+    const developer = doc.getElementById('editor-developer-tools');
+    assert.equal(server.children.at(-1), developer);
+    assert.equal(developer.querySelector('summary').textContent, 'Developer Tools');
+    for (const id of [
+      'editor-epoch-badge', 'editor-btn-refresh-health', 'editor-server-mgmt', 'editor-server-info-details',
+      'editor-select-preview-mode', 'editor-autopreview-status', 'editor-btn-autopreview-tick',
+      'editor-metrics-details', 'editor-active-jobs', 'editor-gen-strength-steps', 'editor-test-details',
+    ]) {
+      assert.ok(developer.querySelector('#' + id), id);
+    }
+    const connect = doc.getElementById('editor-btn-connect');
+    assert.equal(connect.closest('details'), null);
+    app.editor.panels.onStudioAvailable();
+    assert.equal(developer.querySelector('#editor-btn-connect'), connect);
+    assert.ok(developer.querySelector('#editor-server-select'));
+    for (const id of ['editor-input-gen-strength', 'editor-error-connection', 'editor-error-generation']) {
+      assert.equal(doc.getElementById(id).closest('details'), null, id);
+    }
+    for (const detailsId of [
+      'editor-advanced-settings',
+      'editor-developer-tools',
+      'editor-server-info-details',
+      'editor-server-mgmt',
+      'editor-test-details',
+      'editor-metrics-details',
+    ]) {
+      const det = doc.getElementById(detailsId);
+      assert.ok(det && det.tagName === 'DETAILS', `#${detailsId} must be a <details> disclosure`);
+      assert.equal(det.open, false, `#${detailsId} must start collapsed in Server`);
+    }
+    assert.ok(doc.getElementById('editor-server-info-details').querySelector('#editor-server-info'));
+    assert.ok(doc.getElementById('editor-test-details').querySelector('#editor-btn-test-send'));
+    assert.ok(doc.getElementById('editor-test-details').querySelector('#editor-preview-card'));
+  });
+});
+
+test('Global Prompt tab mounts #global-prompt-panel above #editor-ref-panel with dropzone, syncs #dock-ref-dot, and keeps the reference image out of Server', async () => {
   const savedFileReader = globalThis.FileReader;
   const savedImage = globalThis.Image;
 
@@ -1637,21 +1683,6 @@ test('Global Prompt tab mounts #global-prompt-panel above #editor-ref-panel with
         'Global Style Prompts must appear BEFORE Style Reference in Global Prompt tab'
       );
       assert.equal(genSlot.querySelector('#editor-ref-section'), null, 'Reference section moved out of Server tab');
-
-      // Secondary Star AI tab sections are cleanly folded into collapsed <details> disclosures with IDs preserved
-      for (const detailsId of [
-        'editor-server-info-details',
-        'editor-server-mgmt',
-        'editor-test-details',
-        'editor-metrics-details',
-      ]) {
-        const det = doc.getElementById(detailsId);
-        assert.ok(det && det.tagName === 'DETAILS', `#${detailsId} must be a <details> disclosure`);
-        assert.equal(det.open, false, `#${detailsId} must start collapsed to keep Star AI tab clean`);
-      }
-      assert.ok(doc.getElementById('editor-server-info-details').querySelector('#editor-server-info'));
-      assert.ok(doc.getElementById('editor-test-details').querySelector('#editor-btn-test-send'));
-      assert.ok(doc.getElementById('editor-test-details').querySelector('#editor-preview-card'));
 
       // Drag-and-drop onto #editor-ref-dropzone highlights border, loads PNG into paletteStore, and lights up #dock-ref-dot
       assert.ok(dropzone, '#editor-ref-dropzone must exist');

@@ -70,6 +70,21 @@ test('Studio estimates account for setup and continuing disk charges', () => {
   }
 });
 
+for (const [scenario, overrides, note] of [
+  ['first setup', { cached: false }, 'First setup takes about 10 minutes.'],
+  ['saved model disk', {}, ''],
+  ['idle stop', { reason: 'idle' }, 'Stopped after 30 minutes idle.'],
+  ['time limit', { reason: 'limit' }, 'Session time limit reached.'],
+  ['startup error', { state: 'error', message: 'Quota unavailable.' }, 'Quota unavailable.'],
+]) {
+  test(`Studio keeps prices separate from the status note for ${scenario}`, async t => {
+    const e = editor(t, { initial: { ...off, cached: true, ...overrides } });
+    await flush();
+    assert.equal(e.box.querySelector('[data-note]').textContent, note);
+    assert.equal(e.box.querySelector('[data-prices]').textContent, 'GPU ≈ $4.05/h · Disk ≈ $13/mo');
+  });
+}
+
 test('Studio is hidden when cloud control is off', async t => {
   const e = editor(t, { initial: null });
   await flush();

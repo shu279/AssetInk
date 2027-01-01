@@ -366,7 +366,7 @@ export function mountEditorPanels({
   });
   setTooltipAttrs(statusPill, {
     title: 'Server Status',
-    desc: 'Click to open the Server panel',
+    desc: 'Click to open Server',
     placement: 'bottom',
   });
   const statusDot = createEl(doc, 'span', {
@@ -470,6 +470,17 @@ export function mountEditorPanels({
     attrs: { 'aria-label': 'Server' },
   });
 
+  function settingsGroup(id, label) {
+    const details = createEl(doc, 'details', { id, className: 'editor-details' });
+    details.appendChild(createEl(doc, 'summary', { className: 'editor-details-summary', text: label }));
+    const body = createEl(doc, 'div', { className: 'editor-details-body' });
+    details.appendChild(body);
+    return { details, body };
+  }
+
+  const developer = settingsGroup('editor-developer-tools', 'Developer Tools');
+  // Without Studio this is the user's primary way to connect.
+  const manualConnection = createEl(doc, 'div', { className: 'editor-controls-stack' });
   const headerRow = createEl(doc, 'div', { className: 'panel-header-row' });
   headerRow.appendChild(createEl(doc, 'h2', { className: 'panel-title', text: 'Server' }));
   const epochBadge = createEl(doc, 'span', {
@@ -482,8 +493,7 @@ export function mountEditorPanels({
       'data-tooltip-placement': 'left',
     },
   });
-  headerRow.appendChild(epochBadge);
-  panelEl.appendChild(headerRow);
+  manualConnection.appendChild(headerRow);
 
   // Server selector & connect/disconnect controls
   const selectWrap = createEl(doc, 'div', { className: 'editor-field-block' });
@@ -499,7 +509,7 @@ export function mountEditorPanels({
     className: 'editor-select',
   });
   selectWrap.appendChild(serverSelect);
-  panelEl.appendChild(selectWrap);
+  manualConnection.appendChild(selectWrap);
 
   const connBtnRow = createEl(doc, 'div', { className: 'editor-btn-row' });
   const btnConnect = createEl(doc, 'button', {
@@ -535,8 +545,8 @@ export function mountEditorPanels({
   connBtnRow.appendChild(btnConnect);
   connBtnRow.appendChild(btnReconnect);
   connBtnRow.appendChild(btnDisconnect);
-  connBtnRow.appendChild(btnRefreshHealth);
-  panelEl.appendChild(connBtnRow);
+  manualConnection.appendChild(connBtnRow);
+  panelEl.appendChild(manualConnection);
 
   // Collapsible server URL CRUD form
   const mgmtDetails = createEl(doc, 'details', {
@@ -625,7 +635,7 @@ export function mountEditorPanels({
   serverForm.appendChild(urlErrorEl);
   serverForm.appendChild(formBtnRow);
   mgmtDetails.appendChild(serverForm);
-  panelEl.appendChild(mgmtDetails);
+  developer.body.appendChild(mgmtDetails);
 
   // Collapsible Server Info & Capabilities disclosure (keeps Server tab concise)
   const serverInfoDetails = createEl(doc, 'details', {
@@ -675,8 +685,12 @@ export function mountEditorPanels({
     text: 'Preview ignores negative prompts.',
   });
   infoBox.appendChild(negPromptNoteEl);
+  const infoActions = createEl(doc, 'div', { className: 'editor-btn-row' });
+  infoActions.appendChild(epochBadge);
+  infoActions.appendChild(btnRefreshHealth);
+  infoBox.appendChild(infoActions);
   serverInfoDetails.appendChild(infoBox);
-  panelEl.appendChild(serverInfoDetails);
+  developer.body.appendChild(serverInfoDetails);
 
   // --- Distinct Error & Cancellation Banners ---
   const connErrorBanner = createEl(doc, 'div', {
@@ -736,7 +750,7 @@ export function mountEditorPanels({
   panelEl.appendChild(cancelNoticeBanner);
 
   // --- Separate Auto-Preview Pause vs Active Stop Controls ---
-  panelEl.appendChild(
+  developer.body.appendChild(
     createEl(doc, 'div', { className: 'editor-subhead', text: 'Auto-Preview & Job Control' })
   );
 
@@ -890,7 +904,7 @@ export function mountEditorPanels({
   autoPreviewBox.appendChild(metricsDetails);
   controlsStack.appendChild(autoPreviewBox);
 
-  panelEl.appendChild(controlsStack);
+  developer.body.appendChild(controlsStack);
 
   // --- Generation Strength Control (Issue #74 — strictly separate from Style Reference) ---
   const genStrengthSection = createEl(doc, 'div', {
@@ -943,7 +957,7 @@ export function mountEditorPanels({
 
   const genStrengthStepsBadge = createEl(doc, 'div', {
     id: 'editor-gen-strength-steps',
-    className: 'badge badge-muted editor-mono',
+    className: 'editor-autopreview-status editor-mono',
     text: 'Default · Preview 3/6 · Finish 13/25 steps',
   });
   const genStrengthWarnEl = createEl(doc, 'p', {
@@ -1118,12 +1132,14 @@ export function mountEditorPanels({
 
   genStrengthSection.appendChild(genStrengthHead);
   genStrengthSection.appendChild(genStrengthRow);
-  genStrengthSection.appendChild(genStrengthStepsBadge);
   genStrengthSection.appendChild(genStrengthWarnEl);
-  genStrengthSection.appendChild(interiorAlphaWrap);
-  genStrengthSection.appendChild(synthesisModeWrap);
-  genStrengthSection.appendChild(cropDetailWrap);
+  const advanced = settingsGroup('editor-advanced-settings', 'Advanced Settings');
+  advanced.body.appendChild(interiorAlphaWrap);
+  advanced.body.appendChild(synthesisModeWrap);
+  advanced.body.appendChild(cropDetailWrap);
+  genStrengthSection.appendChild(advanced.details);
   panelEl.appendChild(genStrengthSection);
+  if (genSettings) previewModeWrap.appendChild(genStrengthStepsBadge);
 
   // --- 3. Dedicated Style Reference Image Panel (mounted in `reference` slot when available) ---
   const hasReferenceSlot = Boolean(app && app.slots && app.slots.reference);
@@ -1364,7 +1380,8 @@ export function mountEditorPanels({
   previewCard.appendChild(opacityRow);
   previewCard.appendChild(btnClearPreview);
   testDetails.appendChild(previewCard);
-  panelEl.appendChild(testDetails);
+  developer.body.appendChild(testDetails);
+  panelEl.appendChild(developer.details);
 
   // --- Form edit mode state ---
   let editingServerId = null;
@@ -2169,15 +2186,6 @@ export function mountEditorPanels({
     if (dockAiDot) {
       dockAiDot.className = `dock-status-dot ${badge.cls}`;
     }
-    const statusDesc = state.selectedServer
-      ? `${badge.text} · Endpoint: ${state.selectedServer.url} (epoch #${state.connectionEpoch}) — Click to open Server`
-      : `${badge.text} · No server selected — Click to open Server`;
-    setTooltipAttrs(statusPill, {
-      title: 'Server Status',
-      desc: statusDesc,
-      placement: 'bottom',
-    });
-
     const isPaused = Boolean(state.autoPreviewPaused);
     pauseSrLabel.textContent = isPaused ? 'Auto-Preview: Paused' : 'Auto-Preview: ON';
     pauseIconWrap.innerHTML = '';
@@ -2827,6 +2835,9 @@ export function mountEditorPanels({
     rasterizeButton,
     regenerateButton,
     panelEl,
+    onStudioAvailable() {
+      developer.body.prepend(manualConnection);
+    },
     refPanelEl: hasReferenceSlot ? refPanelEl : null,
     destroy() {
       panelDestroyed = true;
