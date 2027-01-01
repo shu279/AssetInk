@@ -14,6 +14,10 @@ Verifies `experiments/compare_preview_detail.py`:
   3. Individual PNG path + SHA-256 artifact tracking in `manifest["artifacts"]`
      (`png_files` and `sha256`) and per-condition `output_sha256`, matching every
      `.png` written on disk 1-to-1 while preserving backward-compatible string keys.
+  4. Opt-in fast non-LCM high-CFG preview conditions (`nonlcm_dpmpp_s8_cfg5_str065_512`,
+     `nonlcm_dpmpp_s10_cfg5_str070_512`, `nonlcm_dpmpp_s10_cfg5_str075_512`) using
+     `DPMSolverMultistepScheduler` (Karras sigmas), `CFG=5.0`, Full SDXL VAE, and
+     clean zero-reload LCM-LoRA disable/re-enable + scheduler switching.
 
 Run standalone:
     PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest tests/experiments/test_preview_detail_sweep.py -v
@@ -38,6 +42,7 @@ from unittest import mock
 from experiments.compare_preview_detail import (
     BASELINE_CONDITION_ID,
     DiffusersPreviewDetailBackend,
+    NONLCM_PREVIEW_CONDITION_IDS,
     PreviewDetailConfig,
     STRENGTH_SWEEP_CONDITION_IDS,
     _build_arg_parser,
@@ -48,7 +53,7 @@ from experiments.compare_preview_detail import (
     run_preview_detail_benchmark,
     validate_preview_detail_config,
 )
-from experiments.sdxl_baseline import EXIT_OK, ValidationError
+from experiments.sdxl_baseline import EXIT_OK, EXIT_RUNTIME_ERROR, ValidationError
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "experiments" / "compare_preview_detail.py"
@@ -205,6 +210,100 @@ class TestStrengthSweepMatrixAndValidation(unittest.TestCase):
         self.assertIn("--include-strength-sweep", proc.stdout)
 
 
+class TestNonLcmPreviewSweepMatrixAndValidation(unittest.TestCase):
+    def test_nonlcm_conditions_opt_in_and_match_exact_specs(self) -> None:
+        default_conds = build_detail_sweep_conditions()
+        strength_conds = build_detail_sweep_conditions(include_strength_sweep=True)
+        nonlcm_conds = build_detail_sweep_conditions(include_nonlcm_preview_sweep=True)
+        all_conds = build_detail_sweep_conditions(
+            full_steps_cfg_grid=True,
+            include_strength_sweep=True,
+            include_nonlcm_preview_sweep=True,
+        )
+
+        # Default and strength-sweep matrices remain 100% unchanged
+        self.assertEqual(len(default_conds), 11)
+        self.assertEqual(len(strength_conds), 11 + len(STRENGTH_SWEEP_CONDITION_IDS))
+        self.assertEqual(len(nonlcm_conds), 11 + len(NONLCM_PREVIEW_CONDITION_IDS))
+        self.assertEqual(
+            len(all_conds),
+            17 + len(STRENGTH_SWEEP_CONDITION_IDS) + len(NONLCM_PREVIEW_CONDITION_IDS),
+        )
+
+        default_ids = {c.condition_id for c in default_conds}
+        strength_ids = {c.condition_id for c in strength_conds}
+        for cid in NONLCM_PREVIEW_CONDITION_IDS:
+            self.assertNotIn(cid, default_ids)
+            self.assertNotIn(cid, strength_ids)
+
+        self.assertEqual(
+            NONLCM_PREVIEW_CONDITION_IDS,
+            (
+                "nonlcm_dpmpp_s8_cfg5_str065_512",
+                "nonlcm_dpmpp_s10_cfg5_str070_512",
+                "nonlcm_dpmpp_s10_cfg5_str075_512",
+            ),
+        )
+
+        expected_specs = {
+            "nonlcm_dpmpp_s8_cfg5_str065_512": (8, 0.65, 5),
+            "nonlcm_dpmpp_s10_cfg5_str070_512": (10, 0.70, 7),
+            "nonlcm_dpmpp_s10_cfg5_str075_512": (10, 0.75, 7),
+        }
+        by_id = {c.condition_id: c for c in nonlcm_conds}
+        cfg = PreviewDetailConfig()
+        for cid, (exp_steps, exp_strength, exp_eff) in expected_specs.items():
+            cond = by_id[cid]
+            self.assertEqual(cond.role, "preview")
+            self.assertEqual(cond.size_tier, "base")
+            self.assertEqual(cond.resolve_size(cfg), 512)
+            self.assertEqual(cond.num_inference_steps, exp_steps)
+            self.assertEqual(cond.strength_override, exp_strength)
+            self.assertEqual(cond.resolve_strength(cfg), exp_strength)
+            self.assertEqual(int(cond.num_inference_steps * cond.resolve_strength(cfg)), exp_eff)
+            self.assertEqual(cond.guidance_scale, 5.0)
+            self.assertEqual(cond.vae_kind, "full")
+            self.assertFalse(cond.use_lcm_lora)
+            self.assertEqual(cond.scheduler, "dpmpp_2m_karras")
+            self.assertIn("nonlcm_preview", cond.sweep_groups)
+
+    def test_validate_config_allows_named_nonlcm_conditions_without_flag(self) -> None:
+        cfg = PreviewDetailConfig(
+            include_nonlcm_preview_sweep=False,
+            conditions=(
+                BASELINE_CONDITION_ID,
+                *NONLCM_PREVIEW_CONDITION_IDS,
+            ),
+        )
+        selected = validate_preview_detail_config(cfg)
+        self.assertEqual(
+            [c.condition_id for c in selected],
+            [BASELINE_CONDITION_ID, *NONLCM_PREVIEW_CONDITION_IDS],
+        )
+        self.assertEqual(
+            [c.resolve_strength(cfg) for c in selected],
+            [0.55, 0.65, 0.70, 0.75],
+        )
+
+    def test_cli_help_exposes_include_nonlcm_preview_sweep_cleanly(self) -> None:
+        parser = _build_arg_parser()
+        default_args = parser.parse_args([])
+        self.assertFalse(default_args.include_nonlcm_preview_sweep)
+        opt_in_args = parser.parse_args(["--include-nonlcm-preview-sweep"])
+        self.assertTrue(opt_in_args.include_nonlcm_preview_sweep)
+
+        proc = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT_PATH), "--help"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr.strip(), "")
+        self.assertIn("--include-nonlcm-preview-sweep", proc.stdout)
+
+
 class TestHfRevisionProvenanceHelpers(unittest.TestCase):
     def test_stub_and_dry_run_revisions_strictly_none_even_with_cached_shas(self) -> None:
         base_sha = "a" * 40
@@ -331,6 +430,8 @@ class TestDryRunStrengthSweepAndArtifacts(unittest.TestCase):
         self.assertIs(manifest["real_gpu_verified"], False)
         self.assertIs(manifest["config"]["include_strength_sweep"], False)
         self.assertEqual(manifest["sweeps"]["strength_vae"], [])
+        self.assertIs(manifest["config"]["include_nonlcm_preview_sweep"], False)
+        self.assertEqual(manifest["sweeps"]["nonlcm_preview"], [])
 
         # CPU dry-run must keep all HF revisions strictly None even when CLI flags were passed
         self.assertIsNone(manifest["model_revision"])
@@ -348,6 +449,7 @@ class TestDryRunStrengthSweepAndArtifacts(unittest.TestCase):
 
         summary_text = (out_dir / "summary.md").read_text(encoding="utf-8")
         self.assertNotIn("Sweep 5:", summary_text)
+        self.assertNotIn("Sweep 6:", summary_text)
 
     def test_dry_run_include_strength_sweep_end_to_end_and_determinism(self) -> None:
         out_a = self.tmp_dir / "sweep_a"
@@ -472,6 +574,154 @@ class TestDryRunStrengthSweepAndArtifacts(unittest.TestCase):
         self.assertEqual(len(manifest["artifacts"]["png_files"]), 12)
         _assert_all_disk_pngs_recorded_with_sha256(self, out_dir, manifest)
 
+    def test_dry_run_nonlcm_conditions_via_cli_manifest_and_png_sha256(self) -> None:
+        out_a = self.tmp_dir / "nonlcm_a"
+        out_b = self.tmp_dir / "nonlcm_b"
+        cond_arg = ",".join((BASELINE_CONDITION_ID, *NONLCM_PREVIEW_CONDITION_IDS))
+
+        manifests: list[dict[str, Any]] = []
+        for out_dir in (out_a, out_b):
+            stdout_buf = io.StringIO()
+            old_stdout = sys.stdout
+            try:
+                sys.stdout = stdout_buf
+                code = preview_detail_cli_main(
+                    [
+                        "--dry-run",
+                        "--flat-output",
+                        "--base-size",
+                        "64",
+                        "--high-size",
+                        "64",
+                        "--repeats",
+                        "1",
+                        "--no-warmup",
+                        "--tile-size",
+                        "64",
+                        "--conditions",
+                        cond_arg,
+                        "--output-dir",
+                        str(out_dir),
+                        "--json-summary",
+                    ]
+                )
+            finally:
+                sys.stdout = old_stdout
+            self.assertEqual(code, EXIT_OK)
+            manifests.append(json.loads(stdout_buf.getvalue()))
+
+        manifest = manifests[0]
+        self.assertEqual(manifest["execution_mode"], "dry_run")
+        self.assertIs(manifest["real_gpu_verified"], False)
+        self.assertIs(manifest["config"]["include_nonlcm_preview_sweep"], False)
+        self.assertIsNone(manifest["model_revision"])
+        self.assertIsNone(manifest["resolved_model_revision"])
+        self.assertIsNone(manifest["auxiliary_model_revisions"]["lcm_lora_sdxl"]["revision"])
+        self.assertIs(manifest["auxiliary_model_revisions"]["lcm_lora_sdxl"]["loaded"], False)
+        self.assertIsNone(manifest["auxiliary_model_revisions"]["taesdxl"]["revision"])
+        self.assertIs(manifest["auxiliary_model_revisions"]["taesdxl"]["loaded"], False)
+        self.assertEqual(manifest["counts"], {"total": 4, "succeeded": 4, "failed": 0})
+        self.assertEqual(
+            manifest["sweeps"]["nonlcm_preview"],
+            [BASELINE_CONDITION_ID, *NONLCM_PREVIEW_CONDITION_IDS],
+        )
+
+        by_id = {c["condition_id"]: c for c in manifest["conditions"]}
+        expected_nonlcm = {
+            "nonlcm_dpmpp_s8_cfg5_str065_512": (8, 0.65, 5),
+            "nonlcm_dpmpp_s10_cfg5_str070_512": (10, 0.70, 7),
+            "nonlcm_dpmpp_s10_cfg5_str075_512": (10, 0.75, 7),
+        }
+        for cid, (exp_steps, exp_str, exp_eff) in expected_nonlcm.items():
+            rec = by_id[cid]
+            self.assertEqual(rec["status"], "ok")
+            self.assertEqual(rec["num_inference_steps"], exp_steps)
+            self.assertEqual(rec["strength"], exp_str)
+            self.assertEqual(rec["effective_steps"], exp_eff)
+            self.assertEqual(rec["guidance_scale"], 5.0)
+            self.assertEqual(rec["vae_kind"], "full")
+            self.assertEqual(rec["vae_active"], "full")
+            self.assertFalse(rec["use_lcm_lora"])
+            self.assertFalse(rec["lora_active"])
+            self.assertEqual(rec["scheduler"], "dpmpp_2m_karras")
+            self.assertEqual(rec["scheduler_active"], "dpmpp_2m_karras")
+            self.assertEqual(rec["invariants"]["transparent_bg_changed_pixels"], 0)
+            self.assertEqual(rec["invariants"]["alpha_mismatched_pixels"], 0)
+            self.assertEqual(rec["invariants"]["adjacent_wood_bleed_l1"], 0.0)
+            self.assertEqual(rec["invariants"]["adjacent_metal_bleed_l1"], 0.0)
+
+        # Stub lace detail improves over baseline LCM and rises monotonically with steps/strength
+        base_hf = by_id[BASELINE_CONDITION_ID]["detail_report"]["summary"]["lace_high_freq_energy"]
+        hf_s8 = by_id["nonlcm_dpmpp_s8_cfg5_str065_512"]["detail_report"]["summary"][
+            "lace_high_freq_energy"
+        ]
+        hf_s10_70 = by_id["nonlcm_dpmpp_s10_cfg5_str070_512"]["detail_report"]["summary"][
+            "lace_high_freq_energy"
+        ]
+        hf_s10_75 = by_id["nonlcm_dpmpp_s10_cfg5_str075_512"]["detail_report"]["summary"][
+            "lace_high_freq_energy"
+        ]
+        self.assertGreater(hf_s8, base_hf)
+        self.assertGreater(hf_s10_70, hf_s8)
+        self.assertGreater(hf_s10_75, hf_s10_70)
+
+        # 2 inputs + 4 conditions * 3 passes + 1 contact sheet = 15 PNGs
+        self.assertEqual(len(manifest["artifacts"]["png_files"]), 15)
+        _assert_all_disk_pngs_recorded_with_sha256(self, out_a, manifest)
+        self.assertEqual(manifests[0]["artifacts"]["sha256"], manifests[1]["artifacts"]["sha256"])
+
+        summary_text = (out_a / "summary.md").read_text(encoding="utf-8")
+        self.assertIn(
+            "Sweep 6: Fast Non-LCM High-CFG Preview (DPM++ 2M Karras, Full VAE, 64x64)",
+            summary_text,
+        )
+        for cid in NONLCM_PREVIEW_CONDITION_IDS:
+            self.assertIn(cid, summary_text)
+
+    def test_dry_run_include_nonlcm_preview_sweep_flag_appends_opt_in_conditions(self) -> None:
+        out_dir = self.tmp_dir / "nonlcm_flag"
+        stdout_buf = io.StringIO()
+        old_stdout = sys.stdout
+        try:
+            sys.stdout = stdout_buf
+            code = preview_detail_cli_main(
+                [
+                    "--dry-run",
+                    "--flat-output",
+                    "--include-nonlcm-preview-sweep",
+                    "--base-size",
+                    "64",
+                    "--high-size",
+                    "64",
+                    "--repeats",
+                    "1",
+                    "--no-warmup",
+                    "--tile-size",
+                    "64",
+                    "--output-dir",
+                    str(out_dir),
+                    "--json-summary",
+                ]
+            )
+        finally:
+            sys.stdout = old_stdout
+
+        self.assertEqual(code, EXIT_OK)
+        manifest = json.loads(stdout_buf.getvalue())
+        self.assertIs(manifest["config"]["include_nonlcm_preview_sweep"], True)
+        self.assertEqual(manifest["counts"], {"total": 14, "succeeded": 14, "failed": 0})
+        self.assertEqual(
+            manifest["sweeps"]["nonlcm_preview"],
+            [
+                BASELINE_CONDITION_ID,
+                "vae_full_lcm_s6_cfg1p5_512",
+                *NONLCM_PREVIEW_CONDITION_IDS,
+            ],
+        )
+        # 2 inputs + 14 conditions * 3 passes + 1 contact sheet = 45 PNGs
+        self.assertEqual(len(manifest["artifacts"]["png_files"]), 45)
+        _assert_all_disk_pngs_recorded_with_sha256(self, out_dir, manifest)
+
 
 class TestMockedCudaDiffusersProvenanceAndStrengthSweep(unittest.TestCase):
     def setUp(self) -> None:
@@ -486,10 +736,14 @@ class TestMockedCudaDiffusersProvenanceAndStrengthSweep(unittest.TestCase):
         *,
         base_sha: str,
         tae_sha: str,
+        include_dpmpp_scheduler: bool = True,
     ) -> tuple[types.SimpleNamespace, types.SimpleNamespace, Any, dict[str, Any]]:
         trace: dict[str, Any] = {
+            "base_loads": 0,
             "taesdxl_loads": 0,
             "lora_loads": 0,
+            "lora_toggle_events": [],
+            "scheduler_builds": [],
             "scheduler_calls": [],
             "begin_indices": [],
             "vae_decode_kinds": [],
@@ -695,17 +949,19 @@ class TestMockedCudaDiffusersProvenanceAndStrengthSweep(unittest.TestCase):
             order = 1
             init_noise_sigma = 1.0
 
-            def __init__(self, name: str) -> None:
+            def __init__(self, name: str, *, use_karras_sigmas: bool = False) -> None:
                 self.name = name
+                self.use_karras_sigmas = use_karras_sigmas
                 self.config = {"num_train_timesteps": 1000}
                 self.timesteps: list[int] = []
 
             @classmethod
             def from_config(cls, cfg: dict[str, Any], **kwargs: Any) -> "FakeScheduler":
-                return cls(cls.__name__)
+                trace["scheduler_builds"].append((cls.__name__, dict(kwargs)))
+                return cls(cls.__name__, use_karras_sigmas=bool(kwargs.get("use_karras_sigmas", False)))
 
             def set_timesteps(self, n: int, device: str = "cuda") -> None:
-                trace["scheduler_calls"].append((self.name, n))
+                trace["scheduler_calls"].append((self.name, n, self.use_karras_sigmas))
                 step = max(1, 1000 // n)
                 self.timesteps = [1000 - i * step for i in range(n)]
 
@@ -734,6 +990,16 @@ class TestMockedCudaDiffusersProvenanceAndStrengthSweep(unittest.TestCase):
         class LCMScheduler(FakeScheduler):
             pass
 
+        class DPMSolverMultistepScheduler(FakeScheduler):
+            def step(
+                self,
+                model_output: FakeTensor,
+                t: Any,
+                sample: FakeTensor,
+                return_dict: bool = False,
+            ) -> tuple[FakeTensor]:
+                return (sample - model_output * 0.01,)
+
         class FakePipe:
             _commit_hash = base_sha
             vae_scale_factor = 8
@@ -745,9 +1011,12 @@ class TestMockedCudaDiffusersProvenanceAndStrengthSweep(unittest.TestCase):
                 self.image_processor = FakeImageProcessor()
                 self.config = types.SimpleNamespace(requires_aesthetics_score=False)
                 self.dtype = "fp16"
+                self.lora_enabled = False
+                self.active_adapters: list[str] = []
 
             @classmethod
             def from_pretrained(cls, model_id: str, **kwargs: Any) -> "FakePipe":
+                trace["base_loads"] += 1
                 return cls()
 
             def to(self, device: Any = None, dtype: Any = None) -> "FakePipe":
@@ -762,15 +1031,21 @@ class TestMockedCudaDiffusersProvenanceAndStrengthSweep(unittest.TestCase):
 
             def load_lora_weights(self, repo: str, **kwargs: Any) -> None:
                 trace["lora_loads"] += 1
+                self.lora_enabled = True
 
             def enable_lora(self) -> None:
-                return None
+                self.lora_enabled = True
+                trace["lora_toggle_events"].append(("enable",))
 
             def disable_lora(self) -> None:
-                return None
+                self.lora_enabled = False
+                trace["lora_toggle_events"].append(("disable",))
 
             def set_adapters(self, names: list[str], adapter_weights: list[float] | None = None) -> None:
-                return None
+                self.active_adapters = list(names)
+                trace["lora_toggle_events"].append(
+                    ("set_adapters", list(names), list(adapter_weights) if adapter_weights else None)
+                )
 
             def encode_prompt(
                 self,
@@ -826,13 +1101,16 @@ class TestMockedCudaDiffusersProvenanceAndStrengthSweep(unittest.TestCase):
                 _zeros(shape, 0.01), device=device, dtype=dtype
             ),
         )
-        diffusers_ns = types.SimpleNamespace(
-            StableDiffusionXLImg2ImgPipeline=FakePipe,
-            AutoencoderKL=FakePipe,
-            AutoencoderTiny=FakeAutoencoderTiny,
-            EulerDiscreteScheduler=EulerDiscreteScheduler,
-            LCMScheduler=LCMScheduler,
-        )
+        diffusers_kwargs: dict[str, Any] = {
+            "StableDiffusionXLImg2ImgPipeline": FakePipe,
+            "AutoencoderKL": FakePipe,
+            "AutoencoderTiny": FakeAutoencoderTiny,
+            "EulerDiscreteScheduler": EulerDiscreteScheduler,
+            "LCMScheduler": LCMScheduler,
+        }
+        if include_dpmpp_scheduler:
+            diffusers_kwargs["DPMSolverMultistepScheduler"] = DPMSolverMultistepScheduler
+        diffusers_ns = types.SimpleNamespace(**diffusers_kwargs)
         return torch_ns, diffusers_ns, FakePilMod, trace
 
     def test_mocked_a100_resolves_all_hf_revisions_strengths_and_png_sha256s(self) -> None:
@@ -965,6 +1243,274 @@ class TestMockedCudaDiffusersProvenanceAndStrengthSweep(unittest.TestCase):
         self.assertIn(lcm_sha, summary_text)
         self.assertIn(tae_sha, summary_text)
         self.assertIn("Sweep 5: Full SDXL VAE + Higher Preview Strength (32x32)", summary_text)
+
+    def test_mocked_a100_nonlcm_dpmpp_karras_and_lcm_roundtrip_zero_reload(self) -> None:
+        base_sha = "462165984030d82259a11f4367a4eed129e94a7b"
+        lcm_sha = "1" * 40
+        tae_sha = "2" * 40
+
+        hub_dir = self.tmp_dir / "hf_hub_nonlcm"
+        lcm_ref = hub_dir / "models--latent-consistency--lcm-lora-sdxl" / "refs" / "main"
+        lcm_ref.parent.mkdir(parents=True, exist_ok=True)
+        lcm_ref.write_text(lcm_sha + "\n", encoding="utf-8")
+
+        torch_ns, diffusers_ns, pil_mod, trace = self._build_fake_cuda_modules(
+            base_sha=base_sha,
+            tae_sha=tae_sha,
+        )
+        backend = DiffusersPreviewDetailBackend(
+            torch_module=torch_ns,
+            diffusers_module=diffusers_ns,
+            pil_image_module=pil_mod,
+        )
+        out_dir = self.tmp_dir / "a100_nonlcm_roundtrip"
+        # Interleave LCM and non-LCM conditions to verify clean bidirectional LoRA + scheduler + VAE toggles
+        selected_ids = (
+            BASELINE_CONDITION_ID,
+            "nonlcm_dpmpp_s8_cfg5_str065_512",
+            "vae_full_lcm_s6_cfg1p5_512",
+            "nonlcm_dpmpp_s10_cfg5_str070_512",
+            "nonlcm_dpmpp_s10_cfg5_str075_512",
+            "full_vae_str075",
+        )
+        cfg = PreviewDetailConfig(
+            output_dir=out_dir,
+            flat_output=True,
+            base_size=32,
+            high_size=32,
+            repeats=1,
+            warmup=False,
+            tile_size=64,
+            backend="diffusers",
+            device="cuda",
+            dtype="bf16",
+            conditions=selected_ids,
+        )
+
+        observed_passes: list[tuple[str, bool, bool, str, int, float, float, int]] = []
+        import experiments.compare_preview_detail as cpd_mod
+
+        orig_md = cpd_mod.run_latent_multidiffusion_rgba
+
+        def _spy_md(pipe: Any, *args: Any, **kwargs: Any) -> Any:
+            out_rgba, md_res = orig_md(pipe, *args, **kwargs)
+            observed_passes.append(
+                (
+                    pipe.scheduler.name,
+                    bool(pipe.scheduler.use_karras_sigmas),
+                    bool(pipe.lora_enabled),
+                    str(pipe.vae.kind),
+                    int(kwargs["num_inference_steps"]),
+                    float(kwargs["strength"]),
+                    float(kwargs["guidance_scale"]),
+                    int(md_res.steps_executed),
+                )
+            )
+            return out_rgba, md_res
+
+        with (
+            mock.patch.object(cpd_mod, "run_latent_multidiffusion_rgba", side_effect=_spy_md),
+            mock.patch("experiments.hf_revision._resolve_via_huggingface_hub", return_value=None),
+            mock.patch.dict(
+                os.environ,
+                {"HF_HUB_CACHE": str(hub_dir), "HF_HOME": str(self.tmp_dir)},
+                clear=False,
+            ),
+        ):
+            code, manifest, mpath = run_preview_detail_benchmark(cfg, backend=backend)
+
+        self.assertEqual(code, EXIT_OK)
+        assert mpath is not None and mpath.is_file()
+        self.assertEqual(manifest["execution_mode"], "gpu_diffusers")
+        self.assertIs(manifest["real_gpu_verified"], True)
+
+        # ZERO weight reloads across base SDXL, LCM-LoRA, TAESDXL, and schedulers
+        self.assertEqual(trace["base_loads"], 1)
+        self.assertEqual(trace["lora_loads"], 1)
+        self.assertEqual(trace["taesdxl_loads"], 1)
+        self.assertFalse(manifest["vae_manager_stats"]["weights_reloaded"])
+        self.assertEqual(
+            trace["scheduler_builds"],
+            [
+                ("EulerDiscreteScheduler", {}),
+                ("LCMScheduler", {}),
+                ("DPMSolverMultistepScheduler", {"use_karras_sigmas": True}),
+            ],
+        )
+
+        # Exact LoRA toggle sequence: init disable -> LCM enable -> non-LCM disable -> LCM enable -> non-LCM disable -> LCM enable
+        self.assertEqual(
+            trace["lora_toggle_events"],
+            [
+                ("disable",),
+                ("enable",),
+                ("set_adapters", ["lcm"], [1.0]),
+                ("disable",),
+                ("enable",),
+                ("set_adapters", ["lcm"], [1.0]),
+                ("disable",),
+                ("enable",),
+                ("set_adapters", ["lcm"], [1.0]),
+            ],
+        )
+
+        # Each condition runs 3 passes (warm_1, plain_control, stroke_step2) with exact live pipe state
+        expected_per_cond = [
+            ("LCMScheduler", False, True, "tiny", 6, 0.55, 1.5, 3),
+            ("DPMSolverMultistepScheduler", True, False, "full", 8, 0.65, 5.0, 5),
+            ("LCMScheduler", False, True, "full", 6, 0.55, 1.5, 3),
+            ("DPMSolverMultistepScheduler", True, False, "full", 10, 0.70, 5.0, 7),
+            ("DPMSolverMultistepScheduler", True, False, "full", 10, 0.75, 5.0, 7),
+            ("LCMScheduler", False, True, "full", 8, 0.75, 1.5, 6),
+        ]
+        expected_all_passes = [item for item in expected_per_cond for _ in range(3)]
+        self.assertEqual(observed_passes, expected_all_passes)
+
+        # HF revision provenance stays completely intact
+        self.assertEqual(manifest["model_revision"], base_sha)
+        self.assertEqual(manifest["resolved_model_revision"], base_sha)
+        self.assertEqual(
+            manifest["auxiliary_model_revisions"],
+            {
+                "lcm_lora_sdxl": {
+                    "repo_id": "latent-consistency/lcm-lora-sdxl",
+                    "revision": lcm_sha,
+                    "loaded": True,
+                },
+                "taesdxl": {
+                    "repo_id": "madebyollin/taesdxl",
+                    "revision": tae_sha,
+                    "loaded": True,
+                },
+            },
+        )
+
+        by_id = {c["condition_id"]: c for c in manifest["conditions"]}
+        for cid in NONLCM_PREVIEW_CONDITION_IDS:
+            rec = by_id[cid]
+            self.assertFalse(rec["use_lcm_lora"])
+            self.assertFalse(rec["lora_active"])
+            self.assertEqual(rec["vae_active"], "full")
+            self.assertEqual(rec["scheduler"], "dpmpp_2m_karras")
+            self.assertEqual(rec["scheduler_active"], "dpmpp_2m_karras")
+            self.assertEqual(rec["guidance_scale"], 5.0)
+            self.assertEqual(rec["timings"]["timing_method"], "cuda_event")
+
+        for cid in (BASELINE_CONDITION_ID, "vae_full_lcm_s6_cfg1p5_512", "full_vae_str075"):
+            rec = by_id[cid]
+            self.assertTrue(rec["use_lcm_lora"])
+            self.assertTrue(rec["lora_active"])
+            self.assertEqual(rec["scheduler"], "lcm")
+            self.assertEqual(rec["scheduler_active"], "lcm")
+
+        # 2 inputs + 6 conditions * 3 passes + 1 contact sheet = 21 PNGs
+        self.assertEqual(len(manifest["artifacts"]["png_files"]), 21)
+        _assert_all_disk_pngs_recorded_with_sha256(self, out_dir, manifest)
+
+        summary_text = (out_dir / "summary.md").read_text(encoding="utf-8")
+        self.assertIn(base_sha, summary_text)
+        self.assertIn(lcm_sha, summary_text)
+        self.assertIn(tae_sha, summary_text)
+        self.assertIn(
+            "Sweep 6: Fast Non-LCM High-CFG Preview (DPM++ 2M Karras, Full VAE, 32x32)",
+            summary_text,
+        )
+
+    def test_mocked_a100_nonlcm_only_sweep_keeps_lora_disabled_and_records_provenance(self) -> None:
+        base_sha = "462165984030d82259a11f4367a4eed129e94a7b"
+        lcm_sha = "3" * 40
+        tae_sha = "4" * 40
+
+        hub_dir = self.tmp_dir / "hf_hub_nonlcm_only"
+        lcm_ref = hub_dir / "models--latent-consistency--lcm-lora-sdxl" / "refs" / "main"
+        lcm_ref.parent.mkdir(parents=True, exist_ok=True)
+        lcm_ref.write_text(lcm_sha + "\n", encoding="utf-8")
+
+        torch_ns, diffusers_ns, pil_mod, trace = self._build_fake_cuda_modules(
+            base_sha=base_sha,
+            tae_sha=tae_sha,
+        )
+        backend = DiffusersPreviewDetailBackend(
+            torch_module=torch_ns,
+            diffusers_module=diffusers_ns,
+            pil_image_module=pil_mod,
+        )
+        out_dir = self.tmp_dir / "a100_nonlcm_only"
+        cfg = PreviewDetailConfig(
+            output_dir=out_dir,
+            flat_output=True,
+            base_size=32,
+            high_size=32,
+            repeats=1,
+            warmup=False,
+            tile_size=64,
+            backend="diffusers",
+            device="cuda",
+            dtype="bf16",
+            conditions=NONLCM_PREVIEW_CONDITION_IDS,
+        )
+
+        with (
+            mock.patch("experiments.hf_revision._resolve_via_huggingface_hub", return_value=None),
+            mock.patch.dict(
+                os.environ,
+                {"HF_HUB_CACHE": str(hub_dir), "HF_HOME": str(self.tmp_dir)},
+                clear=False,
+            ),
+        ):
+            code, manifest, mpath = run_preview_detail_benchmark(cfg, backend=backend)
+
+        self.assertEqual(code, EXIT_OK)
+        assert mpath is not None and mpath.is_file()
+        self.assertEqual(trace["base_loads"], 1)
+        self.assertEqual(trace["lora_loads"], 1)
+        self.assertEqual(trace["taesdxl_loads"], 1)
+        # LoRA disabled right after load and never re-enabled for non-LCM-only sweep
+        self.assertEqual(trace["lora_toggle_events"], [("disable",)])
+        self.assertTrue(
+            all(
+                sched == "DPMSolverMultistepScheduler" and use_karras is True
+                for sched, _, use_karras in trace["scheduler_calls"]
+            )
+        )
+        self.assertTrue(all(kind == "full" for kind in trace["vae_decode_kinds"]))
+        self.assertEqual(manifest["model_revision"], base_sha)
+        self.assertEqual(manifest["auxiliary_model_revisions"]["lcm_lora_sdxl"]["revision"], lcm_sha)
+        self.assertEqual(manifest["auxiliary_model_revisions"]["taesdxl"]["revision"], tae_sha)
+        # 2 inputs + 3 conditions * 3 passes + 1 contact sheet = 12 PNGs
+        self.assertEqual(len(manifest["artifacts"]["png_files"]), 12)
+        _assert_all_disk_pngs_recorded_with_sha256(self, out_dir, manifest)
+
+    def test_mocked_a100_missing_dpmpp_scheduler_reports_clear_runtime_error(self) -> None:
+        torch_ns, diffusers_ns, pil_mod, _ = self._build_fake_cuda_modules(
+            base_sha="a" * 40,
+            tae_sha="b" * 40,
+            include_dpmpp_scheduler=False,
+        )
+        backend = DiffusersPreviewDetailBackend(
+            torch_module=torch_ns,
+            diffusers_module=diffusers_ns,
+            pil_image_module=pil_mod,
+        )
+        out_dir = self.tmp_dir / "a100_missing_dpmpp"
+        cfg = PreviewDetailConfig(
+            output_dir=out_dir,
+            flat_output=True,
+            base_size=32,
+            high_size=32,
+            repeats=1,
+            warmup=False,
+            tile_size=64,
+            backend="diffusers",
+            device="cuda",
+            dtype="bf16",
+            conditions=("nonlcm_dpmpp_s8_cfg5_str065_512",),
+        )
+        code, manifest, _ = run_preview_detail_benchmark(cfg, backend=backend)
+        self.assertEqual(code, EXIT_RUNTIME_ERROR)
+        self.assertEqual(manifest["counts"], {"total": 1, "succeeded": 0, "failed": 1})
+        self.assertEqual(manifest["conditions"][0]["status"], "failed")
+        self.assertIn("DPMSolverMultistepScheduler", manifest["conditions"][0]["error"]["message"])
 
 
 if __name__ == "__main__":
