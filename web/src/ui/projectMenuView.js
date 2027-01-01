@@ -382,15 +382,10 @@ export function mountProjectMenuView({
       draggable: 'false',
     },
   });
-  const brandTitleWrap = createEl(doc, 'div', { className: 'project-menu-title-group' });
-  brandTitleWrap.appendChild(
+  brandWrap.appendChild(brandImg);
+  brandWrap.appendChild(
     createEl(doc, 'h1', { className: 'project-menu-title', text: 'AssetInk' })
   );
-  brandTitleWrap.appendChild(
-    createEl(doc, 'span', { className: 'project-menu-subtitle', text: 'Project Library' })
-  );
-  brandWrap.appendChild(brandImg);
-  brandWrap.appendChild(brandTitleWrap);
 
   // Shared GPU Status Bar (synced 1:1 with Editor's Server tab)
   const gpuBar = createEl(doc, 'div', {

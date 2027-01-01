@@ -749,6 +749,10 @@ test('Main Menu mounts on startup with Editor underneath and supports New, Open,
 
     // Starts on Main Menu while Editor workspace remains mounted underneath
     assert.ok(menuView, '#project-menu-view mounted');
+    const brand = menuView.querySelector('.project-menu-brand');
+    assert.ok(brand.querySelector('.project-menu-logo'));
+    assert.equal(brand.querySelector('.project-menu-title').textContent, 'AssetInk');
+    assert.equal(brand.querySelector('.project-menu-subtitle'), null);
     assert.equal(app.projectSession.view, WORKSPACE_VIEWS.MENU);
     assert.equal(menuView.classList.contains('is-hidden'), false);
     assert.ok(doc.getElementById('display-canvas'), 'Editor canvas remains mounted underneath');

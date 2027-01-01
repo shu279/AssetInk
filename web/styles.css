@@ -2194,28 +2194,12 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   flex-shrink: 0;
 }
 
-.project-menu-title-group {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-}
-
 .project-menu-title {
   margin: 0;
   font-size: 16px;
   font-weight: 600;
   letter-spacing: -0.02em;
   color: var(--text);
-}
-
-.project-menu-subtitle {
-  font-size: 11.5px;
-  font-weight: 500;
-  color: var(--text-muted);
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: var(--bg-panel);
-  border: 1px solid var(--border);
 }
 
 /* Shared GPU Status Bar in Main Menu Header */
