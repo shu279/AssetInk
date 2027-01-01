@@ -556,12 +556,15 @@ function alphaOverRgba(sr, sg, sb, saByte, dr, dg, db, daByte, out, outOffset) {
  * coordinate `(fx, fy)` where pixel `(ix, iy)` has center `(ix, iy)` (i.e. `fx = u * bw - 0.5`).
  */
 function sampleBilinearPremul(data, bw, bh, fx, fy, outRgba) {
-  const cfx = clamp(fx, 0, bw - 1);
-  const cfy = clamp(fy, 0, bh - 1);
-  const ix0 = Math.floor(cfx);
-  const iy0 = Math.floor(cfy);
-  const ix1 = Math.min(bw - 1, ix0 + 1);
-  const iy1 = Math.min(bh - 1, iy0 + 1);
+  let cfx = fx < 0 ? 0 : fx;
+  if (cfx > bw - 1) cfx = bw - 1;
+  let cfy = fy < 0 ? 0 : fy;
+  if (cfy > bh - 1) cfy = bh - 1;
+
+  const ix0 = cfx | 0;
+  const iy0 = cfy | 0;
+  const ix1 = ix0 + 1 < bw ? ix0 + 1 : bw - 1;
+  const iy1 = iy0 + 1 < bh ? iy0 + 1 : bh - 1;
   const tx = cfx - ix0;
   const ty = cfy - iy0;
 
@@ -570,15 +573,25 @@ function sampleBilinearPremul(data, bw, bh, fx, fy, outRgba) {
   const w01 = (1 - tx) * ty;
   const w11 = tx * ty;
 
-  const p00 = (iy0 * bw + ix0) * 4;
-  const p10 = (iy0 * bw + ix1) * 4;
-  const p01 = (iy1 * bw + ix0) * 4;
-  const p11 = (iy1 * bw + ix1) * 4;
+  const row0 = iy0 * bw;
+  const row1 = iy1 * bw;
+  const p00 = (row0 + ix0) * 4;
+  const p10 = (row0 + ix1) * 4;
+  const p01 = (row1 + ix0) * 4;
+  const p11 = (row1 + ix1) * 4;
 
   const a00 = data[p00 + 3];
   const a10 = data[p10 + 3];
   const a01 = data[p01 + 3];
   const a11 = data[p11 + 3];
+
+  if (a00 === 0 && a10 === 0 && a01 === 0 && a11 === 0) {
+    outRgba[0] = 0;
+    outRgba[1] = 0;
+    outRgba[2] = 0;
+    outRgba[3] = 0;
+    return;
+  }
 
   const sumA = w00 * a00 + w10 * a10 + w01 * a01 + w11 * a11;
   const outA = Math.round(sumA);
@@ -606,10 +619,15 @@ function sampleBilinearPremul(data, bw, bh, fx, fy, outRgba) {
     w01 * data[p01 + 2] * a01 +
     w11 * data[p11 + 2] * a11;
 
-  outRgba[0] = clamp(Math.round(pR / sumA), 0, 255);
-  outRgba[1] = clamp(Math.round(pG / sumA), 0, 255);
-  outRgba[2] = clamp(Math.round(pB / sumA), 0, 255);
-  outRgba[3] = clamp(outA, 0, 255);
+  const invSumA = 1 / sumA;
+  const r = Math.round(pR * invSumA);
+  const g = Math.round(pG * invSumA);
+  const b = Math.round(pB * invSumA);
+
+  outRgba[0] = r < 0 ? 0 : r > 255 ? 255 : r;
+  outRgba[1] = g < 0 ? 0 : g > 255 ? 255 : g;
+  outRgba[2] = b < 0 ? 0 : b > 255 ? 255 : b;
+  outRgba[3] = outA < 0 ? 0 : outA > 255 ? 255 : outA;
 }
 
 /**
@@ -954,6 +972,8 @@ export function composeTransformedLayer({
   const exactTurn = c === 0 && rw === bw && rh === bh;
   const invRw = 1 / rw;
   const invRh = 1 / rh;
+  const invRwBw = invRw * bw;
+  const invRhBh = invRh * bh;
 
   for (let dy = y0; dy < y1; dy += 1) {
     const rowX = rw / 2 + (dy + 0.5 - cy) * s;
@@ -967,10 +987,10 @@ export function composeTransformedLayer({
       if (localX < 0 || localX >= rw || localY < 0 || localY >= rh) continue;
       const u = (exactTurn ? Math.floor(localX) + 0.5 : localX) * invRw;
       const v = (exactTurn ? Math.floor(localY) + 0.5 : localY) * invRh;
-      const sx0 = (localX - 0.5) * invRw * bw;
-      const sx1 = (localX + 0.5) * invRw * bw;
-      const sy0 = (localY - 0.5) * invRh * bh;
-      const sy1 = (localY + 0.5) * invRh * bh;
+      const sx0 = (localX - 0.5) * invRwBw;
+      const sx1 = (localX + 0.5) * invRwBw;
+      const sy0 = (localY - 0.5) * invRhBh;
+      const sy1 = (localY + 0.5) * invRhBh;
 
       if (isDownscale) {
         sampleAreaBoxPremul(liftedDrawingData, bw, bh, sx0, sx1, sy0, sy1, drawRgba);
@@ -1047,6 +1067,9 @@ export function transformBinaryMaskData({
     return { data: out, pixelCount: 0, bounds: null };
   }
 
+  const out32 = new Uint32Array(out.buffer);
+  const orig32 = new Uint32Array(origMaskData.buffer, origMaskData.byteOffset, width * height);
+
   const scaleX = dstRect.width / sourceBounds.width;
   const scaleY = dstRect.height / sourceBounds.height;
   const invScaleX = 1 / scaleX;
@@ -1086,11 +1109,8 @@ export function transformBinaryMaskData({
       if (ox < 0 || ox >= width || oy < 0 || oy >= height) continue;
 
       if (origMaskData[(oy * width + ox) * 4 + 3] >= 128) {
-        const dp = (dstRowOff + px) * 4;
-        out[dp] = 255;
-        out[dp + 1] = 255;
-        out[dp + 2] = 255;
-        out[dp + 3] = 255;
+        const dstIdx = dstRowOff + px;
+        out32[dstIdx] = 0xffffffff;
         pixelCount += 1;
         if (px < minX) minX = px;
         if (px > maxX) maxX = px;

@@ -1173,29 +1173,36 @@ function rasterizePolygonMasks({
     const y1 = Math.min(height - 1, Math.ceil(bounds.y + bounds.height));
     const intersections = [];
 
+    // Pre-extract vertex coordinates into flat Float64Arrays for cache-friendly access
+    const vx = new Float64Array(n);
+    const vy = new Float64Array(n);
+    for (let i = 0; i < n; i += 1) {
+      vx[i] = vertices[i].x;
+      vy[i] = vertices[i].y;
+    }
+
     for (let y = y0; y <= y1; y += 1) {
       const py = y + 0.5;
       intersections.length = 0;
 
       for (let i = 0, j = n - 1; i < n; j = i, i += 1) {
-        const a = vertices[j];
-        const b = vertices[i];
-        const ay = a.y;
-        const by = b.y;
+        const ay = vy[j];
+        const by = vy[i];
         if ((ay <= py && by > py) || (by <= py && ay > py)) {
-          intersections.push(a.x + ((py - ay) * (b.x - a.x)) / (by - ay));
+          intersections.push(vx[j] + ((py - ay) * (vx[i] - vx[j])) / (by - ay));
         }
       }
 
-      if (intersections.length < 2) continue;
+      const numIntersections = intersections.length;
+      if (numIntersections < 2) continue;
       intersections.sort((u, v) => u - v);
 
       const rowOff = y * width;
-      for (let k = 0; k + 1 < intersections.length; k += 2) {
+      for (let k = 0; k + 1 < numIntersections; k += 2) {
         const spanStart = Math.max(0, Math.ceil(intersections[k] - 0.5));
         const spanEnd = Math.min(width, Math.ceil(intersections[k + 1] - 0.5));
-        for (let x = spanStart; x < spanEnd; x += 1) {
-          fillMask[rowOff + x] = 1;
+        if (spanStart < spanEnd) {
+          fillMask.fill(1, rowOff + spanStart, rowOff + spanEnd);
         }
       }
     }
@@ -1208,26 +1215,44 @@ function rasterizePolygonMasks({
     for (let i = 0; i < n; i += 1) {
       const a = vertices[i];
       const b = vertices[(i + 1) % n];
+      const ax = a.x;
+      const ay = a.y;
+      const bx = b.x;
+      const by = b.y;
+      const abx = bx - ax;
+      const aby = by - ay;
+      const lenSq = abx * abx + aby * aby;
+      const invLenSq = lenSq > 0 ? 1 / lenSq : 0;
 
-      const ex0 = Math.max(0, Math.floor(Math.min(a.x, b.x) - hw - 1));
-      const ex1 = Math.min(width - 1, Math.ceil(Math.max(a.x, b.x) + hw + 1));
-      const ey0 = Math.max(0, Math.floor(Math.min(a.y, b.y) - hw - 1));
-      const ey1 = Math.min(height - 1, Math.ceil(Math.max(a.y, b.y) + hw + 1));
+      const ex0 = Math.max(0, Math.floor(Math.min(ax, bx) - hw - 1));
+      const ex1 = Math.min(width - 1, Math.ceil(Math.max(ax, bx) + hw + 1));
+      const ey0 = Math.max(0, Math.floor(Math.min(ay, by) - hw - 1));
+      const ey1 = Math.min(height - 1, Math.ceil(Math.max(ay, by) + hw + 1));
 
       for (let y = ey0; y <= ey1; y += 1) {
         const py = y + 0.5;
         const rowOff = y * width;
+        const pyMinusAy = py - ay;
         for (let x = ex0; x <= ex1; x += 1) {
           const idx = rowOff + x;
           if (strokeMask[idx]) continue;
           const px = x + 0.5;
-          const hit = closestPointOnSegment(px, py, a.x, a.y, b.x, b.y);
-          if (hit.distSq < hwSq - BOUNDARY_TIE_EPS) {
+          const pxMinusAx = px - ax;
+
+          let t = (pxMinusAx * abx + pyMinusAy * aby) * invLenSq;
+          if (t < 0) t = 0;
+          else if (t > 1) t = 1;
+
+          const cx = ax + abx * t;
+          const cy = ay + aby * t;
+          const dx = px - cx;
+          const dy = py - cy;
+          const distSq = dx * dx + dy * dy;
+
+          if (distSq < hwSq - BOUNDARY_TIE_EPS) {
             strokeMask[idx] = 1;
-          } else if (hit.distSq <= hwSq + BOUNDARY_TIE_EPS) {
-            // Deterministic tie-breaker for exact boundary distance on integer grids
-            // keeps axis-aligned odd-width strokes exact thickness and visible at canvas origin.
-            if (hit.dx > 0 || (Math.abs(hit.dx) <= BOUNDARY_TIE_EPS && hit.dy >= 0)) {
+          } else if (distSq <= hwSq + BOUNDARY_TIE_EPS) {
+            if (dx > 0 || (Math.abs(dx) <= BOUNDARY_TIE_EPS && dy >= 0)) {
               strokeMask[idx] = 1;
             }
           }
@@ -1559,6 +1584,18 @@ export function applyShapeToLayerBuffers(options = {}) {
   const strokeMask = usesStroke ? raster.strokeMask : null;
   const tag = Number.isFinite(Number(options.maskIndex)) ? Math.round(Number(options.maskIndex)) & 0xffff : 0;
 
+  // Pre-hoist color and opacity multipliers
+  const invSrcA = 1 - opacity;
+  const fillPR = fillRgb ? fillRgb.r * opacity : 0;
+  const fillPG = fillRgb ? fillRgb.g * opacity : 0;
+  const fillPB = fillRgb ? fillRgb.b * opacity : 0;
+  const strokePR = strokeRgb ? strokeRgb.r * opacity : 0;
+  const strokePG = strokeRgb ? strokeRgb.g * opacity : 0;
+  const strokePB = strokeRgb ? strokeRgb.b * opacity : 0;
+
+  // Fast-path: Opaque stroke-only onto transparent
+  const isOpaque = opacity === 1.0;
+
   let drawingChanged = false;
   let maskChanged = false;
   let fillCount = 0;
@@ -1597,37 +1634,62 @@ export function applyShapeToLayerBuffers(options = {}) {
       const prevB = drawingData[p + 2];
       const prevA = drawingData[p + 3];
 
-      // Premultiplied Porter-Duff source-over: Fill first, then Stroke over Fill.
-      let curA = prevA / 255;
-      let curPR = prevR * curA;
-      let curPG = prevG * curA;
-      let curPB = prevB * curA;
+      let nextR = prevR;
+      let nextG = prevG;
+      let nextB = prevB;
+      let nextA = prevA;
 
-      if (hasFill && fillRgb) {
-        const invSrcA = 1 - opacity;
-        curPR = fillRgb.r * opacity + curPR * invSrcA;
-        curPG = fillRgb.g * opacity + curPG * invSrcA;
-        curPB = fillRgb.b * opacity + curPB * invSrcA;
-        curA = opacity + curA * invSrcA;
-      }
+      // Fast-path: Opaque single-source onto transparent destination pixel
+      if (isOpaque && prevA === 0) {
+        if (hasFill && !hasStroke && fillRgb) {
+          nextR = fillRgb.r;
+          nextG = fillRgb.g;
+          nextB = fillRgb.b;
+          nextA = 255;
+        } else if (hasStroke && !hasFill && strokeRgb) {
+          nextR = strokeRgb.r;
+          nextG = strokeRgb.g;
+          nextB = strokeRgb.b;
+          nextA = 255;
+        } else if (hasStroke && strokeRgb) {
+          // When both are present and stroke is opaque (opacity=1.0), Stroke sits over Fill completely!
+          nextR = strokeRgb.r;
+          nextG = strokeRgb.g;
+          nextB = strokeRgb.b;
+          nextA = 255;
+        }
+      } else {
+        // Premultiplied Porter-Duff source-over: Fill first, then Stroke over Fill.
+        let curA = prevA * (1 / 255);
+        let curPR = prevR * curA;
+        let curPG = prevG * curA;
+        let curPB = prevB * curA;
 
-      if (hasStroke && strokeRgb) {
-        const invSrcA = 1 - opacity;
-        curPR = strokeRgb.r * opacity + curPR * invSrcA;
-        curPG = strokeRgb.g * opacity + curPG * invSrcA;
-        curPB = strokeRgb.b * opacity + curPB * invSrcA;
-        curA = opacity + curA * invSrcA;
-      }
+        if (hasFill && fillRgb) {
+          curPR = fillPR + curPR * invSrcA;
+          curPG = fillPG + curPG * invSrcA;
+          curPB = fillPB + curPB * invSrcA;
+          curA = opacity + curA * invSrcA;
+        }
 
-      const nextA = clamp(Math.round(curA * 255), 0, 255);
-      let nextR = 0;
-      let nextG = 0;
-      let nextB = 0;
-      if (nextA > 0 && curA > 0) {
-        const invOutA = 1 / curA;
-        nextR = clamp(Math.round(curPR * invOutA), 0, 255);
-        nextG = clamp(Math.round(curPG * invOutA), 0, 255);
-        nextB = clamp(Math.round(curPB * invOutA), 0, 255);
+        if (hasStroke && strokeRgb) {
+          curPR = strokePR + curPR * invSrcA;
+          curPG = strokePG + curPG * invSrcA;
+          curPB = strokePB + curPB * invSrcA;
+          curA = opacity + curA * invSrcA;
+        }
+
+        nextA = clamp(Math.round(curA * 255), 0, 255);
+        if (nextA > 0 && curA > 0) {
+          const invOutA = 1 / curA;
+          nextR = clamp(Math.round(curPR * invOutA), 0, 255);
+          nextG = clamp(Math.round(curPG * invOutA), 0, 255);
+          nextB = clamp(Math.round(curPB * invOutA), 0, 255);
+        } else {
+          nextR = 0;
+          nextG = 0;
+          nextB = 0;
+        }
       }
 
       let pixelMutated = false;
