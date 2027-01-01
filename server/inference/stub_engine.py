@@ -197,7 +197,12 @@ class StubInferenceEngine:
         warnings: list[str] = []
         neg_allowed = mode_preset.supports_negative_prompt and req.settings.guidance_scale > 1.0
         effective_neg = plan.negative_prompt if neg_allowed else ""
-        if plan.negative_prompt and not neg_allowed:
+        has_user_neg_intent = bool(
+            req.negative_prompt.strip()
+            or plan.global_negative_prompt_hints
+            or plan.has_regional_negative_hints
+        )
+        if has_user_neg_intent and not neg_allowed:
             warnings.append(
                 "negative_prompt cannot be applied under current mode/CFG settings "
                 "(guidance_scale <= 1.0 or mode disables CFG)"
@@ -239,17 +244,17 @@ class StubInferenceEngine:
         mode_scale = 1.0 if req.mode == "finish" else 0.72
         eff_strength = max(0.05, min(1.0, strength * mode_scale))
 
-        material_prompts_applied: dict[str, str] = {}
         if plan.strategy == "regional_multidiffusion":
             regional_passes: list[tuple[bytes, bytes]] = []
             for region in plan.regions:
                 if cancel_event.is_set():
                     raise JobCancelledError("Cancelled during stub regional material pass")
+                reg_neg = plan.negative_prompt_for_region(region) if neg_allowed else ""
                 styled_pad = _stylize_rgb_with_prompt(
                     padded_rgb,
                     mode=req.mode,
                     prompt=region.combined_prompt,
-                    negative_prompt=effective_neg,
+                    negative_prompt=reg_neg,
                     seed=req.settings.seed,
                     steps=req.settings.steps,
                     guidance_scale=req.settings.guidance_scale,
@@ -261,7 +266,6 @@ class StubInferenceEngine:
                 )
                 cropped_reg = crop_rgb(styled_pad, pad_w, pad_h, req.image.width, req.image.height)
                 regional_passes.append((region.mask_weights, cropped_reg))
-                material_prompts_applied[region.material_id] = region.combined_prompt
 
             fallback_rgb = rgb_in
             if plan.unassigned_mask_weights is not None and plan.unassigned_pixel_count > 0:
@@ -290,13 +294,12 @@ class StubInferenceEngine:
             )
         else:
             single_mat = plan.regions[0] if len(plan.regions) == 1 else None
-            if single_mat is not None:
-                material_prompts_applied[single_mat.material_id] = single_mat.combined_prompt
+            single_neg = plan.single_pass_negative_prompt if neg_allowed else ""
             styled_pad = _stylize_rgb_with_prompt(
                 padded_rgb,
                 mode=req.mode,
                 prompt=plan.single_pass_prompt,
-                negative_prompt=effective_neg,
+                negative_prompt=single_neg,
                 seed=req.settings.seed,
                 steps=req.settings.steps,
                 guidance_scale=req.settings.guidance_scale,
@@ -312,6 +315,10 @@ class StubInferenceEngine:
         output_image = compose_output_rgba(req.image, cropped_rgb, req.region_mask_weights)
         gpu_ms = (time.perf_counter() - t_gpu_start) * 1000.0
 
+        plan_applied = plan.to_applied_settings(negative_prompt_allowed=neg_allowed)
+        any_neg_applied = bool(
+            effective_neg or (neg_allowed and plan.has_regional_negative_hints)
+        )
         applied: dict[str, Any] = {
             "mode": req.mode,
             "steps": req.settings.steps,
@@ -334,17 +341,14 @@ class StubInferenceEngine:
             "lora_load_count": self._lora_load_count,
             "silhouette_mode": "preserve",
             "alpha_preserved": True,
-            "negative_prompt_applied": bool(effective_neg),
+            "negative_prompt_applied": any_neg_applied,
             "reference_image_applied": ref_applied,
             "reference_image_method": ref_method,
             "region_mask_applied": req.region_mask_weights is not None,
             "material_ids_applied": [m.id for m in req.materials],
-            "active_material_ids": list(plan.active_material_ids),
-            "unassigned_pixel_count": plan.unassigned_pixel_count,
-            "regional_conditioning_strategy": plan.strategy,
+            **plan_applied,
             "regional_pass_count": pass_count,
             "regional_feather_radius_px": self._config.regional_feather_radius_px,
-            "material_prompts_applied": material_prompts_applied,
             "peak_vram_allocated_mb": None,
             "peak_vram_reserved_mb": None,
         }

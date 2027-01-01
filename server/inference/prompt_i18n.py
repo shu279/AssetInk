@@ -25,7 +25,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 import unicodedata
-from typing import Any
+from typing import Any, Sequence
 
 # Hiragana, Katakana, Halfwidth Katakana, CJK Unified Ideographs / Ext-A, Japanese punctuation
 _JAPANESE_CHAR_RE = re.compile(
@@ -35,6 +35,7 @@ _JAPANESE_PUNCT_RE = re.compile(r"[、。・「」『』【】（）〈〉《》
 _ASCII_TOKEN_RE = re.compile(
     r"[A-Za-z0-9#][A-Za-z0-9#%'+\-._/ ]*[A-Za-z0-9#%]|[A-Za-z0-9]"
 )
+_ASCII_WORD_RE = re.compile(r"[a-z]+")
 _WHITESPACE_RE = re.compile(r"\s+")
 
 DEFAULT_FALLBACK_STYLE_PROMPT = "clean stylized game asset illustration"
@@ -49,6 +50,7 @@ class TranslatedPrompt:
     translated: bool
     matched_terms: tuple[str, ...] = ()
     unmatched_japanese: tuple[str, ...] = ()
+    negative_hints: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -57,6 +59,7 @@ class TranslatedPrompt:
             "translated": self.translated,
             "matched_terms": list(self.matched_terms),
             "unmatched_japanese": list(self.unmatched_japanese),
+            "negative_hints": list(self.negative_hints),
         }
 
 
@@ -68,14 +71,24 @@ class TranslatedPrompt:
 _VOCABULARY: tuple[tuple[str, str], ...] = (
     # --- Negations & plain/unpatterned controls (MUST precede positive roots) ---
     ("模様のない", "plain unpatterned, smooth solid surface"),
+    ("模様がない", "plain unpatterned, smooth solid surface"),
     ("模様なし", "plain unpatterned, smooth solid surface"),
     ("柄のない", "plain unpatterned, smooth solid surface"),
+    ("柄がない", "plain unpatterned, smooth solid surface"),
     ("柄なし", "plain unpatterned, smooth solid surface"),
     ("装飾のない", "minimal simple unornamented"),
+    ("装飾がない", "minimal simple unornamented"),
     ("装飾なし", "minimal simple unornamented"),
     ("飾りがない", "minimal simple unornamented"),
     ("飾りのない", "minimal simple unornamented"),
+    ("飾りなし", "minimal simple unornamented"),
     ("光沢のない", "matte non-reflective finish"),
+    ("光沢がない", "matte non-reflective finish"),
+    ("光沢なし", "matte non-reflective finish"),
+    ("つやのない", "matte non-reflective finish"),
+    ("ツヤのない", "matte non-reflective finish"),
+    ("つやなし", "matte non-reflective finish"),
+    ("ツヤなし", "matte non-reflective finish"),
     ("つや消しの", "matte non-reflective finish"),
     ("ツヤ消しの", "matte non-reflective finish"),
     ("つや消し", "matte non-reflective finish"),
@@ -84,6 +97,11 @@ _VOCABULARY: tuple[tuple[str, str], ...] = (
     ("マット", "matte non-reflective finish"),
     ("無地の", "plain solid unpatterned, smooth uniform surface"),
     ("無地", "plain solid unpatterned, smooth uniform surface"),
+    ("透け感のない", "opaque solid"),
+    ("透け感なし", "opaque solid"),
+    ("透明感のない", "opaque solid"),
+    ("透明感なし", "opaque solid"),
+    ("透けない", "opaque solid"),
     ("不透明な", "opaque solid"),
     ("不透明", "opaque solid"),
     ("半透明な", "semi-translucent"),
@@ -241,6 +259,8 @@ _VOCABULARY: tuple[tuple[str, str], ...] = (
     ("映り込み", "crisp metallic reflections"),
     ("反射", "crisp metallic specular reflections"),
     ("光沢のある", "polished glossy metallic sheen"),
+    ("つやのある", "polished glossy specular sheen"),
+    ("ツヤのある", "polished glossy specular sheen"),
     ("ツヤ感", "polished glossy sheen"),
     ("光沢感", "polished glossy sheen"),
     ("光沢", "polished glossy specular sheen"),
@@ -584,6 +604,153 @@ def _build_filler_index(fillers: tuple[str, ...]) -> dict[str, tuple[str, ...]]:
 _VOCAB_INDEX = _build_prefix_index(_VOCABULARY)
 _FILLER_INDEX = _build_filler_index(_GRAMMATICAL_FILLERS)
 
+_PATTERN_NEG_HINTS: tuple[str, ...] = (
+    "patterned",
+    "floral pattern",
+    "printed pattern",
+    "embroidery",
+    "lace",
+)
+_ORNAMENT_NEG_HINTS: tuple[str, ...] = (
+    "ornate decoration",
+    "embroidery",
+    "lace",
+    "floral ornament",
+    "frills",
+)
+_GLOSS_NEG_HINTS: tuple[str, ...] = (
+    "glossy",
+    "shiny",
+    "specular highlights",
+    "metallic reflections",
+)
+_TRANSPARENCY_NEG_HINTS: tuple[str, ...] = (
+    "transparent",
+    "translucent",
+    "sheer",
+    "see-through",
+)
+
+_NEGATION_HINTS: dict[str, tuple[str, ...]] = {
+    unicodedata.normalize("NFKC", term): hints
+    for term, hints in (
+        ("模様のない", _PATTERN_NEG_HINTS),
+        ("模様がない", _PATTERN_NEG_HINTS),
+        ("模様なし", _PATTERN_NEG_HINTS),
+        ("柄のない", _PATTERN_NEG_HINTS),
+        ("柄がない", _PATTERN_NEG_HINTS),
+        ("柄なし", _PATTERN_NEG_HINTS),
+        ("無地の", _PATTERN_NEG_HINTS),
+        ("無地", _PATTERN_NEG_HINTS),
+        ("装飾のない", _ORNAMENT_NEG_HINTS),
+        ("装飾がない", _ORNAMENT_NEG_HINTS),
+        ("装飾なし", _ORNAMENT_NEG_HINTS),
+        ("飾りがない", _ORNAMENT_NEG_HINTS),
+        ("飾りのない", _ORNAMENT_NEG_HINTS),
+        ("飾りなし", _ORNAMENT_NEG_HINTS),
+        ("光沢のない", _GLOSS_NEG_HINTS),
+        ("光沢がない", _GLOSS_NEG_HINTS),
+        ("光沢なし", _GLOSS_NEG_HINTS),
+        ("つやのない", _GLOSS_NEG_HINTS),
+        ("ツヤのない", _GLOSS_NEG_HINTS),
+        ("つやなし", _GLOSS_NEG_HINTS),
+        ("ツヤなし", _GLOSS_NEG_HINTS),
+        ("つや消しの", _GLOSS_NEG_HINTS),
+        ("ツヤ消しの", _GLOSS_NEG_HINTS),
+        ("つや消し", _GLOSS_NEG_HINTS),
+        ("ツヤ消し", _GLOSS_NEG_HINTS),
+        ("マットな", _GLOSS_NEG_HINTS),
+        ("マット", _GLOSS_NEG_HINTS),
+        ("透け感のない", _TRANSPARENCY_NEG_HINTS),
+        ("透け感なし", _TRANSPARENCY_NEG_HINTS),
+        ("透明感のない", _TRANSPARENCY_NEG_HINTS),
+        ("透明感なし", _TRANSPARENCY_NEG_HINTS),
+        ("透けない", _TRANSPARENCY_NEG_HINTS),
+        ("不透明な", _TRANSPARENCY_NEG_HINTS),
+        ("不透明", _TRANSPARENCY_NEG_HINTS),
+    )
+}
+
+# Positive whole-word tokens that conflict with a given negative hint so mixed
+# prompts (e.g. "無地のレース" or "マットな花柄") never self-contradict.
+_HINT_POSITIVE_CONFLICTS: dict[str, frozenset[str]] = {
+    "patterned": frozenset({"pattern", "patterned", "print", "plaid", "striped", "checkered", "polka"}),
+    "floral pattern": frozenset({"floral", "flower", "flowers", "rose", "blossoms", "botanical"}),
+    "printed pattern": frozenset({"print", "pattern", "patterned", "plaid", "striped", "checkered"}),
+    "embroidery": frozenset({"embroidery", "embroidered", "stitching"}),
+    "lace": frozenset({"lace", "openwork", "filigree"}),
+    "ornate decoration": frozenset({"ornate", "decorative", "lavish"}),
+    "floral ornament": frozenset({"floral", "flower", "flowers", "ornate", "decorative"}),
+    "frills": frozenset({"ruffled", "frill", "frills", "pleated"}),
+    "glossy": frozenset({"glossy", "shiny", "lustrous", "polished"}),
+    "shiny": frozenset({"glossy", "shiny", "sparkling", "shimmer"}),
+    "specular highlights": frozenset({"specular", "highlights", "glossy"}),
+    "metallic reflections": frozenset({"reflections", "reflective", "chrome"}),
+    "transparent": frozenset({"transparent", "transparency", "clear"}),
+    "translucent": frozenset({"translucent", "sheer", "transparent"}),
+    "sheer": frozenset({"sheer", "translucent", "chiffon", "tulle", "organza"}),
+    "see-through": frozenset({"transparent", "translucent", "sheer"}),
+}
+
+
+def _filter_conflicting_negative_hints(
+    positive_english: str,
+    hints: Sequence[str],
+) -> tuple[str, ...]:
+    """Deduplicate negative hints and drop any hint contradicted by `positive_english`."""
+    if not hints:
+        return ()
+    pos_words = frozenset(_ASCII_WORD_RE.findall(positive_english.lower()))
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in hints:
+        cleaned = _WHITESPACE_RE.sub(" ", raw).strip(" \t\r\n,;")
+        if not cleaned:
+            continue
+        key = cleaned.lower()
+        if key in seen:
+            continue
+        conflicts = _HINT_POSITIVE_CONFLICTS.get(key)
+        if conflicts and (pos_words & conflicts):
+            continue
+        seen.add(key)
+        out.append(cleaned)
+    return tuple(out)
+
+
+def merge_negative_prompts(base_negative: str, extra_hints: Sequence[str]) -> str:
+    """Append deduplicated negative prompt hints without mutating `base_negative`."""
+    base = (base_negative or "").strip()
+    if not extra_hints:
+        return base
+
+    seen: set[str] = set()
+    if base:
+        for clause in base.split(","):
+            norm = _WHITESPACE_RE.sub(" ", clause).strip().lower()
+            if norm:
+                seen.add(norm)
+
+    additions: list[str] = []
+    for raw_hint in extra_hints:
+        if not raw_hint:
+            continue
+        for sub in str(raw_hint).split(","):
+            cleaned = _WHITESPACE_RE.sub(" ", sub).strip(" \t\r\n,;")
+            if not cleaned:
+                continue
+            key = cleaned.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            additions.append(cleaned)
+
+    if not additions:
+        return base
+    if not base:
+        return ", ".join(additions)
+    return f"{base}, {', '.join(additions)}"
+
 
 def contains_japanese(text: str) -> bool:
     """Return True if `text` contains Hiragana, Katakana, or Kanji characters."""
@@ -654,6 +821,7 @@ def translate_prompt_to_english(text: str) -> TranslatedPrompt:
     english_clauses: list[str] = []
     matched_terms: list[str] = []
     matched_seen: set[str] = set()
+    raw_neg_hints: list[str] = []
     unmatched_chunks: list[str] = []
     current_unmatched: list[str] = []
 
@@ -705,6 +873,9 @@ def translate_prompt_to_english(text: str) -> TranslatedPrompt:
                 matched_terms.append(jp_term)
             if en_phrase:
                 english_clauses.append(en_phrase)
+            neg_for_term = _NEGATION_HINTS.get(jp_term)
+            if neg_for_term:
+                raw_neg_hints.extend(neg_for_term)
             idx += len(jp_term)
             continue
 
@@ -750,12 +921,14 @@ def translate_prompt_to_english(text: str) -> TranslatedPrompt:
         )
 
     final_english = _dedupe_clauses(english_clauses)
+    final_neg_hints = _filter_conflicting_negative_hints(final_english, raw_neg_hints)
     return TranslatedPrompt(
         original=original,
         english=final_english,
         translated=True,
         matched_terms=tuple(matched_terms),
         unmatched_japanese=tuple(unmatched_chunks),
+        negative_hints=final_neg_hints,
     )
 
 
@@ -771,6 +944,8 @@ def translate_material_prompt(
     When `global_prompt` is blank and a material prompt is present, the translated material
     texture/pattern tokens are placed first before the neutral fallback style phrase so CLIP
     gives full attention weight to the user's material description.
+
+    Pure English inputs pass through losslessly without modifying punctuation or wording.
     """
     raw_global = (global_prompt or "").strip()
     raw_mat = (prompt or "").strip() or (name or "").strip()
@@ -781,17 +956,20 @@ def translate_material_prompt(
     clauses: list[str] = []
     matched: list[str] = []
     unmatched: list[str] = []
+    neg_hints: list[str] = []
     any_translated = False
 
     if t_global is not None and t_global.english:
         clauses.append(t_global.english)
         matched.extend(t_global.matched_terms)
         unmatched.extend(t_global.unmatched_japanese)
+        neg_hints.extend(t_global.negative_hints)
         any_translated = any_translated or t_global.translated
         if t_mat is not None and t_mat.english:
             clauses.append(t_mat.english)
             matched.extend(t_mat.matched_terms)
             unmatched.extend(t_mat.unmatched_japanese)
+            neg_hints.extend(t_mat.negative_hints)
             any_translated = any_translated or t_mat.translated
     elif t_mat is not None and t_mat.english:
         # Place user's material description first when global_prompt is blank so CLIP
@@ -801,6 +979,7 @@ def translate_material_prompt(
             clauses.append(default_global_prompt.strip())
         matched.extend(t_mat.matched_terms)
         unmatched.extend(t_mat.unmatched_japanese)
+        neg_hints.extend(t_mat.negative_hints)
         any_translated = any_translated or t_mat.translated
     else:
         fallback = default_global_prompt.strip() or DEFAULT_FALLBACK_STYLE_PROMPT
@@ -810,11 +989,14 @@ def translate_material_prompt(
     combined_original = ", ".join(orig_parts)
     dedup_matched = tuple(dict.fromkeys(matched))
     dedup_unmatched = tuple(dict.fromkeys(unmatched))
+    combined_english = _dedupe_clauses(clauses) if any_translated else ", ".join(clauses)
+    filtered_neg = _filter_conflicting_negative_hints(combined_english, neg_hints)
 
     return TranslatedPrompt(
         original=combined_original,
-        english=_dedupe_clauses(clauses),
+        english=combined_english,
         translated=any_translated,
         matched_terms=dedup_matched,
         unmatched_japanese=dedup_unmatched,
+        negative_hints=filtered_neg,
     )

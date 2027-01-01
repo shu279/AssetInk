@@ -20,7 +20,7 @@ from server.inference.base import (
     crop_rgb,
     pad_rgb_to_multiple,
 )
-from server.inference.diffusers_engine import DiffusersInferenceEngine
+from server.inference.diffusers_engine import DiffusersInferenceEngine, build_latent_region_specs
 from server.inference.presets import (
     DEFAULT_PRESETS_PATH,
     LoadedPresets,
@@ -28,6 +28,12 @@ from server.inference.presets import (
     ReferenceStylePreset,
     build_capabilities_from_presets,
     load_inference_presets,
+)
+from server.inference.prompt_i18n import (
+    TranslatedPrompt,
+    merge_negative_prompts,
+    translate_material_prompt,
+    translate_prompt_to_english,
 )
 from server.inference.regional import (
     MaterialRegionPlan,
@@ -75,11 +81,13 @@ __all__ = [
     "RegionalConditioningPlan",
     "SilhouetteContext",
     "StubInferenceEngine",
+    "TranslatedPrompt",
     "VALID_SILHOUETTE_MODES",
     "analyze_material_swap",
     "analyze_silhouette_context",
     "build_capabilities_from_presets",
     "build_conditioning_plan",
+    "build_latent_region_specs",
     "build_regional_conditioning_plan",
     "build_silhouette_refinement_prompts",
     "check_allowed_gpu_name",
@@ -93,7 +101,10 @@ __all__ = [
     "extract_refined_foreground_alpha",
     "feather_mask_weights",
     "load_inference_presets",
+    "merge_negative_prompts",
     "pad_rgb_to_multiple",
     "prepare_shape_guide_rgb",
     "select_studio_backdrop_rgb",
+    "translate_material_prompt",
+    "translate_prompt_to_english",
 ]

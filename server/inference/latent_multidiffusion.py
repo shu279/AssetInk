@@ -51,6 +51,7 @@ from server.inference.base import (
     crop_rgb,
     pad_rgb_to_multiple,
 )
+from server.inference.prompt_i18n import merge_negative_prompts
 from server.png_codec import RgbaImage
 
 DEFAULT_GLOBAL_PROMPT = (
@@ -76,6 +77,8 @@ class LatentRegionSpec:
     prompt: str
     mask_weights: bytes  # length == width * height, values 0..255
     is_fallback: bool = False
+    negative_prompt: str = ""
+    full_prompt: str | None = None
 
 
 @dataclass(frozen=True)
@@ -576,7 +579,17 @@ def run_latent_multidiffusion_img2img(
         # 2. Encode prompt embeddings ONCE per region
         region_conds: list[tuple[Any, Any]] = []
         for reg in regions:
-            full_prompt = compose_region_prompt(global_prompt, reg.prompt)
+            full_prompt = (
+                reg.full_prompt.strip()
+                if reg.full_prompt is not None and reg.full_prompt.strip()
+                else compose_region_prompt(global_prompt, reg.prompt)
+            )
+            if do_cfg and reg.negative_prompt.strip():
+                reg_neg: str | None = merge_negative_prompts(
+                    effective_neg or "", (reg.negative_prompt.strip(),)
+                )
+            else:
+                reg_neg = effective_neg
             (
                 prompt_embeds,
                 neg_prompt_embeds,
@@ -588,7 +601,7 @@ def run_latent_multidiffusion_img2img(
                 device=device,
                 num_images_per_prompt=1,
                 do_classifier_free_guidance=do_cfg,
-                negative_prompt=effective_neg,
+                negative_prompt=reg_neg,
                 negative_prompt_2=None,
             )
             if do_cfg:
