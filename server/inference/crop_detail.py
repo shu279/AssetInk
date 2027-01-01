@@ -46,6 +46,7 @@ acceleration while maintaining clean fallback parity when neither is installed.
 
 from __future__ import annotations
 
+import array
 from dataclasses import dataclass
 import inspect
 import math
@@ -1185,6 +1186,153 @@ def _resample_float_array_1d_numpy(
     return _NP.einsum("ds,swc->dwc", mat, arr)
 
 
+def _pil_premul_alpha_filter(pil_mod: Any, resample: str, *, is_downscale: bool) -> Any:
+    """Select a strictly non-negative Pillow filter for float32 premultiplied RGBA.
+
+    Filters with negative lobes (Bicubic / Lanczos) can produce negative or
+    overshooting premultiplied RGB relative to tiny interpolated alpha near
+    transparent silhouettes, causing dark halos or ghost alpha pixels when
+    unpremultiplying. Strictly non-negative filters guarantee every
+    unpremultiplied straight-alpha RGB lies inside the convex hull of its
+    visible source neighbors while preserving exact pixel-center alignment.
+    """
+    resampling = getattr(pil_mod, "Resampling", pil_mod)
+    bilinear = getattr(resampling, "BILINEAR")
+    if is_downscale and resample != "bilinear":
+        return getattr(resampling, "HAMMING", bilinear)
+    return bilinear
+
+
+def _resample_rgba_pillow(
+    image: RgbaImage,
+    dst_w: int,
+    dst_h: int,
+    *,
+    resample: str,
+    pil_mod: Any,
+    use_numpy: bool,
+) -> RgbaImage:
+    """Resample straight-alpha `RgbaImage` via Pillow without 8-bit premul darkening.
+
+    Pillow's built-in `Image("RGBA").resize(...)` converts to 8-bit premultiplied
+    `RGBa` before resizing and unpremultiplies from quantized 8-bit intermediates,
+    which darkens low-alpha transparent-border pixels (e.g. bright ivory dropping
+    below R=230 at alpha=14..20, or severe darkening at alpha=1..32).
+    - All-opaque inputs resize `"RGB"` directly with the requested Pillow filter.
+    - Inputs with transparency resize 32-bit float (`"F"`) premultiplied RGB +
+      alpha planes using a strictly non-negative Pillow filter and unpremultiply
+      in floating point before rounding to uint8.
+    """
+    src_w, src_h = image.width, image.height
+    n_src = src_w * src_h
+    n_dst = dst_w * dst_h
+    src_a = image.pixels[3::4]
+
+    if src_a == b"\xff" * n_src:
+        px = image.pixels
+        rgb_in = bytearray(n_src * 3)
+        rgb_in[0::3] = px[0::4]
+        rgb_in[1::3] = px[1::4]
+        rgb_in[2::3] = px[2::4]
+        filt = _pil_resample_filter(
+            pil_mod, resample, is_downscale=(dst_w < src_w or dst_h < src_h), is_mask=False
+        )
+        rgb_out = (
+            pil_mod.frombytes("RGB", (src_w, src_h), bytes(rgb_in))
+            .resize((dst_w, dst_h), resample=filt)
+            .tobytes()
+        )
+        out = bytearray(n_dst * 4)
+        out[0::4] = rgb_out[0::3]
+        out[1::4] = rgb_out[1::3]
+        out[2::4] = rgb_out[2::3]
+        out[3::4] = b"\xff" * n_dst
+        return RgbaImage(width=dst_w, height=dst_h, pixels=bytes(out))
+
+    is_pure_downscale = dst_w <= src_w and dst_h <= src_h
+    filt = _pil_premul_alpha_filter(pil_mod, resample, is_downscale=is_pure_downscale)
+
+    def _resize_f32_bytes(plane_bytes: bytes) -> bytes:
+        return (
+            pil_mod.frombytes("F", (src_w, src_h), plane_bytes)
+            .resize((dst_w, dst_h), resample=filt)
+            .tobytes()
+        )
+
+    if use_numpy and _NP is not None:
+        arr = _NP.frombuffer(image.pixels, dtype=_NP.uint8).reshape(src_h, src_w, 4)
+        arr_f = arr.astype(_NP.float32)
+        a_norm = arr_f[:, :, 3] * _NP.float32(1.0 / 255.0)
+        r_b = _resize_f32_bytes(_NP.ascontiguousarray(arr_f[:, :, 0] * a_norm).tobytes())
+        g_b = _resize_f32_bytes(_NP.ascontiguousarray(arr_f[:, :, 1] * a_norm).tobytes())
+        b_b = _resize_f32_bytes(_NP.ascontiguousarray(arr_f[:, :, 2] * a_norm).tobytes())
+        a_b = _resize_f32_bytes(_NP.ascontiguousarray(arr_f[:, :, 3]).tobytes())
+
+        r_res = _NP.frombuffer(r_b, dtype=_NP.float32).reshape(dst_h, dst_w)
+        g_res = _NP.frombuffer(g_b, dtype=_NP.float32).reshape(dst_h, dst_w)
+        b_res = _NP.frombuffer(b_b, dtype=_NP.float32).reshape(dst_h, dst_w)
+        a_res = _NP.frombuffer(a_b, dtype=_NP.float32).reshape(dst_h, dst_w)
+
+        out_a = _NP.clip(_NP.rint(a_res), 0, 255).astype(_NP.uint8)
+        out_arr = _NP.zeros((dst_h, dst_w, 4), dtype=_NP.uint8)
+        out_arr[:, :, 3] = out_a
+        nz = out_a > 0
+        if _NP.any(nz):
+            inv_a = 255.0 / a_res[nz].astype(_NP.float64)
+            out_arr[nz, 0] = _NP.clip(_NP.rint(r_res[nz] * inv_a), 0, 255).astype(_NP.uint8)
+            out_arr[nz, 1] = _NP.clip(_NP.rint(g_res[nz] * inv_a), 0, 255).astype(_NP.uint8)
+            out_arr[nz, 2] = _NP.clip(_NP.rint(b_res[nz] * inv_a), 0, 255).astype(_NP.uint8)
+        return RgbaImage(width=dst_w, height=dst_h, pixels=out_arr.tobytes())
+
+    px = image.pixels
+    src_r = px[0::4]
+    src_g = px[1::4]
+    src_b = px[2::4]
+    inv255 = 1.0 / 255.0
+
+    pm_r = array.array("f", (r * a * inv255 for r, a in zip(src_r, src_a)))
+    pm_g = array.array("f", (g * a * inv255 for g, a in zip(src_g, src_a)))
+    pm_b = array.array("f", (b * a * inv255 for b, a in zip(src_b, src_a)))
+    af = array.array("f", (float(v) for v in src_a))
+
+    r_res = array.array("f")
+    r_res.frombytes(_resize_f32_bytes(pm_r.tobytes()))
+    g_res = array.array("f")
+    g_res.frombytes(_resize_f32_bytes(pm_g.tobytes()))
+    b_res = array.array("f")
+    b_res.frombytes(_resize_f32_bytes(pm_b.tobytes()))
+    a_res = array.array("f")
+    a_res.frombytes(_resize_f32_bytes(af.tobytes()))
+
+    out_r = bytearray(n_dst)
+    out_g = bytearray(n_dst)
+    out_b = bytearray(n_dst)
+    out_a = bytearray(n_dst)
+    for i, af_v in enumerate(a_res):
+        if af_v < 0.5:
+            continue
+        ai = int(round(af_v))
+        if ai <= 0:
+            continue
+        if ai > 255:
+            ai = 255
+        out_a[i] = ai
+        inv_a = 255.0 / af_v
+        rv = int(round(r_res[i] * inv_a))
+        gv = int(round(g_res[i] * inv_a))
+        bv = int(round(b_res[i] * inv_a))
+        out_r[i] = 0 if rv < 0 else (255 if rv > 255 else rv)
+        out_g[i] = 0 if gv < 0 else (255 if gv > 255 else gv)
+        out_b[i] = 0 if bv < 0 else (255 if bv > 255 else bv)
+
+    out = bytearray(n_dst * 4)
+    out[0::4] = out_r
+    out[1::4] = out_g
+    out[2::4] = out_b
+    out[3::4] = out_a
+    return RgbaImage(width=dst_w, height=dst_h, pixels=bytes(out))
+
+
 def _resample_rgba_image(
     image: RgbaImage,
     dst_w: int,
@@ -1199,28 +1347,23 @@ def _resample_rgba_image(
     if src_w == dst_w and src_h == dst_h:
         return image
 
-    pil_mod = pil_module if pil_module is not None else (_PIL_IMAGE if resample != "stdlib" else None)
-    if resample != "stdlib" and pil_mod is not None:
-        pil_img = pil_mod.frombytes("RGBA", (src_w, src_h), image.pixels)
-        filt = _pil_resample_filter(
-            pil_mod, resample, is_downscale=(dst_w < src_w or dst_h < src_h), is_mask=False
-        )
-        resized = pil_img.resize((dst_w, dst_h), resample=filt).tobytes()
-        # Normalize canonical transparent (0, 0, 0, 0)
-        if b"\x00" in resized[3::4]:
-            n = dst_w * dst_h
-            keep_i = int.from_bytes(resized[3::4].translate(_NONZERO_TO_FF), "little")
-            out = bytearray(n * 4)
-            out[0::4] = (int.from_bytes(resized[0::4], "little") & keep_i).to_bytes(n, "little")
-            out[1::4] = (int.from_bytes(resized[1::4], "little") & keep_i).to_bytes(n, "little")
-            out[2::4] = (int.from_bytes(resized[2::4], "little") & keep_i).to_bytes(n, "little")
-            out[3::4] = resized[3::4]
-            resized = bytes(out)
-        return RgbaImage(width=dst_w, height=dst_h, pixels=resized)
-
     n_src = src_w * src_h
     n_dst = dst_w * dst_h
     src_a = image.pixels[3::4]
+    if src_a == b"\x00" * n_src:
+        return RgbaImage(width=dst_w, height=dst_h, pixels=bytes(n_dst * 4))
+
+    pil_mod = pil_module if pil_module is not None else (_PIL_IMAGE if resample != "stdlib" else None)
+    if resample != "stdlib" and pil_mod is not None:
+        return _resample_rgba_pillow(
+            image,
+            dst_w,
+            dst_h,
+            resample=resample,
+            pil_mod=pil_mod,
+            use_numpy=use_numpy,
+        )
+
     all_opaque = src_a == b"\xff" * n_src
 
     if resample != "stdlib" and use_numpy and _NP is not None:
@@ -1748,15 +1891,41 @@ def composite_crop_back(
             f"{base_image.width}x{base_image.height} ({total_canvas})"
         )
 
-    # Extract raw RGB bytes and source dimensions
+    # Step 1: Extract and downscale generated RGB back to exact (roi.crop_w, roi.crop_h)
     if isinstance(generated_crop_rgb, RgbaImage):
         src_w, src_h = generated_crop_rgb.width, generated_crop_rgb.height
         px = generated_crop_rgb.pixels
-        rgb_buf = bytearray(src_w * src_h * 3)
-        rgb_buf[0::3] = px[0::4]
-        rgb_buf[1::3] = px[1::4]
-        rgb_buf[2::3] = px[2::4]
-        gen_rgb_bytes = bytes(rgb_buf)
+        if px[3::4] != b"\xff" * (src_w * src_h):
+            # Preserve exact straight-alpha RGB along transparent borders without dark halo
+            downscaled_rgba = _resample_rgba_image(
+                generated_crop_rgb,
+                roi.crop_w,
+                roi.crop_h,
+                resample=resample,
+                pil_module=pil_module,
+                use_numpy=use_numpy,
+            )
+            dpx = downscaled_rgba.pixels
+            rgb_buf = bytearray(roi.crop_w * roi.crop_h * 3)
+            rgb_buf[0::3] = dpx[0::4]
+            rgb_buf[1::3] = dpx[1::4]
+            rgb_buf[2::3] = dpx[2::4]
+            downscaled_rgb = bytes(rgb_buf)
+        else:
+            rgb_buf = bytearray(src_w * src_h * 3)
+            rgb_buf[0::3] = px[0::4]
+            rgb_buf[1::3] = px[1::4]
+            rgb_buf[2::3] = px[2::4]
+            downscaled_rgb = _resample_rgb_bytes(
+                bytes(rgb_buf),
+                src_w,
+                src_h,
+                roi.crop_w,
+                roi.crop_h,
+                resample=resample,
+                pil_module=pil_module,
+                use_numpy=use_numpy,
+            )
     else:
         gen_rgb_bytes = _as_bytes(generated_crop_rgb)
         if generated_size is not None:
@@ -1777,18 +1946,16 @@ def composite_crop_back(
                 f"{roi.upscaled_w}x{roi.upscaled_h} ({roi.upscaled_w * roi.upscaled_h * 3}) "
                 f"or crop {roi.crop_w}x{roi.crop_h} ({roi.crop_w * roi.crop_h * 3})"
             )
-
-    # Step 1: Downscale generated RGB back to exact (roi.crop_w, roi.crop_h)
-    downscaled_rgb = _resample_rgb_bytes(
-        gen_rgb_bytes,
-        src_w,
-        src_h,
-        roi.crop_w,
-        roi.crop_h,
-        resample=resample,
-        pil_module=pil_module,
-        use_numpy=use_numpy,
-    )
+        downscaled_rgb = _resample_rgb_bytes(
+            gen_rgb_bytes,
+            src_w,
+            src_h,
+            roi.crop_w,
+            roi.crop_h,
+            resample=resample,
+            pil_module=pil_module,
+            use_numpy=use_numpy,
+        )
 
     # Step 2: Build strict local effective mask inside crop
     crop_w, crop_h = roi.crop_w, roi.crop_h
