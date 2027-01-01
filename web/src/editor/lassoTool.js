@@ -11,8 +11,9 @@
  * - Both `'lasso'` and `'rect'` modes rasterize onto the exact same `(width, height)` canonical
  *   binary RGBA PNG mask: inside = (255, 255, 255, 255), outside = (0, 0, 0, 0), strictly separate
  *   from `materials[]`.
- * - Switching from Rect/Lasso (`M`/`L`) to Paint Bucket (`G`), Brush (`B`), Eraser (`E`), or Pan (`H`)
- *   preserves the active selection mask so Paint Bucket fills or partial AI finishes work seamlessly.
+ * - Switching from Rect/Lasso (`M`/`L`) to Paint Bucket (`G`), Brush (`B`), Eraser (`E`), Move (`V`),
+ *   Pan (`H`), Shape (`U`), Blur (`R`), or Liquify (`W`) preserves the active selection mask so
+ *   Paint Bucket fills, Shape/Blur/Liquify clipping, or partial AI finishes work seamlessly.
  * - Supports Photoshop deselect (`Cmd+D` / `Ctrl+D`), `Esc`, and single tap/click on canvas.
  */
 
@@ -480,7 +481,16 @@ export class LassoTool {
       this.activate(SELECTION_MODES.LASSO);
     } else if (key === 'm') {
       this.activate(SELECTION_MODES.RECT);
-    } else if (key === 'b' || key === 'e' || key === 'g' || key === 'v' || key === 'h') {
+    } else if (
+      key === 'b' ||
+      key === 'e' ||
+      key === 'g' ||
+      key === 'v' ||
+      key === 'h' ||
+      key === 'u' ||
+      key === 'r' ||
+      key === 'w'
+    ) {
       if (this.active) this.deactivate();
     } else if (key === 'escape') {
       if (
@@ -492,6 +502,11 @@ export class LassoTool {
       }
       if (this.isTracing) {
         this._interruptTrace('escape');
+      } else if (
+        typeof this._engine.hasActiveShapeDraft === 'function' &&
+        this._engine.hasActiveShapeDraft()
+      ) {
+        return;
       } else if (this.hasSelection()) {
         this.clearSelection();
       } else if (this.active) {
