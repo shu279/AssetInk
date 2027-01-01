@@ -293,6 +293,9 @@ export async function exportAllLayersDirect(
 }
 
 function bytesToBase64(bytes) {
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
+  }
   let binary = '';
   const chunkSize = 0x8000;
   for (let i = 0; i < bytes.length; i += chunkSize) {
@@ -445,6 +448,9 @@ export async function compareLayerToExportedPng(
     const exp = expected.data;
     const act = actual.data;
     const totalPixels = expected.width * expected.height;
+    const exp32 = new Uint32Array(exp.buffer, exp.byteOffset, totalPixels);
+    const act32 = new Uint32Array(act.buffer, act.byteOffset, totalPixels);
+
     for (let px = 0; px < totalPixels; px += 1) {
       const i = px * 4;
       const a = exp[i + 3];
@@ -452,13 +458,13 @@ export async function compareLayerToExportedPng(
       else if (a === 255) opaquePixels += 1;
       else semiTransparentPixels += 1;
 
-      const dr = Math.abs(exp[i] - act[i]);
-      const dg = Math.abs(exp[i + 1] - act[i + 1]);
-      const db = Math.abs(exp[i + 2] - act[i + 2]);
-      const da = Math.abs(exp[i + 3] - act[i + 3]);
-      const diff = Math.max(dr, dg, db, da);
-      if (diff > maxChannelDiff) maxChannelDiff = diff;
-      if (diff !== 0) {
+      if (exp32[px] !== act32[px]) {
+        const dr = Math.abs(exp[i] - act[i]);
+        const dg = Math.abs(exp[i + 1] - act[i + 1]);
+        const db = Math.abs(exp[i + 2] - act[i + 2]);
+        const da = Math.abs(exp[i + 3] - act[i + 3]);
+        const diff = Math.max(dr, dg, db, da);
+        if (diff > maxChannelDiff) maxChannelDiff = diff;
         mismatchedPixels += 1;
         if (!firstMismatch) {
           firstMismatch = {

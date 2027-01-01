@@ -71,6 +71,7 @@ export function canonicalizeBinaryMaskCanvas(canvas) {
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   const img = ctx.getImageData(0, 0, width, height);
   const data = img.data;
+  const u32 = new Uint32Array(data.buffer, data.byteOffset, width * height);
 
   let pixelCount = 0;
   let minX = width;
@@ -79,28 +80,33 @@ export function canonicalizeBinaryMaskCanvas(canvas) {
   let maxY = -1;
 
   for (let y = 0; y < height; y += 1) {
-    const rowOff = y * width * 4;
+    const rowOff = y * width;
+    const rowByteOff = rowOff * 4;
+    let rowHasInside = false;
+
     for (let x = 0; x < width; x += 1) {
-      const p = rowOff + x * 4;
+      const p = rowByteOff + (x << 2);
       const alpha = data[p + 3];
-      const lum = (data[p] + data[p + 1] + data[p + 2]) / 3;
-      const weight = (lum * alpha) / 255;
-      if (weight >= 127.5) {
-        data[p] = 255;
-        data[p + 1] = 255;
-        data[p + 2] = 255;
-        data[p + 3] = 255;
-        pixelCount += 1;
-        if (x < minX) minX = x;
-        if (y < minY) minY = y;
-        if (x > maxX) maxX = x;
-        if (y > maxY) maxY = y;
-      } else {
-        data[p] = 0;
-        data[p + 1] = 0;
-        data[p + 2] = 0;
-        data[p + 3] = 0;
+      if (alpha === 0) {
+        u32[rowOff + x] = 0;
+        continue;
       }
+      const lum = data[p] + data[p + 1] + data[p + 2];
+      // weight = ((lum / 3) * alpha) / 255 >= 127.5 <=> lum * alpha >= 97538
+      if (lum * alpha >= 97538) {
+        u32[rowOff + x] = 0xffffffff;
+        pixelCount += 1;
+        rowHasInside = true;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+      } else {
+        u32[rowOff + x] = 0;
+      }
+    }
+
+    if (rowHasInside) {
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
     }
   }
 
@@ -211,19 +217,10 @@ export function rasterizeRectToBinaryMask(
     return { canvas, pixelCount: 0, bounds: null };
   }
 
-  const img = ctx.createImageData(width, height);
-  const data = img.data;
-  for (let y = y0; y < y1; y += 1) {
-    const rowOff = y * width * 4;
-    for (let x = x0; x < x1; x += 1) {
-      const p = rowOff + x * 4;
-      data[p] = 255;
-      data[p + 1] = 255;
-      data[p + 2] = 255;
-      data[p + 3] = 255;
-    }
-  }
-  ctx.putImageData(img, 0, 0);
+  const img = ctx.createImageData(rw, rh);
+  const u32 = new Uint32Array(img.data.buffer);
+  u32.fill(0xffffffff);
+  ctx.putImageData(img, x0, y0);
 
   return {
     canvas,
