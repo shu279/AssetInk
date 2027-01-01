@@ -54,9 +54,9 @@ function createOffscreenCanvas(width, height) {
 function createCheckerboardTile(tileSize = 8) {
   const tile = createOffscreenCanvas(tileSize * 2, tileSize * 2);
   const ctx = tile.getContext('2d');
-  ctx.fillStyle = '#eef1f5';
+  ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, tileSize * 2, tileSize * 2);
-  ctx.fillStyle = '#d3dae3';
+  ctx.fillStyle = '#e7ebf1';
   ctx.fillRect(tileSize, 0, tileSize, tileSize);
   ctx.fillRect(0, tileSize, tileSize, tileSize);
   return tile;
@@ -394,7 +394,7 @@ export class CanvasEngine {
     const { layer, index, prevActiveLayerId } = res;
     this.history.push({
       type: 'layer:add',
-      label: `レイヤー追加 (${layer.name})`,
+      label: `Add Layer (${layer.name})`,
       layerId: layer.id,
       undo: () => {
         if (this.layerStore.getLayer(layer.id)) {
@@ -425,7 +425,7 @@ export class CanvasEngine {
     const { removedLayer, removedIndex, prevActiveLayerId } = res;
     this.history.push({
       type: 'layer:delete',
-      label: `レイヤー削除 (${removedLayer.name})`,
+      label: `Delete Layer (${removedLayer.name})`,
       layerId: removedLayer.id,
       undo: () => {
         this.layerStore.restoreLayer(removedLayer, removedIndex, prevActiveLayerId, {
@@ -456,7 +456,7 @@ export class CanvasEngine {
     const layer = this.layerStore.getLayer(layerId);
     this.history.push({
       type: 'layer:reorder',
-      label: `レイヤー移動 (${layer ? layer.name : layerId})`,
+      label: `Move Layer (${layer ? layer.name : layerId})`,
       layerId,
       undo: () => {
         this.layerStore.moveLayer(layerId, fromIndex);
@@ -572,7 +572,7 @@ export class CanvasEngine {
    *   committedCanvas and clears the same masked region on drawingCanvas, leaving pixels outside
    *   the mask byte-identical.
    */
-  commitLayerGeneration(layerId, source, { regionMaskCanvas = null, label = '生成結果を確定' } = {}) {
+  commitLayerGeneration(layerId, source, { regionMaskCanvas = null, label = 'Commit Generation' } = {}) {
     this.interruptActiveStroke('commit-generation');
     const layer = this.layerStore.getLayer(layerId);
     if (!layer) {
@@ -923,7 +923,7 @@ export class CanvasEngine {
 
     this.history.push({
       type: 'clear',
-      label: 'レイヤークリア',
+      label: 'Clear Layer',
       layerId: layer.id,
       meta: { rect },
       undo: () => {
@@ -1622,7 +1622,7 @@ export class CanvasEngine {
       if (isEraser) {
         this.history.push({
           type: 'erase',
-          label: '消しゴム',
+          label: 'Eraser',
           layerId: layer.id,
           meta: { ...commandMeta, rect: { ...rect } },
           undo: () => {
@@ -1650,7 +1650,7 @@ export class CanvasEngine {
         this.history.push(
           createPixelPatchCommand({
             type: 'stroke',
-            label: activeMat ? `ブラシ (${activeMat.name})` : 'ブラシ',
+            label: activeMat ? `Brush (${activeMat.name})` : 'Brush',
             layerId: layer.id,
             rect,
             beforeData: beforeDrawing,
@@ -1716,7 +1716,7 @@ export class CanvasEngine {
 
     ctx.setTransform(vp.dpr, 0, 0, vp.dpr, 0, 0);
 
-    ctx.fillStyle = '#15181e';
+    ctx.fillStyle = '#eceef2';
     ctx.fillRect(0, 0, vp.viewportWidth, vp.viewportHeight);
 
     const drawX = vp.panX;
@@ -1725,10 +1725,10 @@ export class CanvasEngine {
     const drawH = vp.canvasHeight * vp.zoom;
 
     ctx.save();
-    ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
-    ctx.shadowBlur = 18;
+    ctx.shadowColor = 'rgba(15, 23, 42, 0.14)';
+    ctx.shadowBlur = 20;
     ctx.shadowOffsetY = 6;
-    ctx.fillStyle = '#eef1f5';
+    ctx.fillStyle = '#ffffff';
     ctx.fillRect(drawX, drawY, drawW, drawH);
     ctx.restore();
 
@@ -1805,7 +1805,7 @@ export class CanvasEngine {
     ctx.restore();
     ctx.restore();
 
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.14)';
     ctx.lineWidth = 1;
     ctx.strokeRect(drawX + 0.5, drawY + 0.5, Math.max(0, drawW - 1), Math.max(0, drawH - 1));
 

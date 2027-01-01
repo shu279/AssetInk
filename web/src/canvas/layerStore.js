@@ -120,7 +120,7 @@ export class LayerStore {
     this._layerSeq = 0;
     this.layers = [];
 
-    const initialLayer = this._createLayerRecord('レイヤー 1');
+    const initialLayer = this._createLayerRecord('Layer 1');
     this.layers.push(initialLayer);
     this.activeLayerId = initialLayer.id;
     this._emit('document:reset', {
@@ -150,7 +150,7 @@ export class LayerStore {
 
     return {
       id,
-      name: name || `レイヤー ${this._layerSeq}`,
+      name: name || `Layer ${this._layerSeq}`,
       visible: true,
       opacity: 1.0,
       editRevision: 0,

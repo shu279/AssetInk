@@ -20,11 +20,11 @@ export const STUDIO_TABS = Object.freeze({
 });
 
 const STUDIO_TAB_LABELS = Object.freeze({
-  [STUDIO_TABS.ESSENTIALS]: '描画・パレット',
-  [STUDIO_TABS.LAYERS]: 'レイヤー',
-  [STUDIO_TABS.AI]: 'AI 生成・サーバー接続',
-  [STUDIO_TABS.STORAGE]: '保存・PNG 書き出し',
-  [STUDIO_TABS.ALL]: 'すべてのパネル',
+  [STUDIO_TABS.ESSENTIALS]: 'Paint & Palette',
+  [STUDIO_TABS.LAYERS]: 'Layers',
+  [STUDIO_TABS.AI]: 'AI Generate & Server',
+  [STUDIO_TABS.STORAGE]: 'Save & Export',
+  [STUDIO_TABS.ALL]: 'All Panels',
 });
 
 const VALID_TABS = new Set(Object.values(STUDIO_TABS));

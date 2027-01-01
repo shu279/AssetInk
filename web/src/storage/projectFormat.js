@@ -122,19 +122,19 @@ export function decodeStrictBase64ToBytes(b64, fieldLabel = 'Base64') {
   if (typeof b64 !== 'string' || b64.length === 0) {
     throw new ProjectValidationError(
       'INVALID_BASE64',
-      `${fieldLabel} のデータが空または文字列ではありません。`
+      `${fieldLabel} data is empty or not a string.`
     );
   }
   if (b64.startsWith('data:')) {
     throw new ProjectValidationError(
       'INVALID_BASE64',
-      `${fieldLabel} は data: URI ではなく生の Base64 形式で保存されている必要があります。`
+      `${fieldLabel} must be raw Base64, not a data: URI.`
     );
   }
   if (b64.length % 4 !== 0 || !BASE64_PATTERN.test(b64)) {
     throw new ProjectValidationError(
       'INVALID_BASE64',
-      `${fieldLabel} の Base64 データが破損しています。`
+      `${fieldLabel} Base64 data is corrupted.`
     );
   }
 
@@ -144,7 +144,7 @@ export function decodeStrictBase64ToBytes(b64, fieldLabel = 'Base64') {
   } catch {
     throw new ProjectValidationError(
       'INVALID_BASE64',
-      `${fieldLabel} の Base64 デコードに失敗しました。`
+      `Failed to decode Base64 for ${fieldLabel}.`
     );
   }
 
@@ -166,7 +166,7 @@ export function inspectPngBase64(
     expectedHeight = null,
     minSize = 1,
     maxSize = MAX_CANVAS_SIZE,
-    fieldLabel = 'PNG画像',
+    fieldLabel = 'PNG image',
   } = {}
 ) {
   const bytes = decodeStrictBase64ToBytes(b64, fieldLabel);
@@ -174,7 +174,7 @@ export function inspectPngBase64(
   if (bytes.length < 45) {
     throw new ProjectValidationError(
       'CORRUPT_PNG',
-      `${fieldLabel} の PNG データが短すぎます（途中で途切れています）。`
+      `${fieldLabel} PNG data is truncated or too short.`
     );
   }
 
@@ -182,7 +182,7 @@ export function inspectPngBase64(
     if (bytes[i] !== PNG_SIGNATURE[i]) {
       throw new ProjectValidationError(
         'CORRUPT_PNG',
-        `${fieldLabel} の PNG ヘッダー署名が不正です。`
+        `${fieldLabel} has an invalid PNG header signature.`
       );
     }
   }
@@ -200,7 +200,7 @@ export function inspectPngBase64(
     if (offset + 12 > bytes.length) {
       throw new ProjectValidationError(
         'CORRUPT_PNG',
-        `${fieldLabel} の PNG チャンク構造が途中で途切れています。`
+        `${fieldLabel} PNG chunk structure is truncated.`
       );
     }
 
@@ -208,7 +208,7 @@ export function inspectPngBase64(
     if (chunkLen > 0x7fffffff || offset + 12 + chunkLen > bytes.length) {
       throw new ProjectValidationError(
         'CORRUPT_PNG',
-        `${fieldLabel} の PNG チャンク長が不正、またはファイルが途切れています。`
+        `${fieldLabel} has an invalid PNG chunk length or truncated file.`
       );
     }
 
@@ -223,7 +223,7 @@ export function inspectPngBase64(
     if (actualCrc !== expectedCrc) {
       throw new ProjectValidationError(
         'CORRUPT_PNG',
-        `${fieldLabel} の PNG チャンク（${type}）のチェックサムが一致しません（データが破損しています）。`
+        `${fieldLabel} PNG chunk (${type}) checksum mismatch (corrupted data).`
       );
     }
 
@@ -231,7 +231,7 @@ export function inspectPngBase64(
       if (type !== 'IHDR' || chunkLen !== 13) {
         throw new ProjectValidationError(
           'CORRUPT_PNG',
-          `${fieldLabel} の先頭チャンクが有効な IHDR ではありません。`
+          `${fieldLabel} first chunk is not a valid IHDR.`
         );
       }
       width = readUint32BE(bytes, offset + 8);
@@ -255,7 +255,7 @@ export function inspectPngBase64(
       ) {
         throw new ProjectValidationError(
           'CORRUPT_PNG',
-          `${fieldLabel} の PNG メタデータ（IHDR: ${width}×${height}）が不正です。`
+          `${fieldLabel} has invalid PNG metadata (IHDR: ${width}×${height}).`
         );
       }
       hasIhdr = true;
@@ -265,7 +265,7 @@ export function inspectPngBase64(
       if (chunkLen !== 0) {
         throw new ProjectValidationError(
           'CORRUPT_PNG',
-          `${fieldLabel} の IEND チャンクが破損しています。`
+          `${fieldLabel} IEND chunk is corrupted.`
         );
       }
       hasIend = true;
@@ -279,13 +279,13 @@ export function inspectPngBase64(
   if (!hasIhdr || !hasIdat || !hasIend) {
     throw new ProjectValidationError(
       'CORRUPT_PNG',
-      `${fieldLabel} の PNG に必要な画像データ（IDAT/IEND）が不足しています。`
+      `${fieldLabel} PNG is missing required image chunks (IDAT/IEND).`
     );
   }
   if (offset !== bytes.length) {
     throw new ProjectValidationError(
       'CORRUPT_PNG',
-      `${fieldLabel} の PNG 終端（IEND）以降に不正な余剰データがあります。`
+      `${fieldLabel} PNG has unexpected trailing bytes after IEND.`
     );
   }
 
@@ -293,7 +293,7 @@ export function inspectPngBase64(
     if (width !== expectedWidth || height !== expectedHeight) {
       throw new ProjectValidationError(
         'DIMENSION_MISMATCH',
-        `${fieldLabel} の寸法（${width}×${height}）がキャンバス寸法（${expectedWidth}×${expectedHeight}）と一致しません。`,
+        `${fieldLabel} dimensions (${width}×${height}) do not match canvas dimensions (${expectedWidth}×${expectedHeight}).`,
         { expectedWidth, expectedHeight, actualWidth: width, actualHeight: height }
       );
     }
@@ -476,33 +476,33 @@ function validatePaletteObject(rawPalette) {
   if (!isPlainObject(rawPalette)) {
     throw new ProjectValidationError(
       'INVALID_PALETTE',
-      'パレット設定（palette）が不足しているか形式が不正です。'
+      'Palette settings (palette) are missing or invalid.'
     );
   }
 
   if (typeof rawPalette.globalPrompt !== 'string') {
     throw new ProjectValidationError(
       'INVALID_PALETTE',
-      '全体プロンプト（palette.globalPrompt）が文字列ではありません。'
+      'Global prompt (palette.globalPrompt) must be a string.'
     );
   }
   if (typeof rawPalette.negativePrompt !== 'string') {
     throw new ProjectValidationError(
       'INVALID_PALETTE',
-      '全体ネガティブプロンプト（palette.negativePrompt）が文字列ではありません。'
+      'Negative prompt (palette.negativePrompt) must be a string.'
     );
   }
 
   if (!Array.isArray(rawPalette.materials) || rawPalette.materials.length < 1) {
     throw new ProjectValidationError(
       'INVALID_PALETTE',
-      'オブジェクトパレットの素材（palette.materials）が 1 件以上必要です。'
+      'Object palette (palette.materials) requires at least 1 material.'
     );
   }
   if (rawPalette.materials.length > MAX_MATERIALS) {
     throw new ProjectValidationError(
       'INVALID_PALETTE',
-      `オブジェクトパレットの素材数が上限（${MAX_MATERIALS} 件）を超えています。`
+      `Object palette exceeds the maximum of ${MAX_MATERIALS} materials.`
     );
   }
 
@@ -513,44 +513,44 @@ function validatePaletteObject(rawPalette) {
 
   for (let i = 0; i < rawPalette.materials.length; i += 1) {
     const m = rawPalette.materials[i];
-    const label = `素材[${i}]`;
+    const label = `Material[${i}]`;
     if (!isPlainObject(m)) {
-      throw new ProjectValidationError('INVALID_MATERIAL', `${label} の形式が不正です。`);
+      throw new ProjectValidationError('INVALID_MATERIAL', `${label} has an invalid format.`);
     }
     if (typeof m.id !== 'string' || !m.id.trim() || m.id.length > 128) {
-      throw new ProjectValidationError('INVALID_MATERIAL', `${label} の id が空または不正です。`);
+      throw new ProjectValidationError('INVALID_MATERIAL', `${label} has an empty or invalid id.`);
     }
     const id = m.id.trim();
     if (seenIds.has(id)) {
-      throw new ProjectValidationError('DUPLICATE_MATERIAL_ID', `素材 id "${id}" が重複しています。`);
+      throw new ProjectValidationError('DUPLICATE_MATERIAL_ID', `Duplicate material id "${id}".`);
     }
     seenIds.add(id);
 
     if (!Number.isInteger(m.maskIndex) || m.maskIndex < 1 || m.maskIndex > 65535) {
       throw new ProjectValidationError(
         'INVALID_MATERIAL',
-        `素材 "${id}" の maskIndex（${m.maskIndex}）が範囲外（1〜65535）です。`
+        `Material "${id}" maskIndex (${m.maskIndex}) is out of range (1–65535).`
       );
     }
     if (seenMaskIndices.has(m.maskIndex)) {
       throw new ProjectValidationError(
         'DUPLICATE_MASK_INDEX',
-        `素材の maskIndex（${m.maskIndex}）が重複しています。`
+        `Duplicate material maskIndex (${m.maskIndex}).`
       );
     }
     seenMaskIndices.add(m.maskIndex);
     if (m.maskIndex > maxMaskIndex) maxMaskIndex = m.maskIndex;
 
     if (typeof m.name !== 'string' || !m.name.trim()) {
-      throw new ProjectValidationError('INVALID_MATERIAL', `素材 "${id}" の名前が空です。`);
+      throw new ProjectValidationError('INVALID_MATERIAL', `Material "${id}" has an empty name.`);
     }
     if (typeof m.prompt !== 'string') {
-      throw new ProjectValidationError('INVALID_MATERIAL', `素材 "${id}" の prompt が文字列ではありません。`);
+      throw new ProjectValidationError('INVALID_MATERIAL', `Material "${id}" prompt must be a string.`);
     }
     if (typeof m.color !== 'string' || !HEX_COLOR_PATTERN.test(m.color.trim())) {
       throw new ProjectValidationError(
         'INVALID_MATERIAL',
-        `素材 "${id}" の色（${String(m.color)}）が #RRGGBB 形式ではありません。`
+        `Material "${id}" color (${String(m.color)}) must be in #RRGGBB format.`
       );
     }
     const normColor = normalizeHexColor(m.color);
@@ -559,7 +559,7 @@ function validatePaletteObject(rawPalette) {
     if (!Array.isArray(rawColors) || rawColors.length === 0) {
       throw new ProjectValidationError(
         'INVALID_MATERIAL',
-        `素材 "${id}" のカラーパレット（palette_colors）が不正です。`
+        `Material "${id}" palette_colors is invalid.`
       );
     }
     const normPaletteColors = [];
@@ -567,7 +567,7 @@ function validatePaletteObject(rawPalette) {
       if (typeof hex !== 'string' || !HEX_COLOR_PATTERN.test(hex.trim())) {
         throw new ProjectValidationError(
           'INVALID_MATERIAL',
-          `素材 "${id}" のパレット色（${String(hex)}）が #RRGGBB 形式ではありません。`
+          `Material "${id}" swatch color (${String(hex)}) must be in #RRGGBB format.`
         );
       }
       const nh = normalizeHexColor(hex);
@@ -582,7 +582,7 @@ function validatePaletteObject(rawPalette) {
     if (typeof m.opacity !== 'number' || !Number.isFinite(m.opacity) || m.opacity < 0.01 || m.opacity > 1.0) {
       throw new ProjectValidationError(
         'INVALID_MATERIAL',
-        `素材 "${id}" の不透明度（${String(m.opacity)}）が範囲外（0.01〜1.0）です。`
+        `Material "${id}" opacity (${String(m.opacity)}) is out of range (0.01–1.0).`
       );
     }
 
@@ -603,7 +603,7 @@ function validatePaletteObject(rawPalette) {
   ) {
     throw new ProjectValidationError(
       'INVALID_PALETTE',
-      '選択中の素材（activeMaterialId）が素材一覧に存在しません。'
+      'Active material (activeMaterialId) does not exist in materials list.'
     );
   }
 
@@ -613,24 +613,24 @@ function validatePaletteObject(rawPalette) {
     if (!isPlainObject(ref)) {
       throw new ProjectValidationError(
         'INVALID_REFERENCE_IMAGE',
-        '参考画像（palette.referenceImage）の形式が不正です。'
+        'Reference image (palette.referenceImage) has an invalid format.'
       );
     }
     inspectPngBase64(ref.image_png_base64, {
       minSize: 1,
       maxSize: MAX_REFERENCE_IMAGE_SIZE,
-      fieldLabel: '参考画像',
+      fieldLabel: 'Reference image',
     });
     if (typeof ref.mode !== 'string' || !ref.mode.trim()) {
       throw new ProjectValidationError(
         'INVALID_REFERENCE_IMAGE',
-        '参考画像の適用モード（mode）が不正です。'
+        'Reference image mode is invalid.'
       );
     }
     if (typeof ref.weight !== 'number' || !Number.isFinite(ref.weight) || ref.weight < 0 || ref.weight > 1) {
       throw new ProjectValidationError(
         'INVALID_REFERENCE_IMAGE',
-        '参考画像の適用強度（weight）が範囲外（0〜1）です。'
+        'Reference image strength (weight) is out of range (0–1).'
       );
     }
     normalizedRef = {
@@ -668,7 +668,7 @@ function validateSettingsObject(rawSettings) {
   if (!isPlainObject(rawSettings)) {
     throw new ProjectValidationError(
       'INVALID_SETTINGS',
-      '生成・描画設定（settings）の形式が不正です。'
+      'Generation/drawing settings (settings) have an invalid format.'
     );
   }
 
@@ -677,7 +677,7 @@ function validateSettingsObject(rawSettings) {
     if (rawSettings.manual_finish_scope !== 'whole' && rawSettings.manual_finish_scope !== 'lasso') {
       throw new ProjectValidationError(
         'INVALID_SETTINGS',
-        '仕上げ範囲設定（settings.manual_finish_scope）が不正です。'
+        'Finish scope setting (settings.manual_finish_scope) is invalid.'
       );
     }
     out.manualFinishScope = rawSettings.manual_finish_scope;
@@ -690,14 +690,14 @@ function validateSettingsObject(rawSettings) {
     ) {
       throw new ProjectValidationError(
         'INVALID_SETTINGS',
-        '自動プレビュー間隔（settings.auto_preview_interval_ms）が不正です。'
+        'Auto-preview interval (settings.auto_preview_interval_ms) is invalid.'
       );
     }
     out.autoPreviewIntervalMs = rawSettings.auto_preview_interval_ms;
   }
   if (rawSettings.show_previews !== undefined) {
     if (typeof rawSettings.show_previews !== 'boolean') {
-      throw new ProjectValidationError('INVALID_SETTINGS', 'settings.show_previews は真偽値である必要があります。');
+      throw new ProjectValidationError('INVALID_SETTINGS', 'settings.show_previews must be a boolean.');
     }
     out.showPreviews = rawSettings.show_previews;
   }
@@ -705,7 +705,7 @@ function validateSettingsObject(rawSettings) {
     if (typeof rawSettings.show_semantic_overlay !== 'boolean') {
       throw new ProjectValidationError(
         'INVALID_SETTINGS',
-        'settings.show_semantic_overlay は真偽値である必要があります。'
+        'settings.show_semantic_overlay must be a boolean.'
       );
     }
     out.showSemanticOverlay = rawSettings.show_semantic_overlay;
@@ -713,12 +713,12 @@ function validateSettingsObject(rawSettings) {
   if (rawSettings.brush !== undefined) {
     const b = rawSettings.brush;
     if (!isPlainObject(b)) {
-      throw new ProjectValidationError('INVALID_SETTINGS', 'ブラシ設定（settings.brush）の形式が不正です。');
+      throw new ProjectValidationError('INVALID_SETTINGS', 'Brush settings (settings.brush) have an invalid format.');
     }
     const brush = {};
     if (b.size !== undefined) {
       if (typeof b.size !== 'number' || !Number.isFinite(b.size) || b.size < 1 || b.size > 128) {
-        throw new ProjectValidationError('INVALID_SETTINGS', 'ブラシ太さ（settings.brush.size）が範囲外です。');
+        throw new ProjectValidationError('INVALID_SETTINGS', 'Brush size (settings.brush.size) is out of range.');
       }
       brush.size = b.size;
     }
@@ -726,14 +726,14 @@ function validateSettingsObject(rawSettings) {
       if (typeof b.opacity !== 'number' || !Number.isFinite(b.opacity) || b.opacity < 0.01 || b.opacity > 1.0) {
         throw new ProjectValidationError(
           'INVALID_SETTINGS',
-          'ブラシ不透明度（settings.brush.opacity）が範囲外です。'
+          'Brush opacity (settings.brush.opacity) is out of range.'
         );
       }
       brush.opacity = b.opacity;
     }
     if (b.color !== undefined) {
       if (typeof b.color !== 'string' || !HEX_COLOR_PATTERN.test(b.color.trim())) {
-        throw new ProjectValidationError('INVALID_SETTINGS', 'ブラシ色（settings.brush.color）が不正です。');
+        throw new ProjectValidationError('INVALID_SETTINGS', 'Brush color (settings.brush.color) is invalid.');
       }
       brush.color = normalizeHexColor(b.color);
     }
@@ -741,7 +741,7 @@ function validateSettingsObject(rawSettings) {
       if (typeof b.pressure_affects_size !== 'boolean') {
         throw new ProjectValidationError(
           'INVALID_SETTINGS',
-          'settings.brush.pressure_affects_size は真偽値である必要があります。'
+          'settings.brush.pressure_affects_size must be a boolean.'
         );
       }
       brush.pressureAffectsSize = b.pressure_affects_size;
@@ -763,13 +763,13 @@ export function validateAndParseProject(input) {
       if (!input.trim()) {
         throw new ProjectValidationError(
           'EMPTY_FILE',
-          'プロジェクトファイルが空です。'
+          'Project file is empty.'
         );
       }
       if (input.length > MAX_PROJECT_BYTES) {
         throw new ProjectValidationError(
           'FILE_TOO_LARGE',
-          'プロジェクトファイルの容量が上限を超えています。'
+          'Project file exceeds the maximum size limit.'
         );
       }
       try {
@@ -777,7 +777,7 @@ export function validateAndParseProject(input) {
       } catch {
         throw new ProjectValidationError(
           'INVALID_JSON',
-          'プロジェクトファイルの JSON 形式が壊れています（途中で途切れているか構文エラーがあります）。'
+          'Project file JSON is corrupted (truncated or syntax error).'
         );
       }
     } else if (isPlainObject(input)) {
@@ -785,35 +785,35 @@ export function validateAndParseProject(input) {
     } else {
       throw new ProjectValidationError(
         'INVALID_INPUT',
-        'プロジェクトデータの形式が不正です。'
+        'Invalid project data format.'
       );
     }
 
     if (!isPlainObject(raw)) {
       throw new ProjectValidationError(
         'INVALID_ROOT',
-        'プロジェクトファイルのルート構造がオブジェクトではありません。'
+        'Project file root must be a JSON object.'
       );
     }
 
     if (raw.format !== PROJECT_FORMAT) {
       throw new ProjectValidationError(
         'INVALID_FORMAT',
-        `AssetInk のプロジェクトファイルではありません（format: ${String(raw.format)}）。`
+        `Not a valid AssetInk project file (format: ${String(raw.format)}).`
       );
     }
 
     if (raw.schema_version !== PROJECT_SCHEMA_VERSION) {
       throw new ProjectValidationError(
         'UNSUPPORTED_VERSION',
-        `対応していないプロジェクト形式のバージョンです（schema_version: ${String(raw.schema_version)}、対応: ${PROJECT_SCHEMA_VERSION}）。`
+        `Unsupported project schema version (schema_version: ${String(raw.schema_version)}, supported: ${PROJECT_SCHEMA_VERSION}).`
       );
     }
 
     if (!isPlainObject(raw.canvas)) {
       throw new ProjectValidationError(
         'INVALID_DIMENSIONS',
-        'キャンバス寸法（canvas.width / canvas.height）が不足しています。'
+        'Canvas dimensions (canvas.width / canvas.height) are missing.'
       );
     }
 
@@ -826,20 +826,20 @@ export function validateAndParseProject(input) {
     } catch {
       throw new ProjectValidationError(
         'INVALID_DIMENSIONS',
-        `キャンバス寸法（${String(raw.canvas.width)}×${String(raw.canvas.height)}）が範囲外です（${MIN_CANVAS_SIZE}〜${MAX_CANVAS_SIZE} の整数が必要です）。`
+        `Canvas dimensions (${String(raw.canvas.width)}×${String(raw.canvas.height)}) are out of range (${MIN_CANVAS_SIZE}–${MAX_CANVAS_SIZE} integer required).`
       );
     }
 
     if (!Array.isArray(raw.layers) || raw.layers.length < 1) {
       throw new ProjectValidationError(
         'INVALID_LAYERS',
-        'レイヤー一覧（layers）が 1 枚以上必要です。'
+        'Layers list (layers) requires at least 1 layer.'
       );
     }
     if (raw.layers.length > MAX_LAYERS) {
       throw new ProjectValidationError(
         'TOO_MANY_LAYERS',
-        `レイヤー枚数（${raw.layers.length} 枚）が上限（${MAX_LAYERS} 枚）を超えています。`
+        `Layer count (${raw.layers.length}) exceeds maximum (${MAX_LAYERS}).`
       );
     }
 
@@ -850,19 +850,19 @@ export function validateAndParseProject(input) {
 
     for (let i = 0; i < raw.layers.length; i += 1) {
       const l = raw.layers[i];
-      const idxLabel = `レイヤー[${i}]`;
+      const idxLabel = `Layer[${i}]`;
       if (!isPlainObject(l)) {
-        throw new ProjectValidationError('INVALID_LAYER', `${idxLabel} の形式が不正です。`);
+        throw new ProjectValidationError('INVALID_LAYER', `${idxLabel} has an invalid format.`);
       }
 
       if (typeof l.layer_id !== 'string' || !l.layer_id.trim() || l.layer_id.length > 64) {
-        throw new ProjectValidationError('INVALID_LAYER_ID', `${idxLabel} の layer_id が空または不正です。`);
+        throw new ProjectValidationError('INVALID_LAYER_ID', `${idxLabel} has an empty or invalid layer_id.`);
       }
       const layerId = l.layer_id.trim();
       if (seenLayerIds.has(layerId)) {
         throw new ProjectValidationError(
           'DUPLICATE_LAYER_ID',
-          `レイヤー ID "${layerId}" が重複しています。`
+          `Duplicate layer ID "${layerId}".`
         );
       }
       seenLayerIds.add(layerId);
@@ -871,55 +871,55 @@ export function validateAndParseProject(input) {
       if (parsedSeq > maxParsedSeq) maxParsedSeq = parsedSeq;
 
       if (typeof l.name !== 'string' || !l.name.trim()) {
-        throw new ProjectValidationError('INVALID_LAYER', `レイヤー "${layerId}" の名前が空です。`);
+        throw new ProjectValidationError('INVALID_LAYER', `Layer "${layerId}" has an empty name.`);
       }
       if (typeof l.visible !== 'boolean') {
         throw new ProjectValidationError(
           'INVALID_LAYER',
-          `レイヤー "${layerId}" の表示状態（visible）が真偽値ではありません。`
+          `Layer "${layerId}" visible flag must be a boolean.`
         );
       }
       const opacity = l.opacity === undefined ? 1.0 : l.opacity;
       if (typeof opacity !== 'number' || !Number.isFinite(opacity) || opacity <= 0 || opacity > 1.0) {
         throw new ProjectValidationError(
           'INVALID_LAYER',
-          `レイヤー "${layerId}" の不透明度（opacity）が範囲外です。`
+          `Layer "${layerId}" opacity is out of range.`
         );
       }
       if (typeof l.auto_preview_enabled !== 'boolean') {
         throw new ProjectValidationError(
           'INVALID_LAYER',
-          `レイヤー "${layerId}" の自動プレビュー設定（auto_preview_enabled）が真偽値ではありません。`
+          `Layer "${layerId}" auto_preview_enabled flag must be a boolean.`
         );
       }
       const editRevision = l.edit_revision === undefined ? 0 : l.edit_revision;
       if (!Number.isInteger(editRevision) || editRevision < 0) {
         throw new ProjectValidationError(
           'INVALID_LAYER',
-          `レイヤー "${layerId}" の編集版番号（edit_revision）が不正です。`
+          `Layer "${layerId}" edit_revision is invalid.`
         );
       }
 
       inspectPngBase64(l.drawing_png_base64, {
         expectedWidth: dims.width,
         expectedHeight: dims.height,
-        fieldLabel: `レイヤー "${layerId}" の手描き画像（drawing_png_base64）`,
+        fieldLabel: `Layer "${layerId}" drawing PNG (drawing_png_base64)`,
       });
 
       inspectPngBase64(l.committed_png_base64, {
         expectedWidth: dims.width,
         expectedHeight: dims.height,
-        fieldLabel: `レイヤー "${layerId}" の確定画像（committed_png_base64）`,
+        fieldLabel: `Layer "${layerId}" committed PNG (committed_png_base64)`,
       });
 
       const maskBytes = decodeStrictBase64ToBytes(
         l.semantic_mask_u16_base64,
-        `レイヤー "${layerId}" の素材マスク（semantic_mask_u16_base64）`
+        `Layer "${layerId}" semantic mask (semantic_mask_u16_base64)`
       );
       if (maskBytes.length !== expectedMaskBytes) {
         throw new ProjectValidationError(
           'CORRUPT_SEMANTIC_MASK',
-          `レイヤー "${layerId}" の素材マスク容量（${maskBytes.length} バイト）がキャンバス寸法（期待: ${expectedMaskBytes} バイト）と一致しません。`,
+          `Layer "${layerId}" semantic mask size (${maskBytes.length} bytes) does not match canvas size (expected ${expectedMaskBytes} bytes).`,
           { expectedBytes: expectedMaskBytes, actualBytes: maskBytes.length }
         );
       }
@@ -948,7 +948,7 @@ export function validateAndParseProject(input) {
     if (typeof raw.active_layer_id !== 'string' || !seenLayerIds.has(raw.active_layer_id)) {
       throw new ProjectValidationError(
         'INVALID_ACTIVE_LAYER',
-        `選択中のレイヤー ID（active_layer_id: ${String(raw.active_layer_id)}）がレイヤー一覧に存在しません。`
+        `Active layer ID (active_layer_id: ${String(raw.active_layer_id)}) does not exist in layers list.`
       );
     }
 
@@ -957,7 +957,7 @@ export function validateAndParseProject(input) {
       inspectPngBase64(raw.region_mask_png_base64, {
         expectedWidth: dims.width,
         expectedHeight: dims.height,
-        fieldLabel: '投げ縄生成範囲マスク（region_mask_png_base64）',
+        fieldLabel: 'Lasso region mask (region_mask_png_base64)',
       });
       regionMaskPngBase64 = raw.region_mask_png_base64;
     }
@@ -998,7 +998,7 @@ export function validateAndParseProject(input) {
     return {
       ok: false,
       code: 'VALIDATION_FAILED',
-      message: err && err.message ? err.message : 'プロジェクトファイルの検証に失敗しました。',
+      message: err && err.message ? err.message : 'Project file validation failed.',
       details: null,
     };
   }
@@ -1032,14 +1032,14 @@ export async function decodeValidatedProject(
     } catch {
       throw new ProjectValidationError(
         'PNG_DECODE_FAILED',
-        `レイヤー "${layer.layerId}" の手描き PNG 画像をデコードできませんでした。`
+        `Failed to decode drawing PNG for layer "${layer.layerId}".`
       );
     }
     const drawDims = getDecodedDimensions(drawingImage);
     if (!drawDims || drawDims.width !== width || drawDims.height !== height) {
       throw new ProjectValidationError(
         'DIMENSION_MISMATCH',
-        `レイヤー "${layer.layerId}" の手描き PNG 寸法がキャンバス（${width}×${height}）と一致しません。`
+        `Drawing PNG dimensions for layer "${layer.layerId}" do not match canvas (${width}×${height}).`
       );
     }
 
@@ -1049,14 +1049,14 @@ export async function decodeValidatedProject(
     } catch {
       throw new ProjectValidationError(
         'PNG_DECODE_FAILED',
-        `レイヤー "${layer.layerId}" の確定 PNG 画像をデコードできませんでした。`
+        `Failed to decode committed PNG for layer "${layer.layerId}".`
       );
     }
     const commDims = getDecodedDimensions(committedImage);
     if (!commDims || commDims.width !== width || commDims.height !== height) {
       throw new ProjectValidationError(
         'DIMENSION_MISMATCH',
-        `レイヤー "${layer.layerId}" の確定 PNG 寸法がキャンバス（${width}×${height}）と一致しません。`
+        `Committed PNG dimensions for layer "${layer.layerId}" do not match canvas (${width}×${height}).`
       );
     }
 
@@ -1074,14 +1074,14 @@ export async function decodeValidatedProject(
     } catch {
       throw new ProjectValidationError(
         'PNG_DECODE_FAILED',
-        '投げ縄生成範囲マスク PNG をデコードできませんでした。'
+        'Failed to decode lasso region mask PNG.'
       );
     }
     const rDims = getDecodedDimensions(regionMaskImage);
     if (!rDims || rDims.width !== width || rDims.height !== height) {
       throw new ProjectValidationError(
         'DIMENSION_MISMATCH',
-        `投げ縄生成範囲マスクの寸法がキャンバス（${width}×${height}）と一致しません。`
+        `Lasso region mask dimensions do not match canvas (${width}×${height}).`
       );
     }
   }
@@ -1093,7 +1093,7 @@ export async function decodeValidatedProject(
     } catch {
       throw new ProjectValidationError(
         'PNG_DECODE_FAILED',
-        '参考画像の PNG をデコードできませんでした。'
+        'Failed to decode reference image PNG.'
       );
     }
     const refDims = getDecodedDimensions(refImg);
@@ -1106,7 +1106,7 @@ export async function decodeValidatedProject(
     ) {
       throw new ProjectValidationError(
         'INVALID_REFERENCE_IMAGE',
-        '参考画像の寸法が不正です。'
+        'Reference image dimensions are invalid.'
       );
     }
   }

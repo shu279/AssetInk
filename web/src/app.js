@@ -1,5 +1,5 @@
 /**
- * AssetInk Web Application Bootstrap (Issue #3 + Photoshop-style UI #59/#60/#61)
+ * AssetInk Web Application Bootstrap (Issue #3 + Photoshop-style UI #59/#60/#61/#64)
  *
  * Exposes clean modular extension hooks on both the returned app handle and
  * window.AssetInk so downstream issues (#5 layers, #6 object palette & semantic masks,
@@ -28,9 +28,9 @@ const QUICK_SWATCHES = [
 ];
 
 const TOOL_LABELS = Object.freeze({
-  [TOOLS.BRUSH]: 'ブラシ',
-  [TOOLS.ERASER]: '消しゴム',
-  [TOOLS.PAN]: '移動',
+  [TOOLS.BRUSH]: 'Brush',
+  [TOOLS.ERASER]: 'Eraser',
+  [TOOLS.PAN]: 'Pan',
 });
 
 const NARROW_SIDEBAR_BREAKPOINT_PX = 960;
@@ -168,8 +168,8 @@ export function createAssetInkApp(root = document) {
     btn.style.backgroundColor = hex;
     btn.dataset.color = hex.toUpperCase();
     setTooltipAttrs(btn, {
-      title: `クイックカラー ${hex.toUpperCase()}`,
-      desc: 'クリックしてブラシの描画色をこの色に切り替えます',
+      title: `Quick Color ${hex.toUpperCase()}`,
+      desc: 'Click to set the active brush color',
       placement: 'top',
     });
     btn.addEventListener('click', () => {
@@ -184,11 +184,11 @@ export function createAssetInkApp(root = document) {
 
   function updateUI(state) {
     docBadge.textContent = `${state.canvasWidth} × ${state.canvasHeight} px`;
-    const hiddenSuffix = state.activeLayerVisible ? '' : ' (非表示)';
+    const hiddenSuffix = state.activeLayerVisible ? '' : ' (Hidden)';
     const layerText = `${state.activeLayerName || state.activeLayerId} · ${state.activeLayerId} · rev ${state.activeEditRevision}${hiddenSuffix}`;
     layerBadge.textContent = layerText;
     setTooltipAttrs(layerBadge, {
-      title: '選択中のレイヤー',
+      title: 'Active Layer',
       desc: layerText,
       placement: 'bottom',
     });
@@ -207,14 +207,16 @@ export function createAssetInkApp(root = document) {
       redoCountEl.classList.toggle('is-hidden', redoCount <= 0);
     }
     setTooltipAttrs(btnUndo, {
-      title: undoCount > 0 ? `元に戻す (${undoCount})` : '元に戻す',
-      desc: '直前の描画や生成確定を1ステップ取り消します',
+      title: undoCount > 0 ? `Undo (${undoCount})` : 'Undo',
+      desc: 'Revert the last stroke or committed generation',
+      disabledDesc: 'No undo history available',
       shortcut: '⌘Z',
       placement: 'bottom',
     });
     setTooltipAttrs(btnRedo, {
-      title: redoCount > 0 ? `やり直す (${redoCount})` : 'やり直す',
-      desc: '取り消した操作をもう一度やり直します',
+      title: redoCount > 0 ? `Redo (${redoCount})` : 'Redo',
+      desc: 'Re-apply the last undone action',
+      disabledDesc: 'No redo history available',
       shortcut: '⇧⌘Z',
       placement: 'bottom',
     });
@@ -243,7 +245,7 @@ export function createAssetInkApp(root = document) {
     const dotPx = clamp(state.brushSize, 4, 24);
     sizePreviewDot.style.width = `${dotPx}px`;
     sizePreviewDot.style.height = `${dotPx}px`;
-    sizePreviewDot.style.backgroundColor = state.tool === TOOLS.ERASER ? '#f87171' : state.brushColor;
+    sizePreviewDot.style.backgroundColor = state.tool === TOOLS.ERASER ? '#dc2626' : state.brushColor;
 
     const opacityPct = Math.round(state.brushOpacity * 100);
     inputOpacity.value = String(opacityPct);
@@ -256,11 +258,11 @@ export function createAssetInkApp(root = document) {
       topbarColorSwatch.style.backgroundColor = isLassoActive
         ? 'transparent'
         : state.tool === TOOLS.ERASER
-          ? '#f87171'
+          ? '#dc2626'
           : state.brushColor;
     }
     if (topbarToolName) {
-      topbarToolName.textContent = isLassoActive ? '投げ縄' : TOOL_LABELS[state.tool] || 'ブラシ';
+      topbarToolName.textContent = isLassoActive ? 'Lasso' : TOOL_LABELS[state.tool] || 'Brush';
     }
     if (dockLayersBadge) {
       dockLayersBadge.textContent = String(state.layerCount);
@@ -277,8 +279,8 @@ export function createAssetInkApp(root = document) {
     }
     if (railSwatchBtn) {
       setTooltipAttrs(railSwatchBtn, {
-        title: `現在の描画色 (${upperColor})`,
-        desc: 'クリックしてブラシ・パレットパネルの色設定を開きます',
+        title: `Foreground Color (${upperColor})`,
+        desc: 'Click to open color settings in the Paint & Palette panel',
         placement: 'right',
       });
     }
@@ -292,7 +294,7 @@ export function createAssetInkApp(root = document) {
         ? `${last.canvasX.toFixed(1)}, ${last.canvasY.toFixed(1)}`
         : '- , -';
     const typeStr = last ? last.pointerType : '-';
-    statusChip.textContent = `座標: (${coordStr}) · 入力: ${typeStr} · DPR: ${state.viewport.dpr} · Space+ドラッグで移動`;
+    statusChip.textContent = `Pos: (${coordStr}) · Input: ${typeStr} · DPR: ${state.viewport.dpr} · Space+Drag to pan`;
   }
 
   function updateDiagnosticsUI(snapshot) {
@@ -324,7 +326,7 @@ export function createAssetInkApp(root = document) {
       last && last.canvasX !== null
         ? `${last.canvasX.toFixed(1)}, ${last.canvasY.toFixed(1)}`
         : '- , -';
-    statusChip.textContent = `座標: (${coordStr}) · 入力: ${last ? last.pointerType : '-'} · DPR: ${state.viewport.dpr} · Space+ドラッグで移動`;
+    statusChip.textContent = `Pos: (${coordStr}) · Input: ${last ? last.pointerType : '-'} · DPR: ${state.viewport.dpr} · Space+Drag to pan`;
 
     if (diagPanel.classList.contains('is-hidden')) {
       return;
@@ -335,7 +337,7 @@ export function createAssetInkApp(root = document) {
     if (entries.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'diag-empty';
-      empty.textContent = 'キャンバスに線を描くと記録されます。';
+      empty.textContent = 'Draw a stroke on the canvas to record metrics.';
       diagStatsTable.appendChild(empty);
     } else {
       for (const s of entries) {
@@ -352,7 +354,7 @@ export function createAssetInkApp(root = document) {
     }
     for (const ev of snapshot.recentEvents.slice(-12)) {
       if (ev.eventType.startsWith('interrupt:')) {
-        logLines.push(`[中断] ${ev.reason}`);
+        logLines.push(`[Interrupt] ${ev.reason}`);
       } else {
         const xy = ev.canvasX !== null ? `(${ev.canvasX.toFixed(0)},${ev.canvasY.toFixed(0)})` : '';
         logLines.push(
@@ -360,7 +362,7 @@ export function createAssetInkApp(root = document) {
         );
       }
     }
-    diagLog.textContent = logLines.length > 0 ? logLines.join('\n') : '(まだイベントはありません)';
+    diagLog.textContent = logLines.length > 0 ? logLines.join('\n') : '(No events recorded yet)';
   }
 
   // Wire buttons & inputs
@@ -559,13 +561,13 @@ export function createAssetInkApp(root = document) {
     try {
       if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
         await navigator.clipboard.writeText(text);
-        diagCopyFeedback.textContent = `${label}をコピーしました。`;
+        diagCopyFeedback.textContent = `Copied ${label}.`;
       } else {
-        diagCopyFeedback.textContent = 'クリップボードAPIが利用できません。コンソールに出力しました。';
+        diagCopyFeedback.textContent = 'Clipboard API unavailable; printed to console.';
         console.log(text);
       }
     } catch {
-      diagCopyFeedback.textContent = 'コピーに失敗しました。コンソールに出力しました。';
+      diagCopyFeedback.textContent = 'Copy failed; printed to console.';
       console.log(text);
     }
     setTimeout(() => {
@@ -574,7 +576,7 @@ export function createAssetInkApp(root = document) {
   }
 
   btnDiagCopyMd.addEventListener('click', () => {
-    copyText(engine.diagnostics.formatMarkdownReport(engine.viewport), 'Markdownレポート');
+    copyText(engine.diagnostics.formatMarkdownReport(engine.viewport), 'Markdown report');
   });
 
   btnDiagCopyJson.addEventListener('click', () => {
@@ -582,7 +584,7 @@ export function createAssetInkApp(root = document) {
       viewport: engine.viewport,
       diagnostics: engine.diagnostics.getSnapshot(),
     };
-    copyText(JSON.stringify(payload, null, 2), 'JSONデータ');
+    copyText(JSON.stringify(payload, null, 2), 'JSON data');
   });
 
   btnDiagReset.addEventListener('click', () => {

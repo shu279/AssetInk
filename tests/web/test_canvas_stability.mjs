@@ -960,9 +960,9 @@ test('3. Chrome downCount > upCount cause A: in-contact lostpointercapture befor
     const md = engine.diagnostics.formatMarkdownReport(engine.viewport);
     assert.ok(md.includes('6/6/5/0/3'), `Markdown should include down/move/up/cancel/lostCapture: ${md}`);
     assert.ok(md.includes('lostpointercapture:3'), 'Markdown includes interrupt reason count');
-    assert.ok(md.includes('ストローク別ログ'), 'Markdown includes per-stroke log table');
+    assert.ok(md.includes('Per-stroke log'), 'Markdown includes per-stroke log table');
     const card = formatPointerStatSummary(pen);
-    assert.ok(card.includes('lostCap:3') && card.includes('中断後up:2'), `HUD summary incomplete: ${card}`);
+    assert.ok(card.includes('lostCap:3') && card.includes('postInterruptUp:2'), `HUD summary incomplete: ${card}`);
   } finally {
     h.cleanup();
   }
@@ -1401,7 +1401,7 @@ test('7. Safari 0.000..0.500 mouse pressure telemetry separates binary fallback 
     assert.ok(Math.abs(measureVerticalThickness(img, 120, 64) - 12) <= 1);
 
     const md = engine.diagnostics.formatMarkdownReport(engine.viewport);
-    assert.ok(md.includes('正のみ: 0.500..0.500 一定'), `Markdown must clarify constant positive pressure: ${md}`);
+    assert.ok(md.includes('positive only: 0.500..0.500 fixed'), `Markdown must clarify constant positive pressure: ${md}`);
   } finally {
     h.cleanup();
   }
@@ -1499,5 +1499,5 @@ test('9. Standalone PointerDiagnosticsTracker reset & edge resilience', () => {
   assert.equal(snap.recentStrokes.length, 0);
   assert.equal(snap.strokeSummary.started, 0);
   assert.equal(snap.ignoredDowns.length, 0);
-  assert.ok(tracker.formatMarkdownReport().includes('(未計測)'));
+  assert.ok(tracker.formatMarkdownReport().includes('(unmeasured)'));
 });

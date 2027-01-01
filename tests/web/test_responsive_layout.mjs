@@ -1016,13 +1016,13 @@ test('Sidecar diagnostics distinguish finished, active and interrupted strokes f
       tracker.recordStrokeEnd({ ...stroke, strokeId: 1 });
       doc.getElementById('btn-toggle-diagnostics').click();
       const summary = () => table.children[0].textContent;
-      assert.match(summary(), /開始:1 通常終了:1 中断:0/);
+      assert.match(summary(), /started:1 normal:1 interrupted:0/);
 
       tracker.recordStrokeStart({ ...stroke, strokeId: 2 });
-      assert.match(summary(), /開始:2 通常終了:1 中断:0 描画中:1/);
+      assert.match(summary(), /started:2 normal:1 interrupted:0 active:1/);
       tracker.recordStrokeEnd({ ...stroke, strokeId: 2, interrupted: true, reason: 'pointercancel' });
-      assert.match(summary(), /開始:2 通常終了:1 中断:1 .*pointercancel:1/);
-      assert.doesNotMatch(summary(), /描画中/);
+      assert.match(summary(), /started:2 normal:1 interrupted:1 .*pointercancel:1/);
+      assert.doesNotMatch(summary(), /active:/);
       assert.match(tracker.formatMarkdownReport(), /2\/1\/1 \(pointercancel:1\)/);
 
       doc.getElementById('btn-diag-reset').click();

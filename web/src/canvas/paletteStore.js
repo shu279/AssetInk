@@ -4,7 +4,7 @@
  * Key design guarantees:
  * - Each material has an immutable string `id` (e.g. "mat_wood") and a strictly monotonic,
  *   never-reused positive Uint16 `maskIndex` (1..65535) used by per-layer SemanticMaskBuffer.
- * - Multiple materials may share the exact same #RRGGBB color (e.g. brown "木" vs brown "金属")
+ * - Multiple materials may share the exact same #RRGGBB color (e.g. brown "Wood" vs brown "Metal")
  *   because masks track `maskIndex` / `id`, never RGB color matching.
  * - Editing a material's `name` or `prompt` mutates only that material's metadata without
  *   altering `id`, `maskIndex`, or any unrelated region's semantic mask.
@@ -155,7 +155,7 @@ export class PaletteStore {
     this.addMaterial(
       {
         id: 'mat_wood',
-        name: '木の柄',
+        name: 'Wood Handle',
         prompt: 'warm carved cedar wood handle, matte grain, crisp edges',
         color: '#8B5A2B',
         paletteColors: ['#8B5A2B', '#C19A6B', '#5C3A1E'],
@@ -166,7 +166,7 @@ export class PaletteStore {
     this.addMaterial(
       {
         id: 'mat_metal',
-        name: '金属の飾り',
+        name: 'Metal Ornament',
         prompt: 'brushed silver metal ornament, clean cel-shaded specular highlights',
         color: '#B0B8C1',
         paletteColors: ['#B0B8C1', '#6D7682', '#E6ECF2'],
@@ -243,7 +243,7 @@ export class PaletteStore {
     const normColor = normalizeHexColor(color, '#8B5A2B');
     const normPalette = dedupeHexList(paletteColors, normColor);
     const normOpacity = clamp(Number.isFinite(Number(opacity)) ? Number(opacity) : 1.0, 0.01, 1.0);
-    const finalName = String(name || '').trim() || `素材 ${this.materials.length + 1}`;
+    const finalName = String(name || '').trim() || `Material ${this.materials.length + 1}`;
 
     const record = {
       id: finalId,

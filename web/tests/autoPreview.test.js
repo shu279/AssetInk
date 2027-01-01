@@ -1002,12 +1002,12 @@ test('7. #16 引き継ぎ用の単調時計計測ログ（request_id / layer_id 
     assert(md.includes(rec.request_id), 'Markdown report includes request_id');
     assert(md.includes('layer_01'), 'Markdown report includes layer_id');
     assert(md.includes('345.0'), 'Markdown report includes send_to_display_ms');
-    assert(md.includes('テスト') && !md.includes('290.0'), 'Markdown identifies simulated timing');
+    assert(md.includes('test (simulated)') && !md.includes('290.0'), 'Markdown identifies simulated timing');
 
     // UI panel telemetry box updated cleanly
     const logText = h.generationSlot.querySelector('#editor-metrics-log').textContent;
     assert(logText.includes(rec.request_id), 'UI metrics log shows request_id');
-    assert(logText.includes('テスト処理') && !logText.includes('gpu='), 'test timing is labelled');
+    assert(logText.includes('simulated=') && !logText.includes('gpu='), 'test timing is labelled');
   } finally {
     h.cleanup();
   }

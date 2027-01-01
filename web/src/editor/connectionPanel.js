@@ -15,10 +15,10 @@ import { stripPngDataUrlPrefix } from '../canvas/layerStore.js';
 import { setTooltipAttrs } from '../ui/tooltip.js';
 
 const SERVER_STATUS_LABELS = Object.freeze({
-  starting: '起動中（モデル読込中）',
-  ready: '待機中 (ready)',
-  busy: '生成中 (busy)',
-  error: 'サーバー異常 (error)',
+  starting: 'Starting (loading models)',
+  ready: 'Ready',
+  busy: 'Busy (generating)',
+  error: 'Server Error',
 });
 
 function createEl(doc, tag, { className = '', id = '', text = '', attrs = null } = {}) {
@@ -38,59 +38,59 @@ function createEl(doc, tag, { className = '', id = '', text = '', attrs = null }
 
 function describeConnectionBadge(state) {
   if (state.connectionState === CONNECTION_STATES.CONNECTING) {
-    return { cls: 'is-connecting', text: '接続中...' };
+    return { cls: 'is-connecting', text: 'Connecting...' };
   }
   if (state.connectionState === CONNECTION_STATES.ERROR) {
-    return { cls: 'is-error', text: '接続エラー' };
+    return { cls: 'is-error', text: 'Connection Error' };
   }
   if (state.connectionState === CONNECTION_STATES.DISCONNECTED) {
-    return { cls: 'is-disconnected', text: '未接続（オフライン）' };
+    return { cls: 'is-disconnected', text: 'Offline' };
   }
   if (state.serverStatus === 'starting') {
-    return { cls: 'is-starting', text: 'サーバー起動中' };
+    return { cls: 'is-starting', text: 'Starting...' };
   }
   if (state.serverStatus === 'error') {
-    return { cls: 'is-error', text: 'サーバー異常' };
+    return { cls: 'is-error', text: 'Server Error' };
   }
   if (isTestServer(state.health)) {
     const busy = state.hasActiveJobs || state.serverStatus === 'busy';
     return {
       cls: busy ? 'is-busy is-test' : 'is-ready is-test',
-      text: busy ? 'AI生成なし・処理中' : 'AI生成なし',
+      text: busy ? 'No AI · Busy' : 'No AI (Test)',
     };
   }
   if (state.hasActiveJobs) {
-    return { cls: 'is-busy', text: `生成中 (${state.activeJobs.length}件)` };
+    return { cls: 'is-busy', text: `Generating (${state.activeJobs.length})` };
   }
   if (state.serverStatus === 'busy') {
-    return { cls: 'is-busy', text: '接続済み · 処理中' };
+    return { cls: 'is-busy', text: 'Connected · Busy' };
   }
   const kind = state.health && state.health.server_kind ? state.health.server_kind : '';
   return {
     cls: 'is-ready',
-    text: kind ? `接続済み (${kind})` : '接続済み · 待機中',
+    text: kind ? `Connected (${kind})` : 'Connected · Ready',
   };
 }
 
-function describePreviousStateJa(prevState) {
+function describePreviousState(prevState) {
   switch (prevState) {
     case 'queued':
-      return '待機中 (queued)';
+      return 'queued';
     case 'running':
-      return '実行中 (running)';
+      return 'running';
     case 'cancelled':
-      return '停止済み (cancelled)';
+      return 'cancelled';
     case 'finished':
-      return '完了済み';
+      return 'finished';
     default:
-      return prevState || '不明';
+      return prevState || 'unknown';
   }
 }
 
 function createCapChip(doc, label, supported) {
   const chip = createEl(doc, 'span', {
     className: `editor-cap-chip ${supported ? 'is-supported' : 'is-unsupported'}`,
-    text: `${label}: ${supported ? '可' : '不可'}`,
+    text: `${label}: ${supported ? 'Yes' : 'No'}`,
   });
   return chip;
 }
@@ -141,8 +141,8 @@ export function mountEditorPanels({
     attrs: { type: 'button', 'aria-live': 'polite' },
   });
   setTooltipAttrs(statusPill, {
-    title: 'GPU サーバー接続状態',
-    desc: 'クリックして右パネルの AI 生成・サーバー接続タブを開きます',
+    title: 'GPU Server Status',
+    desc: 'Click to open the AI Generate & Server panel',
     placement: 'bottom',
   });
   const statusDot = createEl(doc, 'span', {
@@ -152,7 +152,7 @@ export function mountEditorPanels({
   const statusText = createEl(doc, 'span', {
     id: 'editor-topbar-status-text',
     className: 'editor-status-text',
-    text: '未接続（オフライン）',
+    text: 'Offline',
   });
   statusPill.appendChild(statusDot);
   statusPill.appendChild(statusText);
@@ -171,7 +171,7 @@ export function mountEditorPanels({
   });
   const pauseSrLabel = createEl(doc, 'span', {
     className: 'sr-only',
-    text: '自動更新: ON',
+    text: 'Auto-Preview: ON',
   });
   const iconPauseSvg = createSvgIcon(['M10 4H6v16h4V4z', 'M18 4h-4v16h4V4z'], 14);
   const iconPlaySvg = createSvgIcon(['M6 4l14 8-14 8V4z'], 14);
@@ -179,8 +179,8 @@ export function mountEditorPanels({
   btnTopbarPause.appendChild(pauseIconWrap);
   btnTopbarPause.appendChild(pauseSrLabel);
   setTooltipAttrs(btnTopbarPause, {
-    title: '自動プレビュー: ON',
-    desc: 'クリックで5秒自動プレビューを一時停止します（手動生成には影響しません）',
+    title: 'Auto-Preview: ON',
+    desc: 'Click to pause 5-second automatic preview updates (manual generation stays available)',
     placement: 'bottom',
   });
 
@@ -195,14 +195,14 @@ export function mountEditorPanels({
   const iconStopSvg = createSvgIcon(['M6 6h12v12H6z'], 13);
   const stopSrLabel = createEl(doc, 'span', {
     className: 'sr-only',
-    text: '生成停止',
+    text: 'Stop Generation',
   });
   btnTopbarStop.appendChild(iconStopSvg);
   btnTopbarStop.appendChild(stopSrLabel);
   setTooltipAttrs(btnTopbarStop, {
-    title: '生成を停止',
-    desc: '実行中・待機中の生成リクエストをサーバーへ停止通知します',
-    disabledDesc: '実行中の生成がないため現在は無効です',
+    title: 'Stop Generation',
+    desc: 'Cancel active or queued generation requests on the server',
+    disabledDesc: 'No active generation jobs running',
     placement: 'bottom',
   });
 
@@ -220,16 +220,20 @@ export function mountEditorPanels({
   const panelEl = createEl(doc, 'section', {
     id: 'editor-connection-panel',
     className: 'panel editor-panel',
-    attrs: { 'aria-label': 'GPUサーバー接続と生成' },
+    attrs: { 'aria-label': 'GPU Server Connection and Generation' },
   });
 
   const headerRow = createEl(doc, 'div', { className: 'panel-header-row' });
-  headerRow.appendChild(createEl(doc, 'h2', { className: 'panel-title', text: 'GPU サーバー接続・生成' }));
+  headerRow.appendChild(createEl(doc, 'h2', { className: 'panel-title', text: 'GPU Server & Generation' }));
   const epochBadge = createEl(doc, 'span', {
     id: 'editor-epoch-badge',
     className: 'badge badge-muted',
     text: 'epoch #0',
-    attrs: { title: '接続セッション世代番号（古い応答の除外に使用）' },
+    attrs: {
+      'data-tooltip-title': 'Connection Epoch',
+      'data-tooltip-desc': 'Session counter used to discard stale responses from previous connections',
+      'data-tooltip-placement': 'left',
+    },
   });
   headerRow.appendChild(epochBadge);
   panelEl.appendChild(headerRow);
@@ -239,7 +243,7 @@ export function mountEditorPanels({
   selectWrap.appendChild(
     createEl(doc, 'label', {
       className: 'editor-label',
-      text: '接続先サーバー',
+      text: 'Server Endpoint',
       attrs: { for: 'editor-server-select' },
     })
   );
@@ -254,26 +258,32 @@ export function mountEditorPanels({
   const btnConnect = createEl(doc, 'button', {
     id: 'editor-btn-connect',
     className: 'btn btn-xs btn-primary',
-    text: '接続',
+    text: 'Connect',
     attrs: { type: 'button' },
   });
   const btnReconnect = createEl(doc, 'button', {
     id: 'editor-btn-reconnect',
     className: 'btn btn-xs',
-    text: '再接続',
+    text: 'Reconnect',
     attrs: { type: 'button' },
   });
   const btnDisconnect = createEl(doc, 'button', {
     id: 'editor-btn-disconnect',
     className: 'btn btn-xs btn-subtle',
-    text: '切断',
+    text: 'Disconnect',
     attrs: { type: 'button', disabled: 'disabled' },
   });
   const btnRefreshHealth = createEl(doc, 'button', {
     id: 'editor-btn-refresh-health',
     className: 'btn btn-xs btn-subtle',
-    text: '更新',
-    attrs: { type: 'button', disabled: 'disabled', title: '/health と /capabilities を再確認' },
+    text: 'Refresh',
+    attrs: {
+      type: 'button',
+      disabled: 'disabled',
+      'data-tooltip-title': 'Refresh Server Status',
+      'data-tooltip-desc': 'Re-check /health and /capabilities on the selected server',
+      'data-tooltip-placement': 'left',
+    },
   });
   connBtnRow.appendChild(btnConnect);
   connBtnRow.appendChild(btnReconnect);
@@ -289,7 +299,7 @@ export function mountEditorPanels({
   mgmtDetails.appendChild(
     createEl(doc, 'summary', {
       className: 'editor-details-summary',
-      text: '接続先 URL の登録・編集・削除',
+      text: 'Manage Server URLs (Add / Edit / Delete)',
     })
   );
 
@@ -303,7 +313,7 @@ export function mountEditorPanels({
     className: 'editor-input',
     attrs: {
       type: 'text',
-      placeholder: '表示名（例: A100 SSH転送）',
+      placeholder: 'Display name (e.g. A100 SSH Tunnel)',
       autocomplete: 'off',
     },
   });
@@ -322,9 +332,9 @@ export function mountEditorPanels({
     id: 'editor-input-server-kind',
     className: 'editor-select',
   });
-  inputServerKind.appendChild(createEl(doc, 'option', { text: '実機 GPU サーバー (SSH転送等)', attrs: { value: 'gpu' } }));
-  inputServerKind.appendChild(createEl(doc, 'option', { text: 'テスト用サーバー (mock)', attrs: { value: 'mock' } }));
-  inputServerKind.appendChild(createEl(doc, 'option', { text: 'その他 (custom)', attrs: { value: 'custom' } }));
+  inputServerKind.appendChild(createEl(doc, 'option', { text: 'GPU Server (SSH tunnel, etc.)', attrs: { value: 'gpu' } }));
+  inputServerKind.appendChild(createEl(doc, 'option', { text: 'Test Server (mock)', attrs: { value: 'mock' } }));
+  inputServerKind.appendChild(createEl(doc, 'option', { text: 'Other (custom)', attrs: { value: 'custom' } }));
 
   const urlErrorEl = createEl(doc, 'p', {
     id: 'editor-url-error',
@@ -336,25 +346,25 @@ export function mountEditorPanels({
   const btnSaveServer = createEl(doc, 'button', {
     id: 'editor-btn-add-server',
     className: 'btn btn-xs btn-primary',
-    text: '新規追加',
+    text: 'Add Server',
     attrs: { type: 'submit' },
   });
   const btnEditSelected = createEl(doc, 'button', {
     id: 'editor-btn-edit-selected',
     className: 'btn btn-xs',
-    text: '選択中を編集',
+    text: 'Edit Selected',
     attrs: { type: 'button' },
   });
   const btnCancelEdit = createEl(doc, 'button', {
     id: 'editor-btn-cancel-edit',
     className: 'btn btn-xs btn-subtle is-hidden',
-    text: '取消',
+    text: 'Cancel',
     attrs: { type: 'button' },
   });
   const btnRemoveServer = createEl(doc, 'button', {
     id: 'editor-btn-remove-server',
     className: 'btn btn-xs editor-btn-danger-outline',
-    text: '削除',
+    text: 'Delete',
     attrs: { type: 'button' },
   });
   formBtnRow.appendChild(btnSaveServer);
@@ -370,7 +380,7 @@ export function mountEditorPanels({
   serverForm.appendChild(
     createEl(doc, 'p', {
       className: 'hint-text',
-      text: '認証情報やトークンは URL に含めず、ローカル mock または SSH ポート転送先を指定してください。',
+      text: 'Never embed credentials or tokens in the URL. Use a local mock or SSH port-forwarded address.',
     })
   );
   mgmtDetails.appendChild(serverForm);
@@ -383,17 +393,17 @@ export function mountEditorPanels({
   });
   const kvGrid = createEl(doc, 'dl', { className: 'editor-kv-grid' });
   const infoUrl = createEl(doc, 'dd', { id: 'editor-info-url', className: 'editor-mono', text: '-' });
-  const infoConn = createEl(doc, 'dd', { id: 'editor-info-conn', text: '未接続' });
+  const infoConn = createEl(doc, 'dd', { id: 'editor-info-conn', text: 'Offline' });
   const infoHealth = createEl(doc, 'dd', { id: 'editor-info-health', text: '-' });
   const infoGpu = createEl(doc, 'dd', { id: 'editor-info-gpu', text: '-' });
   const infoRes = createEl(doc, 'dd', { id: 'editor-info-res', className: 'editor-mono', text: '-' });
 
   for (const [label, dd] of [
-    ['送信先', infoUrl],
-    ['接続状態', infoConn],
-    ['サーバー状態', infoHealth],
-    ['種別 / GPU', infoGpu],
-    ['対応解像度', infoRes],
+    ['Endpoint', infoUrl],
+    ['Connection', infoConn],
+    ['Health', infoHealth],
+    ['Kind / GPU', infoGpu],
+    ['Resolution', infoRes],
   ]) {
     kvGrid.appendChild(createEl(doc, 'dt', { text: label }));
     kvGrid.appendChild(dd);
@@ -409,7 +419,7 @@ export function mountEditorPanels({
   const negPromptNoteEl = createEl(doc, 'p', {
     id: 'editor-neg-prompt-note',
     className: 'editor-inline-note is-hidden',
-    text: 'このサーバーの preview モードではネガティブプロンプトが反映されません。',
+    text: 'Negative prompts are not applied in preview mode on this server.',
   });
   infoBox.appendChild(negPromptNoteEl);
   panelEl.appendChild(infoBox);
@@ -421,18 +431,18 @@ export function mountEditorPanels({
     attrs: { 'data-error-kind': ERROR_KINDS.CONNECTION, role: 'alert' },
   });
   const connErrorHead = createEl(doc, 'div', { className: 'editor-banner-head' });
-  connErrorHead.appendChild(createEl(doc, 'span', { className: 'editor-banner-tag', text: '接続エラー' }));
+  connErrorHead.appendChild(createEl(doc, 'span', { className: 'editor-banner-tag', text: 'Connection Error' }));
   const connErrorCode = createEl(doc, 'code', { id: 'editor-error-connection-code', className: 'editor-banner-code' });
   connErrorHead.appendChild(connErrorCode);
   const connErrorMsg = createEl(doc, 'p', { id: 'editor-error-connection-msg', className: 'editor-banner-msg' });
   const connErrorHint = createEl(doc, 'p', {
     className: 'hint-text',
-    text: '通信が切れてもキャンバスの描画・消去・取り消しはそのまま続けられます。',
+    text: 'You can keep drawing, erasing, and undoing while offline.',
   });
   const btnRetryConnection = createEl(doc, 'button', {
     id: 'editor-btn-retry-connection',
     className: 'btn btn-xs',
-    text: '再接続を試す',
+    text: 'Retry Connection',
     attrs: { type: 'button' },
   });
   connErrorBanner.appendChild(connErrorHead);
@@ -447,19 +457,19 @@ export function mountEditorPanels({
     attrs: { 'data-error-kind': ERROR_KINDS.GENERATION, role: 'alert' },
   });
   const genErrorHead = createEl(doc, 'div', { className: 'editor-banner-head' });
-  genErrorHead.appendChild(createEl(doc, 'span', { className: 'editor-banner-tag', text: '生成エラー' }));
+  genErrorHead.appendChild(createEl(doc, 'span', { className: 'editor-banner-tag', text: 'Generation Error' }));
   const genErrorCode = createEl(doc, 'code', { id: 'editor-error-generation-code', className: 'editor-banner-code' });
   genErrorHead.appendChild(genErrorCode);
   const genErrorMsg = createEl(doc, 'p', { id: 'editor-error-generation-msg', className: 'editor-banner-msg' });
   const genErrorReqId = createEl(doc, 'p', { id: 'editor-error-generation-reqid', className: 'editor-banner-meta editor-mono' });
   const genErrorHint = createEl(doc, 'p', {
     className: 'hint-text',
-    text: 'キャンバスの描画と確定済みの結果は失われていません。',
+    text: 'Your strokes and committed artwork were not affected.',
   });
   const btnRetryGeneration = createEl(doc, 'button', {
     id: 'editor-btn-retry-generation',
     className: 'btn btn-xs btn-primary',
-    text: '同じ絵で再試行',
+    text: 'Retry Same Sketch',
     attrs: { type: 'button' },
   });
   genErrorBanner.appendChild(genErrorHead);
@@ -483,25 +493,25 @@ export function mountEditorPanels({
 
   // --- Separate Auto-Preview Pause vs Active Stop Controls ---
   panelEl.appendChild(
-    createEl(doc, 'div', { className: 'editor-subhead', text: '自動更新の一時停止 / 実行中の停止' })
+    createEl(doc, 'div', { className: 'editor-subhead', text: 'Auto-Preview & Job Control' })
   );
 
   const controlsStack = createEl(doc, 'div', { className: 'editor-controls-stack' });
   const btnTogglePause = createEl(doc, 'button', {
     id: 'editor-btn-toggle-pause',
     className: 'btn btn-xs editor-btn-full',
-    text: '自動プレビューを一時停止',
+    text: 'Pause Auto-Preview',
     attrs: { type: 'button' },
   });
   const pauseHint = createEl(doc, 'p', {
     id: 'editor-pause-hint',
     className: 'hint-text',
-    text: '自動更新: 有効（一時停止中でも手動の1枚生成テストは使えます）',
+    text: 'Auto-preview: Active (manual test send remains available while paused)',
   });
   const btnStopGeneration = createEl(doc, 'button', {
     id: 'editor-btn-stop-generation',
     className: 'btn btn-xs editor-btn-danger editor-btn-full',
-    text: '実行中の生成を停止',
+    text: 'Stop Running Generation',
     attrs: { type: 'button', disabled: 'disabled' },
   });
   const activeJobsEl = createEl(doc, 'div', {
@@ -521,12 +531,12 @@ export function mountEditorPanels({
   const autoPreviewStatus = createEl(doc, 'div', {
     id: 'editor-autopreview-status',
     className: 'editor-autopreview-status editor-mono',
-    text: '自動プレビュー: 5秒間隔 · 待機中',
+    text: 'Auto-preview: 5s interval · Idle',
   });
   const btnAutoTickNow = createEl(doc, 'button', {
     id: 'editor-btn-autopreview-tick',
     className: 'btn btn-xs editor-btn-full',
-    text: '変更レイヤーを今すぐプレビュー更新',
+    text: 'Update Modified Layers Now',
     attrs: { type: 'button', disabled: 'disabled' },
   });
 
@@ -537,36 +547,36 @@ export function mountEditorPanels({
   metricsDetails.appendChild(
     createEl(doc, 'summary', {
       className: 'editor-details-summary',
-      text: 'プレビュー計測ログ（#16 引き継ぎ用）',
+      text: 'Preview Timing Log (Telemetry)',
     })
   );
   const metricsSummaryEl = createEl(doc, 'div', {
     id: 'editor-metrics-summary',
     className: 'editor-metrics-summary editor-mono',
-    text: '適用 0 / 破棄 0 / 停止 0 / 失敗 0',
+    text: 'Applied 0 / Stale 0 / Cancelled 0 / Failed 0',
   });
   const metricsLogEl = createEl(doc, 'pre', {
     id: 'editor-metrics-log',
     className: 'editor-metrics-log',
-    text: '(まだ計測記録はありません)',
+    text: '(No timing records yet)',
   });
   const metricsBtnRow = createEl(doc, 'div', { className: 'editor-btn-row' });
   const btnMetricsCopyMd = createEl(doc, 'button', {
     id: 'editor-btn-metrics-copy-md',
     className: 'btn btn-xs',
-    text: 'MDコピー',
+    text: 'Copy MD',
     attrs: { type: 'button' },
   });
   const btnMetricsCopyJson = createEl(doc, 'button', {
     id: 'editor-btn-metrics-copy-json',
     className: 'btn btn-xs',
-    text: 'JSONコピー',
+    text: 'Copy JSON',
     attrs: { type: 'button' },
   });
   const btnMetricsReset = createEl(doc, 'button', {
     id: 'editor-btn-metrics-reset',
     className: 'btn btn-xs btn-subtle',
-    text: 'リセット',
+    text: 'Reset',
     attrs: { type: 'button' },
   });
   const metricsFeedbackEl = createEl(doc, 'div', {
@@ -596,20 +606,20 @@ export function mountEditorPanels({
     className: `editor-controls-stack${manualFinish ? '' : ' is-hidden'}`,
   });
   finishSection.appendChild(
-    createEl(doc, 'div', { className: 'editor-subhead', text: '手動仕上げ・確定（全体 / 投げ縄）' })
+    createEl(doc, 'div', { className: 'editor-subhead', text: 'Manual Finish & Commit (Whole / Lasso)' })
   );
 
   const scopeRow = createEl(doc, 'div', { className: 'editor-scope-row' });
   const btnScopeWhole = createEl(doc, 'button', {
     id: 'editor-btn-scope-whole',
     className: 'btn btn-xs is-active',
-    text: 'キャンバス全体',
+    text: 'Whole Canvas',
     attrs: { type: 'button', 'aria-pressed': 'true' },
   });
   const btnScopeLasso = createEl(doc, 'button', {
     id: 'editor-btn-scope-lasso',
     className: 'btn btn-xs',
-    text: '投げ縄の内側',
+    text: 'Inside Lasso',
     attrs: { type: 'button', 'aria-pressed': 'false' },
   });
   scopeRow.appendChild(btnScopeWhole);
@@ -619,14 +629,14 @@ export function mountEditorPanels({
   const lassoStatusEl = createEl(doc, 'div', {
     id: 'editor-lasso-status',
     className: 'hint-text editor-mono',
-    text: '投げ縄: 未選択（左ツール「投げ縄」または L キーで範囲指定）',
+    text: 'Lasso: none (select Lasso tool or press L to trace a region)',
   });
   finishSection.appendChild(lassoStatusEl);
 
   const btnRunFinish = createEl(doc, 'button', {
     id: 'editor-btn-run-finish',
     className: 'btn btn-primary editor-btn-full',
-    text: '仕上げ生成を実行（手動）',
+    text: 'Run Finish Generation',
     attrs: { type: 'button', disabled: 'disabled' },
   });
   finishSection.appendChild(btnRunFinish);
@@ -656,25 +666,25 @@ export function mountEditorPanels({
   const finishStaleBanner = createEl(doc, 'p', {
     id: 'editor-finish-stale-banner',
     className: 'editor-inline-note is-hidden',
-    text: '生成後に元絵が変更されたため、この候補は確定できません。再生成してください。',
+    text: 'Artwork changed after generation. This candidate cannot be committed—please regenerate.',
   });
   const btnFinishCompare = createEl(doc, 'button', {
     id: 'editor-btn-finish-compare',
     className: 'btn btn-xs editor-btn-full',
-    text: '元絵を表示して比較',
+    text: 'Show Original to Compare',
     attrs: { type: 'button' },
   });
   const finishActionRow = createEl(doc, 'div', { className: 'editor-btn-row' });
   const btnFinishConfirm = createEl(doc, 'button', {
     id: 'editor-btn-finish-confirm',
     className: 'btn btn-xs btn-primary editor-btn-grow',
-    text: 'この結果を確定',
+    text: 'Confirm & Apply',
     attrs: { type: 'button', disabled: 'disabled' },
   });
   const btnFinishCancel = createEl(doc, 'button', {
     id: 'editor-btn-finish-cancel',
     className: 'btn btn-xs btn-subtle',
-    text: '破棄',
+    text: 'Discard',
     attrs: { type: 'button' },
   });
   finishActionRow.appendChild(btnFinishConfirm);
@@ -694,7 +704,7 @@ export function mountEditorPanels({
     className: `editor-controls-stack${paletteStore ? '' : ' is-hidden'}`,
   });
   refSection.appendChild(
-    createEl(doc, 'div', { className: 'editor-subhead', text: '参考画像（任意・画風指定）' })
+    createEl(doc, 'div', { className: 'editor-subhead', text: 'Style Reference Image (Optional)' })
   );
   const inputRefFile = createEl(doc, 'input', {
     id: 'editor-input-ref-file',
@@ -705,13 +715,13 @@ export function mountEditorPanels({
   const btnRefSelect = createEl(doc, 'button', {
     id: 'editor-btn-ref-select',
     className: 'btn btn-xs editor-btn-grow',
-    text: '参考画像を選択',
+    text: 'Choose Reference Image',
     attrs: { type: 'button' },
   });
   const btnRefClear = createEl(doc, 'button', {
     id: 'editor-btn-ref-clear',
     className: 'btn btn-xs btn-subtle',
-    text: '解除',
+    text: 'Clear',
     attrs: { type: 'button', disabled: 'disabled' },
   });
   refBtnRow.appendChild(btnRefSelect);
@@ -720,7 +730,7 @@ export function mountEditorPanels({
   const refStatusEl = createEl(doc, 'div', {
     id: 'editor-ref-status',
     className: 'hint-text',
-    text: '参考画像なし（文章のみで生成）',
+    text: 'No reference image (prompt only)',
   });
   const refThumbStage = createEl(doc, 'div', {
     id: 'editor-ref-thumb-stage',
@@ -736,7 +746,7 @@ export function mountEditorPanels({
     id: 'editor-ref-weight-row',
     className: 'editor-opacity-row is-hidden',
   });
-  refWeightRow.appendChild(createEl(doc, 'span', { text: '適用強度' }));
+  refWeightRow.appendChild(createEl(doc, 'span', { text: 'Strength' }));
   const inputRefWeight = createEl(doc, 'input', {
     id: 'editor-input-ref-weight',
     attrs: { type: 'range', min: '0', max: '100', step: '5', value: '60' },
@@ -752,7 +762,7 @@ export function mountEditorPanels({
   const refUnsupportedNote = createEl(doc, 'p', {
     id: 'editor-ref-unsupported-note',
     className: 'editor-inline-note is-hidden',
-    text: '接続中のサーバーでは参考画像が無効のため、文章のみで生成されます。',
+    text: 'Reference images are disabled on this server; generation uses prompts only.',
   });
 
   refSection.appendChild(inputRefFile);
@@ -763,26 +773,26 @@ export function mountEditorPanels({
   refSection.appendChild(refUnsupportedNote);
   panelEl.appendChild(refSection);
 
-  // --- Single-Sketch Test Send ("1枚生成テスト") ---
+  // --- Single-Sketch Test Send ---
   panelEl.appendChild(
-    createEl(doc, 'div', { className: 'editor-subhead', text: '1枚生成テスト（手動送信）' })
+    createEl(doc, 'div', { className: 'editor-subhead', text: 'One-Shot Test Send (Manual)' })
   );
 
   const testBlock = createEl(doc, 'div', { className: 'editor-controls-stack' });
   const modeSelect = createEl(doc, 'select', {
     id: 'editor-test-mode',
     className: 'editor-select',
-    attrs: { 'aria-label': 'テスト送信モード' },
+    attrs: { 'aria-label': 'Test send mode' },
   });
-  modeSelect.appendChild(createEl(doc, 'option', { text: 'preview（プレビュー）', attrs: { value: 'preview' } }));
-  modeSelect.appendChild(createEl(doc, 'option', { text: 'finish（仕上げ）', attrs: { value: 'finish' } }));
+  modeSelect.appendChild(createEl(doc, 'option', { text: 'preview (Fast)', attrs: { value: 'preview' } }));
+  modeSelect.appendChild(createEl(doc, 'option', { text: 'finish (High Quality)', attrs: { value: 'finish' } }));
 
   const inputTestPrompt = createEl(doc, 'input', {
     id: 'editor-input-test-prompt',
     className: 'editor-input',
     attrs: {
       type: 'text',
-      placeholder: '全体プロンプト（任意・例: clean game prop illustration）',
+      placeholder: 'Global prompt override (optional, e.g. clean game prop)',
       autocomplete: 'off',
     },
   });
@@ -791,14 +801,14 @@ export function mountEditorPanels({
     className: 'editor-input',
     attrs: {
       type: 'text',
-      placeholder: 'ネガティブプロンプト（任意・例: blurry, text）',
+      placeholder: 'Negative prompt override (optional, e.g. blurry, text)',
       autocomplete: 'off',
     },
   });
   const btnTestSend = createEl(doc, 'button', {
     id: 'editor-btn-test-send',
     className: 'btn btn-primary editor-btn-full',
-    text: '1枚生成テスト（手動送信）',
+    text: 'Send One-Shot Test',
     attrs: { type: 'button', disabled: 'disabled' },
   });
   testBlock.appendChild(modeSelect);
@@ -829,10 +839,10 @@ export function mountEditorPanels({
     attrs: { type: 'checkbox', checked: 'checked' },
   });
   overlayToggleRow.appendChild(inputOverlayVisible);
-  overlayToggleRow.appendChild(createEl(doc, 'span', { text: 'キャンバスに重ね表示（元絵は上書きしません）' }));
+  overlayToggleRow.appendChild(createEl(doc, 'span', { text: 'Overlay on canvas (non-destructive)' }));
 
   const opacityRow = createEl(doc, 'div', { className: 'editor-opacity-row' });
-  opacityRow.appendChild(createEl(doc, 'span', { text: '重ね濃度' }));
+  opacityRow.appendChild(createEl(doc, 'span', { text: 'Overlay Opacity' }));
   const inputOverlayOpacity = createEl(doc, 'input', {
     id: 'editor-preview-opacity',
     attrs: { type: 'range', min: '10', max: '100', step: '5', value: '100' },
@@ -848,7 +858,7 @@ export function mountEditorPanels({
   const btnClearPreview = createEl(doc, 'button', {
     id: 'editor-btn-clear-preview',
     className: 'btn btn-xs btn-subtle editor-btn-full',
-    text: 'プレビューを閉じる',
+    text: 'Dismiss Preview',
     attrs: { type: 'button' },
   });
 
@@ -869,7 +879,7 @@ export function mountEditorPanels({
       inputServerName.value = server.name;
       inputServerUrl.value = server.url;
       inputServerKind.value = server.kindHint || 'custom';
-      btnSaveServer.textContent = '更新を保存';
+      btnSaveServer.textContent = 'Save Changes';
       btnCancelEdit.classList.remove('is-hidden');
       mgmtDetails.open = true;
     } else {
@@ -877,7 +887,7 @@ export function mountEditorPanels({
       inputServerName.value = '';
       inputServerUrl.value = '';
       inputServerKind.value = 'gpu';
-      btnSaveServer.textContent = '新規追加';
+      btnSaveServer.textContent = 'Add Server';
       btnCancelEdit.classList.add('is-hidden');
     }
     urlErrorEl.textContent = '';
@@ -929,7 +939,7 @@ export function mountEditorPanels({
       }
     } catch (err) {
       urlErrorEl.textContent =
-        (err && err.userMessage) || (err && err.message) || 'URLの保存に失敗しました。';
+        (err && err.userMessage) || (err && err.message) || 'Failed to save server URL.';
     }
   });
 
@@ -1056,7 +1066,7 @@ export function mountEditorPanels({
         });
       };
       img.onerror = () => {
-        refStatusEl.textContent = '参考画像を読み込めませんでした。PNG/JPEG画像を選んでください。';
+        refStatusEl.textContent = 'Could not load reference image. Choose a PNG, JPEG, or WebP file.';
       };
       img.src = dataUrl;
     };
@@ -1088,18 +1098,18 @@ export function mountEditorPanels({
     btnScopeLasso.setAttribute('aria-pressed', String(!isWhole));
 
     if (fState.hasLassoSelection) {
-      lassoStatusEl.textContent = `投げ縄: 選択あり (${fState.lassoPixelCount} px)`;
+      lassoStatusEl.textContent = `Lasso: selected (${fState.lassoPixelCount} px)`;
     } else {
-      lassoStatusEl.textContent = '投げ縄: 未選択（左ツール「投げ縄」または L キーで範囲指定）';
+      lassoStatusEl.textContent = 'Lasso: none (select Lasso tool or press L to trace a region)';
     }
 
     const needLassoMissing = !isWhole && !fState.hasLassoSelection;
     btnRunFinish.disabled = !fState.isGeneratable || fState.isGenerating || needLassoMissing;
     btnRunFinish.textContent = fState.isGenerating
-      ? '仕上げ生成中...'
+      ? 'Generating Finish...'
       : isWhole
-        ? 'キャンバス全体を仕上げ生成'
-        : '投げ縄の内側を仕上げ生成';
+        ? 'Finish Whole Canvas'
+        : 'Finish Inside Lasso';
 
     finishStatusEl.textContent = fState.lastStatusMessage || '';
 
@@ -1118,20 +1128,20 @@ export function mountEditorPanels({
         tctx.clearRect(0, 0, renderSrc.width, renderSrc.height);
         tctx.drawImage(renderSrc, 0, 0);
       }
-      const scopeLabel = cand.scope === FINISH_SCOPES.LASSO ? '投げ縄部分' : '全体';
+      const scopeLabel = cand.scope === FINISH_SCOPES.LASSO ? 'Lasso' : 'Whole';
       const totalMs =
         cand.timings && Number.isFinite(cand.timings.total_ms)
           ? `${cand.timings.total_ms.toFixed(1)} ms`
           : '-';
       finishMetaEl.textContent = [
         `${cand.layerId} · rev ${cand.baseEditRevision} · ${scopeLabel} · ${cand.width}×${cand.height}`,
-        `req: ${cand.requestId} · 応答: ${totalMs}`,
+        `req: ${cand.requestId} · latency: ${totalMs}`,
       ].join('\n');
 
       finishStaleBanner.classList.toggle('is-hidden', !cand.stale);
       btnFinishCompare.disabled = Boolean(cand.stale);
       btnFinishCompare.textContent =
-        fState.compareMode === COMPARE_MODES.ORIGINAL ? '候補を表示する' : '元絵を表示して比較';
+        fState.compareMode === COMPARE_MODES.ORIGINAL ? 'Show Candidate' : 'Show Original to Compare';
       btnFinishConfirm.disabled = !fState.canConfirm;
     } else {
       lastRenderedFinishReqId = null;
@@ -1155,7 +1165,7 @@ export function mountEditorPanels({
       const w = Number.isFinite(ref.weight) ? ref.weight : 0.6;
       inputRefWeight.value = String(Math.round(w * 100));
       refWeightLabel.textContent = w.toFixed(2);
-      refStatusEl.textContent = `設定済み (${ref.mode || 'style'} · 強度 ${w.toFixed(2)})`;
+      refStatusEl.textContent = `Active (${ref.mode || 'style'} · strength ${w.toFixed(2)})`;
 
       const sig = `${ref.image_png_base64.length}:${ref.image_png_base64.slice(0, 24)}`;
       if (lastRenderedRefSig !== sig) {
@@ -1175,7 +1185,7 @@ export function mountEditorPanels({
       btnRefClear.disabled = true;
       refThumbStage.classList.add('is-hidden');
       refWeightRow.classList.add('is-hidden');
-      refStatusEl.textContent = '参考画像なし（文章のみで生成）';
+      refStatusEl.textContent = 'No reference image (prompt only)';
     }
   }
 
@@ -1184,12 +1194,12 @@ export function mountEditorPanels({
     try {
       if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
         await navigator.clipboard.writeText(text);
-        metricsFeedbackEl.textContent = `${label}をコピーしました。`;
+        metricsFeedbackEl.textContent = `Copied ${label}.`;
       } else {
-        metricsFeedbackEl.textContent = 'クリップボードAPIが利用できません（app.autoPreview.getMetricsSnapshot() で取得できます）。';
+        metricsFeedbackEl.textContent = 'Clipboard API unavailable (use app.autoPreview.getMetricsSnapshot()).';
       }
     } catch {
-      metricsFeedbackEl.textContent = 'コピーに失敗しました（app.autoPreview.getMetricsSnapshot() で取得できます）。';
+      metricsFeedbackEl.textContent = 'Copy failed (use app.autoPreview.getMetricsSnapshot()).';
     }
     if (metricsFeedbackTimer) clearTimeout(metricsFeedbackTimer);
     metricsFeedbackTimer = setTimeout(() => {
@@ -1205,13 +1215,13 @@ export function mountEditorPanels({
 
   btnMetricsCopyMd.addEventListener('click', () => {
     if (autoPreview) {
-      copyMetricsText(autoPreview.formatMetricsMarkdown(), '計測Markdown表');
+      copyMetricsText(autoPreview.formatMetricsMarkdown(), 'Markdown table');
     }
   });
 
   btnMetricsCopyJson.addEventListener('click', () => {
     if (autoPreview) {
-      copyMetricsText(JSON.stringify(autoPreview.getMetricsSnapshot(), null, 2), '計測JSON');
+      copyMetricsText(JSON.stringify(autoPreview.getMetricsSnapshot(), null, 2), 'JSON metrics');
     }
   });
 
@@ -1225,15 +1235,15 @@ export function mountEditorPanels({
     if (!autoPreview || !apState) return;
     const sec = Math.round(apState.intervalMs / 100) / 10;
     const modeLabel = apState.paused
-      ? '一時停止中'
+      ? 'Paused'
       : !apState.generatable
-        ? '未接続（待機）'
+        ? 'Offline (idle)'
         : apState.running
-          ? `稼働中 (${sec}秒間隔)`
-          : 'タイマー停止';
+          ? `Running (${sec}s)`
+          : 'Timer stopped';
     const c = apState.counters;
     autoPreviewStatus.textContent =
-      `自動更新: ${modeLabel} · 実行中 ${apState.inFlightCount}件 · 適用 ${c.applied} / 破棄 ${c.discarded_stale}`;
+      `Auto-preview: ${modeLabel} · In-flight ${apState.inFlightCount} · Applied ${c.applied} / Stale ${c.discarded_stale}`;
 
     btnAutoTickNow.disabled = !apState.generatable || apState.paused;
 
@@ -1241,13 +1251,13 @@ export function mountEditorPanels({
     const s2d = apState.summary.send_to_display_ms;
     const e2d = apState.summary.edit_to_display_ms;
     metricsSummaryEl.textContent = [
-      `適用 ${c.applied} / 旧応答破棄 ${c.discarded_stale} / 停止 ${c.cancelled} / 失敗 ${c.failed} / 間引き ${c.coalesced_ticks}`,
-      `送信→表示 中央値: ${fmtMs(s2d.median)} (p95 ${fmtMs(s2d.p95)})`,
-      `編集→表示 中央値: ${fmtMs(e2d.median)} (5秒待機含む)`,
+      `Applied ${c.applied} / Stale ${c.discarded_stale} / Cancelled ${c.cancelled} / Failed ${c.failed} / Coalesced ${c.coalesced_ticks}`,
+      `Send→Display median: ${fmtMs(s2d.median)} (p95 ${fmtMs(s2d.p95)})`,
+      `Edit→Display median: ${fmtMs(e2d.median)} (incl. 5s wait)`,
     ].join('\n');
 
     if (apState.recentRecords.length === 0) {
-      metricsLogEl.textContent = '(まだ計測記録はありません)';
+      metricsLogEl.textContent = '(No timing records yet)';
     } else {
       metricsLogEl.textContent = apState.recentRecords
         .slice()
@@ -1258,7 +1268,7 @@ export function mountEditorPanels({
           const e2dStr = Number.isFinite(r.edit_to_display_ms) ? `e2d=${r.edit_to_display_ms.toFixed(0)}ms` : '';
           const gpuStr =
             r.server_timings && Number.isFinite(r.server_timings.gpu_ms)
-              ? `${r.server_is_test ? 'テスト処理' : 'gpu'}=${r.server_timings.gpu_ms.toFixed(0)}ms`
+              ? `${r.server_is_test ? 'simulated' : 'gpu'}=${r.server_timings.gpu_ms.toFixed(0)}ms`
               : '';
           return `[${tag}] ${r.layer_id} rev${r.edit_revision} sv${r.settings_version} ${s2dStr} ${e2dStr} ${gpuStr} (${r.request_id})`.replace(/\s+/g, ' ');
         })
@@ -1278,25 +1288,25 @@ export function mountEditorPanels({
       dockAiDot.className = `dock-status-dot ${badge.cls}`;
     }
     const statusDesc = state.selectedServer
-      ? `${badge.text} · 接続先: ${state.selectedServer.url} (epoch #${state.connectionEpoch}) — クリックで AI 生成タブを開く`
-      : `${badge.text} · 接続先未選択 — クリックで AI 生成タブを開く`;
+      ? `${badge.text} · Endpoint: ${state.selectedServer.url} (epoch #${state.connectionEpoch}) — Click to open AI Generate`
+      : `${badge.text} · No server selected — Click to open AI Generate`;
     setTooltipAttrs(statusPill, {
-      title: 'GPU サーバー接続状態',
+      title: 'GPU Server Status',
       desc: statusDesc,
       placement: 'bottom',
     });
 
     const isPaused = Boolean(state.autoPreviewPaused);
-    pauseSrLabel.textContent = isPaused ? '自動更新: 停止中' : '自動更新: ON';
+    pauseSrLabel.textContent = isPaused ? 'Auto-Preview: Paused' : 'Auto-Preview: ON';
     pauseIconWrap.innerHTML = '';
     pauseIconWrap.appendChild(isPaused ? iconPlaySvg : iconPauseSvg);
     btnTopbarPause.classList.toggle('is-paused', isPaused);
     btnTopbarPause.setAttribute('aria-pressed', String(isPaused));
     setTooltipAttrs(btnTopbarPause, {
-      title: isPaused ? '自動プレビュー: 停止中（クリックで再開）' : '自動プレビュー: ON（クリックで一時停止）',
+      title: isPaused ? 'Auto-Preview: Paused (click to resume)' : 'Auto-Preview: ON (click to pause)',
       desc: isPaused
-        ? '5秒自動プレビューは一時停止中です（手動生成には影響しません）'
-        : '5秒自動プレビューが有効です（一時停止しても手動生成は使えます）',
+        ? '5-second auto-preview is paused (manual generation still works)'
+        : '5-second auto-preview is active (pausing does not block manual generation)',
       placement: 'bottom',
     });
 
@@ -1310,7 +1320,7 @@ export function mountEditorPanels({
     if (serverSelect.dataset.sig !== currentSignature) {
       serverSelect.innerHTML = '';
       if (state.servers.length === 0) {
-        serverSelect.appendChild(createEl(doc, 'option', { text: '（接続先なし）', attrs: { value: '' } }));
+        serverSelect.appendChild(createEl(doc, 'option', { text: '(No servers registered)', attrs: { value: '' } }));
       } else {
         for (const s of state.servers) {
           serverSelect.appendChild(
@@ -1339,17 +1349,17 @@ export function mountEditorPanels({
     btnRemoveServer.disabled = !hasServer;
 
     // 3. Server info & capabilities
-    infoUrl.textContent = state.selectedServer ? state.selectedServer.url : '未選択';
+    infoUrl.textContent = state.selectedServer ? state.selectedServer.url : 'None';
     if (state.connectionState === CONNECTION_STATES.DISCONNECTED) {
-      infoConn.textContent = '未接続（オフライン編集可）';
+      infoConn.textContent = 'Offline (local drawing available)';
     } else if (state.connectionState === CONNECTION_STATES.CONNECTING) {
-      infoConn.textContent = '接続確認中...';
+      infoConn.textContent = 'Checking connection...';
     } else if (state.connectionState === CONNECTION_STATES.CONNECTED) {
       infoConn.textContent = isTestServer(state.health)
-        ? 'テスト用サーバーに接続しています。AIで生成するには、GPUサーバーに接続してください。'
-        : '接続済み';
+        ? 'Connected to a test server (no AI generation). Connect to a GPU server for real AI stylization.'
+        : 'Connected';
     } else {
-      infoConn.textContent = '接続エラー';
+      infoConn.textContent = 'Connection Error';
     }
 
     if (state.serverStatus) {
@@ -1377,7 +1387,7 @@ export function mountEditorPanels({
 
     if (state.capabilities && state.capabilities.resolution) {
       const r = state.capabilities.resolution;
-      infoRes.textContent = `${r.min_width}×${r.min_height} 〜 ${r.max_width}×${r.max_height}`;
+      infoRes.textContent = `${r.min_width}×${r.min_height} – ${r.max_width}×${r.max_height}`;
     } else {
       infoRes.textContent = '-';
     }
@@ -1392,12 +1402,12 @@ export function mountEditorPanels({
       capChipsEl.appendChild(createCapChip(doc, 'preview', Boolean(prevMode.supported)));
       capChipsEl.appendChild(createCapChip(doc, 'finish', Boolean(finMode.supported)));
       capChipsEl.appendChild(
-        createCapChip(doc, 'ネガティブ(preview)', Boolean(prevMode.supports_negative_prompt))
+        createCapChip(doc, 'Negative (preview)', Boolean(prevMode.supports_negative_prompt))
       );
-      capChipsEl.appendChild(createCapChip(doc, '参考画像', Boolean(refCap.supported)));
-      capChipsEl.appendChild(createCapChip(doc, '投げ縄マスク', Boolean(finMode.supports_region_mask)));
-      capChipsEl.appendChild(createCapChip(doc, '素材マスク', Boolean(finMode.supports_material_masks)));
-      capChipsEl.appendChild(createCapChip(doc, '途中停止', Boolean(feat.cancellation)));
+      capChipsEl.appendChild(createCapChip(doc, 'Reference Image', Boolean(refCap.supported)));
+      capChipsEl.appendChild(createCapChip(doc, 'Lasso Mask', Boolean(finMode.supports_region_mask)));
+      capChipsEl.appendChild(createCapChip(doc, 'Material Masks', Boolean(finMode.supports_material_masks)));
+      capChipsEl.appendChild(createCapChip(doc, 'Cancel', Boolean(feat.cancellation)));
       capChipsEl.classList.remove('is-hidden');
 
       const previewNegUnsupported =
@@ -1435,22 +1445,22 @@ export function mountEditorPanels({
     cancelNoticeBanner.classList.toggle('is-hidden', !cancel);
     if (cancel) {
       if (cancel.alreadyFinished) {
-        cancelNoticeMsg.textContent = `停止要求時にすでに完了していました (${cancel.requestId})。`;
+        cancelNoticeMsg.textContent = `Job had already finished when stop was requested (${cancel.requestId}).`;
       } else if (cancel.networkError) {
-        cancelNoticeMsg.textContent = `ローカル停止しました（サーバー停止通知は未達: ${cancel.requestId}）。`;
+        cancelNoticeMsg.textContent = `Stopped locally (server cancel unreachable: ${cancel.requestId}).`;
       } else {
-        cancelNoticeMsg.textContent = `生成を停止しました (${cancel.requestId} · 停止前: ${describePreviousStateJa(cancel.previousState)})。`;
+        cancelNoticeMsg.textContent = `Generation stopped (${cancel.requestId} · previous state: ${describePreviousState(cancel.previousState)}).`;
       }
     }
 
     // 5. Auto-preview pause vs active job stop
     btnTogglePause.textContent = state.autoPreviewPaused
-      ? '自動プレビューを再開'
-      : '自動プレビューを一時停止';
+      ? 'Resume Auto-Preview'
+      : 'Pause Auto-Preview';
     btnTogglePause.classList.toggle('is-paused', state.autoPreviewPaused);
     pauseHint.textContent = state.autoPreviewPaused
-      ? '自動更新: 一時停止中（手動の1枚生成テストは引き続き実行できます）'
-      : '自動更新: 有効（一時停止中でも手動の1枚生成テストは実行できます）';
+      ? 'Auto-preview: Paused (manual one-shot test send still works)'
+      : 'Auto-preview: Active (manual one-shot test send works even while paused)';
 
     activeJobsEl.innerHTML = '';
     if (state.hasActiveJobs) {
@@ -1463,7 +1473,7 @@ export function mountEditorPanels({
         });
         const stopOne = createEl(doc, 'button', {
           className: 'btn btn-xs editor-btn-danger-outline',
-          text: '停止',
+          text: 'Stop',
           attrs: { type: 'button', 'data-stop-request-id': job.requestId },
         });
         stopOne.addEventListener('click', () => manager.stopGeneration(job.requestId));
@@ -1478,8 +1488,8 @@ export function mountEditorPanels({
     // 6. Single-sketch manual test send button (enabled even when autoPreviewPaused === true!)
     btnTestSend.disabled = !state.isGeneratable;
     btnTestSend.textContent = state.hasActiveJobs
-      ? '1枚生成テストを追加送信（手動）'
-      : '1枚生成テスト（手動送信）';
+      ? 'Send Another One-Shot Test'
+      : 'Send One-Shot Test';
 
     // 7. Non-destructive preview card
     const preview = state.lastPreview;
@@ -1501,13 +1511,13 @@ export function mountEditorPanels({
           : '-';
       const gpuMs =
         preview.timings && Number.isFinite(preview.timings.gpu_ms)
-          ? `${preview.testServer ? 'テスト処理' : 'gpu'} ${preview.timings.gpu_ms.toFixed(1)} ms`
+          ? `${preview.testServer ? 'simulated' : 'gpu'} ${preview.timings.gpu_ms.toFixed(1)} ms`
           : '';
       previewMeta.textContent = [
-        ...(preview.testServer ? ['テスト結果（AI生成なし）'] : []),
+        ...(preview.testServer ? ['Test Result (Simulated · No AI)'] : []),
         `${preview.layerId} · rev ${preview.editRevision} · ${preview.mode} · ${preview.width}×${preview.height}`,
         `req: ${preview.requestId}`,
-        `応答: ${totalMs}${gpuMs ? ` (${gpuMs})` : ''}`,
+        `latency: ${totalMs}${gpuMs ? ` (${gpuMs})` : ''}`,
       ].join('\n');
       inputOverlayVisible.checked = state.previewOverlayVisible;
       const pct = Math.round(state.previewOverlayOpacity * 100);

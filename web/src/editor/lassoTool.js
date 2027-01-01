@@ -650,8 +650,8 @@ export function mountLassoToolButton({ app, lassoTool, root = document }) {
   btnLasso.type = 'button';
   btnLasso.setAttribute('aria-pressed', 'false');
   setTooltipAttrs(btnLasso, {
-    title: '投げ縄選択',
-    desc: 'なぞった領域を囲み、部分仕上げの対象範囲を指定します',
+    title: 'Lasso Selection',
+    desc: 'Trace a region to target partial finish generation',
     shortcut: 'L',
     placement: 'right',
   });
@@ -682,9 +682,9 @@ export function mountLassoToolButton({ app, lassoTool, root = document }) {
   btnClear.type = 'button';
   btnClear.disabled = true;
   setTooltipAttrs(btnClear, {
-    title: '選択範囲を解除',
-    desc: '現在の投げ縄選択マスクをクリアします',
-    disabledDesc: '選択範囲がないため現在は無効です',
+    title: 'Clear Selection',
+    desc: 'Clear the current lasso selection mask',
+    disabledDesc: 'No active selection to clear',
     shortcut: 'Esc',
     placement: 'right',
   });

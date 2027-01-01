@@ -63,11 +63,11 @@ export function redactUrlForLog(rawUrl) {
  */
 export function validateServerUrl(rawUrl) {
   if (typeof rawUrl !== 'string') {
-    return { valid: false, reason: '接続先URLを文字列で入力してください。' };
+    return { valid: false, reason: 'Enter a server URL as text.' };
   }
   const trimmed = rawUrl.trim();
   if (!trimmed) {
-    return { valid: false, reason: '接続先URLを入力してください。' };
+    return { valid: false, reason: 'Enter a server URL.' };
   }
 
   let parsed;
@@ -76,14 +76,14 @@ export function validateServerUrl(rawUrl) {
   } catch {
     return {
       valid: false,
-      reason: 'URLの形式が正しくありません（例: http://127.0.0.1:18000）。',
+      reason: 'Invalid URL format (e.g. http://127.0.0.1:18000).',
     };
   }
 
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     return {
       valid: false,
-      reason: '接続先URLは http:// または https:// で指定してください。',
+      reason: 'Server URL must start with http:// or https://.',
     };
   }
 
@@ -92,18 +92,18 @@ export function validateServerUrl(rawUrl) {
   if (parsed.username || parsed.password || rawAuthority.includes('@')) {
     return {
       valid: false,
-      reason: 'URLにユーザー名やパスワードなどの認証情報を含めないでください。',
+      reason: 'Do not include credentials (username or password) in the URL.',
     };
   }
 
   if (!parsed.hostname) {
-    return { valid: false, reason: 'ホスト名が含まれていません。' };
+    return { valid: false, reason: 'URL is missing a hostname.' };
   }
 
   if (parsed.search || parsed.hash) {
     return {
       valid: false,
-      reason: 'ベースURLにクエリ文字列（?）やフラグメント（#）を含めないでください。',
+      reason: 'Base URL must not include query strings (?) or fragments (#).',
     };
   }
 
@@ -150,59 +150,59 @@ export function generateRequestId(prefix = 'req') {
 export function formatErrorMessageJa(kind, errorCode, httpStatus, serverMessage = '') {
   if (kind === ERROR_KINDS.CANCELLED) {
     if (errorCode === 'JOB_CANCELLED') {
-      return 'サーバー側で生成ジョブが停止されました。';
+      return 'Generation job was cancelled on the server.';
     }
-    return '生成リクエストを停止しました。';
+    return 'Generation request stopped.';
   }
 
   if (kind === ERROR_KINDS.CONNECTION) {
     switch (errorCode) {
       case 'INVALID_SERVER_URL':
-        return serverMessage || '接続先URLが不正です。';
+        return serverMessage || 'Invalid server URL.';
       case 'REQUEST_TIMEOUT':
-        return 'サーバーからの応答がタイムアウトしました。起動状態やSSHポート転送を確認してください。';
+        return 'Server response timed out. Check server status and SSH port forwarding.';
       case 'ORIGIN_NOT_ALLOWED':
-        return 'このブラウザのオリジンはサーバーのCORS設定で許可されていません。';
+        return 'This browser origin is not allowed by the server CORS policy.';
       case 'BAD_GATEWAY':
-        return `中継サーバーまたはプロキシからエラー応答（HTTP ${httpStatus}）が返りました。`;
+        return `Gateway or proxy returned an error (HTTP ${httpStatus}).`;
       case 'INVALID_HEALTH_RESPONSE':
       case 'INVALID_CAPABILITIES_RESPONSE':
-        return 'AssetInk APIサーバーからの有効な応答を受け取れませんでした。URLとポート番号を確認してください。';
+        return 'Received an invalid response from the AssetInk API server. Verify URL and port.';
       default:
-        return 'サーバーに接続できません（未起動・通信切断・CORS拒否のいずれか）。描画はそのまま続けられます。';
+        return 'Unable to reach server (offline, disconnected, or blocked by CORS). You can keep drawing offline.';
     }
   }
 
   // ERROR_KINDS.GENERATION
   switch (errorCode) {
     case 'GPU_OUT_OF_MEMORY':
-      return 'GPUメモリ不足（OOM）のため生成に失敗しました。解像度や設定を見直して再試行してください。';
+      return 'Generation failed due to GPU out of memory (OOM). Lower resolution or settings and retry.';
     case 'SERVER_STARTING':
-      return 'サーバーがモデルを読み込み中です。準備完了後に再試行してください。';
+      return 'Server is still loading models. Retry once ready.';
     case 'SERVER_UNAVAILABLE':
-      return 'サーバーが一時的に生成を受け付けられない状態です。';
+      return 'Server is temporarily unable to accept generation requests.';
     case 'INTERNAL_ERROR':
-      return 'サーバー内部エラーにより生成に失敗しました。再試行できます。';
+      return 'Server internal error during generation. You can retry.';
     case 'UNSUPPORTED_MODE':
-      return '指定された生成モードはこのサーバーで対応していません。';
+      return 'The requested generation mode is not supported by this server.';
     case 'UNSUPPORTED_SETTING':
-      return '生成設定の値がサーバーの許容範囲外です。';
+      return 'One or more generation settings are outside the server supported range.';
     case 'UNSUPPORTED_RESOLUTION':
-      return 'キャンバス寸法がサーバーの対応解像度範囲外です。';
+      return 'Canvas dimensions are outside the server supported resolution range.';
     case 'MASK_DIMENSION_MISMATCH':
-      return 'マスク画像の寸法がキャンバス画像と一致しません。';
+      return 'Mask image dimensions do not match the canvas dimensions.';
     case 'INVALID_PNG':
     case 'INVALID_BASE64':
-      return '送信したPNG画像データをサーバーが読み込めませんでした。';
+      return 'Server could not decode the submitted PNG image data.';
     case 'PAYLOAD_TOO_LARGE':
-      return 'リクエストサイズがサーバーの上限を超えています。';
+      return 'Request payload exceeds the server size limit.';
     case 'DUPLICATE_REQUEST_ID':
-      return '同じリクエストIDの生成が進行中です。';
+      return 'A generation request with the same request ID is already running.';
     default:
       if (httpStatus) {
-        return `生成エラーが発生しました（HTTP ${httpStatus}${errorCode ? ` / ${errorCode}` : ''}）。`;
+        return `Generation error (HTTP ${httpStatus}${errorCode ? ` / ${errorCode}` : ''}).`;
       }
-      return serverMessage || '画像生成に失敗しました。';
+      return serverMessage || 'Image generation failed.';
   }
 }
 

@@ -503,7 +503,7 @@ test('3. /health 4状態遷移 (starting / ready / busy / error) と /capabiliti
     assertEqual(h.manager.serverStatus, 'starting', 'serverStatus is starting');
     assertEqual(h.manager.isGeneratable(), false, 'not generatable while starting');
     assert(
-      h.generationSlot.querySelector('#editor-info-health').textContent.includes('起動中'),
+      h.generationSlot.querySelector('#editor-info-health').textContent.includes('Starting'),
       'UI shows starting state'
     );
 
@@ -512,7 +512,7 @@ test('3. /health 4状態遷移 (starting / ready / busy / error) と /capabiliti
     await h.manager.refreshHealth();
     assertEqual(h.manager.serverStatus, 'ready', 'transitioned to ready');
     assertEqual(h.topbarSlot.querySelector('#editor-topbar-status-text').textContent,
-      '接続済み (gpu)', 'real GPU detected even on the default mock URL');
+      'Connected (gpu)', 'real GPU detected even on the default mock URL');
     assertEqual(h.manager.isGeneratable(), true, 'generatable when ready');
     assert(
       !h.generationSlot.querySelector('#editor-neg-prompt-note').classList.contains('is-hidden'),
@@ -1018,11 +1018,11 @@ test('9. UIパネル操作統合テスト（登録フォーム・エラーバナ
     nameIn.value = 'Bad URL';
     urlIn.value = 'http://admin:pass@127.0.0.1:19999';
     form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    assert(urlErr.textContent.includes('認証情報'), 'UI rejects credentialed URL with message');
+    assert(urlErr.textContent.toLowerCase().includes('credentials'), 'UI rejects credentialed URL with message');
     assertEqual(h.manager.getServers().length, 1, 'bad server not added');
 
     // Submitting a valid URL adds & selects it
-    nameIn.value = 'テスト2';
+    nameIn.value = 'Test 2';
     urlIn.value = 'http://127.0.0.1:18055/';
     form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     assertEqual(urlErr.textContent, '', 'error cleared on valid submit');
@@ -1032,7 +1032,7 @@ test('9. UIパネル操作統合テスト（登録フォーム・エラーバナ
     const topbarPause = h.topbarSlot.querySelector('#editor-btn-topbar-pause');
     topbarPause.click();
     assertEqual(h.manager.isAutoPreviewPaused(), true, 'topbar pause button toggles pause');
-    assert(topbarPause.textContent.includes('停止中'), 'topbar pause label updated');
+    assert(topbarPause.textContent.includes('Paused'), 'topbar pause label updated');
 
     const btnConnect = h.generationSlot.querySelector('#editor-btn-connect');
     btnConnect.click();
@@ -1045,11 +1045,11 @@ test('9. UIパネル操作統合テスト（登録フォーム・エラーバナ
     );
 
     const badge = h.topbarSlot.querySelector('#editor-topbar-status-text');
-    assert(badge.textContent.includes('AI生成なし'), 'custom URL serving mock warns that AI is off');
+    assert(badge.textContent.includes('No AI'), 'custom URL serving mock warns that AI is off');
 
     mockStatus = 'busy';
     await h.manager.refreshHealth();
-    assert(badge.textContent.includes('AI生成なし'), 'test warning remains visible while busy');
+    assert(badge.textContent.includes('No AI'), 'test warning remains visible while busy');
     mockStatus = 'ready';
     await h.manager.refreshHealth();
 
@@ -1064,7 +1064,7 @@ test('9. UIパネル操作統合テスト（登録フォーム・エラーバナ
     );
 
     const meta = h.generationSlot.querySelector('#editor-preview-meta').textContent;
-    assert(meta.includes('AI生成なし') && !meta.includes('gpu '), 'mock processing is not GPU time');
+    assert(meta.includes('No AI') && !meta.includes('gpu '), 'mock processing is not GPU time');
 
     // Click close preview button
     h.generationSlot.querySelector('#editor-btn-clear-preview').click();

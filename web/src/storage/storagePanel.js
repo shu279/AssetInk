@@ -36,18 +36,22 @@ export function mountStoragePanel({ app, root = document, downloadImpl = null, d
   const panelEl = createEl(doc, 'section', {
     id: 'storage-panel',
     className: 'panel storage-panel',
-    attrs: { 'aria-label': 'プロジェクト保存と書き出し' },
+    attrs: { 'aria-label': 'Project Save and Export' },
   });
 
   const headerRow = createEl(doc, 'div', { className: 'panel-header-row' });
   headerRow.appendChild(
-    createEl(doc, 'h2', { className: 'panel-title', text: 'プロジェクト保存・読み込み' })
+    createEl(doc, 'h2', { className: 'panel-title', text: 'Project Save & Load' })
   );
   const formatBadge = createEl(doc, 'span', {
     id: 'storage-format-badge',
     className: 'badge badge-muted',
     text: '.assetink.json',
-    attrs: { title: 'AssetInk プロジェクト形式 v1（オフライン対応）' },
+    attrs: {
+      'data-tooltip-title': 'AssetInk Project Format v1',
+      'data-tooltip-desc': 'Offline-compatible lossless project file containing layers, masks, and settings',
+      'data-tooltip-placement': 'left',
+    },
   });
   headerRow.appendChild(formatBadge);
   panelEl.appendChild(headerRow);
@@ -57,7 +61,7 @@ export function mountStoragePanel({ app, root = document, downloadImpl = null, d
   nameField.appendChild(
     createEl(doc, 'label', {
       className: 'storage-label',
-      text: 'ファイル名（任意）',
+      text: 'Filename (optional)',
       attrs: { for: 'storage-input-project-name' },
     })
   );
@@ -66,7 +70,7 @@ export function mountStoragePanel({ app, root = document, downloadImpl = null, d
     className: 'storage-input',
     attrs: {
       type: 'text',
-      placeholder: 'assetink-project（空欄なら日時を付与）',
+      placeholder: 'assetink-project (adds timestamp if blank)',
       autocomplete: 'off',
       spellcheck: 'false',
     },
@@ -80,10 +84,12 @@ export function mountStoragePanel({ app, root = document, downloadImpl = null, d
   const btnSave = createEl(doc, 'button', {
     id: 'storage-btn-save-project',
     className: 'btn btn-primary storage-btn-full',
-    text: 'プロジェクト保存 (.assetink.json)',
+    text: 'Save Project (.assetink.json)',
     attrs: {
       type: 'button',
-      title: '現在の全レイヤー（手描き・確定結果・素材マスク・投げ縄範囲・パレット・設定）を保存します',
+      'data-tooltip-title': 'Save Project',
+      'data-tooltip-desc': 'Download all layers, committed artwork, material masks, lasso mask, palette, and settings',
+      'data-tooltip-placement': 'left',
     },
   });
 
@@ -93,17 +99,19 @@ export function mountStoragePanel({ app, root = document, downloadImpl = null, d
     attrs: {
       type: 'file',
       accept: '.json,application/json,.assetink.json',
-      'aria-label': 'プロジェクトファイルを選択',
+      'aria-label': 'Select project file',
     },
   });
 
   const btnLoad = createEl(doc, 'button', {
     id: 'storage-btn-load-project',
     className: 'btn storage-btn-full',
-    text: 'プロジェクト読み込み',
+    text: 'Load Project',
     attrs: {
       type: 'button',
-      title: '保存済みの .assetink.json を読み込みます（サーバー未接続でも利用可能）',
+      'data-tooltip-title': 'Load Project',
+      'data-tooltip-desc': 'Restore a saved .assetink.json file offline without auto-starting generation',
+      'data-tooltip-placement': 'left',
     },
   });
 
@@ -115,7 +123,7 @@ export function mountStoragePanel({ app, root = document, downloadImpl = null, d
   panelEl.appendChild(
     createEl(doc, 'p', {
       className: 'hint-text',
-      text: 'サーバー未接続でも保存・読み込みできます。仮プレビュー、未確定候補、接続先URLや認証情報は含まれません。',
+      text: 'Works offline. Unconfirmed previews, pending candidates, server URLs, and credentials are never saved.',
     })
   );
 
@@ -135,7 +143,7 @@ export function mountStoragePanel({ app, root = document, downloadImpl = null, d
   });
   const errorHead = createEl(doc, 'div', { className: 'storage-banner-head' });
   errorHead.appendChild(
-    createEl(doc, 'span', { className: 'storage-banner-tag', text: '読み込みエラー' })
+    createEl(doc, 'span', { className: 'storage-banner-tag', text: 'Load Error' })
   );
   const errorCodeEl = createEl(doc, 'code', {
     id: 'storage-error-code',
@@ -148,7 +156,7 @@ export function mountStoragePanel({ app, root = document, downloadImpl = null, d
   });
   const errorPreserveHint = createEl(doc, 'p', {
     className: 'hint-text',
-    text: '画面にある編集中のキャンバス・レイヤー・設定は変更されていません。',
+    text: 'Your current canvas, layers, and settings were left unchanged.',
   });
   errorBanner.appendChild(errorHead);
   errorBanner.appendChild(errorMsgEl);
@@ -180,7 +188,7 @@ export function mountStoragePanel({ app, root = document, downloadImpl = null, d
     statusEl.textContent = '';
     statusEl.classList.add('is-hidden');
     errorCodeEl.textContent = code || 'ERROR';
-    errorMsgEl.textContent = message || 'プロジェクトの処理に失敗しました。';
+    errorMsgEl.textContent = message || 'Project operation failed.';
     errorBanner.classList.remove('is-hidden');
   }
 
@@ -191,7 +199,7 @@ export function mountStoragePanel({ app, root = document, downloadImpl = null, d
   }
 
   function saveCurrentProject(overrides = {}) {
-    if (isBusy) return { ok: false, code: 'BUSY', message: '処理中です。' };
+    if (isBusy) return { ok: false, code: 'BUSY', message: 'Operation in progress.' };
     try {
       const res = saveProjectFile(app, {
         projectName: overrides.projectName !== undefined ? overrides.projectName : inputProjectName.value,
@@ -201,24 +209,24 @@ export function mountStoragePanel({ app, root = document, downloadImpl = null, d
       });
       const s = res.summary;
       const extras = [];
-      if (s.hasRegionMask) extras.push('投げ縄あり');
-      if (s.hasReferenceImage) extras.push('参考画像あり');
+      if (s.hasRegionMask) extras.push('lasso mask');
+      if (s.hasReferenceImage) extras.push('reference image');
       const extraText = extras.length > 0 ? ` · ${extras.join(' · ')}` : '';
       showStatus(
-        `プロジェクトファイルを作成しました。${res.filename}（${s.width}×${s.height} · ${s.layerCount}レイヤー · 素材${s.materialCount}件${extraText} · ${formatByteSize(res.byteLength)}）画面を閉じる前に、ブラウザのダウンロード履歴で保存の完了を確認してください。`
+        `Project file created: ${res.filename} (${s.width}×${s.height} · ${s.layerCount} layers · ${s.materialCount} materials${extraText} · ${formatByteSize(res.byteLength)}). Check your browser Downloads history before closing this tab.`
       );
       return res;
     } catch (err) {
-      const msg = err && err.message ? err.message : 'プロジェクトの保存に失敗しました。';
+      const msg = err && err.message ? err.message : 'Failed to save project file.';
       showError('SAVE_FAILED', msg);
       return { ok: false, code: 'SAVE_FAILED', message: msg };
     }
   }
 
   async function loadProjectFile(fileOrInput) {
-    if (isBusy) return { ok: false, code: 'BUSY', message: '処理中です。' };
+    if (isBusy) return { ok: false, code: 'BUSY', message: 'Operation in progress.' };
     setBusy(true);
-    showStatus('プロジェクトを検証・読み込み中...');
+    showStatus('Validating and loading project...');
 
     try {
       const res = await loadProjectIntoApp(app, fileOrInput, {
@@ -234,7 +242,7 @@ export function mountStoragePanel({ app, root = document, downloadImpl = null, d
       const fileLabel =
         fileOrInput && typeof fileOrInput === 'object' && typeof fileOrInput.name === 'string' && fileOrInput.name
           ? fileOrInput.name
-          : 'プロジェクト';
+          : 'Project';
 
       // Sync project name field cleanly when loading a named file
       if (fileOrInput && typeof fileOrInput === 'object' && typeof fileOrInput.name === 'string') {
@@ -247,11 +255,11 @@ export function mountStoragePanel({ app, root = document, downloadImpl = null, d
       }
 
       const extras = [];
-      if (s.hasRegionMask) extras.push('投げ縄復元');
-      if (s.hasReferenceImage) extras.push('参考画像復元');
+      if (s.hasRegionMask) extras.push('lasso restored');
+      if (s.hasReferenceImage) extras.push('reference restored');
       const extraText = extras.length > 0 ? ` · ${extras.join(' · ')}` : '';
       showStatus(
-        `読み込みました: ${fileLabel}（${s.width}×${s.height} · ${s.layerCount}レイヤー · 素材${s.materialCount}件${extraText} · 自動生成は開始していません）`
+        `Loaded: ${fileLabel} (${s.width}×${s.height} · ${s.layerCount} layers · ${s.materialCount} materials${extraText} · auto-generation not started)`
       );
       return res;
     } finally {

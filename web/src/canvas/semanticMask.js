@@ -283,14 +283,14 @@ export function createWoodMetalSample(engine, { sameColor = false, withLassoRegi
   const metalColor = sameColor ? '#8B5A2B' : '#B0B8C1';
 
   ps.updateMaterial('mat_wood', {
-    name: '木の柄',
+    name: 'Wood Handle',
     prompt: 'warm carved cedar wood handle, matte grain, crisp edges',
     color: woodColor,
     paletteColors: ['#8B5A2B', '#C19A6B', '#5C3A1E'],
     opacity: 1.0,
   });
   ps.updateMaterial('mat_metal', {
-    name: '金属の飾り',
+    name: 'Metal Ornament',
     prompt: 'brushed bronze metal ornament, crisp specular highlights',
     color: metalColor,
     paletteColors: sameColor ? ['#8B5A2B'] : ['#B0B8C1', '#6D7682', '#E6ECF2'],

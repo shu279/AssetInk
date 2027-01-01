@@ -1074,20 +1074,20 @@ export class AutoPreviewScheduler {
     const snap = this.getMetricsSnapshot();
     const fmt = (v) => (Number.isFinite(v) ? `${v.toFixed(1)}` : '-');
     const lines = [
-      '### 自動プレビュー計測ログ（Issue #12 / #16）',
+      '### Auto-Preview Timing Log (Issue #12 / #16)',
       '',
-      `- 更新間隔: ${snap.interval_ms} ms（待ち時間は \`edit_to_display_ms\` に含み、\`send_to_display_ms\` とは分離）`,
-      `- 件数: 送信 ${snap.counters.dispatched} / 適用 ${snap.counters.applied} / 旧応答破棄 ${snap.counters.discarded_stale} / 停止 ${snap.counters.cancelled} / 失敗 ${snap.counters.failed} / 間引き ${snap.counters.coalesced_ticks}`,
-      `- 送信→表示 (ms): 中央値 ${fmt(snap.summary.send_to_display_ms.median)} / p95 ${fmt(snap.summary.send_to_display_ms.p95)}`,
-      `- 編集→表示 (ms): 中央値 ${fmt(snap.summary.edit_to_display_ms.median)} / p95 ${fmt(snap.summary.edit_to_display_ms.p95)}`,
-      `- サーバー GPU (ms): 中央値 ${fmt(snap.summary.server_gpu_ms.median)} / p95 ${fmt(snap.summary.server_gpu_ms.p95)}`,
+      `- Interval: ${snap.interval_ms} ms (wait time is included in \`edit_to_display_ms\` and separated from \`send_to_display_ms\`)`,
+      `- Counts: dispatched ${snap.counters.dispatched} / applied ${snap.counters.applied} / stale discarded ${snap.counters.discarded_stale} / cancelled ${snap.counters.cancelled} / failed ${snap.counters.failed} / coalesced ${snap.counters.coalesced_ticks}`,
+      `- Send -> Display (ms): median ${fmt(snap.summary.send_to_display_ms.median)} / p95 ${fmt(snap.summary.send_to_display_ms.p95)}`,
+      `- Edit -> Display (ms): median ${fmt(snap.summary.edit_to_display_ms.median)} / p95 ${fmt(snap.summary.edit_to_display_ms.p95)}`,
+      `- Server GPU (ms): median ${fmt(snap.summary.server_gpu_ms.median)} / p95 ${fmt(snap.summary.server_gpu_ms.p95)}`,
       '',
       '| request_id | layer_id | edit_revision | settings_ver | edit→display (ms) | send→display (ms) | server gpu (ms) | outcome |',
       '| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |',
     ];
 
     for (const r of snap.records) {
-      const gpuMs = r.server_is_test ? 'テスト' : fmt(r.server_timings?.gpu_ms);
+      const gpuMs = r.server_is_test ? 'test (simulated)' : fmt(r.server_timings?.gpu_ms);
       const outLabel = r.discard_reason ? `${r.outcome} (${r.discard_reason})` : r.outcome;
       lines.push(
         `| \`${r.request_id}\` | \`${r.layer_id}\` | ${r.edit_revision} | ${r.settings_version} | ${fmt(r.edit_to_display_ms)} | ${fmt(r.send_to_display_ms)} | ${gpuMs} | ${outLabel} |`

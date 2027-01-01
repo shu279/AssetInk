@@ -57,19 +57,23 @@ export function mountExportPanel({
   const sectionEl = createEl(doc, 'div', {
     id: 'export-panel',
     className: 'storage-export-section',
-    attrs: { 'aria-label': '透過 PNG 書き出し' },
+    attrs: { 'aria-label': 'Transparent PNG Export' },
   });
 
   const headerRow = createEl(doc, 'div', { className: 'panel-header-row' });
   headerRow.appendChild(
-    createEl(doc, 'h3', { className: 'panel-title', text: '透過 PNG 書き出し' })
+    createEl(doc, 'h3', { className: 'panel-title', text: 'Transparent PNG Export' })
   );
   headerRow.appendChild(
     createEl(doc, 'span', {
       id: 'export-format-badge',
       className: 'badge badge-muted',
       text: '8-bit RGBA',
-      attrs: { title: '元キャンバスと同一寸法の透過 PNG（レイヤー別）' },
+      attrs: {
+        'data-tooltip-title': '8-bit RGBA Transparent PNG',
+        'data-tooltip-desc': 'Exports exact original canvas dimensions per layer',
+        'data-tooltip-placement': 'left',
+      },
     })
   );
   sectionEl.appendChild(headerRow);
@@ -79,7 +83,7 @@ export function mountExportPanel({
   layerField.appendChild(
     createEl(doc, 'label', {
       className: 'storage-label',
-      text: '対象レイヤー',
+      text: 'Target Layer',
       attrs: { for: 'export-layer-select' },
     })
   );
@@ -90,32 +94,36 @@ export function mountExportPanel({
   layerField.appendChild(layerSelect);
   sectionEl.appendChild(layerField);
 
-  // Mode 1: Direct export ("そのまま書き出す") — works 100% offline
+  // Mode 1: Direct export — works 100% offline
   const directBlock = createEl(doc, 'div', { className: 'storage-export-group' });
   directBlock.appendChild(
     createEl(doc, 'div', {
       className: 'storage-subhead',
-      text: 'そのまま書き出す（再生成なし・オフライン対応）',
+      text: 'Direct Export (no regeneration · offline)',
     })
   );
 
   const btnDirectLayer = createEl(doc, 'button', {
     id: 'export-btn-direct-layer',
     className: 'btn btn-primary storage-btn-full',
-    text: 'このレイヤーをそのまま書き出す (.png)',
+    text: 'Export Selected Layer (.png)',
     attrs: {
       type: 'button',
-      title: '現在の描画と確定済み結果のみを元の寸法の透過 PNG で保存します（生成 API は呼びません）',
+      'data-tooltip-title': 'Export Selected Layer',
+      'data-tooltip-desc': 'Download hand-drawn and committed pixels at original canvas size without calling the API',
+      'data-tooltip-placement': 'left',
     },
   });
 
   const btnDirectAll = createEl(doc, 'button', {
     id: 'export-btn-direct-all',
     className: 'btn storage-btn-full',
-    text: '全レイヤーを個別に書き出す',
+    text: 'Export All Layers Individually',
     attrs: {
       type: 'button',
-      title: 'すべてのレイヤーを 1 枚ずつ透過 PNG として保存します（生成 API は呼びません）',
+      'data-tooltip-title': 'Export All Layers',
+      'data-tooltip-desc': 'Download every layer as its own transparent PNG without calling the API',
+      'data-tooltip-placement': 'left',
     },
   });
 
@@ -124,17 +132,17 @@ export function mountExportPanel({
   directBlock.appendChild(
     createEl(doc, 'p', {
       className: 'hint-text',
-      text: '他レイヤー、選択枠、仮プレビュー、背景模様は含まれません。',
+      text: 'Excludes other layers, selection outlines, unconfirmed previews, and checkerboard.',
     })
   );
   sectionEl.appendChild(directBlock);
 
-  // Mode 2: Regenerate and export ("再生成して書き出す")
+  // Mode 2: Regenerate and export
   const regenBlock = createEl(doc, 'div', { className: 'storage-export-group' });
   regenBlock.appendChild(
     createEl(doc, 'div', {
       className: 'storage-subhead',
-      text: '再生成して書き出す（最高品質仕上げ → 確認後に保存）',
+      text: 'Regenerate & Export (high-quality finish → confirm)',
     })
   );
 
@@ -142,13 +150,13 @@ export function mountExportPanel({
   const btnScopeWhole = createEl(doc, 'button', {
     id: 'export-scope-whole',
     className: 'btn btn-xs is-active',
-    text: 'キャンバス全体',
+    text: 'Whole Canvas',
     attrs: { type: 'button', 'aria-pressed': 'true' },
   });
   const btnScopeLasso = createEl(doc, 'button', {
     id: 'export-scope-lasso',
     className: 'btn btn-xs',
-    text: '投げ縄の内側',
+    text: 'Inside Lasso',
     attrs: { type: 'button', 'aria-pressed': 'false' },
   });
   scopeRow.appendChild(btnScopeWhole);
@@ -158,17 +166,19 @@ export function mountExportPanel({
   const btnRegenStart = createEl(doc, 'button', {
     id: 'export-btn-regenerate-start',
     className: 'btn storage-btn-full',
-    text: '再生成して書き出す（仕上げ候補を確認）',
+    text: 'Regenerate & Export (Review Finish)',
     attrs: {
       type: 'button',
       disabled: 'disabled',
-      title: '仕上げ生成を実行し、結果を確認・確定した後に透過 PNG を書き出します',
+      'data-tooltip-title': 'Regenerate & Export',
+      'data-tooltip-desc': 'Run finish generation, review and confirm the result, then export transparent PNG',
+      'data-tooltip-placement': 'left',
     },
   });
   const regenHint = createEl(doc, 'p', {
     id: 'export-regen-hint',
     className: 'hint-text',
-    text: 'サーバー未接続のため利用できません。「そのまま書き出す」はオフラインで使えます。',
+    text: 'Connect to a GPU server to enable. Direct Export works offline.',
   });
   regenBlock.appendChild(btnRegenStart);
   regenBlock.appendChild(regenHint);
@@ -185,25 +195,25 @@ export function mountExportPanel({
   const pendingStaleNote = createEl(doc, 'p', {
     id: 'export-pending-stale',
     className: 'storage-inline-warn is-hidden',
-    text: '生成後に元絵が変更されたため、この候補は確定・書き出しできません。再生成してください。',
+    text: 'Artwork changed after generation. This candidate cannot be committed or exported—please regenerate.',
   });
   const btnPendingCompare = createEl(doc, 'button', {
     id: 'export-btn-pending-compare',
     className: 'btn btn-xs storage-btn-full',
-    text: '元絵を表示して比較',
+    text: 'Show Original to Compare',
     attrs: { type: 'button' },
   });
   const pendingActionRow = createEl(doc, 'div', { className: 'storage-btn-row' });
   const btnPendingConfirm = createEl(doc, 'button', {
     id: 'export-btn-pending-confirm',
     className: 'btn btn-xs btn-primary storage-btn-grow',
-    text: '確定して PNG を書き出す',
+    text: 'Confirm & Export PNG',
     attrs: { type: 'button', disabled: 'disabled' },
   });
   const btnPendingCancel = createEl(doc, 'button', {
     id: 'export-btn-pending-cancel',
     className: 'btn btn-xs btn-subtle',
-    text: 'キャンセル',
+    text: 'Cancel',
     attrs: { type: 'button' },
   });
   pendingActionRow.appendChild(btnPendingConfirm);
@@ -231,7 +241,7 @@ export function mountExportPanel({
   });
   const errorHead = createEl(doc, 'div', { className: 'storage-banner-head' });
   errorHead.appendChild(
-    createEl(doc, 'span', { className: 'storage-banner-tag', text: '書き出しエラー' })
+    createEl(doc, 'span', { className: 'storage-banner-tag', text: 'Export Error' })
   );
   const errorCodeEl = createEl(doc, 'code', {
     id: 'export-error-code',
@@ -244,7 +254,7 @@ export function mountExportPanel({
   });
   const errorPreserveHint = createEl(doc, 'p', {
     className: 'hint-text',
-    text: '元の描画と既存ファイルは変更されていません。',
+    text: 'Original artwork and existing files were not modified.',
   });
   errorBanner.appendChild(errorHead);
   errorBanner.appendChild(errorMsgEl);
@@ -281,7 +291,7 @@ export function mountExportPanel({
     statusEl.textContent = msg;
     if (items.length && typeof URL.createObjectURL === 'function') {
       statusEl.appendChild(createEl(doc, 'span', {
-        text: 'ダウンロード履歴を確認してください。足りないファイルは下のリンクを右クリックし、「リンク先を別名で保存」を選んでください。',
+        text: 'Check your browser Downloads history. For any missing file, right-click a link below and choose "Save Link As...".',
       }));
       for (const item of items) {
         const link = createEl(doc, 'a', { className: 'export-save-link', text: item.filename });
@@ -298,7 +308,7 @@ export function mountExportPanel({
     clearSaveLinks();
     statusEl.classList.add('is-hidden');
     errorCodeEl.textContent = code || 'EXPORT_ERROR';
-    errorMsgEl.textContent = msg || '透過 PNG の書き出しに失敗しました。';
+    errorMsgEl.textContent = msg || 'Failed to export transparent PNG.';
     errorBanner.classList.remove('is-hidden');
   }
 
@@ -321,8 +331,8 @@ export function mountExportPanel({
       // Display top-most layer first (matching layersPanel ordering)
       const topDown = layers.slice().reverse();
       for (const l of topDown) {
-        const suffix = l.id === activeId ? '（選択中）' : '';
-        const hidden = l.visible ? '' : ' [非表示]';
+        const suffix = l.id === activeId ? ' (Active)' : '';
+        const hidden = l.visible ? '' : ' [Hidden]';
         layerSelect.appendChild(
           createEl(doc, 'option', {
             text: `${l.name} (${l.id})${suffix}${hidden}`,
@@ -335,7 +345,7 @@ export function mountExportPanel({
     if (selectedLayerId && layerSelect.value !== selectedLayerId) {
       layerSelect.value = selectedLayerId;
     }
-    btnDirectAll.textContent = `全レイヤーを個別に書き出す (${layers.length} 枚)`;
+    btnDirectAll.textContent = `Export All Layers (${layers.length})`;
   }
 
   function renderControllerState(st) {
@@ -352,27 +362,27 @@ export function mountExportPanel({
     btnDirectAll.disabled = directBusy;
     btnRegenStart.disabled = directBusy || !st.isGeneratable || st.isGenerating || missingLasso;
     btnRegenStart.textContent = st.isGenerating
-      ? '仕上げ候補を生成中...'
-      : '再生成して書き出す（仕上げ候補を確認）';
+      ? 'Generating Finish Candidate...'
+      : 'Regenerate & Export (Review Finish)';
 
     if (!st.isGeneratable) {
       regenHint.textContent =
-        'サーバー未接続のため利用できません。「そのまま書き出す」はオフラインで使えます。';
+        'Connect to a GPU server to enable. Direct Export works offline.';
     } else if (missingLasso) {
-      regenHint.textContent = '投げ縄で範囲を囲んでから「投げ縄の内側」で実行してください。';
+      regenHint.textContent = 'Draw a lasso selection first before running "Inside Lasso".';
     } else {
       regenHint.textContent =
-        '仕上げ候補を確認して確定した後に透過 PNG を保存します（キャンセル時は元絵とファイル不変）。';
+        'Review and confirm the finish candidate before exporting PNG (cancelling leaves artwork unchanged).';
     }
 
     if (st.pending) {
       pendingCard.classList.remove('is-hidden');
-      const scopeLabel = st.pending.scope === FINISH_SCOPES.LASSO ? '投げ縄部分' : '全体';
-      pendingMeta.textContent = `確認待ち: ${st.pending.layerName} (${st.pending.layerId}) · ${scopeLabel} · ${st.pending.width}×${st.pending.height}`;
+      const scopeLabel = st.pending.scope === FINISH_SCOPES.LASSO ? 'Lasso' : 'Whole';
+      pendingMeta.textContent = `Pending review: ${st.pending.layerName} (${st.pending.layerId}) · ${scopeLabel} · ${st.pending.width}×${st.pending.height}`;
       pendingStaleNote.classList.toggle('is-hidden', !st.pending.stale);
       btnPendingCompare.disabled = Boolean(st.pending.stale);
       btnPendingCompare.textContent =
-        st.compareMode === COMPARE_MODES.ORIGINAL ? '候補を表示する' : '元絵を表示して比較';
+        st.compareMode === COMPARE_MODES.ORIGINAL ? 'Show Candidate' : 'Show Original to Compare';
       btnPendingConfirm.disabled = !st.canConfirm;
     } else {
       pendingCard.classList.add('is-hidden');
@@ -409,12 +419,12 @@ export function mountExportPanel({
         revokeDelayMs,
       });
       showStatus(
-        `透過 PNG を作成しました（${res.width}×${res.height} · ${formatBytes(res.byteLength)} · 再生成なし）`,
+        `Transparent PNG ready (${res.width}×${res.height} · ${formatBytes(res.byteLength)} · direct export).`,
         [res]
       );
       return res;
     } catch (err) {
-      const msg = err && err.message ? err.message : '透過 PNG の書き出しに失敗しました。';
+      const msg = err && err.message ? err.message : 'Failed to export transparent PNG.';
       showError('EXPORT_FAILED', msg);
       return { ok: false, code: 'EXPORT_FAILED', message: msg };
     } finally {
@@ -445,12 +455,12 @@ export function mountExportPanel({
         return res;
       }
       showStatus(
-        `${res.count} 枚の透過 PNG を作成しました（${app.layerStore.width}×${app.layerStore.height} · 再生成なし）`,
+        `Prepared ${res.count} transparent PNGs (${app.layerStore.width}×${app.layerStore.height} · direct export).`,
         res.items
       );
       return res;
     } catch (err) {
-      const msg = err && err.message ? err.message : '全レイヤーの書き出しに失敗しました。';
+      const msg = err && err.message ? err.message : 'Failed to export all layers.';
       showError('EXPORT_ALL_FAILED', msg);
       return { ok: false, code: 'EXPORT_ALL_FAILED', message: msg };
     } finally {
