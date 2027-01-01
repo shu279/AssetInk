@@ -316,7 +316,7 @@
         <a href="#tools">Tools</a>
         <a href="#layers-palette">Palette &amp; Layers</a>
         <a href="#ai">Server</a>
-        <a href="#save-export">Save &amp; Export</a>
+        <a href="#save-export">Export</a>
         <a href="#shortcuts">Shortcuts</a>
       </nav>
 
@@ -337,7 +337,7 @@
         <li>Double-click the project name in the editor or library to rename it. On a touch screen, double-tap the name. Press Enter or tap outside the field to save, or press Esc to cancel.</li>
         <li>Each project has one canvas. Choose <strong>New Project</strong> to pick an aspect ratio and orientation. The long edge is 1024 px while you edit. Existing projects keep their dimensions.</li>
         <li>Edits save automatically in this browser. If saving fails, use <strong>Retry</strong> or <strong>Export Project</strong> before closing the tab.</li>
-        <li>In the library, <strong>Import Project</strong> adds a separate copy. <strong>Export</strong> on a project card downloads an editable <code>.assetink.json</code> file. Deleting a project only removes the browser copy. For PNG images, open the project and select <a href="#save-export">Save &amp; Export</a>.</li>
+        <li>In the library, <strong>Import Project</strong> adds a separate copy. <strong>Export</strong> on a project card downloads an editable <code>.assetink.json</code> file. Deleting a project only removes the browser copy. For transparent PNG images, open the project and select <a href="#save-export">Export</a> (formerly Save &amp; Export).</li>
         <li>GPU connections stay active when you switch projects. <strong>Stop GPU</strong> disconnects all projects.</li>
       </ul>
     </section>
@@ -348,7 +348,7 @@
       <div class="help-grid">
         <div class="help-tile">
           <strong>Studio Icon Dock (Far Right)</strong>
-          <p>Choose Palette, Layers, Server, Global Prompt, Final Render, or Save &amp; Export. On narrow screens (&le; 960 px), tap a dock icon to open the drawer and tap the backdrop or active icon to close it.</p>
+          <p>Choose Palette, Layers, Server, Global Prompt, or Export (formerly Final Render and Save &amp; Export). On narrow screens (&le; 960 px), tap a dock icon to open the drawer and tap the backdrop or active icon to close it.</p>
         </div>
         <div class="help-tile">
           <strong>Hover Tooltips</strong>
@@ -407,7 +407,7 @@
         <li><strong>Interior Translucency</strong>: Opt-in interior alpha mode in the Server tab for lace openwork and translucent tinted glass. Choose <strong>Preserve (Opaque / Input Alpha)</strong> (default, keeps input alpha unchanged), <strong>Auto (Lace &amp; Glass by Material)</strong>, <strong>Lace Mesh (Openwork)</strong>, or <strong>Tinted Glass (Translucent)</strong>. On servers that do not advertise translucency support, the setting is omitted automatically.</li>
         <li><strong>Synthesis Mode</strong>: Opt-in generation strategy in the Server tab. Choose <strong>Standard (Regional)</strong> (default, runs regional img2img generation) or <strong>Layout-Guided Objects</strong> (synthesizes each material object independently from its layout). On servers that do not advertise layout-guided synthesis support, the setting is omitted automatically.</li>
         <li><strong>Small-Region Detail</strong>: Opt-in crop-and-upscale detail pass in the Server tab for refining small material masks. Choose <strong>Off</strong> (default), <strong>Auto (Small Masks)</strong>, or <strong>Force (All Masks)</strong>. Applies only in <strong>Standard (Regional)</strong> synthesis mode (disabled when <strong>Layout-Guided Objects</strong> is selected) and is omitted automatically on servers that do not advertise crop-detail support.</li>
-        <li><strong>Final Render</strong> renders the visible layers at the selected output resolution. Pick Standard (1024 px), High (1536 px), Ultra (2048 px), or Max (4096 px) for the long edge. When the server cannot render the full Max image at once, AssetInk renders overlapping tiles and blends them. This takes more time and details may vary across tiles. The other edge follows your canvas proportions. The server processes each visible, nonempty layer using its drawing and confirmed pixels. Use Rasterize first to include a temporary auto-preview. Choose <strong>Render Visible Layers</strong>, then <strong>Download PNG</strong> to save one transparent image. Rendering leaves the editable project unchanged.</li>
+        <li><strong>Export Studio Tab</strong>: Combines high-resolution AI final rendering and transparent PNG export into a single workflow. Choose your <strong>Quality</strong> and <strong>Target</strong>, then click <strong>Export</strong> once to render and automatically save transparent PNG images. Original strokes, history, and material masks are never altered.</li>
         <li><strong>Style Reference (in Global Prompt Tab)</strong>: Open the <strong>Global Prompt</strong> tab (image icon) in the far-right dock to edit Global Style Prompts (shared scene lighting, style, and cohesive texture across layers) and manage the unified Style Reference frame: click or drop a PNG, JPEG, or WebP image onto the empty <strong>+</strong> slot to add, click or drop onto the thumbnail to replace, click the top-right <strong>×</strong> button to remove, and adjust the <strong>Strength</strong> slider. If the connected server does not support reference images, generation automatically uses prompts only.</li>
       </ul>
       <div class="help-warn">
@@ -416,22 +416,43 @@
     </section>
 
     <section id="save-export" class="help-card">
-      <h2>Project Files &amp; Transparent PNG Export</h2>
-      <h3>Project Files (<code>.assetink.json</code>)</h3>
+      <h2>Export &amp; Project Management</h2>
+      <p>The unified <strong>Export</strong> studio tab combines high-quality AI rendering and transparent PNG export into a single streamlined workflow, replacing the separate Final Render and Save &amp; Export panels.</p>
+
+      <h3>Unified Export Tab (8-bit RGBA Transparent PNG)</h3>
       <ul>
-        <li>In the editor, <strong>Import Project</strong> replaces the current canvas. To keep both projects, import from the library.</li>
-        <li><strong>Lossless Offline Storage</strong>: Saves and restores canvas dimensions, all layers (keeping hand-drawn and committed 8-bit RGBA straight-alpha pixels separate), semantic material masks, active lasso mask, object palette and saved color swatches, global/negative prompts, style reference image, generation strength, interior translucency mode, synthesis mode, small-region detail mode, and brush settings.</li>
-        <li><strong>Intentionally Excluded</strong>: Unconfirmed auto-previews, pending finish candidates, server URLs, and credentials are never written to project files.</li>
-        <li><strong>Safe Reload</strong>: Loading a project never auto-starts AI generation, and legacy <code>.assetink.json</code> files still open safely. If a file is invalid or corrupted, your current canvas, layers, history, and settings remain completely unchanged.</li>
+        <li><strong>Quality</strong>:
+          <ul>
+            <li><strong>Original</strong>: Offline export of hand-drawn strokes and committed pixels at exact original canvas resolution without needing any server connection.</li>
+            <li><strong>AI Final-Render Presets</strong>: Render on a connected GPU server at preset resolutions for the long edge while maintaining canvas aspect ratio: <strong>Standard</strong> (1024 px), <strong>High</strong> (1536 px), <strong>Ultra</strong> (2048 px), and <strong>Max</strong> (4096 px, using seamless blended tiles when needed). Each option clearly displays the exact calculated aspect-ratio dimensions before rendering.</li>
+          </ul>
+        </li>
+        <li><strong>Target</strong>:
+          <ul>
+            <li><strong>Composite</strong> (default): Flattens all visible layers together respecting stacking order, blend modes, and opacity into a single transparent PNG image.</li>
+            <li><strong>Individual Layers</strong>: Select one or more specific layers by name, or use <strong>Select All</strong> to export every layer independently. Excluded layers, selection outlines, and UI overlays are never mixed in. When multiple layers are selected, they automatically download together as a single ZIP archive with deduplicated filenames and aligned canvas origins so they line up perfectly when reassembled.</li>
+          </ul>
+        </li>
+        <li><strong>One-Click Export</strong>:
+          <ul>
+            <li>Click <strong>Export</strong> once to initiate rendering and automatically trigger the download of transparent PNG(s).</li>
+            <li>Live progress indicators and a prominent <strong>Cancel</strong> button let you monitor or abort the operation at any time.</li>
+            <li>Non-destructive design: Original hand-drawn strokes, undo/redo history, and semantic material masks are never altered or destroyed by exporting.</li>
+          </ul>
+        </li>
       </ul>
 
-      <h3>Transparent PNG Export (8-bit RGBA)</h3>
+      <h3>Project Storage (<code>.assetink.json</code>)</h3>
       <ul>
-        <li><strong>Direct Export (Offline)</strong>: Downloads the selected layer or every layer individually at exact original canvas dimensions—unaffected by viewport zoom, pan, or iPad Sidecar DPR. Strictly excludes other layers, lasso outlines, semantic overlays, unconfirmed previews, and the checkerboard background.</li>
-        <li><strong>Regenerate &amp; Export</strong>: Runs high-quality <code>finish</code> generation on a connected GPU server, lets you compare and confirm the candidate, and then exports the committed layer as a transparent PNG. Cancelling or server errors leave artwork and files unchanged.</li>
+        <li><strong>Home Screen Management</strong>: Importing and exporting project files (<code>.assetink.json</code>) lives on the <strong>Home (Main Menu)</strong> screen project library. This keeps the in-editor Export tab focused entirely on image output.</li>
+        <li><strong>Auto-Save &amp; Recovery</strong>: In-browser automatic saving and project recovery downloads remain active inside the editor. If saving ever encounters an issue, recovery options ensure artwork is never lost before leaving the canvas.</li>
+        <li><strong>Lossless Offline Storage</strong>: Project files store canvas dimensions, all layer data (keeping hand-drawn and committed 8-bit RGBA straight-alpha pixels separate), semantic material masks, active lasso mask, object palette and swatches, global and negative prompts, style reference image, and brush parameters.</li>
+        <li><strong>Intentionally Excluded</strong>: Unconfirmed auto-previews, pending finish candidates, server URLs, and credentials are never stored in project files.</li>
+        <li><strong>Safe Reload</strong>: Loading a project never automatically initiates server generation, and legacy <code>.assetink.json</code> files still open safely.</li>
       </ul>
+
       <div class="help-note">
-        <strong>Browser Downloads Tip:</strong> When saving projects or batch-exporting multiple layers, check your browser's <strong>Downloads history</strong> before closing the tab. If the browser throttles multi-file downloads, use the fallback save links shown in the export banner.
+        <strong>Browser Downloads Tip:</strong> Multi-layer exports download as a single ZIP archive to prevent browser download throttling. Check your browser's <strong>Downloads history</strong> if you ever need to retrieve previous export archives.
       </div>
     </section>
 
