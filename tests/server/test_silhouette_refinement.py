@@ -1127,6 +1127,50 @@ class TestDiffusersEngineEndToEndAndBenchmark(unittest.TestCase):
         self.assertEqual(np_guide, std_guide)
         self.assertEqual(np_out.pixels, std_out.pixels)
 
+    def test_512x512_region_mask_invariance_and_fastpath_parity(self) -> None:
+        w, h = 512, 512
+        sketch = _make_rect_rgba(w, h, 136, 136, 376, 376, (145, 92, 50, 255))
+        refined = _render_smooth_circle_rgba(w, h, 256.0, 256.0, 145.0, (160, 95, 52), aa_width=2.5)
+        gen_rgb = _composite_rgba_over_rgb_with_noise(refined, (250, 248, 246), noise_amp=1)
+
+        # Edge-straddling region mask on the right half of the object [256..420) x [110..402)
+        rm = bytearray(w * h)
+        row_255 = b"\xff" * (420 - 256)
+        for y in range(110, 402):
+            off = y * w + 256
+            rm[off : off + len(row_255)] = row_255
+        rm_bytes = bytes(rm)
+
+        out = extract_refined_foreground_alpha(
+            sketch, gen_rgb, DEFAULT_LIGHT_BACKDROP_RGB, region_mask_weights=rm_bytes
+        )
+        # 0-px leak outside region mask: every pixel with rm == 0 must be byte-for-byte identical
+        orig_px = sketch.pixels
+        out_px = out.pixels
+        for y in range(h):
+            row_off = y * w
+            if 110 <= y < 402:
+                self.assertEqual(out_px[row_off * 4 : (row_off + 256) * 4], orig_px[row_off * 4 : (row_off + 256) * 4])
+                self.assertEqual(out_px[(row_off + 420) * 4 : (row_off + w) * 4], orig_px[(row_off + 420) * 4 : (row_off + w) * 4])
+            else:
+                self.assertEqual(out_px[row_off * 4 : (row_off + w) * 4], orig_px[row_off * 4 : (row_off + w) * 4])
+
+        # Inside region mask: expanded circle pixel is opaque; contracted corner is canonical (0,0,0,0)
+        self.assertEqual(out.get_pixel(390, 256)[3], 255)
+        self.assertEqual(out.get_pixel(370, 140), (0, 0, 0, 0))
+
+        # NumPy vs stdlib 0-LSB parity when NumPy is installed
+        if sil_mod._NP is not None:
+            saved_np = sil_mod._NP
+            try:
+                sil_mod._NP = None
+                std_out = extract_refined_foreground_alpha(
+                    sketch, gen_rgb, DEFAULT_LIGHT_BACKDROP_RGB, region_mask_weights=rm_bytes
+                )
+            finally:
+                sil_mod._NP = saved_np
+            self.assertEqual(out.pixels, std_out.pixels)
+
 
 if __name__ == "__main__":
     unittest.main()
