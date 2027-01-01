@@ -2049,10 +2049,10 @@ test('Suite 5: web/tests/autoPreview.test.js (#12 — 7 unit + 2 live mock_serve
   assert.equal(mockWindow.__ASSETINK_AUTOPREVIEW_LIVE_TEST_RESULTS__.skipped, 0);
 });
 
-test('Suite 6: web/tests/manualFinish.test.js (#13 — 7 unit + 1 live mock_server tests)', async () => {
+test('Suite 6: web/tests/manualFinish.test.js (#13 — 8 unit + 1 live mock_server tests)', async () => {
   await import('../../web/tests/manualFinish.test.js');
   await globalThis.__ASSETINK_TEST_SUITE_QUEUE__;
-  assertSuiteReport(mockWindow.__ASSETINK_MANUAL_FINISH_TEST_RESULTS__, 7, 'manualFinish (unit)');
+  assertSuiteReport(mockWindow.__ASSETINK_MANUAL_FINISH_TEST_RESULTS__, 8, 'manualFinish (unit)');
   assertSuiteReport(mockWindow.__ASSETINK_MANUAL_FINISH_LIVE_TEST_RESULTS__, 1, 'manualFinish (live mock_server)');
   assert.equal(mockWindow.__ASSETINK_MANUAL_FINISH_LIVE_TEST_RESULTS__.skipped, 0);
 });

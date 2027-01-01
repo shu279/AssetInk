@@ -602,7 +602,8 @@ export class CanvasEngine {
 
       // Clip source image to regionMaskCanvas and composite into committedCanvas.
       const masked = createOffscreenCanvas(w, h);
-      const mctx = masked.getContext('2d');
+      // Match the layer contexts to keep translucent pixel rounding stable across undo.
+      const mctx = masked.getContext('2d', { willReadFrequently: true });
       drawSource(mctx, source, w, h);
       mctx.globalCompositeOperation = 'destination-in';
       mctx.drawImage(regionMaskCanvas, 0, 0, w, h);
