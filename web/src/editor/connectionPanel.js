@@ -380,10 +380,22 @@ export function mountEditorPanels({
   mgmtDetails.appendChild(serverForm);
   panelEl.appendChild(mgmtDetails);
 
+  // Collapsible Server Info & Capabilities disclosure (keeps Star tab concise)
+  const serverInfoDetails = createEl(doc, 'details', {
+    id: 'editor-server-info-details',
+    className: 'editor-details',
+  });
+  serverInfoDetails.appendChild(
+    createEl(doc, 'summary', {
+      className: 'editor-details-summary',
+      text: 'Server Info',
+    })
+  );
+
   // Server status & capabilities readout
   const infoBox = createEl(doc, 'div', {
     id: 'editor-server-info',
-    className: 'editor-info-box',
+    className: 'editor-info-box editor-details-body',
   });
   const kvGrid = createEl(doc, 'dl', { className: 'editor-kv-grid' });
   const infoUrl = createEl(doc, 'dd', { id: 'editor-info-url', className: 'editor-mono', text: '-' });
@@ -416,7 +428,8 @@ export function mountEditorPanels({
     text: 'Preview ignores negative prompts.',
   });
   infoBox.appendChild(negPromptNoteEl);
-  panelEl.appendChild(infoBox);
+  serverInfoDetails.appendChild(infoBox);
+  panelEl.appendChild(serverInfoDetails);
 
   // --- Distinct Error & Cancellation Banners ---
   const connErrorBanner = createEl(doc, 'div', {
@@ -676,14 +689,58 @@ export function mountEditorPanels({
   finishSection.appendChild(finishCandidateCard);
   panelEl.appendChild(finishSection);
 
-  // --- Optional Reference Image Control (wired to PaletteStore.setReferenceImage for #11/#13) ---
+  // --- 3. Dedicated Style Reference Image Panel (mounted in `reference` slot when available) ---
+  const hasReferenceSlot = Boolean(app && app.slots && app.slots.reference);
+  const refPanelEl = createEl(doc, 'section', {
+    id: 'editor-ref-panel',
+    className: 'panel editor-panel',
+    attrs: { 'aria-label': 'Style Reference Image' },
+  });
+  if (hasReferenceSlot) {
+    refPanelEl.appendChild(createEl(doc, 'h2', { className: 'panel-title', text: 'Style Reference' }));
+  }
+
   const refSection = createEl(doc, 'div', {
     id: 'editor-ref-section',
     className: `editor-controls-stack${paletteStore ? '' : ' is-hidden'}`,
   });
-  refSection.appendChild(
-    createEl(doc, 'div', { className: 'editor-subhead', text: 'Style Reference' })
+  if (!hasReferenceSlot) {
+    refSection.appendChild(
+      createEl(doc, 'div', { className: 'editor-subhead', text: 'Style Reference' })
+    );
+  }
+
+  const refDropzone = createEl(doc, 'div', {
+    id: 'editor-ref-dropzone',
+    className: 'editor-ref-dropzone',
+    attrs: {
+      role: 'button',
+      tabindex: '0',
+      'aria-label': 'Drop a style reference image or click to browse',
+    },
+  });
+  const dropIcon = createSvgIcon(
+    [
+      'M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z',
+      'M8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z',
+      'M21 15l-5-5L5 21',
+    ],
+    22
   );
+  refDropzone.appendChild(dropIcon);
+  refDropzone.appendChild(
+    createEl(doc, 'span', {
+      className: 'editor-ref-dropzone-title',
+      text: 'Drop Reference Image',
+    })
+  );
+  refDropzone.appendChild(
+    createEl(doc, 'span', {
+      className: 'editor-ref-dropzone-sub',
+      text: 'PNG, JPEG, WebP · or click to browse',
+    })
+  );
+
   const inputRefFile = createEl(doc, 'input', {
     id: 'editor-input-ref-file',
     className: 'is-hidden',
@@ -744,19 +801,32 @@ export function mountEditorPanels({
   });
 
   refSection.appendChild(inputRefFile);
+  refSection.appendChild(refDropzone);
   refSection.appendChild(refBtnRow);
   refSection.appendChild(refStatusEl);
   refSection.appendChild(refThumbStage);
   refSection.appendChild(refWeightRow);
   refSection.appendChild(refUnsupportedNote);
-  panelEl.appendChild(refSection);
 
-  // --- Single-Sketch Test Send ---
-  panelEl.appendChild(
-    createEl(doc, 'div', { className: 'editor-subhead', text: 'One-Shot Test' })
+  if (hasReferenceSlot) {
+    refPanelEl.appendChild(refSection);
+  } else {
+    panelEl.appendChild(refSection);
+  }
+
+  // --- Collapsible Single-Sketch One-Shot Test Disclosure ---
+  const testDetails = createEl(doc, 'details', {
+    id: 'editor-test-details',
+    className: 'editor-details',
+  });
+  testDetails.appendChild(
+    createEl(doc, 'summary', {
+      className: 'editor-details-summary',
+      text: 'One-Shot Test',
+    })
   );
 
-  const testBlock = createEl(doc, 'div', { className: 'editor-controls-stack' });
+  const testBlock = createEl(doc, 'div', { className: 'editor-controls-stack editor-details-body' });
   const modeSelect = createEl(doc, 'select', {
     id: 'editor-test-mode',
     className: 'editor-select',
@@ -793,7 +863,7 @@ export function mountEditorPanels({
   testBlock.appendChild(inputTestPrompt);
   testBlock.appendChild(inputTestNegative);
   testBlock.appendChild(btnTestSend);
-  panelEl.appendChild(testBlock);
+  testDetails.appendChild(testBlock);
 
   // --- Non-destructive Preview Result Card ---
   const previewCard = createEl(doc, 'div', {
@@ -845,7 +915,8 @@ export function mountEditorPanels({
   previewCard.appendChild(overlayToggleRow);
   previewCard.appendChild(opacityRow);
   previewCard.appendChild(btnClearPreview);
-  panelEl.appendChild(previewCard);
+  testDetails.appendChild(previewCard);
+  panelEl.appendChild(testDetails);
 
   // --- Form edit mode state ---
   let editingServerId = null;
@@ -1012,13 +1083,22 @@ export function mountEditorPanels({
     if (manualFinish) manualFinish.cancelCandidate();
   });
 
-  btnRefSelect.addEventListener('click', () => {
-    inputRefFile.click();
-  });
+  function isSupportedRefImageFile(file) {
+    if (!file) return false;
+    const type = String(file.type || '').toLowerCase();
+    if (type === 'image/png' || type === 'image/jpeg' || type === 'image/webp') {
+      return true;
+    }
+    const name = String(file.name || '').toLowerCase();
+    return /\.(png|jpe?g|webp)$/.test(name);
+  }
 
-  inputRefFile.addEventListener('change', () => {
-    const file = inputRefFile.files && inputRefFile.files[0];
+  function loadReferenceImageFile(file) {
     if (!file || !paletteStore) return;
+    if (!isSupportedRefImageFile(file)) {
+      refStatusEl.textContent = 'Unsupported file type. Drop a PNG, JPEG, or WebP image.';
+      return;
+    }
     const reader = new FileReader();
     reader.onload = () => {
       const dataUrl = typeof reader.result === 'string' ? reader.result : '';
@@ -1049,6 +1129,50 @@ export function mountEditorPanels({
       img.src = dataUrl;
     };
     reader.readAsDataURL(file);
+  }
+
+  btnRefSelect.addEventListener('click', () => {
+    inputRefFile.click();
+  });
+
+  refDropzone.addEventListener('click', () => {
+    inputRefFile.click();
+  });
+
+  refDropzone.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      inputRefFile.click();
+    }
+  });
+
+  const handleDragOver = (e) => {
+    e.preventDefault();
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = 'copy';
+    }
+    refDropzone.classList.add('is-dragover');
+  };
+  refDropzone.addEventListener('dragenter', handleDragOver);
+  refDropzone.addEventListener('dragover', handleDragOver);
+  refDropzone.addEventListener('dragleave', () => {
+    refDropzone.classList.remove('is-dragover');
+  });
+  refDropzone.addEventListener('drop', (e) => {
+    e.preventDefault();
+    refDropzone.classList.remove('is-dragover');
+    const files = e.dataTransfer && e.dataTransfer.files;
+    const file = files && files[0];
+    if (file) {
+      loadReferenceImageFile(file);
+    }
+  });
+
+  inputRefFile.addEventListener('change', () => {
+    const file = inputRefFile.files && inputRefFile.files[0];
+    if (file) {
+      loadReferenceImageFile(file);
+    }
     inputRefFile.value = '';
   });
 
@@ -1130,13 +1254,20 @@ export function mountEditorPanels({
   function renderReferenceState() {
     if (!paletteStore) return;
     const ref = paletteStore.referenceImage;
+    const hasRef = Boolean(ref && ref.image_png_base64);
     const caps = manager.capabilities;
     const serverRefUnsupported = Boolean(
       caps && caps.reference_image && caps.reference_image.supported === false
     );
-    refUnsupportedNote.classList.toggle('is-hidden', !(ref && serverRefUnsupported));
+    refUnsupportedNote.classList.toggle('is-hidden', !(hasRef && serverRefUnsupported));
 
-    if (ref && ref.image_png_base64) {
+    const dockRefDot =
+      root && typeof root.getElementById === 'function' ? root.getElementById('dock-ref-dot') : null;
+    if (dockRefDot) {
+      dockRefDot.classList.toggle('is-hidden', !hasRef);
+    }
+
+    if (hasRef) {
       btnRefClear.disabled = false;
       refThumbStage.classList.remove('is-hidden');
       refWeightRow.classList.remove('is-hidden');
@@ -1146,7 +1277,7 @@ export function mountEditorPanels({
       refStatusEl.textContent = `Active (${ref.mode || 'style'} · strength ${w.toFixed(2)})`;
 
       const sig = `${ref.image_png_base64.length}:${ref.image_png_base64.slice(0, 24)}`;
-      if (lastRenderedRefSig !== sig) {
+      if (lastRenderedRefSig !== sig && typeof Image !== 'undefined') {
         lastRenderedRefSig = sig;
         const img = new Image();
         img.onload = () => {
@@ -1470,6 +1601,7 @@ export function mountEditorPanels({
     const preview = state.lastPreview;
     if (preview && preview.previewCanvas) {
       previewCard.classList.remove('is-hidden');
+      testDetails.open = true;
       if (lastRenderedPreviewReqId !== preview.requestId) {
         lastRenderedPreviewReqId = preview.requestId;
         const pw = preview.width || preview.previewCanvas.width;
@@ -1544,11 +1676,15 @@ export function mountEditorPanels({
     if (app.slots && app.slots.generation) {
       unmountFns.push(app.registerPanel('generation', panelEl));
     }
+    if (hasReferenceSlot) {
+      unmountFns.push(app.registerPanel('reference', refPanelEl));
+    }
   }
 
   return {
     topbarEl,
     panelEl,
+    refPanelEl: hasReferenceSlot ? refPanelEl : null,
     destroy() {
       if (metricsFeedbackTimer) clearTimeout(metricsFeedbackTimer);
       unsub();

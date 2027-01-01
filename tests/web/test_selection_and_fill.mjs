@@ -1467,3 +1467,140 @@ test('computeMarqueeRect and rasterizeRectToBinaryMask handle edge cases cleanly
   assert.deepEqual(big.bounds, { x: 0, y: 0, width: 1024, height: 1024 });
   assert.ok(elapsedMs < 500, `1024x1024 flood fill took ${elapsedMs.toFixed(1)}ms (expected < 500ms)`);
 });
+
+// =============================================================================
+// 9. Issue #80: Delete Pixels Inside Active Selection (Lasso & Rect Marquee)
+// =============================================================================
+
+test('Delete Selection (Delete/Backspace & #btn-lasso-delete): clears drawing + committed + semanticMask strictly inside selection with 1-step Undo/Redo and no collision with Alt+Backspace fill', async () => {
+  await withPixelStudioApp({ canvasW: 64, canvasH: 64 }, async ({ app, doc, win }) => {
+    const { engine, lassoTool } = app;
+    const layer = engine.layerStore.getActiveLayer();
+    const btnDelete = doc.getElementById('btn-lasso-delete');
+    assert.ok(btnDelete, '#btn-lasso-delete must be mounted on the left tool rail');
+    assert.equal(btnDelete.disabled, true, '#btn-lasso-delete disabled when no selection active');
+
+    // Without selection, deleteSelectionPixels is a clean no-op
+    const noSelRes = engine.deleteSelectionPixels();
+    assert.equal(noSelRes.ok, false);
+    assert.equal(noSelRes.reason, 'no_selection');
+    assert.equal(engine.history.undoCount, 0);
+
+    // Populate BOTH committedCanvas (AI pixels) AND drawingCanvas (hand-drawn pixels) + semanticMask
+    const woodMat = engine.paletteStore.getMaterial('mat_wood');
+    const metalMat = engine.paletteStore.getMaterial('mat_metal');
+
+    const aiCanvas = doc.createElement('canvas');
+    aiCanvas.width = 64;
+    aiCanvas.height = 64;
+    const actx = aiCanvas.getContext('2d');
+    actx.fillStyle = '#0F5474';
+    actx.fillRect(6, 6, 52, 52);
+    engine.commitLayerGeneration(layer.id, aiCanvas);
+
+    layer.drawingCtx.fillStyle = '#DC2626';
+    layer.drawingCtx.fillRect(10, 10, 44, 44);
+    for (let y = 6; y < 58; y += 1) {
+      for (let x = 6; x < 58; x += 1) {
+        layer.semanticMask.set(x, y, x < 32 ? woodMat.maskIndex : metalMat.maskIndex);
+      }
+    }
+
+    // 1. Freehand Lasso diamond selection + Backspace key
+    lassoTool.setPolygon([
+      { x: 32, y: 16 },
+      { x: 48, y: 32 },
+      { x: 32, y: 48 },
+      { x: 16, y: 32 },
+    ]);
+    assert.equal(btnDelete.disabled, false);
+
+    const maskData = lassoTool.getRegionMaskCanvas().getContext('2d').getImageData(0, 0, 64, 64).data;
+    const revBefore = layer.editRevision;
+    const undoBefore = engine.history.undoCount;
+
+    const evBs = win.dispatchKeyDown({ key: 'Backspace' });
+    assert.equal(evBs.defaultPrevented, true);
+    assert.equal(layer.editRevision, revBefore + 1);
+    assert.equal(engine.history.undoCount, undoBefore + 1);
+    assert.equal(lassoTool.hasSelection(), true, 'Selection outline stays alive after deleting pixels');
+
+    const drawAfter = layer.drawingCanvas.getContext('2d').getImageData(0, 0, 64, 64).data;
+    const commAfter = layer.committedCanvas.getContext('2d').getImageData(0, 0, 64, 64).data;
+    let clearedInside = 0;
+    for (let y = 6; y < 58; y += 1) {
+      for (let x = 6; x < 58; x += 1) {
+        const idx = y * 64 + x;
+        const p = idx * 4;
+        const inMask = maskData[p + 3] >= 128;
+        if (inMask) {
+          assert.deepEqual(
+            [drawAfter[p], drawAfter[p + 1], drawAfter[p + 2], drawAfter[p + 3]],
+            [0, 0, 0, 0],
+            `drawingCanvas (${x},${y}) must be canonical transparent`
+          );
+          assert.deepEqual(
+            [commAfter[p], commAfter[p + 1], commAfter[p + 2], commAfter[p + 3]],
+            [0, 0, 0, 0],
+            `committedCanvas (${x},${y}) must be canonical transparent`
+          );
+          assert.equal(layer.semanticMask.get(x, y), 0, `semanticMask (${x},${y}) must be cleared`);
+          clearedInside += 1;
+        } else {
+          assert.equal(commAfter[p + 3], 255, `committedCanvas outside lasso (${x},${y}) must stay intact`);
+          assert.equal(
+            layer.semanticMask.get(x, y),
+            x < 32 ? woodMat.maskIndex : metalMat.maskIndex,
+            `semanticMask outside lasso (${x},${y}) must stay intact`
+          );
+        }
+      }
+    }
+    assert.ok(clearedInside > 400, `Expected >400 pixels deleted inside diamond lasso, got ${clearedInside}`);
+
+    // 1-step Undo restores drawingCanvas, committedCanvas, AND semanticMask atomically!
+    engine.undo();
+    assert.deepEqual(getPixel(layer.drawingCanvas, 32, 32), [220, 38, 38, 255]);
+    assert.deepEqual(getPixel(layer.committedCanvas, 32, 32), [15, 84, 116, 255]);
+    assert.equal(layer.semanticMask.get(31, 32), woodMat.maskIndex);
+    assert.equal(layer.semanticMask.get(32, 32), metalMat.maskIndex);
+
+    // 1-step Redo re-clears drawing + committed + semanticMask
+    engine.redo();
+    assert.deepEqual(getPixel(layer.drawingCanvas, 32, 32), [0, 0, 0, 0]);
+    assert.deepEqual(getPixel(layer.committedCanvas, 32, 32), [0, 0, 0, 0]);
+    assert.equal(layer.semanticMask.get(32, 32), 0);
+
+    // 2. Rectangular Marquee + #btn-lasso-delete button click + Alt+Backspace Fill (no collision!)
+    engine.undo();
+    lassoTool.setRect({ x: 12, y: 12, width: 16, height: 16 });
+    btnDelete.click();
+    assert.deepEqual(getPixel(layer.drawingCanvas, 20, 20), [0, 0, 0, 0]);
+    assert.deepEqual(getPixel(layer.committedCanvas, 20, 20), [0, 0, 0, 0]);
+    assert.equal(layer.semanticMask.get(20, 20), 0);
+    assert.deepEqual(getPixel(layer.drawingCanvas, 11, 20), [220, 38, 38, 255], 'Outside rect untouched');
+
+    // Immediately Alt+Backspace fills the cleared rect with foreground color (no shortcut collision!)
+    engine.setBrushColor('#16A34A');
+    const evAltFill = win.dispatchKeyDown({ key: 'Backspace', altKey: true });
+    assert.equal(evAltFill.defaultPrevented, true);
+    assert.deepEqual(getPixel(layer.drawingCanvas, 20, 20), [22, 163, 74, 255]);
+
+    // Safety: Backspace / Delete inside a text input MUST NOT delete selection pixels
+    const sizeInput = doc.getElementById('input-size-num');
+    doc.activeElement = sizeInput;
+    const evInInput = win.dispatchKeyDown({ key: 'Delete' });
+    assert.equal(evInInput.defaultPrevented, false);
+    assert.deepEqual(getPixel(layer.drawingCanvas, 20, 20), [22, 163, 74, 255]);
+    doc.activeElement = null;
+
+    // Delete key outside text input clears the green fill back to transparent
+    const evDel = win.dispatchKeyDown({ key: 'Delete' });
+    assert.equal(evDel.defaultPrevented, true);
+    assert.deepEqual(getPixel(layer.drawingCanvas, 20, 20), [0, 0, 0, 0]);
+
+    // Clearing selection disables #btn-lasso-delete again
+    lassoTool.clearSelection();
+    assert.equal(btnDelete.disabled, true);
+  });
+});

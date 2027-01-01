@@ -742,6 +742,7 @@ body {
 
 /* Studio Panel Tab Filtering (keeps all mount slots alive in DOM) */
 #inspector-sidebar[data-studio-tab="essentials"] #generation-panel-slot,
+#inspector-sidebar[data-studio-tab="essentials"] #reference-panel-slot,
 #inspector-sidebar[data-studio-tab="essentials"] #storage-panel-slot {
   display: none;
 }
@@ -749,6 +750,7 @@ body {
 #inspector-sidebar[data-studio-tab="layers"] #brush-panel,
 #inspector-sidebar[data-studio-tab="layers"] #palette-panel-slot,
 #inspector-sidebar[data-studio-tab="layers"] #generation-panel-slot,
+#inspector-sidebar[data-studio-tab="layers"] #reference-panel-slot,
 #inspector-sidebar[data-studio-tab="layers"] #storage-panel-slot {
   display: none;
 }
@@ -756,14 +758,24 @@ body {
 #inspector-sidebar[data-studio-tab="ai"] #brush-panel,
 #inspector-sidebar[data-studio-tab="ai"] #layers-panel-slot,
 #inspector-sidebar[data-studio-tab="ai"] #palette-panel-slot,
+#inspector-sidebar[data-studio-tab="ai"] #reference-panel-slot,
 #inspector-sidebar[data-studio-tab="ai"] #storage-panel-slot {
+  display: none;
+}
+
+#inspector-sidebar[data-studio-tab="reference"] #brush-panel,
+#inspector-sidebar[data-studio-tab="reference"] #layers-panel-slot,
+#inspector-sidebar[data-studio-tab="reference"] #palette-panel-slot,
+#inspector-sidebar[data-studio-tab="reference"] #generation-panel-slot,
+#inspector-sidebar[data-studio-tab="reference"] #storage-panel-slot {
   display: none;
 }
 
 #inspector-sidebar[data-studio-tab="storage"] #brush-panel,
 #inspector-sidebar[data-studio-tab="storage"] #layers-panel-slot,
 #inspector-sidebar[data-studio-tab="storage"] #palette-panel-slot,
-#inspector-sidebar[data-studio-tab="storage"] #generation-panel-slot {
+#inspector-sidebar[data-studio-tab="storage"] #generation-panel-slot,
+#inspector-sidebar[data-studio-tab="storage"] #reference-panel-slot {
   display: none;
 }
 
@@ -875,6 +887,14 @@ body {
 
 .dock-status-dot.is-error {
   background: #dc2626;
+}
+
+.dock-status-dot.is-active-ref {
+  background: var(--accent);
+}
+
+.dock-status-dot.is-hidden {
+  display: none;
 }
 
 /* Floating Restore UI Pill (visible only in Tab canvas focus mode) */

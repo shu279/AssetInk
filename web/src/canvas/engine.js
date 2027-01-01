@@ -1077,6 +1077,167 @@ export class CanvasEngine {
     });
   }
 
+  /**
+   * Photoshop-behavior Delete Selection (`Delete` / `Backspace`):
+   * simultaneously clears BOTH `drawingCanvas` and `committedCanvas` plus `semanticMask`
+   * strictly inside the active selection mask to canonical transparent `(0, 0, 0, 0)` in ONE
+   * atomic Undo/Redo step, leaving all pixels outside the selection byte-for-byte untouched.
+   */
+  deleteSelectionPixels(regionMaskCanvas = null) {
+    this.interruptActiveStroke('delete-selection');
+    const layer = this.layerStore.getActiveLayer();
+    if (!layer) {
+      return { ok: false, reason: 'no_layer', clearedCount: 0, bounds: null };
+    }
+
+    const resolvedMask =
+      regionMaskCanvas !== null && regionMaskCanvas !== undefined
+        ? regionMaskCanvas
+        : this.getSelectionMaskCanvas();
+    if (!resolvedMask) {
+      return { ok: false, reason: 'no_selection', clearedCount: 0, bounds: null };
+    }
+
+    const w = this.layerStore.width;
+    const h = this.layerStore.height;
+    const regionMaskData = this._extractRegionMaskData(resolvedMask);
+    const selRes = computeSelectionFillMask({ width: w, height: h, regionMaskData });
+    if (!selRes.mask || !selRes.bounds || selRes.filledCount <= 0) {
+      return { ok: false, reason: 'no_selection', clearedCount: 0, bounds: null };
+    }
+
+    const rect = selRes.bounds;
+    const beforeDrawing = layer.drawingCtx.getImageData(rect.x, rect.y, rect.width, rect.height);
+    const beforeCommitted = layer.committedCtx.getImageData(rect.x, rect.y, rect.width, rect.height);
+    const beforeMask = layer.semanticMask.readRect(rect);
+
+    const nextDrawingData = new Uint8ClampedArray(beforeDrawing.data);
+    const nextCommittedData = new Uint8ClampedArray(beforeCommitted.data);
+
+    let drawingChanged = false;
+    let committedChanged = false;
+    let maskChanged = false;
+    let clearedCount = 0;
+
+    for (let row = 0; row < rect.height; row += 1) {
+      const fullRow = (rect.y + row) * w + rect.x;
+      const rectRow = row * rect.width;
+      for (let col = 0; col < rect.width; col += 1) {
+        const fullIdx = fullRow + col;
+        if (!selRes.mask[fullIdx]) continue;
+
+        const p = (rectRow + col) * 4;
+        let pixelHadContent = false;
+
+        if (
+          nextDrawingData[p] !== 0 ||
+          nextDrawingData[p + 1] !== 0 ||
+          nextDrawingData[p + 2] !== 0 ||
+          nextDrawingData[p + 3] !== 0
+        ) {
+          nextDrawingData[p] = 0;
+          nextDrawingData[p + 1] = 0;
+          nextDrawingData[p + 2] = 0;
+          nextDrawingData[p + 3] = 0;
+          drawingChanged = true;
+          pixelHadContent = true;
+        }
+
+        if (
+          nextCommittedData[p] !== 0 ||
+          nextCommittedData[p + 1] !== 0 ||
+          nextCommittedData[p + 2] !== 0 ||
+          nextCommittedData[p + 3] !== 0
+        ) {
+          nextCommittedData[p] = 0;
+          nextCommittedData[p + 1] = 0;
+          nextCommittedData[p + 2] = 0;
+          nextCommittedData[p + 3] = 0;
+          committedChanged = true;
+          pixelHadContent = true;
+        }
+
+        if (layer.semanticMask.data[fullIdx] !== 0) {
+          layer.semanticMask.data[fullIdx] = 0;
+          maskChanged = true;
+          pixelHadContent = true;
+        }
+
+        if (pixelHadContent) {
+          clearedCount += 1;
+        }
+      }
+    }
+
+    if (!drawingChanged && !committedChanged && !maskChanged) {
+      return { ok: false, reason: 'no_change', clearedCount: 0, bounds: { ...rect } };
+    }
+
+    const mkImg = (data) =>
+      typeof ImageData !== 'undefined'
+        ? new ImageData(data, rect.width, rect.height)
+        : { data, width: rect.width, height: rect.height };
+
+    if (drawingChanged) {
+      layer.drawingCtx.putImageData(mkImg(nextDrawingData), rect.x, rect.y);
+    }
+    if (committedChanged) {
+      layer.committedCtx.putImageData(mkImg(nextCommittedData), rect.x, rect.y);
+    }
+
+    const afterDrawing = layer.drawingCtx.getImageData(rect.x, rect.y, rect.width, rect.height);
+    const afterCommitted = layer.committedCtx.getImageData(rect.x, rect.y, rect.width, rect.height);
+    const afterMask = layer.semanticMask.readRect(rect);
+    const editRevision = this.layerStore.incrementEditRevision(layer.id);
+
+    this.history.push({
+      type: 'delete-selection',
+      label: 'Delete Selection',
+      layerId: layer.id,
+      meta: {
+        rect: { ...rect },
+        clearedCount,
+        selectedCount: selRes.filledCount,
+      },
+      undo: () => {
+        const target = this.layerStore.getLayer(layer.id);
+        if (!target) return;
+        this.layerStore.putLayerDrawingImageData(layer.id, beforeDrawing, rect.x, rect.y);
+        this.layerStore.putLayerCommittedImageData(layer.id, beforeCommitted, rect.x, rect.y);
+        target.semanticMask.writeRect(rect, beforeMask);
+        this.layerStore.incrementEditRevision(layer.id);
+        this.scheduleRender();
+      },
+      redo: () => {
+        const target = this.layerStore.getLayer(layer.id);
+        if (!target) return;
+        this.layerStore.putLayerDrawingImageData(layer.id, afterDrawing, rect.x, rect.y);
+        this.layerStore.putLayerCommittedImageData(layer.id, afterCommitted, rect.x, rect.y);
+        target.semanticMask.writeRect(rect, afterMask);
+        this.layerStore.incrementEditRevision(layer.id);
+        this.scheduleRender();
+      },
+    });
+
+    this._emit('selection:delete', {
+      layerId: layer.id,
+      editRevision,
+      rect: { ...rect },
+      clearedCount,
+    });
+    this._emit('state', this.getState());
+    this.render();
+
+    return {
+      ok: true,
+      layerId: layer.id,
+      editRevision,
+      clearedCount,
+      selectedCount: selRes.filledCount,
+      bounds: { ...rect },
+    };
+  }
+
   setSpacePan(pressed) {
     const next = Boolean(pressed);
     if (this._spacePressed === next) return;
