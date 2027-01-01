@@ -100,6 +100,9 @@ from server.protocol import (
 )
 
 
+VALID_IP_ADAPTER_PRELOAD_MODES: tuple[str, ...] = ("off", "background", "sync")
+
+
 def _default_log_sink(line: str) -> None:
     print(line, file=sys.stderr, flush=True)
 
@@ -326,6 +329,7 @@ class GpuServerRuntime:
         dual_gpu_devices: tuple[str, str] = ("cuda:0", "cuda:1"),
         dual_gpu_object_sharding: bool = False,
         enable_prompt_suggestions: bool = False,
+        preload_ip_adapter_mode: str = "off",
         prompt_suggester: PromptSuggesterBackend | None = None,
         prompt_suggester_backend: str = "heuristic",
         prompt_suggester_model: str = DEFAULT_LLM_MODEL_ID,
@@ -424,6 +428,22 @@ class GpuServerRuntime:
         self._ready_event = threading.Event()
         self._loader_thread: threading.Thread | None = None
         self._worker_thread: threading.Thread | None = None
+
+        if preload_ip_adapter_mode not in VALID_IP_ADAPTER_PRELOAD_MODES:
+            raise ValueError(
+                f"Invalid preload_ip_adapter_mode {preload_ip_adapter_mode!r}; "
+                f"expected one of {VALID_IP_ADAPTER_PRELOAD_MODES}"
+            )
+        self._ip_adapter_preload_mode = preload_ip_adapter_mode
+        self._ip_adapter_preload_state = (
+            "disabled" if preload_ip_adapter_mode == "off" else "loading"
+        )
+        self._ip_adapter_preload_ms: float = 0.0
+        self._ip_adapter_preload_error: str | None = None
+        self._ip_adapter_preload_done_event = threading.Event()
+        if preload_ip_adapter_mode == "off":
+            self._ip_adapter_preload_done_event.set()
+        self._ip_adapter_preload_thread: threading.Thread | None = None
 
         engine_presets = getattr(engine, "presets", None)
         enable_stream_preview = bool(getattr(engine, "enable_stream_preview", False))
@@ -586,6 +606,12 @@ class GpuServerRuntime:
         with self._lock:
             return self._status
 
+    def wait_until_ip_adapter_preload_done(self, timeout: float | None = 60.0) -> str:
+        """Wait until IP-Adapter preload reaches 'disabled', 'ready', or 'failed'."""
+        self._ip_adapter_preload_done_event.wait(timeout=timeout)
+        with self._lock:
+            return self._ip_adapter_preload_state
+
     def shutdown(self) -> None:
         """Stop worker loops cleanly and cancel any waiting/running jobs."""
         with self._cond:
@@ -633,6 +659,11 @@ class GpuServerRuntime:
             self._worker_thread.join(timeout=5.0)
         if self._loader_thread is not None and self._loader_thread.is_alive():
             self._loader_thread.join(timeout=5.0)
+        if (
+            self._ip_adapter_preload_thread is not None
+            and self._ip_adapter_preload_thread.is_alive()
+        ):
+            self._ip_adapter_preload_thread.join(timeout=5.0)
 
     def _load_model(self) -> None:
         self.emit_log("model_load_start", dual_gpu=self._dual_gpu_enabled, flux3=self._is_flux3)
@@ -684,6 +715,18 @@ class GpuServerRuntime:
             self._set_load_error("MODEL_LOAD_FAILED", f"Unexpected model load failure: {exc}")
             return
 
+        if self._ip_adapter_preload_mode == "sync":
+            extra_meta = getattr(meta, "extra", None)
+            if isinstance(extra_meta, dict) and extra_meta.get("ip_adapter_preloaded"):
+                preload_ms = round(float(extra_meta.get("ip_adapter_preload_ms", 0.0)), 3)
+                with self._lock:
+                    self._ip_adapter_preload_state = "ready"
+                    self._ip_adapter_preload_ms = preload_ms
+                    self._ip_adapter_preload_error = None
+                self._ip_adapter_preload_done_event.set()
+            else:
+                self._run_ip_adapter_preload()
+
         with self._cond:
             self._metadata = meta
             self._status = "ready"
@@ -691,6 +734,20 @@ class GpuServerRuntime:
             self._load_error_message = None
             self._ready_event.set()
             self._cond.notify_all()
+            should_spawn_bg_preload = (
+                self._ip_adapter_preload_mode == "background"
+                and not self._shutdown
+                and self._ip_adapter_preload_thread is None
+            )
+
+        if should_spawn_bg_preload:
+            bg_thread = threading.Thread(
+                target=self._run_ip_adapter_preload,
+                name="assetink-ip-adapter-preload",
+                daemon=True,
+            )
+            self._ip_adapter_preload_thread = bg_thread
+            bg_thread.start()
 
         self.emit_log(
             "model_load_complete",
@@ -705,13 +762,96 @@ class GpuServerRuntime:
             prompt_suggestions=self._enable_prompt_suggestions,
         )
 
+    def _preload_single_engine_ip_adapter(self, eng: InferenceEngine) -> None:
+        raw = getattr(eng, "_engine", eng)
+        dev_ctx = (
+            eng._device_ctx()
+            if hasattr(eng, "_device_ctx") and callable(eng._device_ctx)
+            else contextlib.nullcontext()
+        )
+        with dev_ctx:
+            if hasattr(raw, "preload_ip_adapter_weights") and callable(
+                raw.preload_ip_adapter_weights
+            ):
+                raw.preload_ip_adapter_weights()
+                return
+            mgr = getattr(raw, "ip_adapter_manager", None)
+            if mgr is None:
+                return
+            pipe = (
+                getattr(raw, "_pipe", None)
+                or getattr(raw, "_slow_pipe", None)
+                or getattr(raw, "pipe", None)
+            )
+            if pipe is None:
+                return
+            presets = getattr(raw, "presets", None) or getattr(raw, "_presets", None)
+            ref_style = getattr(presets, "reference_style", None) if presets is not None else None
+            if ref_style is not None and getattr(ref_style, "method", None) == "disabled":
+                return
+            kwargs: dict[str, Any] = {
+                "device": getattr(getattr(raw, "_config", None), "device", "cpu"),
+                "local_files_only": bool(
+                    getattr(getattr(raw, "_config", None), "local_files_only", False)
+                ),
+            }
+            if getattr(pipe, "dtype", None) is not None:
+                kwargs["torch_dtype"] = pipe.dtype
+            if ref_style is not None:
+                kwargs["ip_adapter_repo"] = ref_style.ip_adapter_repo
+                kwargs["ip_adapter_subfolder"] = ref_style.ip_adapter_subfolder
+                kwargs["ip_adapter_weight"] = ref_style.ip_adapter_weight
+            mgr.preload(pipe, **kwargs)
+
+    def _run_ip_adapter_preload(self) -> None:
+        t0 = time.perf_counter()
+        self.emit_log("ip_adapter_preload_start", mode=self._ip_adapter_preload_mode)
+        try:
+            engines: list[InferenceEngine] = (
+                [eng for _, eng in self._dual_gpu_engines]
+                if self._dual_gpu_engines
+                else [self._engine]
+            )
+            for eng in engines:
+                self._preload_single_engine_ip_adapter(eng)
+        except Exception as exc:
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            with self._lock:
+                self._ip_adapter_preload_state = "failed"
+                self._ip_adapter_preload_ms = elapsed_ms
+                self._ip_adapter_preload_error = str(exc)
+            self._ip_adapter_preload_done_event.set()
+            self.emit_log(
+                "ip_adapter_preload_error",
+                mode=self._ip_adapter_preload_mode,
+                preload_ms=elapsed_ms,
+                message=str(exc),
+            )
+            return
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        with self._lock:
+            self._ip_adapter_preload_state = "ready"
+            self._ip_adapter_preload_ms = elapsed_ms
+            self._ip_adapter_preload_error = None
+        self._ip_adapter_preload_done_event.set()
+        self.emit_log(
+            "ip_adapter_preload_complete",
+            mode=self._ip_adapter_preload_mode,
+            preload_ms=elapsed_ms,
+        )
+
     def _set_load_error(self, code: str, message: str) -> None:
         with self._cond:
             self._status = "error"
             self._load_error_code = code
             self._load_error_message = message
+            if self._ip_adapter_preload_mode != "off":
+                self._ip_adapter_preload_state = "failed"
+                self._ip_adapter_preload_error = message
             self._ready_event.set()
             self._cond.notify_all()
+        self._ip_adapter_preload_done_event.set()
         self.emit_log("model_load_error", error_code=code, message=message)
 
     def health_snapshot(self) -> tuple[int, dict[str, Any]]:
@@ -729,6 +869,9 @@ class GpuServerRuntime:
             meta = self._metadata
             err_code = self._load_error_code
             err_msg = self._load_error_message
+            preload_mode = self._ip_adapter_preload_mode
+            preload_state = self._ip_adapter_preload_state
+            preload_ms = self._ip_adapter_preload_ms
 
         dual_gpu_payload: dict[str, Any] | None = None
         if self._dual_gpu_scheduler is not None:
@@ -808,6 +951,12 @@ class GpuServerRuntime:
             if status == "error"
             else None
         )
+        ip_adapter_load_count = getattr(self._engine, "ip_adapter_load_count", None)
+        if ip_adapter_load_count is None:
+            ip_adapter_mgr = getattr(self._engine, "ip_adapter_manager", None)
+            ip_adapter_load_count = (
+                ip_adapter_mgr.load_count if ip_adapter_mgr is not None else 0
+            )
         body: dict[str, Any] = {
             "api_version": API_VERSION,
             "status": status,
@@ -816,7 +965,10 @@ class GpuServerRuntime:
             "model_loaded": status in ("ready", "busy"),
             "model_load_count": model_load_count,
             "lora_load_count": getattr(self._engine, "lora_load_count", 0),
-            "ip_adapter_load_count": getattr(self._engine, "ip_adapter_load_count", 0),
+            "ip_adapter_load_count": ip_adapter_load_count,
+            "ip_adapter_preload_mode": preload_mode,
+            "ip_adapter_preload_state": preload_state,
+            "ip_adapter_preload_ms": preload_ms,
             "preset_id": meta.preset_id if meta is not None else self.capabilities.get("preset_id"),
             "active_jobs": active_jobs,
             "queued_jobs": queued_jobs,
@@ -2276,12 +2428,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--preload-ip-adapter",
-        action="store_true",
-        default=False,
+        nargs="?",
+        const="sync",
+        default="off",
+        choices=VALID_IP_ADAPTER_PRELOAD_MODES,
         help=(
-            "Opt-in startup preload of resident IP-Adapter weights (detached back to base UNet "
-            "immediately so reference-free latency is unchanged while eliminating the first-reference spike; "
-            "default: False)."
+            "Opt-in startup preload mode for resident IP-Adapter weights: "
+            "'off' (default, 0 startup penalty), 'background' (starts a daemon thread right "
+            "after server init so /health responds immediately while weights warm in background), "
+            "or 'sync' (preloads before serving, recording ip_adapter_preload_ms)."
         ),
     )
     parser.add_argument(
@@ -2469,17 +2624,20 @@ def main(argv: list[str] | None = None) -> int:
         enable_stream_preview=args.enable_stream_preview,
     )
 
+    preload_mode = str(args.preload_ip_adapter or "off")
+    preload_sync = preload_mode == "sync"
+
     secondary_engine: InferenceEngine | None = None
     if args.dual_gpu:
         engine, secondary_engine = create_dual_gpu_engines_from_config(
             engine_cfg,
             devices=dual_devices,
-            preload_ip_adapter=args.preload_ip_adapter,
+            preload_ip_adapter=preload_sync,
         )
     else:
         engine = create_engine_from_config(
             engine_cfg,
-            preload_ip_adapter=args.preload_ip_adapter,
+            preload_ip_adapter=preload_sync,
         )
 
     prompt_suggester: PromptSuggesterBackend | None = None
@@ -2503,6 +2661,7 @@ def main(argv: list[str] | None = None) -> int:
         dual_gpu_devices=dual_devices,
         dual_gpu_object_sharding=args.dual_gpu_object_sharding,
         enable_prompt_suggestions=args.enable_prompt_suggestions,
+        preload_ip_adapter_mode=preload_mode,
         prompt_suggester=prompt_suggester,
         prompt_suggester_backend=args.prompt_suggester_backend,
         prompt_suggester_model=args.prompt_suggester_model,

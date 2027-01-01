@@ -47,6 +47,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from experiments.hf_revision import resolve_hf_commit_hash
+from server.gpu_server import GpuServerRuntime, create_engine_from_config
 from server.inference.base import (
     DEFAULT_SDXL_MODEL_ID,
     InferenceEngineConfig,
@@ -1486,6 +1487,7 @@ def run_reference_latency_benchmark(
     command_line: str = "",
     engine: Any | None = None,
     cache_dir: str | Path | None = None,
+    compare_preload: bool = False,
 ) -> dict[str, Any]:
     """Execute the full Issue #149 controlled reference-image latency & isolation benchmark."""
     if backend not in ("stub", "diffusers"):
@@ -2371,6 +2373,24 @@ def run_reference_latency_benchmark(
         "python_version": sys.version.split()[0],
     }
 
+    if compare_preload:
+        manifest["preload_comparison"] = measure_preload_comparison(
+            config=config,
+            caps=caps,
+            single_fix=single_fix,
+            material_ref=refs.ref_mat_single,
+            layer_id=layer_id,
+            mode=mode,
+            steps=fixed_steps,
+            strength=fixed_strength,
+            guidance_scale=fixed_guidance,
+            seed=seed,
+            repeats=repeats,
+            global_prompt=global_prompt,
+            negative_prompt=negative_prompt,
+            reference_weight=reference_weight,
+        )
+
     manifest_path = out_dir / "manifest.json"
     manifest_path.write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
@@ -2386,6 +2406,116 @@ def run_reference_latency_benchmark(
         "manifest_json": str(manifest_path),
         "summary_md": str(summary_path),
         "manifest": manifest,
+    }
+
+
+def measure_preload_comparison(
+    *,
+    config: InferenceEngineConfig,
+    caps: Mapping[str, Any],
+    single_fix: Any,
+    material_ref: RgbaImage,
+    layer_id: str,
+    mode: str,
+    steps: int,
+    strength: float,
+    guidance_scale: float,
+    seed: int,
+    repeats: int,
+    global_prompt: str,
+    negative_prompt: str,
+    reference_weight: float,
+) -> dict[str, Any]:
+    """Measure startup vs first-ref vs repeat-median latency for off/background/sync preload."""
+    modes_out: dict[str, dict[str, Any]] = {}
+    rev_counter = 10000
+
+    for preload_mode in ("off", "background", "sync"):
+        eng = create_engine_from_config(
+            config,
+            preload_ip_adapter=(preload_mode == "sync"),
+        )
+        runtime = GpuServerRuntime(
+            eng,
+            capabilities=dict(caps),
+            preload_ip_adapter_mode=preload_mode,
+            quiet=True,
+        )
+        t_start = time.perf_counter()
+        runtime.start(load_sync=False)
+        ready_status = runtime.wait_until_ready(timeout=300.0)
+        startup_ms = round((time.perf_counter() - t_start) * 1000.0, 3)
+        if ready_status != "ready":
+            _, h_err = runtime.health_snapshot()
+            runtime.shutdown()
+            raise RuntimeError(
+                f"Runtime failed to become ready in preload mode '{preload_mode}': {h_err}"
+            )
+
+        warmup_wait_ms = 0.0
+        if preload_mode == "background":
+            t_warm = time.perf_counter()
+            runtime.wait_until_ip_adapter_preload_done(timeout=300.0)
+            warmup_wait_ms = round((time.perf_counter() - t_warm) * 1000.0, 3)
+
+        try:
+            call_totals_ms: list[float] = []
+            for idx in range(repeats + 1):
+                rev_counter += 1
+                payload = _build_single_material_payload(
+                    single_fix,
+                    frame_index=idx,
+                    request_id=f"bench149-preload-{preload_mode}-{idx:02d}",
+                    edit_revision=rev_counter,
+                    layer_id=layer_id,
+                    mode=mode,
+                    steps=steps,
+                    strength=strength,
+                    guidance_scale=guidance_scale,
+                    seed=seed,
+                    global_prompt=global_prompt,
+                    negative_prompt=negative_prompt,
+                    global_ref=None,
+                    material_ref=material_ref,
+                    reference_weight=reference_weight,
+                )
+                t_req = time.perf_counter()
+                req = parse_generate_request(payload, caps)
+                preprocess_ms = (time.perf_counter() - t_req) * 1000.0
+                resp, _ = runtime.submit_generate(
+                    req,
+                    preprocess_ms=preprocess_ms,
+                    t_request_start=t_req,
+                )
+                call_totals_ms.append(round(float(resp.timings.total_ms), 3))
+
+            _, health = runtime.health_snapshot()
+            first_ms = call_totals_ms[0]
+            repeat_med_ms = _median(call_totals_ms[1:])
+            entry: dict[str, Any] = {
+                "startup_ms": startup_ms,
+                "repeat_median_ms": repeat_med_ms,
+                "ip_adapter_preload_mode": health.get("ip_adapter_preload_mode", preload_mode),
+                "ip_adapter_preload_state": health.get("ip_adapter_preload_state"),
+                "ip_adapter_preload_ms": health.get("ip_adapter_preload_ms", 0.0),
+                "ip_adapter_load_count": health.get("ip_adapter_load_count", 0),
+            }
+            if preload_mode == "background":
+                entry["warmup_wait_ms"] = warmup_wait_ms
+                entry["first_ref_after_warmup_ms"] = first_ms
+                entry["total_to_first_ref_ms"] = round(
+                    startup_ms + warmup_wait_ms + first_ms, 3
+                )
+            else:
+                entry["first_ref_ms"] = first_ms
+                entry["total_to_first_ref_ms"] = round(startup_ms + first_ms, 3)
+            modes_out[preload_mode] = entry
+        finally:
+            runtime.shutdown()
+
+    return {
+        "modes": modes_out,
+        "repeats": repeats,
     }
 
 
@@ -2516,6 +2646,36 @@ def render_summary_markdown(manifest: Mapping[str, Any]) -> str:
             "",
         ]
     )
+
+    preload_cmp = manifest.get("preload_comparison")
+    if isinstance(preload_cmp, Mapping) and isinstance(preload_cmp.get("modes"), Mapping):
+        modes_map = preload_cmp["modes"]
+        lines.extend(
+            [
+                "## IP-Adapter Preload Mode Comparison (off vs background vs sync)",
+                "",
+                "| Mode | Startup ms | Warmup Wait ms | First Ref ms | Repeat Median ms | Total to First Ref ms | Preload State | Preload ms | IP Load Count |",
+                "| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |",
+            ]
+        )
+        for mname in ("off", "background", "sync"):
+            minfo = modes_map.get(mname)
+            if not isinstance(minfo, Mapping):
+                continue
+            first_key = (
+                "first_ref_after_warmup_ms" if mname == "background" else "first_ref_ms"
+            )
+            lines.append(
+                f"| `{mname}` | {float(minfo['startup_ms']):.3f} | "
+                f"{_fmt_opt(minfo.get('warmup_wait_ms'))} | "
+                f"{float(minfo[first_key]):.3f} | "
+                f"{float(minfo['repeat_median_ms']):.3f} | "
+                f"{float(minfo['total_to_first_ref_ms']):.3f} | "
+                f"`{minfo.get('ip_adapter_preload_state')}` | "
+                f"{_fmt_opt(minfo.get('ip_adapter_preload_ms'))} | "
+                f"{minfo.get('ip_adapter_load_count', 0)} |"
+            )
+        lines.append("")
 
     lines.extend(
         [
@@ -2657,6 +2817,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Output directory for manifest.json, summary.md, and PNG artifacts.",
     )
+    parser.add_argument(
+        "--compare-preload",
+        action="store_true",
+        help=(
+            "Measure and compare IP-Adapter preload modes ('off', 'background', 'sync') "
+            "including no-ref startup_ms, first_ref_ms / first_ref_after_warmup_ms, and repeat_median_ms."
+        ),
+    )
     return parser
 
 
@@ -2694,6 +2862,7 @@ def main(argv: list[str] | None = None) -> int:
             layer_id=args.layer_id,
             output_dir=args.output_dir,
             command_line=cmd_str,
+            compare_preload=args.compare_preload,
         )
     except Exception as exc:
         print(f"[ERROR] Issue #149 reference latency benchmark failed: {exc}", file=sys.stderr)

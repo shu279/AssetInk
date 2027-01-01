@@ -46,6 +46,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+from functools import lru_cache
 import hashlib
 import importlib.util
 import inspect
@@ -56,12 +57,6 @@ import time
 import traceback
 from typing import Any, Callable, Mapping, Sequence
 
-from experiments.generate_test_assets import (
-    DEFAULT_NEGATIVE_PROMPT as DEFAULT_WOOD_METAL_NEGATIVE_PROMPT,
-    DEFAULT_PROMPT as DEFAULT_WOOD_METAL_PROMPT,
-    _Canvas,
-    render_stroke_history_frames,
-)
 from server.inference.base import (
     EngineLoadError,
     EngineRuntimeError,
@@ -90,6 +85,15 @@ DEFAULT_LCM_LORA_REPO = "latent-consistency/lcm-lora-sdxl"
 DEFAULT_STREAM_T_INDEX_LIST: tuple[int, ...] = (23, 34, 45)
 DEFAULT_TOTAL_LCM_TIMESTEPS = 50
 VALID_CFG_TYPES: tuple[str, ...] = ("none", "full", "initialize", "self")
+
+DEFAULT_WOOD_METAL_PROMPT = (
+    "stylized game asset illustration of a carved dark wooden handle with an ornate "
+    "brushed steel and gold metal guard ornament, crisp painterly anime shading, "
+    "clean silhouette, studio lighting, isolated object"
+)
+DEFAULT_WOOD_METAL_NEGATIVE_PROMPT = (
+    "text, watermark, signature, photographic, blurry, lowres, deformed, cropped, busy background"
+)
 
 CONDITION_A_POLL_5S = "A_poll_5s"
 CONDITION_B_LOW_LATENCY_SDXL = "B_low_latency_sdxl"
@@ -1040,21 +1044,18 @@ class StreamResetRecord:
     timestamp_monotonic_ms: float
 
 
-def _stub_stylize_rgb(
-    rgb_bytes: bytes,
-    *,
-    width: int,
-    height: int,
-    prompt: str,
-    seed: int,
-    strength: float,
+@lru_cache(maxsize=64)
+def _build_stub_luts(
     steps_tag: str,
     vae_kind: str,
-    edit_revision: int,
-) -> bytes:
-    """Fast deterministic pure-stdlib RGB transform preserving thin strokes & erasers."""
+    seed: int,
+    prompt_stripped: str,
+    strength_key: str,
+    strength: float,
+) -> tuple[bytes, bytes, bytes]:
+    """Build and cache 3-channel 256-byte LUTs for deterministic stub stylization."""
     sig = hashlib.sha256(
-        f"{steps_tag}|{vae_kind}|{seed}|{prompt.strip()}|{strength:.4f}".encode("utf-8")
+        f"{steps_tag}|{vae_kind}|{seed}|{prompt_stripped}|{strength_key}".encode("utf-8")
     ).digest()
     contrast = 1.18 if vae_kind == "full" else 1.12
     levels = 42 if vae_kind == "full" else 28
@@ -1069,6 +1070,30 @@ def _stub_stylize_rgb(
             blended = v * (1.0 - strength) + stylized * strength
             table[v] = 0 if blended < 0 else (255 if blended > 255 else int(round(blended)))
         luts.append(bytes(table))
+    return (luts[0], luts[1], luts[2])
+
+
+def _stub_stylize_rgb(
+    rgb_bytes: bytes,
+    *,
+    width: int,
+    height: int,
+    prompt: str,
+    seed: int,
+    strength: float,
+    steps_tag: str,
+    vae_kind: str,
+    edit_revision: int,
+) -> bytes:
+    """Fast deterministic pure-stdlib RGB transform preserving thin strokes & erasers."""
+    luts = _build_stub_luts(
+        steps_tag,
+        vae_kind,
+        seed,
+        prompt.strip(),
+        f"{strength:.4f}",
+        float(strength),
+    )
     out = bytearray(len(rgb_bytes))
     out[0::3] = rgb_bytes[0::3].translate(luts[0])
     out[1::3] = rgb_bytes[1::3].translate(luts[1])
@@ -1202,6 +1227,7 @@ class SdxlStreamBatchEngine:
         self._slot_noises: list[Any] = []  # length L fixed-seed per-slot noises
         self._init_neg_channel_bias: Any | None = None
         self._last_accepted_dedup_key: tuple[Any, ...] | None = None
+        self._last_accepted_edit_revision: int | None = None
         self._last_input_rgb: bytes | None = None
         self._last_output: StreamFrameOutput | None = None
         self._reset_history: list[StreamResetRecord] = []
@@ -1539,6 +1565,7 @@ class SdxlStreamBatchEngine:
             self._slot_noises.clear()
             self._init_neg_channel_bias = None
             self._last_accepted_dedup_key = None
+            self._last_accepted_edit_revision = None
             self._last_input_rgb = None
             self._last_output = None
             self._active_project_id = None
@@ -2030,6 +2057,34 @@ class SdxlStreamBatchEngine:
                     warnings=support.warnings,
                 )
 
+            if (
+                self._last_accepted_edit_revision is not None
+                and frame.edit_revision < self._last_accepted_edit_revision
+                and self._last_output is not None
+            ):
+                return StreamFrameOutput(
+                    rgb_bytes=self._last_output.rgb_bytes,
+                    width=frame.width,
+                    height=frame.height,
+                    phase="stroke_stream",
+                    project_id=frame.project_id,
+                    layer_id=frame.layer_id,
+                    input_edit_revision=frame.edit_revision,
+                    emitted_edit_revision=self._last_output.emitted_edit_revision,
+                    gpu_ms=0.0,
+                    wall_ms=0.0,
+                    peak_vram_bytes=0,
+                    timing_method="stale_skip",
+                    vae_kind=self._active_vae,
+                    unet_calls=0,
+                    unet_batch_size=0,
+                    prompt_cache_hit=True,
+                    skipped=True,
+                    skipped_reason="stale_edit_revision",
+                    stream_epoch=self._stream_epoch,
+                    warnings=support.warnings,
+                )
+
             # 4. Optional similarity skip (DISABLED by default per Issue #108!)
             if (
                 self._config.similarity_skip
@@ -2067,7 +2122,8 @@ class SdxlStreamBatchEngine:
             self._active_prompt_key = prompt_key
             self._active_resolution = resolution
             self._last_accepted_dedup_key = dedup_key
-            self._last_input_rgb = frame.rgb_bytes
+            self._last_accepted_edit_revision = frame.edit_revision
+            self._last_input_rgb = frame.rgb_bytes if self._config.similarity_skip else None
 
             if self._config.backend == "stub":
                 out = self._process_frame_stub(frame, warnings=support.warnings)
@@ -2107,16 +2163,16 @@ class SdxlStreamBatchEngine:
                             "layer_id": frame.layer_id,
                         }
                     )
-            emitted_entry = self._stub_queue[-1]
-            self._stub_queue = [
+            emitted_entry = self._stub_queue.pop()
+            self._stub_queue.insert(
+                0,
                 {
                     "rgb": frame.rgb_bytes,
                     "edit_revision": frame.edit_revision,
                     "project_id": frame.project_id,
                     "layer_id": frame.layer_id,
                 },
-                *self._stub_queue[:-1],
-            ]
+            )
 
         out_rgb = _stub_stylize_rgb(
             emitted_entry["rgb"],
@@ -2497,6 +2553,455 @@ class StrokeHistorySequence:
     negative_prompt: str
     frames: tuple[StrokeHistoryFrame, ...]
     pen_up_ms: float
+
+
+@dataclass
+class _Canvas:
+    width: int
+    height: int
+    buf: bytearray
+
+    @classmethod
+    def create(cls, size: int) -> "_Canvas":
+        return cls(width=size, height=size, buf=bytearray(size * size * 4))
+
+    def blend_pixel(self, x: int, y: int, r: int, g: int, b: int, a: float) -> None:
+        if x < 0 or y < 0 or x >= self.width or y >= self.height or a <= 0.0:
+            return
+        sa = min(1.0, max(0.0, a))
+        idx = (y * self.width + x) * 4
+        da = self.buf[idx + 3] / 255.0
+        out_a = sa + da * (1.0 - sa)
+        if out_a <= 1e-6:
+            return
+        dr = self.buf[idx]
+        dg = self.buf[idx + 1]
+        db = self.buf[idx + 2]
+        inv = da * (1.0 - sa)
+        self.buf[idx] = int(round((r * sa + dr * inv) / out_a))
+        self.buf[idx + 1] = int(round((g * sa + dg * inv) / out_a))
+        self.buf[idx + 2] = int(round((b * sa + db * inv) / out_a))
+        self.buf[idx + 3] = int(round(out_a * 255.0))
+
+    def fill_capsule(
+        self,
+        x0: float,
+        y0: float,
+        x1: float,
+        y1: float,
+        radius: float,
+        color: tuple[int, int, int],
+        opacity: float = 1.0,
+        feather: float = 1.6,
+    ) -> None:
+        r, g, b = color
+        vx = x1 - x0
+        vy = y1 - y0
+        seg_len_sq = vx * vx + vy * vy
+        pad = radius + feather + 1.0
+        min_x = max(0, int(math.floor(min(x0, x1) - pad)))
+        max_x = min(self.width - 1, int(math.ceil(max(x0, x1) + pad)))
+        min_y = max(0, int(math.floor(min(y0, y1) - pad)))
+        max_y = min(self.height - 1, int(math.ceil(max(y0, y1) + pad)))
+
+        for y in range(min_y, max_y + 1):
+            py = y + 0.5
+            for x in range(min_x, max_x + 1):
+                px = x + 0.5
+                if seg_len_sq <= 1e-9:
+                    dist = math.hypot(px - x0, py - y0)
+                else:
+                    t = ((px - x0) * vx + (py - y0) * vy) / seg_len_sq
+                    if t < 0.0:
+                        t = 0.0
+                    elif t > 1.0:
+                        t = 1.0
+                    cx = x0 + t * vx
+                    cy = y0 + t * vy
+                    dist = math.hypot(px - cx, py - cy)
+                edge = radius - dist
+                if edge <= -feather:
+                    continue
+                cov = 1.0 if edge >= feather else (edge + feather) / (2.0 * feather)
+                self.blend_pixel(x, y, r, g, b, cov * opacity)
+
+    def fill_rotated_rect(
+        self,
+        cx: float,
+        cy: float,
+        half_w: float,
+        half_h: float,
+        angle_rad: float,
+        corner_r: float,
+        color: tuple[int, int, int],
+        opacity: float = 1.0,
+        feather: float = 1.5,
+    ) -> None:
+        r, g, b = color
+        cos_a = math.cos(-angle_rad)
+        sin_a = math.sin(-angle_rad)
+        bound = math.hypot(half_w, half_h) + feather + 2.0
+        min_x = max(0, int(math.floor(cx - bound)))
+        max_x = min(self.width - 1, int(math.ceil(cx + bound)))
+        min_y = max(0, int(math.floor(cy - bound)))
+        max_y = min(self.height - 1, int(math.ceil(cy + bound)))
+        bx = max(0.0, half_w - corner_r)
+        by = max(0.0, half_h - corner_r)
+
+        for y in range(min_y, max_y + 1):
+            dy = (y + 0.5) - cy
+            for x in range(min_x, max_x + 1):
+                dx = (x + 0.5) - cx
+                lx = abs(dx * cos_a - dy * sin_a)
+                ly = abs(dx * sin_a + dy * cos_a)
+                qx = max(lx - bx, 0.0)
+                qy = max(ly - by, 0.0)
+                sdf = math.hypot(qx, qy) + min(max(lx - bx, ly - by), 0.0) - corner_r
+                if sdf >= feather:
+                    continue
+                cov = 1.0 if sdf <= -feather else (feather - sdf) / (2.0 * feather)
+                self.blend_pixel(x, y, r, g, b, cov * opacity)
+
+    def fill_diamond(
+        self,
+        cx: float,
+        cy: float,
+        rx: float,
+        ry: float,
+        angle_rad: float,
+        color: tuple[int, int, int],
+        opacity: float = 1.0,
+        feather: float = 1.5,
+    ) -> None:
+        r, g, b = color
+        cos_a = math.cos(-angle_rad)
+        sin_a = math.sin(-angle_rad)
+        bound = max(rx, ry) + feather + 2.0
+        min_x = max(0, int(math.floor(cx - bound)))
+        max_x = min(self.width - 1, int(math.ceil(cx + bound)))
+        min_y = max(0, int(math.floor(cy - bound)))
+        max_y = min(self.height - 1, int(math.ceil(cy + bound)))
+        scale = min(rx, ry)
+
+        for y in range(min_y, max_y + 1):
+            dy = (y + 0.5) - cy
+            for x in range(min_x, max_x + 1):
+                dx = (x + 0.5) - cx
+                lx = abs(dx * cos_a - dy * sin_a)
+                ly = abs(dx * sin_a + dy * cos_a)
+                sdf = ((lx / rx) + (ly / ry) - 1.0) * scale * 0.7071
+                if sdf >= feather:
+                    continue
+                cov = 1.0 if sdf <= -feather else (feather - sdf) / (2.0 * feather)
+                self.blend_pixel(x, y, r, g, b, cov * opacity)
+
+    def fill_ring(
+        self,
+        cx: float,
+        cy: float,
+        outer_r: float,
+        inner_r: float,
+        color: tuple[int, int, int],
+        opacity: float = 1.0,
+        feather: float = 1.5,
+    ) -> None:
+        r, g, b = color
+        pad = outer_r + feather + 1.0
+        min_x = max(0, int(math.floor(cx - pad)))
+        max_x = min(self.width - 1, int(math.ceil(cx + pad)))
+        min_y = max(0, int(math.floor(cy - pad)))
+        max_y = min(self.height - 1, int(math.ceil(cy + pad)))
+
+        for y in range(min_y, max_y + 1):
+            dy = (y + 0.5) - cy
+            for x in range(min_x, max_x + 1):
+                dx = (x + 0.5) - cx
+                dist = math.hypot(dx, dy)
+                sdf = max(dist - outer_r, inner_r - dist)
+                if sdf >= feather:
+                    continue
+                cov = 1.0 if sdf <= -feather else (feather - sdf) / (2.0 * feather)
+                self.blend_pixel(x, y, r, g, b, cov * opacity)
+
+
+def render_stroke_history_frames(
+    size: int = 1024,
+    *,
+    max_frame: int = 7,
+) -> list[dict[str, object]]:
+    """Render deterministic progressive RGBA frames of the wood+metal stroke history."""
+    if size < 64 or size > 4096:
+        raise ValueError(f"Sketch size must be between 64 and 4096, got {size}.")
+    if not (1 <= max_frame <= 7):
+        raise ValueError(f"max_frame must be between 1 and 7, got {max_frame}.")
+
+    canvas = _Canvas.create(size)
+    s = float(size)
+    f = max(1.0, s / 512.0)  # scale-proportional anti-aliasing feather
+
+    # Diagonal axis from lower-left (wooden grip) toward upper-right (metal guard ornament)
+    angle = -math.pi / 4.0  # -45 deg (pointing up-right)
+    ux = math.cos(angle)
+    uy = math.sin(angle)
+    nx = -uy  # perpendicular normal (up-left)
+    ny = ux
+
+    def pt(along: float, perp: float) -> tuple[float, float]:
+        return (
+            s * 0.50 + (along * ux + perp * nx) * s,
+            s * 0.52 + (along * uy + perp * ny) * s,
+        )
+
+    def _snapshot() -> bytes:
+        snap = bytearray(canvas.buf)
+        for idx in range(0, len(snap), 4):
+            if snap[idx + 3] == 0:
+                snap[idx] = 0
+                snap[idx + 1] = 0
+                snap[idx + 2] = 0
+        return bytes(snap)
+
+    # Color palette aligned with AssetInk Issue #1 wood + metal motif
+    ink_dark = (36, 26, 22)
+    wood_shadow = (98, 60, 32)
+    wood_base = (139, 90, 43)       # #8B5A2B
+    wood_highlight = (182, 129, 74)
+    wood_grain = (82, 49, 25)
+    metal_dark = (94, 104, 116)
+    metal_mid = (176, 184, 193)     # #B0B8C1
+    metal_light = (228, 234, 240)
+    gold_shadow = (158, 118, 42)
+    gold_bright = (218, 178, 86)
+    gem_teal = (68, 168, 184)
+
+    frames: list[dict[str, object]] = []
+
+    # --- Frame 1: Wooden handle silhouette + dark sketch outline ---
+    grip_start = pt(-0.31, 0.0)
+    grip_end = pt(0.08, 0.0)
+    canvas.fill_capsule(
+        *grip_start, *grip_end, radius=0.056 * s, color=ink_dark, opacity=0.95, feather=f * 1.4
+    )
+    canvas.fill_capsule(
+        *grip_start, *grip_end, radius=0.049 * s, color=wood_shadow, opacity=1.0, feather=f
+    )
+    canvas.fill_capsule(
+        *pt(-0.305, 0.005), *pt(0.075, 0.005), radius=0.041 * s, color=wood_base, opacity=1.0, feather=f
+    )
+    canvas.fill_capsule(
+        *pt(-0.28, 0.022), *pt(0.06, 0.022), radius=0.013 * s, color=wood_highlight, opacity=0.72, feather=f * 1.6
+    )
+    frames.append(
+        {
+            "frame_index": 1,
+            "step_id": "01_wooden_grip_base",
+            "edit_revision": 1,
+            "delta_category": "large_block",
+            "description": "Draw initial wooden handle silhouette, outline, and base shading",
+            "is_small_incremental_edit": False,
+            "pixels": _snapshot(),
+        }
+    )
+    if max_frame == 1:
+        return frames
+
+    # --- Frame 2: Wood grain & carved diagonal wrap sketch strokes ---
+    for perp_off in (-0.024, -0.006, 0.012):
+        canvas.fill_capsule(
+            *pt(-0.27, perp_off),
+            *pt(0.04, perp_off + 0.004),
+            radius=0.0032 * s,
+            color=wood_grain,
+            opacity=0.68,
+            feather=f,
+        )
+    for along_off in (-0.23, -0.15, -0.07, 0.01):
+        canvas.fill_capsule(
+            *pt(along_off - 0.018, -0.045),
+            *pt(along_off + 0.018, 0.045),
+            radius=0.0045 * s,
+            color=ink_dark,
+            opacity=0.58,
+            feather=f,
+        )
+    frames.append(
+        {
+            "frame_index": 2,
+            "step_id": "02_wood_grain_and_wraps",
+            "edit_revision": 2,
+            "delta_category": "medium_detail",
+            "description": "Add fine wood grain lines and diagonal grip wrap strokes",
+            "is_small_incremental_edit": False,
+            "pixels": _snapshot(),
+        }
+    )
+    if max_frame == 2:
+        return frames
+
+    # --- Frame 3: Lower metal pommel cap + decorative ring ---
+    pommel_c = pt(-0.335, 0.0)
+    canvas.fill_ring(*pommel_c, outer_r=0.062 * s, inner_r=0.0, color=ink_dark, opacity=0.95, feather=f * 1.4)
+    canvas.fill_ring(*pommel_c, outer_r=0.055 * s, inner_r=0.0, color=metal_dark, opacity=1.0, feather=f)
+    canvas.fill_ring(
+        *pt(-0.332, 0.006), outer_r=0.044 * s, inner_r=0.0, color=metal_mid, opacity=1.0, feather=f
+    )
+    canvas.fill_ring(
+        *pt(-0.328, 0.016), outer_r=0.020 * s, inner_r=0.0, color=metal_light, opacity=0.82, feather=f * 1.5
+    )
+    finial_c = pt(-0.405, 0.0)
+    canvas.fill_ring(*finial_c, outer_r=0.032 * s, inner_r=0.013 * s, color=ink_dark, opacity=0.92, feather=f * 1.2)
+    canvas.fill_ring(*finial_c, outer_r=0.027 * s, inner_r=0.017 * s, color=gold_bright, opacity=0.95, feather=f)
+    frames.append(
+        {
+            "frame_index": 3,
+            "step_id": "03_metal_pommel_cap",
+            "edit_revision": 3,
+            "delta_category": "medium_shape",
+            "description": "Add lower steel pommel cap and gold finial ring",
+            "is_small_incremental_edit": False,
+            "pixels": _snapshot(),
+        }
+    )
+    if max_frame == 3:
+        return frames
+
+    # --- Frame 4: Ornate metal guard / crosspiece ornament + central gold collar ---
+    wing_pairs = [
+        (pt(0.08, 0.0), pt(0.10, 0.16), pt(0.17, 0.23)),
+        (pt(0.08, 0.0), pt(0.10, -0.16), pt(0.17, -0.23)),
+    ]
+    for p0, p1, p2 in wing_pairs:
+        canvas.fill_capsule(*p0, *p1, radius=0.032 * s, color=ink_dark, opacity=0.95, feather=f * 1.4)
+        canvas.fill_capsule(*p1, *p2, radius=0.024 * s, color=ink_dark, opacity=0.95, feather=f * 1.4)
+        canvas.fill_capsule(*p0, *p1, radius=0.025 * s, color=metal_dark, opacity=1.0, feather=f)
+        canvas.fill_capsule(*p1, *p2, radius=0.018 * s, color=metal_dark, opacity=1.0, feather=f)
+        canvas.fill_capsule(*p0, *p1, radius=0.019 * s, color=metal_mid, opacity=1.0, feather=f)
+        canvas.fill_capsule(*p1, *p2, radius=0.013 * s, color=metal_mid, opacity=1.0, feather=f)
+        canvas.fill_capsule(*p0, *p1, radius=0.008 * s, color=metal_light, opacity=0.78, feather=f * 1.3)
+        canvas.fill_ring(*p2, outer_r=0.022 * s, inner_r=0.0, color=ink_dark, opacity=0.95, feather=f * 1.2)
+        canvas.fill_ring(*p2, outer_r=0.017 * s, inner_r=0.0, color=gold_bright, opacity=1.0, feather=f)
+
+    collar_c = pt(0.09, 0.0)
+    canvas.fill_rotated_rect(
+        *collar_c, half_w=0.044 * s, half_h=0.076 * s, angle_rad=angle,
+        corner_r=0.016 * s, color=ink_dark, opacity=0.96, feather=f * 1.4,
+    )
+    canvas.fill_rotated_rect(
+        *collar_c, half_w=0.037 * s, half_h=0.069 * s, angle_rad=angle,
+        corner_r=0.013 * s, color=gold_shadow, opacity=1.0, feather=f,
+    )
+    canvas.fill_rotated_rect(
+        *pt(0.093, 0.004), half_w=0.028 * s, half_h=0.058 * s, angle_rad=angle,
+        corner_r=0.010 * s, color=gold_bright, opacity=0.95, feather=f,
+    )
+    frames.append(
+        {
+            "frame_index": 4,
+            "step_id": "04_metal_guard_and_collar",
+            "edit_revision": 4,
+            "delta_category": "large_shape",
+            "description": "Add curved brushed-steel guard wings and central gold collar",
+            "is_small_incremental_edit": False,
+            "pixels": _snapshot(),
+        }
+    )
+    if max_frame == 4:
+        return frames
+
+    # --- Frame 5: Upper ornate filigree crest + inset jewel emblem ---
+    crest_base = pt(0.15, 0.0)
+    crest_mid = pt(0.25, 0.0)
+    crest_tip = pt(0.39, 0.0)
+    canvas.fill_diamond(
+        *crest_mid, rx=0.155 * s, ry=0.088 * s, angle_rad=angle,
+        color=ink_dark, opacity=0.95, feather=f * 1.4,
+    )
+    canvas.fill_diamond(
+        *crest_mid, rx=0.145 * s, ry=0.078 * s, angle_rad=angle,
+        color=metal_dark, opacity=1.0, feather=f,
+    )
+    canvas.fill_diamond(
+        *pt(0.255, 0.005), rx=0.125 * s, ry=0.062 * s, angle_rad=angle,
+        color=metal_mid, opacity=1.0, feather=f,
+    )
+    canvas.fill_capsule(
+        *crest_base, *crest_tip, radius=0.007 * s, color=metal_light, opacity=0.9, feather=f * 1.2
+    )
+    emblem_c = pt(0.215, 0.0)
+    canvas.fill_diamond(
+        *emblem_c, rx=0.045 * s, ry=0.032 * s, angle_rad=angle,
+        color=ink_dark, opacity=0.95, feather=f * 1.2,
+    )
+    canvas.fill_diamond(
+        *emblem_c, rx=0.037 * s, ry=0.025 * s, angle_rad=angle,
+        color=gold_bright, opacity=1.0, feather=f,
+    )
+    canvas.fill_diamond(
+        *emblem_c, rx=0.024 * s, ry=0.016 * s, angle_rad=angle,
+        color=gem_teal, opacity=1.0, feather=f,
+    )
+    canvas.fill_ring(
+        *pt(0.222, 0.006), outer_r=0.007 * s, inner_r=0.0, color=metal_light, opacity=0.88, feather=f
+    )
+    frames.append(
+        {
+            "frame_index": 5,
+            "step_id": "05_metal_crest_and_emblem",
+            "edit_revision": 5,
+            "delta_category": "large_shape",
+            "description": "Add upper metal crest silhouette, specular ridge, and turquoise emblem",
+            "is_small_incremental_edit": False,
+            "pixels": _snapshot(),
+        }
+    )
+    if max_frame == 5:
+        return frames
+
+    # --- Frame 6: Small fine-line engraved filigree strokes inside crest (equals baseline sketch!) ---
+    for sign in (-1.0, 1.0):
+        canvas.fill_capsule(
+            *pt(0.20, sign * 0.040),
+            *pt(0.31, sign * 0.020),
+            radius=0.0034 * s,
+            color=ink_dark,
+            opacity=0.62,
+            feather=f,
+        )
+    frames.append(
+        {
+            "frame_index": 6,
+            "step_id": "06_small_filigree_fine_lines",
+            "edit_revision": 6,
+            "delta_category": "small_fine_line_addition",
+            "description": "Add two delicate engraved thin filigree lines inside upper metal crest (small-stroke skip probe)",
+            "is_small_incremental_edit": True,
+            "pixels": _snapshot(),
+        }
+    )
+    if max_frame == 6:
+        return frames
+
+    # --- Frame 7: Tiny specular highlight accent stroke on guard wing ---
+    canvas.fill_capsule(
+        *pt(0.11, 0.14),
+        *pt(0.16, 0.20),
+        radius=0.0030 * s,
+        color=(248, 250, 255),
+        opacity=0.90,
+        feather=f,
+    )
+    frames.append(
+        {
+            "frame_index": 7,
+            "step_id": "07_tiny_guard_highlight",
+            "edit_revision": 7,
+            "delta_category": "tiny_accent_addition",
+            "description": "Add a single tiny specular accent stroke on upper guard wing (fine-stroke skip probe)",
+            "is_small_incremental_edit": True,
+            "pixels": _snapshot(),
+        }
+    )
+    return frames
 
 
 def _erase_capsule_on_canvas(

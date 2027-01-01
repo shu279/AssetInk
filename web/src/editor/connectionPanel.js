@@ -18,7 +18,10 @@ import {
   renderSuggestionChips,
   attachPalettePromptSuggestions,
 } from '../canvas/palettePanel.js';
-import { PROMPT_SUGGESTION_STATUS } from './promptSuggestionController.js';
+import {
+  PROMPT_SUGGESTION_STATUS,
+  applyUndoableTextareaReplacement,
+} from './promptSuggestionController.js';
 import { setTooltipAttrs } from '../ui/tooltip.js';
 
 const SERVER_STATUS_LABELS = Object.freeze({
@@ -2556,6 +2559,7 @@ export function mountEditorPanels({
     if (globalPromptInput && globalSuggestContainer && globalSuggestChipsEl) {
       let globalSuggestComposing = false;
       let globalPromptFocused = false;
+      let applyingGlobalChipReplacement = false;
       let lastReadyGlobalSnapshot = null;
       let lastGlobalAppliedCount = -1;
 
@@ -2593,9 +2597,14 @@ export function mountEditorPanels({
         const res = promptSuggestions.selectSuggestion(index, ctx);
         if (res && res.applied) {
           lastReadyGlobalSnapshot = null;
-          globalPromptInput.value = res.nextText;
+          applyingGlobalChipReplacement = true;
+          try {
+            applyUndoableTextareaReplacement(globalPromptInput, res.nextText, { doc });
+          } finally {
+            applyingGlobalChipReplacement = false;
+          }
           if (paletteStore && typeof paletteStore.setGlobalPrompt === 'function') {
-            paletteStore.setGlobalPrompt(res.nextText);
+            paletteStore.setGlobalPrompt(globalPromptInput.value);
           }
         }
       };
@@ -2677,6 +2686,10 @@ export function mountEditorPanels({
       };
 
       const onGlobalFocus = () => {
+        if (applyingGlobalChipReplacement) {
+          globalPromptFocused = true;
+          return;
+        }
         if (globalPromptFocused) return;
         globalPromptFocused = true;
         triggerGlobalFieldOpen({ onlyIfEmpty: false });
@@ -2717,6 +2730,7 @@ export function mountEditorPanels({
         }
         if (e && e.isComposing) return;
         lastReadyGlobalSnapshot = null;
+        if (applyingGlobalChipReplacement) return;
         if (isGlobalSuggestionsEnabled()) {
           promptSuggestions.handleInputChange(buildGlobalSuggestionContext());
         } else {

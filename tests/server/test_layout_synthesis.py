@@ -2783,6 +2783,154 @@ class TestIssue86A100VisualFailureFixes(unittest.TestCase):
             self.assertEqual(ext.pixels, ext_std.pixels)
             self.assertEqual((prot, holes), (prot_std, holes_std))
 
+    def test_wide_pale_outer_aura_14px_peeled_while_glass_rim_and_cork_stay_intact(self) -> None:
+        # Reproduces Wave 4 A100 `out_finish_seed42_bottle.png` ~12-16 px pale outer aura
+        # (`lum=189..231`, `chroma=31..51`) outside a crisp dark-rimmed glass bottle + brown cork.
+        w, h = 160, 160
+        img, mask = render_rough_circle_blob(w, h, 80.0, 90.0, 18.0, LIGHT_BLUE_RGB)
+        mat = make_material_spec("mat_wide_aura", "薬瓶", JP_POTION_PROMPT, LIGHT_BLUE_HEX, mask, w, h)
+        lay = extract_object_layouts(img, (mat,))[0]
+        gw, gh = lay.generation_width, lay.generation_height
+        gx0, gy0, _, _ = lay.generation_box
+        cx, cy = lay.centroid[0] - gx0, lay.centroid[1] - gy0
+
+        bg_rgb = (248, 248, 250)
+        rim_rgb = (118, 166, 197)
+        cork_rgb = (101, 81, 71)
+        glass_rgb = (150, 215, 253)
+        buf = bytearray(bytes(bg_rgb) * (gw * gh))
+        for y in range(gh):
+            for x in range(gw):
+                dx, dy = (x + 0.5) - cx, (y + 0.5) - cy
+                d = math.hypot(dx, dy)
+                o3 = (y * gw + x) * 3
+                if abs(dx) <= 4.5 and -26.0 <= dy <= -19.0:
+                    buf[o3 : o3 + 3] = bytes(cork_rgb)
+                elif d <= 15.0:
+                    buf[o3 : o3 + 3] = bytes(glass_rgb)
+                elif d <= 17.5:
+                    buf[o3 : o3 + 3] = bytes(rim_rgb)
+                elif d <= 32.5:
+                    # 15-px wide pale outer aura matching Wave 4 `finish` profile
+                    t = (d - 17.5) / 15.0
+                    buf[o3] = int(round(205 - 35 * t))
+                    buf[o3 + 1] = int(round(223 - 26 * t))
+                    buf[o3 + 2] = int(round(244 - 24 * t))
+
+        ext, _, holes = extract_object_foreground_rgba(lay, bytes(buf), backdrop_rgb=bg_rgb)
+        self.assertEqual(holes, 0)
+        self.assertEqual(count_invalid_transparent_pixels(ext), 0)
+
+        # Wide 15-px aura is completely peeled at inner, mid, and outer rings
+        for r_aura in (19.5, 25.0, 30.5):
+            for sx, sy in (
+                (int(round(cx + r_aura)), int(round(cy))),
+                (int(round(cx - r_aura)), int(round(cy))),
+                (int(round(cx)), int(round(cy + r_aura))),
+            ):
+                self.assertEqual(ext.get_pixel(sx, sy), (0, 0, 0, 0), f"Aura survived at r={r_aura}")
+
+        # Bottle rim, cork, and glass interior remain intact
+        self.assertGreaterEqual(ext.get_pixel(int(round(cx + 15.8)), int(round(cy)))[3], 240)
+        self.assertEqual(ext.get_pixel(int(round(cx)), int(round(cy - 22.0)))[3], 255)
+        self.assertEqual(ext.get_pixel(int(round(cx)), int(round(cy)))[3], 255)
+
+        if ls_mod._NP is not None:
+            saved_np = ls_mod._NP
+            try:
+                ls_mod._NP = None
+                ext_std, _, holes_std = extract_object_foreground_rgba(lay, bytes(buf), backdrop_rgb=bg_rgb)
+            finally:
+                ls_mod._NP = saved_np
+            self.assertEqual(ext.pixels, ext_std.pixels)
+            self.assertEqual(holes, holes_std)
+
+    def test_mug_handle_deep_ao_pocket_and_move_pink_specular_zero_false_holes(self) -> None:
+        # 1) Wave 4 `seed=202 finish` mug handle pocket: deep AO shadow (-68 lum vs backdrop) +
+        #    1-px bright noise glint inside cavity, entirely inside `seed_alpha > 0` (`outside_seed == 0`).
+        w, h = 160, 160
+        img_m, mask_m = render_rough_circle_blob(w, h, 80.0, 88.0, 28.0, LIGHT_BLUE_RGB)
+        mat_m = make_material_spec("mat_mug_202", "マグカップ", JP_MUG_PROMPT, LIGHT_BLUE_HEX, mask_m, w, h)
+        lay_m = extract_object_layouts(img_m, (mat_m,))[0]
+        mw, mh = lay_m.generation_width, lay_m.generation_height
+        mgx0, mgy0, _, _ = lay_m.generation_box
+        mcx, mcy = lay_m.centroid[0] - mgx0, lay_m.centroid[1] - mgy0
+
+        bg_rgb = (248, 248, 250)
+        cavity_rgb = (192, 195, 200)  # lum=194 vs lum_bg=248 -> lum_diff=-54 (deep AO shadow)
+        handle_rgb = (118, 178, 218)
+        buf_m = bytearray(bytes(bg_rgb) * (mw * mh))
+        for y in range(mh):
+            for x in range(mw):
+                dx, dy = (x + 0.5) - mcx, (y + 0.5) - mcy
+                o3 = (y * mw + x) * 3
+                in_body = (-20.0 <= dx <= 8.0) and (abs(dy) <= 18.0)
+                h_d = math.hypot(dx - 13.0, dy)
+                in_handle = (dx >= 7.0) and (6.0 <= h_d <= 12.0)
+                in_cavity = (dx > 8.0) and (h_d < 6.0)
+                if in_body:
+                    if math.hypot(dx + 10.0, dy + 6.0) <= 3.0:
+                        buf_m[o3 : o3 + 3] = bytes((253, 254, 255))
+                    else:
+                        buf_m[o3 : o3 + 3] = bytes(LIGHT_BLUE_RGB)
+                elif in_handle:
+                    buf_m[o3 : o3 + 3] = bytes(handle_rgb)
+                elif in_cavity:
+                    if abs(dx - 13.0) < 0.6 and abs(dy) < 0.6:
+                        buf_m[o3 : o3 + 3] = bytes((254, 254, 255))  # 1-px bright outlier
+                    else:
+                        buf_m[o3 : o3 + 3] = bytes(cavity_rgb)
+
+        ext_m, _, holes_m = extract_object_foreground_rgba(lay_m, bytes(buf_m), backdrop_rgb=bg_rgb)
+        self.assertGreaterEqual(holes_m, 70, f"Deep AO seed=202 mug handle pocket failed to carve (holes={holes_m})")
+        self.assertEqual(ext_m.get_pixel(int(round(mcx + 13.0)), int(round(mcy + 2.0))), (0, 0, 0, 0))
+        self.assertEqual(ext_m.get_pixel(int(round(mcx - 10.0)), int(round(mcy - 6.0)))[3], 255)
+        self.assertEqual(ext_m.get_pixel(int(round(mcx - 4.0)), int(round(mcy)))[3], 255)
+        self.assertEqual(count_invalid_transparent_pixels(ext_m), 0)
+
+        # 2) `MOVE PINK` bottle with bright specular highlight + wide pale pink aura -> zero false holes!
+        img_p, mask_p = render_rough_circle_blob(w, h, 112.0, 64.0, 18.0, PINK_RGB)
+        mat_p = make_material_spec("mat_move_pink", "薬瓶", JP_POTION_PROMPT, PINK_HEX, mask_p, w, h)
+        lay_p = extract_object_layouts(img_p, (mat_p,))[0]
+        pw, ph = lay_p.generation_width, lay_p.generation_height
+        pgx0, pgy0, _, _ = lay_p.generation_box
+        pcx, pcy = lay_p.centroid[0] - pgx0, lay_p.centroid[1] - pgy0
+
+        buf_p = bytearray(bytes(bg_rgb) * (pw * ph))
+        for y in range(ph):
+            for x in range(pw):
+                dx, dy = (x + 0.5) - pcx, (y + 0.5) - pcy
+                d = math.hypot(dx, dy)
+                o3 = (y * pw + x) * 3
+                if d <= 15.0:
+                    if math.hypot(dx + 4.0, dy + 4.0) <= 4.0:
+                        buf_p[o3 : o3 + 3] = bytes((253, 248, 252))  # bright specular highlight
+                    else:
+                        buf_p[o3 : o3 + 3] = bytes(PINK_RGB)
+                elif d <= 17.0:
+                    buf_p[o3 : o3 + 3] = bytes((120, 35, 90))  # crisp dark pink glass rim
+                elif d <= 30.0:
+                    buf_p[o3 : o3 + 3] = bytes((240, 206, 228))  # 13-px pale pink aura
+
+        ext_p, _, holes_p = extract_object_foreground_rgba(lay_p, bytes(buf_p), backdrop_rgb=bg_rgb)
+        self.assertEqual(holes_p, 0, "MOVE PINK bottle must NEVER get false interior holes")
+        self.assertEqual(ext_p.get_pixel(int(round(pcx - 4.0)), int(round(pcy - 4.0)))[3], 255)
+        self.assertEqual(ext_p.get_pixel(int(round(pcx + 24.0)), int(round(pcy))), (0, 0, 0, 0))
+        self.assertEqual(count_invalid_transparent_pixels(ext_p), 0)
+
+        if ls_mod._NP is not None:
+            saved_np = ls_mod._NP
+            try:
+                ls_mod._NP = None
+                ext_m_std, _, holes_m_std = extract_object_foreground_rgba(lay_m, bytes(buf_m), backdrop_rgb=bg_rgb)
+                ext_p_std, _, holes_p_std = extract_object_foreground_rgba(lay_p, bytes(buf_p), backdrop_rgb=bg_rgb)
+            finally:
+                ls_mod._NP = saved_np
+            self.assertEqual(ext_m.pixels, ext_m_std.pixels)
+            self.assertEqual(holes_m, holes_m_std)
+            self.assertEqual(ext_p.pixels, ext_p_std.pixels)
+            self.assertEqual(holes_p, holes_p_std)
+
 
 if __name__ == "__main__":
     unittest.main()

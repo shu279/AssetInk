@@ -22,12 +22,15 @@ Key guarantees:
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+import copy
 import gc
 import hashlib
 import inspect
+import math
 import threading
 import time
-from typing import Any, Callable
+from types import MappingProxyType
+from typing import Any, Callable, Mapping
 
 try:
     import numpy as _NP  # type: ignore[import-not-found]
@@ -472,6 +475,164 @@ def _enrich_layout_plan_with_scene_cohesion(
 
 
 @dataclass(frozen=True)
+class PreviewPresetSpec:
+    """Declarative preview inference preset for `DiffusersInferenceEngine` (Issues #72 / #75).
+
+    Wave 4 / 4.5 A100 sweeps (`issue75-nonlcm-karras` & `issue75-nonlcm-prior`)
+    demonstrated that disabling LCM-LoRA and running `DPMSolverMultistepScheduler`
+    with Karras sigmas + Full SDXL VAE at `CFG=5.0` outperforms LCM-LoRA (`CFG=1.5`)
+    on both speed (`1.78 s` vs `2.02 s` at 8 steps) and fine material detail
+    (`+182.9%` composite detail at 10 steps).
+    """
+
+    name: str
+    label: str
+    scheduler: str
+    use_lcm_lora: bool
+    steps: int
+    guidance_scale: float
+    strength: float
+    use_full_vae: bool = False
+    supports_negative_prompt: bool = True
+    override_request_settings: bool = False
+    description: str = ""
+
+    @property
+    def effective_steps(self) -> int:
+        return max(1, int(self.steps * self.strength))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "label": self.label,
+            "scheduler": self.scheduler,
+            "use_lcm_lora": self.use_lcm_lora,
+            "steps": self.steps,
+            "effective_steps": self.effective_steps,
+            "guidance_scale": self.guidance_scale,
+            "strength": self.strength,
+            "use_full_vae": self.use_full_vae,
+            "supports_negative_prompt": self.supports_negative_prompt,
+            "override_request_settings": self.override_request_settings,
+            "description": self.description,
+        }
+
+
+DEFAULT_PREVIEW_PRESET: str = "lcm_default"
+
+_PREVIEW_PRESETS_DICT: dict[str, PreviewPresetSpec] = {
+    "lcm_default": PreviewPresetSpec(
+        name="lcm_default",
+        label="SDXL + LCM-LoRA default preview",
+        scheduler="lcm",
+        use_lcm_lora=True,
+        steps=8,
+        guidance_scale=1.5,
+        strength=0.72,
+        use_full_vae=False,
+        supports_negative_prompt=True,
+        override_request_settings=False,
+        description=(
+            "Default SDXL + LCM-LoRA preview preset preserving 100% backward "
+            "compatibility with LoadedPresets and incoming request settings."
+        ),
+    ),
+    "nonlcm_karras_fast": PreviewPresetSpec(
+        name="nonlcm_karras_fast",
+        label="Non-LCM DPM++ 2M Karras fast preview (8-step CFG 5.0)",
+        scheduler="dpmpp_2m_karras",
+        use_lcm_lora=False,
+        steps=8,
+        guidance_scale=5.0,
+        strength=0.65,
+        use_full_vae=True,
+        supports_negative_prompt=True,
+        override_request_settings=True,
+        description=(
+            "Wave 4/4.5 A100-verified fast non-LCM preview: DPM++ 2M Karras, "
+            "8 steps (eff 5), CFG 5.0, strength 0.65, LCM-LoRA disabled, Full SDXL VAE "
+            "(1.78 s on A100 — faster than LCM 2.02 s with sharp wood/metal/lace)."
+        ),
+    ),
+    "nonlcm_karras_detail": PreviewPresetSpec(
+        name="nonlcm_karras_detail",
+        label="Non-LCM DPM++ 2M Karras detail preview (10-step CFG 5.0)",
+        scheduler="dpmpp_2m_karras",
+        use_lcm_lora=False,
+        steps=10,
+        guidance_scale=5.0,
+        strength=0.70,
+        use_full_vae=True,
+        supports_negative_prompt=True,
+        override_request_settings=True,
+        description=(
+            "Wave 4/4.5 A100-verified high-detail non-LCM preview: DPM++ 2M Karras, "
+            "10 steps (eff 7), CFG 5.0, strength 0.70, LCM-LoRA disabled, Full SDXL VAE "
+            "(2.36 s on A100, +182.9% composite detail, zero LCM mushiness)."
+        ),
+    ),
+}
+
+PREVIEW_PRESETS: Mapping[str, PreviewPresetSpec] = MappingProxyType(_PREVIEW_PRESETS_DICT)
+VALID_PREVIEW_PRESETS: tuple[str, ...] = tuple(_PREVIEW_PRESETS_DICT.keys())
+
+
+def resolve_preview_preset(
+    preview_preset: str | PreviewPresetSpec | None = None,
+) -> PreviewPresetSpec:
+    """Validate and resolve a preview preset name or spec into a `PreviewPresetSpec`."""
+    if preview_preset is None:
+        return PREVIEW_PRESETS[DEFAULT_PREVIEW_PRESET]
+    if isinstance(preview_preset, PreviewPresetSpec):
+        if preview_preset.scheduler not in VALID_SCHEDULERS:
+            raise ValueError(
+                f"Unsupported preview preset scheduler '{preview_preset.scheduler}' "
+                f"(expected one of {VALID_SCHEDULERS})"
+            )
+        if not isinstance(preview_preset.steps, int) or isinstance(preview_preset.steps, bool) or preview_preset.steps < 1:
+            raise ValueError(f"Preview preset steps must be an int >= 1, got {preview_preset.steps!r}")
+        strength_f = float(preview_preset.strength)
+        if not math.isfinite(strength_f) or not (0.0 < strength_f <= 1.0):
+            raise ValueError(
+                f"Preview preset strength must be a finite float in (0.0, 1.0], got {preview_preset.strength!r}"
+            )
+        guidance_f = float(preview_preset.guidance_scale)
+        if not math.isfinite(guidance_f) or guidance_f < 0.0:
+            raise ValueError(
+                f"Preview preset guidance_scale must be a finite float >= 0.0, got {preview_preset.guidance_scale!r}"
+            )
+        if int(preview_preset.steps * strength_f) < 1:
+            raise ValueError(
+                f"Preview preset effective steps int({preview_preset.steps} * "
+                f"{preview_preset.strength}) must be >= 1"
+            )
+        return preview_preset
+    if not isinstance(preview_preset, str):
+        raise ValueError(
+            f"preview_preset must be a str or PreviewPresetSpec, got {type(preview_preset).__name__}"
+        )
+    key = preview_preset.strip()
+    if key not in PREVIEW_PRESETS:
+        raise ValueError(
+            f"Unsupported preview_preset '{preview_preset}' "
+            f"(expected one of {VALID_PREVIEW_PRESETS})"
+        )
+    return PREVIEW_PRESETS[key]
+
+
+@dataclass(frozen=True)
+class _PipelineStateSnapshot:
+    """Snapshot of mutable resident pipeline state for `try/finally` restoration."""
+
+    scheduler: Any
+    scheduler_name: str | None
+    lora_enabled: bool
+    active_vae: str
+    active_mode: str | None
+    active_preview_preset: str | None
+
+
+@dataclass(frozen=True)
 class DiffusersInferenceOutput(InferenceOutput):
     """`InferenceOutput` carrying granular per-request stage & IP-Adapter timings."""
 
@@ -543,6 +704,7 @@ class DiffusersInferenceEngine:
         ip_adapter_embed_cache_max_entries: int = DEFAULT_IP_ADAPTER_EMBED_CACHE_MAX_ENTRIES,
         ip_adapter_embed_cache_max_bytes: int = DEFAULT_IP_ADAPTER_EMBED_CACHE_MAX_BYTES,
         enable_texture_prior: bool = True,
+        preview_preset: str | PreviewPresetSpec | None = None,
     ) -> None:
         self._config = config or InferenceEngineConfig(backend="diffusers", device="cuda")
         if self._config.scheduler is not None and self._config.scheduler not in VALID_SCHEDULERS:
@@ -575,6 +737,13 @@ class DiffusersInferenceEngine:
                 "Use --backend stub for GPU-free CPU verification."
             )
 
+        raw_preview_preset = (
+            preview_preset
+            if preview_preset is not None
+            else getattr(self._config, "preview_preset", DEFAULT_PREVIEW_PRESET)
+        )
+        self._preview_preset: PreviewPresetSpec = resolve_preview_preset(raw_preview_preset)
+
         self._presets: LoadedPresets = load_inference_presets(
             self._config.presets_path,
             preview_no_cfg=self._config.preview_no_cfg,
@@ -584,16 +753,24 @@ class DiffusersInferenceEngine:
         self._diffusers = diffusers_module
         self._pil_image = pil_image_module
         self._pipe: Any | None = None
+        self._base_scheduler_config: Any | None = None
+        self._scheduler_cache: dict[str, Any] = {}
         self._schedulers: dict[str, Any] = {}
         self._lcm_lora_loaded = False
+        self._lora_enabled = False
         self._lora_load_count = 0
         self._active_mode: str | None = None
+        self._active_scheduler_name: str | None = None
+        self._active_preview_preset_name: str | None = None
         self._load_count = 0
         self._metadata: ModelMetadata | None = None
         self._prompt_cache: PromptEmbedCache | None = None
         self._tiny_vae_mgr: TinyVaePreviewManager | None = None
         self._tiny_vae_loaded = False
         self._active_vae: str = "full"
+        self._pipe_kwarg_cache_ref: Any | None = None
+        self._pipe_kwarg_names: frozenset[str] | None = None
+        self._pipe_has_var_kw: bool = True
         self._stream_lock = threading.RLock()
         self._stream_engine: SdxlStreamBatchEngine | None = None
         self._stream_epoch = 0
@@ -612,6 +789,35 @@ class DiffusersInferenceEngine:
     @property
     def presets(self) -> LoadedPresets:
         return self._presets
+
+    @property
+    def preview_preset(self) -> str:
+        return self._preview_preset.name
+
+    @property
+    def preview_preset_spec(self) -> PreviewPresetSpec:
+        return self._preview_preset
+
+    def set_preview_preset(
+        self,
+        preview_preset: str | PreviewPresetSpec,
+    ) -> PreviewPresetSpec:
+        """Select active runtime preview preset (`lcm_default`, `nonlcm_karras_fast`, `nonlcm_karras_detail`)."""
+        resolved = resolve_preview_preset(preview_preset)
+        self._preview_preset = resolved
+        return resolved
+
+    @property
+    def lora_enabled(self) -> bool:
+        return self._lora_enabled
+
+    @property
+    def active_scheduler_name(self) -> str | None:
+        return self._active_scheduler_name
+
+    @property
+    def cached_schedulers(self) -> tuple[str, ...]:
+        return tuple(sorted(self._scheduler_cache.keys()))
 
     @property
     def preload_ip_adapter(self) -> bool:
@@ -777,22 +983,52 @@ class DiffusersInferenceEngine:
         return out
 
     @staticmethod
-    def _build_scheduler(diffusers_mod: Any, base_config: Any, scheduler_name: str) -> Any:
+    def _clone_scheduler_config(base_config: Any) -> Any:
+        """Clone scheduler config defensively so `from_config(...)` never mutates cached base config."""
+        try:
+            return copy.deepcopy(base_config)
+        except Exception:
+            return base_config
+
+    @classmethod
+    def _build_scheduler(cls, diffusers_mod: Any, base_config: Any, scheduler_name: str) -> Any:
+        cfg = cls._clone_scheduler_config(base_config)
         if scheduler_name == "euler":
-            return diffusers_mod.EulerDiscreteScheduler.from_config(base_config)
+            return diffusers_mod.EulerDiscreteScheduler.from_config(cfg)
         if scheduler_name == "euler_a":
-            return diffusers_mod.EulerAncestralDiscreteScheduler.from_config(base_config)
+            return diffusers_mod.EulerAncestralDiscreteScheduler.from_config(cfg)
         if scheduler_name == "dpmpp_2m":
-            return diffusers_mod.DPMSolverMultistepScheduler.from_config(base_config)
+            dpmpp_cls = getattr(diffusers_mod, "DPMSolverMultistepScheduler", None)
+            if dpmpp_cls is None:
+                raise EngineLoadError(
+                    "Diffusers DPMSolverMultistepScheduler is unavailable for scheduler 'dpmpp_2m'"
+                )
+            return dpmpp_cls.from_config(cfg)
         if scheduler_name == "dpmpp_2m_karras":
-            return diffusers_mod.DPMSolverMultistepScheduler.from_config(
-                base_config, use_karras_sigmas=True
-            )
+            dpmpp_cls = getattr(diffusers_mod, "DPMSolverMultistepScheduler", None)
+            if dpmpp_cls is None:
+                raise EngineLoadError(
+                    "Diffusers DPMSolverMultistepScheduler is unavailable for scheduler 'dpmpp_2m_karras'"
+                )
+            return dpmpp_cls.from_config(cfg, use_karras_sigmas=True)
         if scheduler_name == "ddim":
-            return diffusers_mod.DDIMScheduler.from_config(base_config)
+            return diffusers_mod.DDIMScheduler.from_config(cfg)
         if scheduler_name == "lcm":
-            return diffusers_mod.LCMScheduler.from_config(base_config)
+            return diffusers_mod.LCMScheduler.from_config(cfg)
         raise EngineLoadError(f"Unsupported scheduler '{scheduler_name}'")
+
+    def _get_or_build_scheduler(self, scheduler_name: str) -> Any:
+        """Return cached scheduler instance for `scheduler_name`, building at most once."""
+        cached = self._scheduler_cache.get(scheduler_name)
+        if cached is not None:
+            return cached
+        if self._diffusers is None or self._base_scheduler_config is None:
+            raise EngineRuntimeError(
+                "Cannot instantiate scheduler before DiffusersInferenceEngine.load() completes"
+            )
+        sched = self._build_scheduler(self._diffusers, self._base_scheduler_config, scheduler_name)
+        self._scheduler_cache[scheduler_name] = sched
+        return sched
 
     def load(self) -> ModelMetadata:
         torch_mod, diffusers_mod, pil_mod = self._import_deps()
@@ -851,15 +1087,23 @@ class DiffusersInferenceEngine:
                 **load_kwargs,
             )
 
-            # Pre-instantiate both finish and preview schedulers on the single resident pipeline
-            base_sched_cfg = pipe.scheduler.config
+            # Pre-instantiate finish and preview schedulers on the single resident pipeline,
+            # caching by scheduler name so preset/mode switches never rebuild or mutate base config.
+            self._base_scheduler_config = self._clone_scheduler_config(pipe.scheduler.config)
+            self._scheduler_cache = {}
             finish_sched_name = self._config.scheduler or self._presets.finish.scheduler
             preview_sched_name = self._presets.preview.scheduler
             self._schedulers = {
-                "finish": self._build_scheduler(diffusers_mod, base_sched_cfg, finish_sched_name),
-                "preview": self._build_scheduler(diffusers_mod, base_sched_cfg, preview_sched_name),
+                "finish": self._get_or_build_scheduler(finish_sched_name),
+                "preview": self._get_or_build_scheduler(preview_sched_name),
             }
+            if (
+                self._preview_preset.name != DEFAULT_PREVIEW_PRESET
+                or self._preview_preset.override_request_settings
+            ):
+                self._get_or_build_scheduler(self._preview_preset.scheduler)
             pipe.scheduler = self._schedulers["finish"]
+            self._active_scheduler_name = finish_sched_name
             # Explicitly cast all components (e.g. text_encoder_2 loaded from fp16 variant) to torch_dtype.
             pipe = pipe.to(device="cuda", dtype=torch_dtype)
             self._torch_dtype = torch_dtype
@@ -868,6 +1112,7 @@ class DiffusersInferenceEngine:
 
             # Load LCM-LoRA once onto the same resident UNet (kept unfused for instant toggle)
             self._lcm_lora_loaded = False
+            self._lora_enabled = False
             if (
                 self._presets.preview.lcm_lora_enabled
                 and self._presets.preview.lcm_lora_repo
@@ -883,6 +1128,7 @@ class DiffusersInferenceEngine:
                 if hasattr(pipe, "disable_lora"):
                     pipe.disable_lora()
                 self._lcm_lora_loaded = True
+                self._lora_enabled = False
                 self._lora_load_count = 1
 
             # Optional preview TAESDXL tiny VAE swapper (Issue #47): keep full VAE resident for finish
@@ -997,7 +1243,11 @@ class DiffusersInferenceEngine:
 
         load_wall_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         self._pipe = pipe
+        self._pipe_kwarg_cache_ref = None
+        self._pipe_kwarg_names = None
+        self._pipe_has_var_kw = True
         self._active_mode = None
+        self._active_preview_preset_name = None
         self._load_count += 1
         resolved_revision = resolve_hf_commit_hash(
             self._config.model_id,
@@ -1011,6 +1261,15 @@ class DiffusersInferenceEngine:
         )
         extra_meta["ip_adapter_preload_ms"] = round(ip_preload_ms, 3)
         extra_meta["ip_adapter_load_count"] = self._ip_adapter_mgr.load_count
+        extra_meta["preview_preset"] = self._preview_preset.name
+        extra_meta["available_preview_presets"] = list(VALID_PREVIEW_PRESETS)
+        extra_meta["cached_schedulers"] = sorted(self._scheduler_cache.keys())
+
+        supports_preview_neg = (
+            self._preview_preset.supports_negative_prompt
+            if self._preview_preset.override_request_settings
+            else self._presets.preview.supports_negative_prompt
+        )
 
         self._metadata = ModelMetadata(
             backend="diffusers",
@@ -1026,7 +1285,7 @@ class DiffusersInferenceEngine:
             load_wall_ms=load_wall_ms,
             model_load_count=self._load_count,
             real_gpu_verified=True,
-            supports_preview_negative_prompt=self._presets.preview.supports_negative_prompt,
+            supports_preview_negative_prompt=supports_preview_neg,
             lora_load_count=self._lora_load_count,
             lcm_lora_loaded=self._lcm_lora_loaded,
             preset_id=self._presets.preset_id,
@@ -1046,12 +1305,77 @@ class DiffusersInferenceEngine:
         except Exception:
             return None
 
+    def _set_lora_enabled(self, pipe: Any, enabled: bool, *, force: bool = False) -> bool:
+        """Toggle resident LCM-LoRA adapter without reloading weights, skipping redundant PEFT walks."""
+        if not self._lcm_lora_loaded:
+            self._lora_enabled = False
+            return False
+        if not force and self._lora_enabled == enabled:
+            return self._lora_enabled
+        if enabled:
+            if hasattr(pipe, "enable_lora"):
+                pipe.enable_lora()
+            if hasattr(pipe, "set_adapters"):
+                pipe.set_adapters(
+                    [self._presets.preview.lcm_lora_adapter_name],
+                    adapter_weights=[self._presets.preview.lcm_lora_scale],
+                )
+            self._lora_enabled = True
+        else:
+            if hasattr(pipe, "disable_lora"):
+                pipe.disable_lora()
+            self._lora_enabled = False
+        return self._lora_enabled
+
+    def _set_active_vae(self, pipe: Any, target_vae: str) -> None:
+        """Swap between tiny preview VAE and full SDXL VAE only when the active VAE differs."""
+        if not self._tiny_vae_loaded or self._tiny_vae_mgr is None:
+            self._active_vae = "full"
+            return
+        if target_vae == "tiny":
+            if self._active_vae != "tiny" or getattr(pipe, "vae", None) is not self._tiny_vae_mgr.tiny_vae:
+                self._tiny_vae_mgr.use_preview_vae(
+                    pipe, device="cuda", torch_dtype=self._torch_dtype
+                )
+                self._active_vae = "tiny"
+        else:
+            if self._active_vae != "full" or getattr(pipe, "vae", None) is not self._tiny_vae_mgr.full_vae:
+                self._tiny_vae_mgr.use_finish_vae(pipe)
+                self._active_vae = "full"
+
+    def _capture_pipeline_state(self, pipe: Any) -> _PipelineStateSnapshot:
+        return _PipelineStateSnapshot(
+            scheduler=getattr(pipe, "scheduler", None),
+            scheduler_name=self._active_scheduler_name,
+            lora_enabled=self._lora_enabled,
+            active_vae=self._active_vae,
+            active_mode=self._active_mode,
+            active_preview_preset=self._active_preview_preset_name,
+        )
+
+    def _restore_pipeline_state(
+        self,
+        pipe: Any,
+        snapshot: _PipelineStateSnapshot,
+        *,
+        force_lora_sync: bool = False,
+    ) -> None:
+        """Restore scheduler, LoRA adapter, VAE, and mode state cleanly inside `finally:`."""
+        if snapshot.scheduler is not None and getattr(pipe, "scheduler", None) is not snapshot.scheduler:
+            pipe.scheduler = snapshot.scheduler
+        self._active_scheduler_name = snapshot.scheduler_name
+        self._set_lora_enabled(pipe, snapshot.lora_enabled, force=force_lora_sync)
+        self._set_active_vae(pipe, snapshot.active_vae)
+        self._active_mode = snapshot.active_mode
+        self._active_preview_preset_name = snapshot.active_preview_preset
+
     def _switch_mode(
         self,
         mode: str,
         *,
         use_full_vae: bool = False,
         reset_stream_on_switch: bool = True,
+        preview_preset: PreviewPresetSpec | None = None,
     ) -> tuple[bool, float, str, bool]:
         """Switch resident pipeline between stream_preview, preview, and finish with zero weight reload."""
         assert self._pipe is not None
@@ -1059,6 +1383,7 @@ class DiffusersInferenceEngine:
         t_sw = time.perf_counter()
         prev_mode = self._active_mode
         mode_switched = prev_mode is not None and prev_mode != mode
+        active_preset = preview_preset if preview_preset is not None else self._preview_preset
 
         if (
             reset_stream_on_switch
@@ -1067,72 +1392,104 @@ class DiffusersInferenceEngine:
         ):
             self.reset_stream_state(reason=f"mode_switch:{prev_mode}->{mode}")
 
-        if mode in ("preview", "stream_preview"):
-            pipe.scheduler = self._schedulers["preview"]
+        if mode == "stream_preview":
+            target_sched = self._schedulers["preview"]
             sched_name = self._presets.preview.scheduler
-            lora_active = False
-            if self._lcm_lora_loaded:
-                if hasattr(pipe, "enable_lora"):
-                    pipe.enable_lora()
-                if hasattr(pipe, "set_adapters"):
-                    pipe.set_adapters(
-                        [self._presets.preview.lcm_lora_adapter_name],
-                        adapter_weights=[self._presets.preview.lcm_lora_scale],
-                    )
-                lora_active = True
-            if self._tiny_vae_loaded and self._tiny_vae_mgr is not None:
-                if use_full_vae:
-                    self._tiny_vae_mgr.use_finish_vae(pipe)
-                    self._active_vae = "full"
-                else:
-                    self._tiny_vae_mgr.use_preview_vae(
-                        pipe, device="cuda", torch_dtype=self._torch_dtype
-                    )
-                    self._active_vae = "tiny"
+            if pipe.scheduler is not target_sched:
+                pipe.scheduler = target_sched
+            self._active_scheduler_name = sched_name
+            lora_active = self._set_lora_enabled(pipe, True)
+            self._set_active_vae(pipe, "full" if use_full_vae else "tiny")
+            self._active_preview_preset_name = DEFAULT_PREVIEW_PRESET
+        elif mode == "preview":
+            if (
+                active_preset.name == DEFAULT_PREVIEW_PRESET
+                and not active_preset.override_request_settings
+            ):
+                sched_name = self._presets.preview.scheduler
+                target_sched = self._schedulers["preview"]
+                want_lora = True
+                want_full_vae = bool(use_full_vae)
+            else:
+                sched_name = active_preset.scheduler
+                target_sched = self._get_or_build_scheduler(sched_name)
+                want_lora = bool(active_preset.use_lcm_lora)
+                want_full_vae = bool(use_full_vae or active_preset.use_full_vae)
+            if pipe.scheduler is not target_sched:
+                pipe.scheduler = target_sched
+            self._active_scheduler_name = sched_name
+            lora_active = self._set_lora_enabled(pipe, want_lora)
+            self._set_active_vae(pipe, "full" if want_full_vae else "tiny")
+            self._active_preview_preset_name = active_preset.name
         else:
-            if self._lcm_lora_loaded and hasattr(pipe, "disable_lora"):
-                pipe.disable_lora()
-            pipe.scheduler = self._schedulers["finish"]
+            lora_active = self._set_lora_enabled(pipe, False)
+            target_sched = self._schedulers["finish"]
             sched_name = self._config.scheduler or self._presets.finish.scheduler
-            lora_active = False
-            if self._tiny_vae_loaded and self._tiny_vae_mgr is not None:
-                self._tiny_vae_mgr.use_finish_vae(pipe)
-                self._active_vae = "full"
+            if pipe.scheduler is not target_sched:
+                pipe.scheduler = target_sched
+            self._active_scheduler_name = sched_name
+            self._set_active_vae(pipe, "full")
 
         self._active_mode = mode
         switch_ms = round((time.perf_counter() - t_sw) * 1000.0, 3)
         return mode_switched, switch_ms, sched_name, lora_active
 
     def _pipe_accepts_kwarg(self, pipe: Any, kwarg_name: str) -> bool:
-        try:
-            sig = inspect.signature(pipe.__call__)
-            return kwarg_name in sig.parameters or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            )
-        except (TypeError, ValueError):
+        if self._pipe_kwarg_cache_ref is not pipe:
+            try:
+                sig = inspect.signature(pipe.__call__)
+                self._pipe_has_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+                self._pipe_kwarg_names = frozenset(sig.parameters.keys())
+            except (TypeError, ValueError):
+                self._pipe_has_var_kw = True
+                self._pipe_kwarg_names = None
+            self._pipe_kwarg_cache_ref = pipe
+        if self._pipe_has_var_kw or self._pipe_kwarg_names is None:
             return True
+        return kwarg_name in self._pipe_kwarg_names
 
     def generate(
         self,
         req: GenerateRequest,
         *,
         cancel_event: threading.Event,
+        preview_preset: str | PreviewPresetSpec | None = None,
+        enable_texture_prior: bool | None = None,
     ) -> InferenceOutput:
         if self._pipe is None or self._metadata is None or self._torch is None or self._pil_image is None:
             raise EngineRuntimeError("DiffusersInferenceEngine.load() must succeed before generate()")
 
-        effective_steps = int(req.settings.steps * req.settings.strength)
+        active_preview_preset = (
+            resolve_preview_preset(preview_preset)
+            if preview_preset is not None
+            else self._preview_preset
+        )
+        use_preset_overrides = (
+            req.mode != "finish" and active_preview_preset.override_request_settings
+        )
+        run_steps = active_preview_preset.steps if use_preset_overrides else req.settings.steps
+        run_strength = (
+            active_preview_preset.strength if use_preset_overrides else req.settings.strength
+        )
+        run_guidance_scale = (
+            active_preview_preset.guidance_scale
+            if use_preset_overrides
+            else req.settings.guidance_scale
+        )
+        effective_steps = int(run_steps * run_strength)
         if effective_steps < 1:
             raise ApiError(
                 422,
                 "UNSUPPORTED_SETTING",
                 (
-                    f"Effective denoising steps int(steps={req.settings.steps} * "
-                    f"strength={req.settings.strength}) is 0; SDXL img2img requires >= 1 step"
+                    f"Effective denoising steps int(steps={run_steps} * "
+                    f"strength={run_strength}) is 0; SDXL img2img requires >= 1 step"
                 ),
                 details={
-                    "steps": req.settings.steps,
-                    "strength": req.settings.strength,
+                    "steps": run_steps,
+                    "strength": run_strength,
                     "effective_steps": effective_steps,
                 },
                 request_id=req.request_id,
@@ -1143,6 +1500,57 @@ class DiffusersInferenceEngine:
                 self.reset_stream_state(reason="job_cancelled")
             raise JobCancelledError("Cancelled before Diffusers inference started")
 
+        effective_texture_prior = (
+            self._enable_texture_prior
+            if enable_texture_prior is None
+            else bool(enable_texture_prior)
+        )
+        is_transient_preset_override = (
+            preview_preset is not None
+            and req.mode != "finish"
+            and active_preview_preset != self._preview_preset
+        )
+        pre_call_state = self._capture_pipeline_state(self._pipe)
+        failed = False
+        try:
+            return self._execute_generate(
+                req,
+                cancel_event=cancel_event,
+                active_preview_preset=active_preview_preset,
+                use_preset_overrides=use_preset_overrides,
+                run_steps=run_steps,
+                run_strength=run_strength,
+                run_guidance_scale=run_guidance_scale,
+                effective_steps=effective_steps,
+                effective_texture_prior=effective_texture_prior,
+            )
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            if (failed or is_transient_preset_override) and self._pipe is not None:
+                self._restore_pipeline_state(
+                    self._pipe,
+                    pre_call_state,
+                    force_lora_sync=failed,
+                )
+
+    def _execute_generate(
+        self,
+        req: GenerateRequest,
+        *,
+        cancel_event: threading.Event,
+        active_preview_preset: PreviewPresetSpec,
+        use_preset_overrides: bool,
+        run_steps: int,
+        run_strength: float,
+        run_guidance_scale: float,
+        effective_steps: int,
+        effective_texture_prior: bool,
+    ) -> InferenceOutput:
+        assert self._pipe is not None and self._metadata is not None
+        assert self._torch is not None and self._pil_image is not None
+
         torch_mod = self._torch
         pil_mod = self._pil_image
         pipe = self._pipe
@@ -1152,7 +1560,7 @@ class DiffusersInferenceEngine:
         texture_prior_applied = False
         texture_prior_materials: dict[str, str] = {}
         sketch_for_img2img = req.image
-        if self._enable_texture_prior and req.materials:
+        if effective_texture_prior and req.materials:
             tp_res = apply_material_texture_prior_with_report(
                 req.image,
                 req.materials,
@@ -1230,7 +1638,12 @@ class DiffusersInferenceEngine:
             )
 
         warnings: list[str] = []
-        neg_allowed = mode_preset.supports_negative_prompt and req.settings.guidance_scale > 1.0
+        mode_supports_neg = (
+            active_preview_preset.supports_negative_prompt
+            if use_preset_overrides
+            else mode_preset.supports_negative_prompt
+        )
+        neg_allowed = mode_supports_neg and run_guidance_scale > 1.0
         effective_neg = (plan.negative_prompt or None) if neg_allowed else None
         has_user_neg_intent = bool(
             req.negative_prompt.strip()
@@ -1296,7 +1709,7 @@ class DiffusersInferenceEngine:
                 has_global_reference_image=req.reference_image is not None,
                 has_per_material_reference_image=any(m.reference is not None for m in req.materials),
                 has_negative_prompt=bool(effective_neg),
-                guidance_scale=req.settings.guidance_scale,
+                guidance_scale=run_guidance_scale,
                 cfg_type=stream_cfg_type,
                 has_region_mask=req.region_mask_weights is not None,
                 has_controlnet=False,
@@ -1309,6 +1722,12 @@ class DiffusersInferenceEngine:
             extra_unsupported: list[str] = []
             if effective_synthesis_mode == "layout_guided" and req.materials:
                 extra_unsupported.append("UNSUPPORTED_LAYOUT_GUIDED_IN_STREAM_BATCH")
+            if (
+                use_preset_overrides
+                or not active_preview_preset.use_lcm_lora
+                or active_preview_preset.scheduler != self._presets.preview.scheduler
+            ):
+                extra_unsupported.append("UNSUPPORTED_NONLCM_PREVIEW_PRESET_IN_STREAM_BATCH")
 
             all_unsupported = list(support.unsupported_reasons) + extra_unsupported
             for w in support.warnings:
@@ -1454,10 +1873,13 @@ class DiffusersInferenceEngine:
                 }
                 applied_stream: dict[str, Any] = {
                     "mode": req.mode,
-                    "steps": req.settings.steps,
+                    "preview_preset": active_preview_preset.name,
+                    "configured_preview_preset": self._preview_preset.name,
+                    "preview_preset_override_applied": False,
+                    "steps": run_steps,
                     "effective_steps": effective_steps,
-                    "strength": req.settings.strength,
-                    "guidance_scale": req.settings.guidance_scale,
+                    "strength": run_strength,
+                    "guidance_scale": run_guidance_scale,
                     "seed": req.settings.seed,
                     "scheduler": active_scheduler,
                     "lcm_lora_active": lora_active,
@@ -1485,7 +1907,7 @@ class DiffusersInferenceEngine:
                     "crop_detail_mode": effective_crop_detail_mode,
                     "crop_detail_applied": False,
                     "crop_detail_rois_processed": 0,
-                    "texture_prior_enabled": self._enable_texture_prior,
+                    "texture_prior_enabled": effective_texture_prior,
                     "texture_prior_applied": texture_prior_applied,
                     "texture_prior_materials": dict(texture_prior_materials),
                     "synthesis_mode": effective_synthesis_mode,
@@ -1562,6 +1984,7 @@ class DiffusersInferenceEngine:
             target_std_mode,
             use_full_vae=use_full_vae_for_preview,
             reset_stream_on_switch=(not req.is_pen_up_final and stream_fallback_reason is None),
+            preview_preset=active_preview_preset if target_std_mode == "preview" else None,
         )
 
         padded_rgb, pad_w, pad_h = pad_rgb_to_multiple(rgb_in, req.image.width, req.image.height, 8)
@@ -1586,7 +2009,7 @@ class DiffusersInferenceEngine:
 
         ref_method: str | None = None
         ref_applied = False
-        req_do_cfg = req.settings.guidance_scale > 1.0
+        req_do_cfg = run_guidance_scale > 1.0
         guard = (
             prepare_material_reference_isolation_guard(
                 pipe if supports_ip_kwarg else None,
@@ -1634,10 +2057,10 @@ class DiffusersInferenceEngine:
                 raise JobCancelledError("Cancelled before Diffusers pass")
 
             pass_seed = req.settings.seed if seed_override is None else seed_override
-            pass_strength = req.settings.strength if strength_override is None else strength_override
+            pass_strength = run_strength if strength_override is None else strength_override
             pass_pil = pil_input if input_pil is None else input_pil
             tgt_w, tgt_h = (req.image.width, req.image.height) if target_size is None else target_size
-            pass_eff_steps = max(1, int(req.settings.steps * pass_strength))
+            pass_eff_steps = max(1, int(run_steps * pass_strength))
 
             generator = torch_mod.Generator(device="cuda").manual_seed(pass_seed)
             pass_steps = 0
@@ -1660,7 +2083,7 @@ class DiffusersInferenceEngine:
                     return step_hook(pipeline, step_index, timestep, callback_kwargs)
                 return callback_kwargs
 
-            do_cfg = req.settings.guidance_scale > 1.0
+            do_cfg = run_guidance_scale > 1.0
             pass_neg = (
                 (negative_prompt_text.strip() or None)
                 if (neg_allowed and negative_prompt_text is not None)
@@ -1669,8 +2092,8 @@ class DiffusersInferenceEngine:
             call_kwargs: dict[str, Any] = {
                 "image": pass_pil,
                 "strength": pass_strength,
-                "num_inference_steps": req.settings.steps,
-                "guidance_scale": req.settings.guidance_scale,
+                "num_inference_steps": run_steps,
+                "guidance_scale": run_guidance_scale,
                 "generator": generator,
             }
             if supports_prompt_embeds and self._prompt_cache is not None:
@@ -1678,7 +2101,7 @@ class DiffusersInferenceEngine:
                     pipe,
                     prompt=prompt_text,
                     negative_prompt=pass_neg,
-                    guidance_scale=req.settings.guidance_scale,
+                    guidance_scale=run_guidance_scale,
                     do_cfg=do_cfg,
                     model_id=self._config.model_id,
                     device="cuda",
@@ -2067,9 +2490,9 @@ class DiffusersInferenceEngine:
                         regions=latent_regions,
                         global_prompt=plan.global_prompt,
                         negative_prompt=effective_neg or "",
-                        strength=req.settings.strength,
-                        num_inference_steps=req.settings.steps,
-                        guidance_scale=req.settings.guidance_scale,
+                        strength=run_strength,
+                        num_inference_steps=run_steps,
+                        guidance_scale=run_guidance_scale,
                         seed=req.settings.seed,
                         latent_feather_px=self._config.latent_feather_px,
                         device="cuda",
@@ -2306,10 +2729,10 @@ class DiffusersInferenceEngine:
                 )
                 for m in req.materials
             ]
-            min_for_one_step = (1.0 / float(max(1, req.settings.steps))) + 1e-4
+            min_for_one_step = (1.0 / float(max(1, run_steps))) + 1e-4
             detail_strength = min(
-                req.settings.strength,
-                max(min_for_one_step, min(0.55, req.settings.strength * 0.75)),
+                run_strength,
+                max(min_for_one_step, min(0.55, run_strength * 0.75)),
             )
 
             orig_mat_by_id = {m.id: m for m in req.materials}
@@ -2326,7 +2749,7 @@ class DiffusersInferenceEngine:
                         f"Cancelled before Diffusers crop-detail pass for '{mat.material_id}'"
                     )
                 crop_sketch = crop_img
-                if self._enable_texture_prior:
+                if effective_texture_prior:
                     orig_m = orig_mat_by_id.get(mat.material_id)
                     crop_tp = apply_material_texture_prior_with_report(
                         crop_img,
@@ -2477,10 +2900,13 @@ class DiffusersInferenceEngine:
         }
         applied: dict[str, Any] = {
             "mode": req.mode,
-            "steps": req.settings.steps,
+            "preview_preset": active_preview_preset.name if req.mode != "finish" else None,
+            "configured_preview_preset": self._preview_preset.name,
+            "preview_preset_override_applied": bool(use_preset_overrides),
+            "steps": run_steps,
             "effective_steps": effective_steps,
-            "strength": req.settings.strength,
-            "guidance_scale": req.settings.guidance_scale,
+            "strength": run_strength,
+            "guidance_scale": run_guidance_scale,
             "seed": req.settings.seed,
             "scheduler": active_scheduler,
             "lcm_lora_active": lora_active,
@@ -2508,7 +2934,7 @@ class DiffusersInferenceEngine:
             "crop_detail_mode": effective_crop_detail_mode,
             "crop_detail_applied": crop_detail_applied,
             "crop_detail_rois_processed": crop_detail_rois_processed,
-            "texture_prior_enabled": self._enable_texture_prior,
+            "texture_prior_enabled": effective_texture_prior,
             "texture_prior_applied": texture_prior_applied,
             "texture_prior_materials": dict(texture_prior_materials),
             "synthesis_mode": effective_synthesis_mode,
