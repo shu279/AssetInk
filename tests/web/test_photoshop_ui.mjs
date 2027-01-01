@@ -6,8 +6,7 @@
  * 2. Undo/Redo curved arrow icon preservation + live numeric counter badges.
  * 3. Rich hover & focus tooltip controller (#ui-tooltip): show/hide, disabled-button hover,
  *    shortcut badge, and strict viewport clamping at Sidecar (1069x744) & narrow (768x600).
- * 4. Tab (grouped panel hide/show + #btn-restore-ui + diagnostics state restore + pixel invariance)
- *    and Shift+Tab (right inspector toggle only), with strict safety inside inputs/dialogs/modifiers.
+ * 4. Panel hide/toggle removal verification (Tab / Shift+Tab pass through without hijacking focus).
  * 5. Far-right Studio Dock icon tabs, status-pill AI jump, live layer count badge, Lasso topbar sync,
  *    and CSS z-index / tab-filtering invariants.
  */
@@ -518,13 +517,9 @@ async function withMockStudioApp({ width = 1069, height = 744, dpr = 2 } = {}, f
     disconnect() {}
   }
 
-  const appEl = doc.getElementById('app');
   const viewportEl = doc.getElementById('canvas-viewport');
   const sidebarEl = doc.getElementById('inspector-sidebar');
   viewportEl._rectProvider = () => {
-    if (appEl.classList.contains('is-ui-hidden')) {
-      return { left: 0, top: 0, width: win.innerWidth, height: win.innerHeight, right: win.innerWidth, bottom: win.innerHeight };
-    }
     const railW = win.innerWidth <= 900 ? 44 : win.innerWidth <= 1080 ? 46 : 48;
     const dockW = win.innerWidth <= 900 ? 36 : win.innerWidth <= 1080 ? 38 : 40;
     const isDrawer = win.innerWidth <= 960;
@@ -598,8 +593,6 @@ test('All primary topbar, tool-rail, studio-dock, and extension icon buttons car
       'btn-zoom-in',
       'btn-zoom-fit',
       'btn-toggle-diagnostics',
-      'btn-toggle-chrome',
-      'btn-toggle-sidebar',
       'btn-help',
       'tool-brush',
       'tool-eraser',
@@ -611,13 +604,11 @@ test('All primary topbar, tool-rail, studio-dock, and extension icon buttons car
       'btn-lasso-clear',
       'editor-btn-topbar-pause',
       'editor-btn-topbar-stop',
-      'btn-studio-collapse',
       'dock-tab-essentials',
       'dock-tab-layers',
       'dock-tab-ai',
       'dock-tab-reference',
       'dock-tab-storage',
-      'btn-restore-ui',
     ];
 
     for (const id of iconButtonIds) {
@@ -644,7 +635,7 @@ test('All primary topbar, tool-rail, studio-dock, and extension icon buttons car
     }
 
     // Also verify status pill and zoom-reset have rich tooltip metadata
-    for (const id of ['doc-badge', 'layer-badge', 'btn-zoom-reset', 'editor-topbar-status', 'rail-swatch-btn', 'btn-status-tab-hint']) {
+    for (const id of ['doc-badge', 'layer-badge', 'btn-zoom-reset', 'editor-topbar-status', 'rail-swatch-btn']) {
       const el = doc.getElementById(id);
       assert.ok(el, `Missing control #${id}`);
       assert.ok((el.getAttribute('data-tooltip-title') || '').trim().length > 0, `#${id} needs data-tooltip-title`);
@@ -756,100 +747,35 @@ test('Hovering and focusing icons displays #ui-tooltip with title, desc, shortcu
 });
 
 // =============================================================================
-// 4. Tab & Shift+Tab Panel Group Toggle + Input/Dialog Safety + Pixel Invariance
+// 4. Hide All Panels / Toggle Studio Panels Removal & Native Tab Pass-Through
 // =============================================================================
 
-test('Tab hides and restores all UI panels (including diagnostics HUD & #btn-restore-ui), Shift+Tab toggles right panel only, and inputs/dialogs stay safe', async () => {
+test('Hide All Panels and Toggle Studio Panels controls are removed and Tab / Shift+Tab do not hijack focus', async () => {
   await withMockStudioApp({ width: 1069, height: 744 }, async ({ app, doc, win }) => {
-    const appEl = doc.getElementById('app');
     const sidebarEl = doc.getElementById('inspector-sidebar');
-    const restoreBtn = doc.getElementById('btn-restore-ui');
-    const chromeBtn = doc.getElementById('btn-toggle-chrome');
-    const diagPanel = doc.getElementById('diagnostics-panel');
-    const newCanvasDialog = doc.getElementById('new-canvas-dialog');
 
-    const syncReasons = [];
-    const origSync = app.engine.syncViewportSize.bind(app.engine);
-    app.engine.syncViewportSize = (reason, overrides) => {
-      syncReasons.push(reason);
-      return origSync(reason, overrides);
-    };
+    for (const removedId of [
+      'btn-toggle-chrome',
+      'btn-toggle-sidebar',
+      'btn-studio-collapse',
+      'btn-status-tab-hint',
+      'btn-restore-ui',
+    ]) {
+      assert.equal(doc.getElementById(removedId), null, `#${removedId} must be removed from DOM`);
+    }
 
-    // Create 1 real undo step and open diagnostics panel so we verify both survive Tab hide/restore
-    app.engine.addLayer();
-    app.setDiagnosticsOpen(true);
-    assert.equal(diagPanel.classList.contains('is-hidden'), false);
-    assert.equal(app.isChromeHidden(), false);
-    assert.equal(restoreBtn.classList.contains('is-hidden'), true);
-
-    // 1. Press Tab -> hides all panels & diagnostics, shows #btn-restore-ui, expands viewport, keeps 512x512 + history
-    const evHide = win.dispatchKeyDown({ key: 'Tab' });
-    assert.equal(evHide.defaultPrevented, true, 'Tab prevents default focus jump when toggling UI');
-    assert.equal(app.isChromeHidden(), true);
-    assert.equal(appEl.classList.contains('is-ui-hidden'), true);
-    assert.equal(chromeBtn.getAttribute('aria-pressed'), 'true');
-    assert.equal(restoreBtn.classList.contains('is-hidden'), false);
-    assert.equal(restoreBtn.getAttribute('aria-hidden'), 'false');
-    assert.equal(diagPanel.classList.contains('is-hidden'), true, 'Diagnostics HUD hides during Tab focus mode');
-    assert.ok(syncReasons.includes('tab-key'), 'Tab triggers syncViewportSize');
-    assert.equal(app.engine.viewport.viewportWidth, 1069, 'Canvas expands to full viewport width');
-    assert.equal(app.engine.viewport.viewportHeight, 744, 'Canvas expands to full viewport height');
-    assert.equal(app.layerStore.width, 512, 'Canvas pixel width invariant');
-    assert.equal(app.layerStore.height, 512, 'Canvas pixel height invariant');
-    assert.equal(app.history.undoCount, 1, 'Undo history invariant');
-
-    // 2. Press Tab again -> restores UI panels AND previously-open diagnostics HUD
-    const evRestore = win.dispatchKeyDown({ key: 'Tab' });
-    assert.equal(evRestore.defaultPrevented, true);
-    assert.equal(app.isChromeHidden(), false);
-    assert.equal(appEl.classList.contains('is-ui-hidden'), false);
-    assert.equal(restoreBtn.classList.contains('is-hidden'), true);
-    assert.equal(diagPanel.classList.contains('is-hidden'), false, 'Diagnostics HUD restored to open');
-
-    // 3. Hide via topbar button, restore via touch-friendly #btn-restore-ui pill
-    chromeBtn.click();
-    assert.equal(app.isChromeHidden(), true);
-    assert.equal(restoreBtn.classList.contains('is-hidden'), false);
-    restoreBtn.click();
-    assert.equal(app.isChromeHidden(), false);
-    assert.equal(restoreBtn.classList.contains('is-hidden'), true);
-
-    // 4. Shift+Tab toggles ONLY right studio inspector while keeping topbar/tool-rail visible
-    assert.equal(app.isSidebarOpen(), true);
-    const evShift1 = win.dispatchKeyDown({ key: 'Tab', shiftKey: true });
-    assert.equal(evShift1.defaultPrevented, true);
-    assert.equal(app.isChromeHidden(), false);
-    assert.equal(app.isSidebarOpen(), false);
-    assert.equal(sidebarEl.classList.contains('is-collapsed'), true);
-
-    const evShift2 = win.dispatchKeyDown({ key: 'Tab', shiftKey: true });
-    assert.equal(evShift2.defaultPrevented, true);
     assert.equal(app.isSidebarOpen(), true);
     assert.equal(sidebarEl.classList.contains('is-collapsed'), false);
 
-    // 5. Safety: Tab inside <input>, <textarea>, <select>, contenteditable, open <dialog>, or Ctrl+Tab MUST NOT toggle UI
-    for (const el of [
-      doc.getElementById('input-size-num'),
-      doc.getElementById('input-global-prompt'),
-      doc.getElementById('editor-server-select'),
-    ]) {
-      assert.ok(el, 'Expected form control');
-      doc.activeElement = el;
-      const evInput = win.dispatchKeyDown({ key: 'Tab' });
-      assert.equal(evInput.defaultPrevented, false, `Tab must not be hijacked inside <${el.tagName}>`);
-      assert.equal(app.isChromeHidden(), false);
-    }
-    doc.activeElement = null;
+    // Tab and Shift+Tab pass through cleanly to native browser navigation
+    const evTab = win.dispatchKeyDown({ key: 'Tab' });
+    assert.equal(evTab.defaultPrevented, false, 'Tab must not be hijacked by panel hide mode');
+    assert.equal(app.isSidebarOpen(), true);
 
-    newCanvasDialog.showModal();
-    const evDialog = win.dispatchKeyDown({ key: 'Tab' });
-    assert.equal(evDialog.defaultPrevented, false, 'Tab must not toggle UI while modal dialog is open');
-    assert.equal(app.isChromeHidden(), false);
-    newCanvasDialog.close();
-
-    const evCtrlTab = win.dispatchKeyDown({ key: 'Tab', ctrlKey: true });
-    assert.equal(evCtrlTab.defaultPrevented, false, 'Ctrl+Tab must pass through to browser');
-    assert.equal(app.isChromeHidden(), false);
+    const evShiftTab = win.dispatchKeyDown({ key: 'Tab', shiftKey: true });
+    assert.equal(evShiftTab.defaultPrevented, false, 'Shift+Tab must not collapse studio panels');
+    assert.equal(app.isSidebarOpen(), true);
+    assert.equal(sidebarEl.classList.contains('is-collapsed'), false);
   });
 });
 
@@ -899,9 +825,10 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
     assert.equal(headerTitle.textContent, 'Global Prompt');
     assert.equal(dockRef.classList.contains('is-active'), true);
 
-    // Clicking active dock tab again collapses sidebar (Photoshop behavior), clicking another re-opens it
+    // Clicking active dock tab on desktop (> 960px) keeps sidebar open; clicking another tab switches cleanly
     dockRef.click();
-    assert.equal(app.isSidebarOpen(), false);
+    assert.equal(app.isSidebarOpen(), true);
+    assert.equal(app.getStudioTab(), 'reference');
     dockStorage.click();
     assert.equal(app.isSidebarOpen(), true);
     assert.equal(app.getStudioTab(), 'storage');
@@ -963,15 +890,13 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
   });
 });
 
-test('CSS defines Tab canvas focus mode, studio tab filtering, and proper overlay z-index hierarchy', () => {
+test('CSS defines studio tab filtering, omits removed panel-hide rules, and maintains overlay z-index hierarchy', () => {
   const css = readText(STYLES_CSS_PATH);
 
-  // Canvas focus mode hides all chrome groups
-  assert.match(css, /\.app-shell\.is-ui-hidden\s+\.topbar/);
-  assert.match(css, /\.app-shell\.is-ui-hidden\s+\.tool-rail/);
-  assert.match(css, /\.app-shell\.is-ui-hidden\s+\.sidebar/);
-  assert.match(css, /\.app-shell\.is-ui-hidden\s+\.studio-dock-rail/);
-  assert.match(css, /\.app-shell\.is-ui-hidden\s+\.stage-statusbar/);
+  // Removed Hide All Panels / Restore UI Pill rules are absent
+  assert.doesNotMatch(css, /\.app-shell\.is-ui-hidden/);
+  assert.doesNotMatch(css, /\.restore-ui-pill/);
+  assert.doesNotMatch(css, /\.status-tab-hint/);
 
   // Studio tab filtering rules exist for all 5 specialized tabs, and Layers is excluded from essentials
   for (const tab of ['essentials', 'layers', 'ai', 'reference', 'storage']) {
@@ -979,11 +904,10 @@ test('CSS defines Tab canvas focus mode, studio tab filtering, and proper overla
   }
   assert.match(css, /#inspector-sidebar\[data-studio-tab="essentials"\]\s+#layers-panel-slot/);
 
-  // z-index layering: diagnostics (40) < restore-ui-pill (50) < ui-tooltip (70)
+  // z-index layering: diagnostics (40) < project-menu (60) < ui-tooltip (70)
   const zDiag = Number((css.match(/\.diagnostics-panel\s*\{[\s\S]*?z-index:\s*(\d+)/) || [])[1]);
-  const zRestore = Number((css.match(/\.restore-ui-pill\s*\{[\s\S]*?z-index:\s*(\d+)/) || [])[1]);
   const zTooltip = Number((css.match(/\.ui-tooltip\s*\{[\s\S]*?z-index:\s*(\d+)/) || [])[1]);
-  assert.ok(zDiag > 0 && zRestore > zDiag && zTooltip > zRestore, `Expected z-index order diag(${zDiag}) < restore(${zRestore}) < tooltip(${zTooltip})`);
+  assert.ok(zDiag > 0 && zTooltip > zDiag, `Expected z-index order diag(${zDiag}) < tooltip(${zTooltip})`);
 });
 
 test('White studio theme, Antigravity font stack (Google Sans Flex / Code), and 100% English UI', async () => {
@@ -1063,9 +987,11 @@ test('Circular ? help button links to English white-theme web/help.html and pane
   assert.match(helpHtml, /--bg-surface:\s*#ffffff\b/i);
   assert.match(helpHtml, /href="\.\/index\.html"/);
   assert.equal(jpRe.test(helpHtml), false, 'web/help.html must be 100% English');
-  for (const topic of ['Move / Transform', 'Eraser', 'Paint Bucket', 'Rectangular Marquee', 'Paint &amp; Palette Tab', 'Server Tab', 'Global Prompt Tab', 'Style Reference', 'Alt+Backspace', 'Delete', 'Ctrl+D', 'Pen Pressure Size', 'Renaming a material', 'Works Offline', '.assetink.json', 'Direct Export', 'Shift+Tab']) {
+  for (const topic of ['Move / Transform', 'Eraser', 'Paint Bucket', 'Rectangular Marquee', 'Paint &amp; Palette Tab', 'Server Tab', 'Global Prompt Tab', 'Style Reference', 'Alt+Backspace', 'Delete', 'Ctrl+D', 'Pen Pressure Size', 'Renaming a material', 'Works Offline', '.assetink.json', 'Direct Export']) {
     assert.ok(helpHtml.includes(topic), `web/help.html must document "${topic}"`);
   }
+  assert.equal(helpHtml.includes('Canvas Focus Mode'), false, 'web/help.html must not document removed Canvas Focus Mode');
+  assert.equal(helpHtml.includes('Shift+Tab'), false, 'web/help.html must not document removed Shift+Tab toggle');
   assert.equal(helpHtml.includes('AI Generate &amp; Server'), false, 'web/help.html must not contain stale AI Generate & Server tab name');
 
   // Circular help button CSS uses 999px radius

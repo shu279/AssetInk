@@ -380,12 +380,12 @@ test('web/index.html IDs are unique, match every getElementById in web/src/app.j
     assert.ok(htmlIdSet.has(slotId), `Missing extension mount slot #${slotId}`);
   }
 
-  // Sidebar toggle button exists inside <header class="topbar"> with proper ARIA
+  // Topbar omits removed panel-hide/toggle buttons; Studio dock rail provides tab switching
   const topbarMatch = html.match(/<header\b[^>]*class="topbar"[^>]*>([\s\S]*?)<\/header>/);
   assert.ok(topbarMatch, 'Missing <header class="topbar"> in web/index.html');
-  assert.match(topbarMatch[1], /id="btn-toggle-sidebar"/, '#btn-toggle-sidebar must live inside .topbar');
-  assert.match(topbarMatch[1], /aria-controls="inspector-sidebar"/, '#btn-toggle-sidebar must reference inspector-sidebar');
-  assert.match(topbarMatch[1], /aria-expanded="true"/, '#btn-toggle-sidebar must declare aria-expanded');
+  assert.doesNotMatch(topbarMatch[1], /id="btn-toggle-chrome"/, '#btn-toggle-chrome must be removed from .topbar');
+  assert.doesNotMatch(topbarMatch[1], /id="btn-toggle-sidebar"/, '#btn-toggle-sidebar must be removed from .topbar');
+  assert.ok(htmlIdSet.has('studio-dock-rail'), 'Missing #studio-dock-rail');
 
   // Floating #diagnostics-panel must NOT be trapped inside <aside id="inspector-sidebar">
   const sidebarMatch = html.match(/<aside\b[^>]*id="inspector-sidebar"[^>]*>([\s\S]*?)<\/aside>/);
@@ -929,11 +929,10 @@ async function withMockBrowser({ width, height, dpr = 2 }, fn) {
   }
 }
 
-test('Programmatic DOM: iPad Sidecar (1069x744 @ 2x) sidebar toggle, syncViewportSize, floating diagnostics HUD, and canvas pixel invariance', async () => {
+test('Programmatic DOM: iPad Sidecar (1069x744 @ 2x) inline studio sidebar, syncViewportSize, floating diagnostics HUD, and canvas pixel invariance', async () => {
   await withMockBrowser({ width: 1069, height: 744, dpr: 2 }, async ({ doc, observedElements, createAssetInkApp }) => {
     const app = createAssetInkApp(doc);
     try {
-      const btnSidebar = doc.getElementById('btn-toggle-sidebar');
       const sidebar = doc.getElementById('inspector-sidebar');
       const workspace = doc.querySelector('.workspace');
       const btnDiag = doc.getElementById('btn-toggle-diagnostics');
@@ -957,10 +956,9 @@ test('Programmatic DOM: iPad Sidecar (1069x744 @ 2x) sidebar toggle, syncViewpor
         'CanvasEngine must keep ResizeObserver on #canvas-viewport'
       );
 
-      // 3. On Sidecar (1069px > 960px), sidebar starts open inline
+      // 3. On Sidecar (1069px > 960px), sidebar starts open inline and stays open across dock clicks
+      assert.equal(doc.getElementById('btn-toggle-sidebar'), null);
       assert.equal(app.isSidebarOpen(), true);
-      assert.equal(btnSidebar.getAttribute('aria-expanded'), 'true');
-      assert.equal(btnSidebar.classList.contains('is-active'), true);
       assert.equal(sidebar.classList.contains('is-collapsed'), false);
       assert.equal(app.engine.viewport.viewportWidth, 1069 - 60 - 256);
 
@@ -975,11 +973,9 @@ test('Programmatic DOM: iPad Sidecar (1069x744 @ 2x) sidebar toggle, syncViewpor
       assert.equal(app.layerStore.width, 512);
       assert.equal(app.layerStore.height, 512);
 
-      // 4. Collapse sidebar via topbar パネル button -> stage widens, pixel canvas untouched
-      btnSidebar.click();
+      // 4. Programmatic setSidebarOpen(false) still widens stage without altering 512x512 pixels
+      app.setSidebarOpen(false, { reason: 'sidebar-toggle' });
       assert.equal(app.isSidebarOpen(), false);
-      assert.equal(btnSidebar.getAttribute('aria-expanded'), 'false');
-      assert.equal(btnSidebar.classList.contains('is-active'), false);
       assert.equal(sidebar.classList.contains('is-collapsed'), true);
       assert.equal(workspace.classList.contains('is-sidebar-collapsed'), true);
       assert.ok(syncReasons.includes('sidebar-toggle'), 'Collapsing sidebar triggers syncViewportSize("sidebar-toggle")');
@@ -987,7 +983,7 @@ test('Programmatic DOM: iPad Sidecar (1069x744 @ 2x) sidebar toggle, syncViewpor
       assert.equal(app.layerStore.width, 512, 'Canvas pixel width must never change on sidebar collapse');
       assert.equal(app.layerStore.height, 512, 'Canvas pixel height must never change on sidebar collapse');
 
-      // 5. Opening ペン診断 while sidebar is collapsed still displays floating HUD & close button works
+      // 5. Opening diagnostics HUD while sidebar is collapsed still displays floating HUD & close button works
       btnDiag.click();
       assert.equal(diagPanel.classList.contains('is-hidden'), false);
       assert.equal(btnDiag.getAttribute('aria-expanded'), 'true');
@@ -996,9 +992,8 @@ test('Programmatic DOM: iPad Sidecar (1069x744 @ 2x) sidebar toggle, syncViewpor
       assert.equal(btnDiag.getAttribute('aria-expanded'), 'false');
 
       // 6. Re-open sidebar -> stage shrinks back cleanly, pixel canvas untouched
-      btnSidebar.click();
+      app.setSidebarOpen(true, { reason: 'sidebar-toggle' });
       assert.equal(app.isSidebarOpen(), true);
-      assert.equal(btnSidebar.getAttribute('aria-expanded'), 'true');
       assert.equal(sidebar.classList.contains('is-collapsed'), false);
       assert.equal(app.engine.viewport.viewportWidth, 1069 - 60 - 256);
       assert.equal(app.layerStore.width, 512);
@@ -1038,45 +1033,46 @@ test('Sidecar diagnostics distinguish finished, active and interrupted strokes f
   });
 });
 
-test('Programmatic DOM: Narrow viewport (768x600) starts collapsed as overlay drawer and responds to backdrop & resize', async () => {
+test('Programmatic DOM: Narrow viewport (768x600) starts collapsed as overlay drawer and responds to dock icon, backdrop & resize', async () => {
   await withMockBrowser({ width: 768, height: 600, dpr: 2 }, async ({ doc, win, createAssetInkApp }) => {
     const app = createAssetInkApp(doc);
     try {
-      const btnSidebar = doc.getElementById('btn-toggle-sidebar');
+      const dockEssentials = doc.getElementById('dock-tab-essentials');
       const sidebar = doc.getElementById('inspector-sidebar');
       const backdrop = doc.getElementById('sidebar-backdrop');
 
       // Starts collapsed on <= 960px so canvas gets maximum room immediately
       assert.equal(app.isSidebarOpen(), false);
-      assert.equal(btnSidebar.getAttribute('aria-expanded'), 'false');
       assert.equal(sidebar.classList.contains('is-collapsed'), true);
       assert.equal(backdrop.classList.contains('is-hidden'), true);
 
       // Resizing wider (> 960px) before manual user toggle auto-opens inline sidebar
       win._resizeTo(1069, 744);
       assert.equal(app.isSidebarOpen(), true);
-      assert.equal(btnSidebar.getAttribute('aria-expanded'), 'true');
       assert.equal(sidebar.classList.contains('is-collapsed'), false);
 
       // Resizing back narrow (<= 960px) auto-collapses again
       win._resizeTo(900, 650);
       assert.equal(app.isSidebarOpen(), false);
-      assert.equal(btnSidebar.getAttribute('aria-expanded'), 'false');
       assert.equal(sidebar.classList.contains('is-collapsed'), true);
 
-      // User taps パネル to open overlay drawer -> backdrop becomes active
-      btnSidebar.click();
+      // User taps dock icon to open overlay drawer -> backdrop becomes active
+      dockEssentials.click();
       assert.equal(app.isSidebarOpen(), true);
-      assert.equal(btnSidebar.getAttribute('aria-expanded'), 'true');
       assert.equal(sidebar.classList.contains('is-collapsed'), false);
       assert.equal(backdrop.classList.contains('is-hidden'), false);
 
       // Tapping backdrop dismisses drawer cleanly
       backdrop.click();
       assert.equal(app.isSidebarOpen(), false);
-      assert.equal(btnSidebar.getAttribute('aria-expanded'), 'false');
       assert.equal(sidebar.classList.contains('is-collapsed'), true);
       assert.equal(backdrop.classList.contains('is-hidden'), true);
+
+      // Re-opening and tapping the active dock icon on narrow viewport closes the overlay drawer
+      dockEssentials.click();
+      assert.equal(app.isSidebarOpen(), true);
+      dockEssentials.click();
+      assert.equal(app.isSidebarOpen(), false);
     } finally {
       app.destroy();
     }
