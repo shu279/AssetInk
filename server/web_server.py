@@ -227,7 +227,21 @@ class AssetInkWebHandler(SimpleHTTPRequestHandler):
         if not self.quiet:
             super().log_message(format, *args)
 
+    def end_headers(self) -> None:
+        if getattr(self.server, "studio", None):
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("X-Content-Type-Options", "nosniff")
+        super().end_headers()
+
+    def do_POST(self) -> None:
+        from .studio.http import handle
+        handle(self)
+
     def do_GET(self) -> None:
+        if self.path.startswith("/studio/"):
+            from .studio.http import handle
+            handle(self)
+            return
         parsed = urlparse(self.path)
         path = parsed.path
         if path in ("/api-probe", "/api-probe/"):
@@ -276,10 +290,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=4173)
     default_dir = str(REPO_ROOT / "web") if (REPO_ROOT / "web").is_dir() else str(REPO_ROOT)
     parser.add_argument("--directory", default=default_dir)
+    parser.add_argument("--gpu-project", help="Enable the local Studio A100 controller for this GCP project")
+    parser.add_argument("--gpu-max-minutes", type=int, default=720, help="Cloud stop limit (1–720)")
     args = parser.parse_args(argv)
+    if args.gpu_project and (args.host != "127.0.0.1" or Path(args.directory).resolve() != REPO_ROOT / "web"):
+        parser.error("GPU control requires 127.0.0.1 and the bundled web directory")
 
     handler_cls: Any = functools.partial(AssetInkWebHandler, directory=args.directory)
     server = AssetInkWebServer((args.host, args.port), handler_cls)
+    if args.gpu_project:
+        from .studio.session import Session
+        server.studio = Session(args.gpu_project, args.gpu_max_minutes)
     actual_host, actual_port = server.server_address[:2]
     print(
         json.dumps(
@@ -297,6 +318,8 @@ def main(argv: list[str] | None = None) -> int:
         pass
     finally:
         server.server_close()
+        if args.gpu_project:
+            server.studio.close()
     return 0
 
 

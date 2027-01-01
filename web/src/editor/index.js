@@ -7,6 +7,7 @@ import { ConnectionManager } from './connectionManager.js';
 import { AutoPreviewScheduler } from './autoPreviewScheduler.js';
 import { LassoTool, mountLassoToolButton } from './lassoTool.js';
 import { ManualFinishController } from './manualFinishController.js';
+import { mountStudio } from './studioSession.js';
 import { mountEditorPanels } from './connectionPanel.js';
 
 export {
@@ -91,6 +92,15 @@ export function initEditorConnection(app, options = {}) {
     root,
   });
 
+  // A bookmark can open the controls, but never start a paid session.
+  if (new URLSearchParams(root?.location?.search).get('panel') === 'ai') {
+    app.setStudioTab?.('ai', { openSidebar: true, toggleIfSame: false, reason: 'ai-bookmark' });
+  }
+
+  const unmountStudio = mountStudio({
+    panel: panels.panelEl, manager, autoPreview, layerStore: app.layerStore,
+  });
+
   const handle = {
     manager,
     autoPreview,
@@ -99,6 +109,7 @@ export function initEditorConnection(app, options = {}) {
     lassoButton,
     panels,
     destroy() {
+      unmountStudio();
       manualFinish.destroy();
       lassoButton.destroy();
       lassoTool.destroy();

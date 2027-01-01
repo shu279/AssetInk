@@ -493,7 +493,7 @@ export class AutoPreviewScheduler {
    * Evaluate all layers (1..MAX_LAYERS) and dispatch auto-preview requests ONLY for
    * enabled layers whose drawing or relevant settings changed since last preview.
    */
-  tick({ reason = 'interval', forceLayers = false } = {}) {
+  tick({ reason = 'interval', forceLayers = false, onlyLayer = null } = {}) {
     if (this._destroyed) {
       return { reason, dispatched: [], skipped: [{ reason: 'destroyed' }], promises: [] };
     }
@@ -517,6 +517,7 @@ export class AutoPreviewScheduler {
     for (const layer of this._layerStore.getLayers()) {
       const tracker = this._getOrCreateTracker(layer);
 
+      if (onlyLayer && (onlyLayer !== layer.id || layer.editRevision === 0)) continue;
       if (!layer.autoPreviewEnabled) {
         this._counters.skipped_layer_off += 1;
         skipped.push({ layerId: layer.id, reason: 'layer_auto_preview_off' });

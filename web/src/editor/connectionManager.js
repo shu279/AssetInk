@@ -278,14 +278,17 @@ export class ConnectionManager {
   _persistState() {
     if (!this._storage) return;
     try {
+      // The Studio tunnel only exists for a live session. Don't leave its URL
+      // selected in other tabs or on the next launch after the tab is closed.
+      const selected = this.getSelectedServer();
       const safePayload = {
-        servers: this._servers.map((s) => ({
+        servers: this._servers.filter(s => !s.transient).map((s) => ({
           id: s.id,
           name: s.name,
           url: s.url,
           kindHint: s.kindHint,
         })),
-        selectedServerId: this.selectedServerId,
+        selectedServerId: selected?.transient ? selected.previousId : this.selectedServerId,
         autoPreviewPaused: this.autoPreviewPaused,
       };
       this._storage.setItem(this._storageKey, JSON.stringify(safePayload));
@@ -444,7 +447,7 @@ export class ConnectionManager {
   /**
    * Register a new server URL (validated, normalized, and free of credentials).
    */
-  registerServer({ name = '', url, kindHint = 'custom', select = false }) {
+  registerServer({ name = '', url, kindHint = 'custom', select = false, transient = false }) {
     const normalizedUrl = normalizeServerUrl(url);
     const duplicate = this._servers.find((s) => s.url === normalizedUrl);
     if (duplicate) {
@@ -468,6 +471,10 @@ export class ConnectionManager {
           : 'custom',
     };
 
+    if (transient) {
+      profile.transient = true;
+      profile.previousId = this.selectedServerId;
+    }
     this._servers.push(profile);
     if (!this.selectedServerId || select) {
       if (this.selectedServerId && this.selectedServerId !== profile.id) {
