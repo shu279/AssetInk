@@ -182,6 +182,26 @@ test('CSS stylesheets have balanced braces and zero brittle calc(100vh - <px>) r
   }
 });
 
+test('Floating studio controls keep their icons opaque and respect reduced transparency', () => {
+  const rules = parseCssRules(readText(STYLES_CSS_PATH));
+  const style = selector => getEffectiveDeclarations(rules, selector);
+  assert.equal(style('.app-shell').get('background'), 'var(--bg-stage)');
+  assert.equal(style('.sidebar .panel').get('border'), '0');
+  assert.equal(style('.sidebar .panel').get('background'), 'transparent');
+  for (const selector of ['.tool-rail', '.studio-dock-rail', '.sidebar']) {
+    const group = style(selector);
+    assert.equal(group.get('align-self'), 'flex-start', selector);
+    assert.equal(group.get('background'), 'var(--studio-glass)', selector);
+    assert.equal(group.get('backdrop-filter'), 'var(--studio-blur)', selector);
+    assert.equal(group.has('opacity'), false, selector);
+    assert.equal(group.get('overflow-y'), 'auto', selector);
+  }
+  const reduced = rules.filter(r => r.media === '(prefers-reduced-transparency: reduce)');
+  const fallback = getEffectiveDeclarations(reduced.map(r => ({ ...r, media: null })), '.app-shell');
+  assert.equal(fallback.get('--studio-blur'), 'none');
+  assert.match(fallback.get('--studio-glass'), /^#[a-f0-9]{6}$/i);
+});
+
 test('Core layout CSS invariants (.app-shell, .topbar, .workspace, .tool-rail, .sidebar, .diagnostics-panel)', () => {
   const combinedRules = [
     ...parseCssRules(readText(STYLES_CSS_PATH)),
@@ -326,7 +346,7 @@ test('Responsive media queries cover Sidecar (1069x744) and narrow windows (1024
       assert.ok(stageW >= 700, `${vp.name}: canvas stage width (${stageW}px) should stay spacious (>= 700px)`);
     }
 
-    // The tool rail spans the full height below the toolbar.
+    // Short tool groups fit below the toolbar without vertical scrolling.
     const toolBtnH = parsePx(toolBtn.get('min-height'), 36);
     const railGap = parsePx(toolRail.get('gap'), 4);
     const estimatedTopbarTwoRows = 80;

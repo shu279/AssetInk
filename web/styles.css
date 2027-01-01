@@ -58,6 +58,12 @@ body {
 }
 
 .app-shell {
+  --studio-inset: clamp(7px, 0.8vw, 12px);
+  --studio-glass: linear-gradient(145deg, rgb(255 255 255 / 60%), rgb(244 248 255 / 36%));
+  --studio-blur: blur(22px) saturate(140%);
+  --studio-drawer: rgb(236 240 248 / 78%);
+  --studio-shadow: 0 2px 4px rgb(23 39 72 / 6%), 0 6px 18px rgb(23 39 72 / 8%);
+  background: var(--bg-stage);
   display: flex;
   flex-direction: column;
   width: 100%;
@@ -69,7 +75,15 @@ body {
   -webkit-user-select: none;
 }
 
-/* Photoshop-inspired Slim Top Action & Options Bar */
+@media (prefers-reduced-transparency: reduce) {
+  .app-shell {
+    --studio-glass: #f7f9fc;
+    --studio-blur: none;
+    --studio-drawer: #f7f9fc;
+  }
+}
+
+/* Top action groups share the canvas surround. */
 .topbar {
   position: relative;
   display: flex;
@@ -80,10 +94,7 @@ body {
   gap: 5px 8px;
   height: auto;
   min-height: 42px;
-  padding: 5px 10px;
-  background: var(--bg-surface);
-  border-bottom: 1px solid var(--border);
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+  padding: var(--studio-inset) var(--studio-inset) 2px;
   overflow: visible;
   max-width: 100%;
   z-index: 20;
@@ -262,10 +273,8 @@ button.project-title:hover {
 }
 
 .topbar-transform-actions {
-  padding: 2px 4px;
-  border-radius: 7px;
-  background: var(--bg-panel);
-  border: 1px solid var(--border);
+  padding: 3px 5px;
+  border-radius: 14px;
 }
 
 .topbar-actions.is-hidden,
@@ -428,21 +437,67 @@ button.project-title:hover {
   overflow: hidden;
 }
 
-/* Photoshop-inspired Narrow Left Vertical Tool Rail */
+/* The tool groups share one translucent surface each. Keep the icons at full opacity. */
+.topbar-actions,
+.topbar-utilities,
+.topbar-transform-actions,
+.tool-rail,
+.studio-dock-rail,
+.sidebar {
+  background: var(--studio-glass);
+  box-shadow: var(--studio-shadow);
+  -webkit-backdrop-filter: var(--studio-blur);
+  backdrop-filter: var(--studio-blur);
+}
+
+.topbar-actions,
+.topbar-utilities {
+  border-radius: 14px;
+  padding: 3px;
+  box-shadow: 0 2px 7px rgb(23 39 72 / 7%);
+}
+
+:is(.topbar-actions, .topbar-utilities) :where(.btn-icon, .editor-status-pill) {
+  background: transparent;
+  border-color: transparent;
+}
+
+.topbar .btn-icon:not(.btn-help-circle) {
+  border-radius: 10px;
+}
+
+.topbar .btn-divider {
+  background: rgb(48 65 93 / 16%);
+}
+
+/* Compact rails and inspector. Only long groups need to scroll. */
+.tool-rail,
+.studio-dock-rail,
+.sidebar {
+  align-self: flex-start;
+  margin-block: var(--studio-inset);
+  max-height: calc(100% - 2 * var(--studio-inset));
+  border-radius: 16px;
+}
+
+.tool-rail,
+.studio-dock-rail {
+  overscroll-behavior: contain;
+}
+
 .tool-rail {
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 4px;
   width: var(--tool-rail-width);
-  padding: 8px 5px;
-  background: var(--bg-surface);
-  border-right: 1px solid var(--border);
+  margin-left: var(--studio-inset);
+  padding: 6px 5px;
+  z-index: 1;
   flex-shrink: 0;
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  overscroll-behavior: contain;
   scrollbar-width: thin;
 }
 
@@ -454,10 +509,10 @@ button.project-title:hover {
   width: 36px;
   min-height: 36px;
   padding: 0;
-  border-radius: 7px;
-  border: 1px solid transparent;
+  border-radius: 11px;
+  border: 0;
   background: transparent;
-  color: var(--text-muted);
+  color: #48566e;
   font: inherit;
   cursor: pointer;
   flex-shrink: 0;
@@ -479,26 +534,17 @@ button.project-title:hover {
   cursor: not-allowed;
 }
 
-.tool-btn:hover:not(:disabled) {
-  background: var(--bg-surface-2);
+.tool-btn:hover:not(:disabled, .is-active),
+.studio-dock-btn:hover:not(.is-active) {
+  background: rgb(56 75 110 / 9%);
   color: var(--text);
 }
 
-.tool-btn.is-active {
-  background: var(--accent-soft);
-  border-color: rgba(37, 99, 235, 0.35);
-  color: var(--accent-hover);
-}
-
-.tool-btn.is-active::before {
-  content: "";
-  position: absolute;
-  left: -5px;
-  top: 7px;
-  bottom: 7px;
-  width: 3px;
-  border-radius: 0 3px 3px 0;
-  background: var(--accent);
+.tool-btn.is-active,
+.studio-dock-btn.is-active {
+  background: linear-gradient(155deg, rgb(57 122 255 / 96%), rgb(35 86 224 / 96%));
+  box-shadow: 0 2px 6px rgb(35 86 224 / 20%);
+  color: #fff;
 }
 
 /* Center Light Neutral Studio Artboard Stage */
@@ -605,11 +651,13 @@ button.project-title:hover {
 
 /* Right Studio Inspector Sidebar */
 .sidebar {
+  --bg-surface: rgb(255 255 255 / 48%);
+  --border: rgb(64 86 125 / 11%);
+  --border-strong: rgb(64 86 125 / 22%);
   width: var(--sidebar-width);
   flex-shrink: 0;
   min-height: 0;
-  background: var(--bg-surface);
-  border-left: 1px solid var(--border);
+  z-index: 2;
   overflow-y: auto;
   overflow-x: hidden;
   overscroll-behavior: contain;
@@ -624,13 +672,18 @@ button.project-title:hover {
   display: none;
 }
 
+.sidebar .panel {
+  border: 0;
+  background: transparent;
+  padding: 3px 6px 6px;
+}
+
 .studio-sidebar-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 2px 4px 6px;
-  border-bottom: 1px solid var(--border);
+  padding: 4px 6px 0;
   flex-shrink: 0;
 }
 
@@ -681,16 +734,15 @@ button.project-title:hover {
   display: none;
 }
 
-/* Far-Right Photoshop Vertical Studio Icon Dock */
+/* Studio tab rail */
 .studio-dock-rail {
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 4px;
   width: var(--studio-dock-width);
-  padding: 8px 4px;
-  background: var(--bg-surface);
-  border-left: 1px solid var(--border);
+  margin-inline: var(--studio-inset);
+  padding: 5px 4px;
   flex-shrink: 0;
   min-height: 0;
   overflow-y: auto;
@@ -707,35 +759,13 @@ button.project-title:hover {
   width: 32px;
   height: 32px;
   padding: 0;
-  border-radius: 7px;
-  border: 1px solid transparent;
+  border-radius: 11px;
+  border: 0;
   background: transparent;
-  color: var(--text-muted);
+  color: #48566e;
   cursor: pointer;
   flex-shrink: 0;
   transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
-}
-
-.studio-dock-btn:hover {
-  background: var(--bg-surface-2);
-  color: var(--text);
-}
-
-.studio-dock-btn.is-active {
-  background: var(--accent-soft);
-  border-color: rgba(37, 99, 235, 0.35);
-  color: var(--accent-hover);
-}
-
-.studio-dock-btn.is-active::after {
-  content: "";
-  position: absolute;
-  right: -4px;
-  top: 6px;
-  bottom: 6px;
-  width: 3px;
-  border-radius: 3px 0 0 3px;
-  background: var(--accent);
 }
 
 .dock-mini-badge {
@@ -914,7 +944,9 @@ button.project-title:hover {
   font-size: 20px;
   line-height: 1;
   color: var(--accent);
-  border: 1px dashed var(--border-strong);
+  background: rgb(65 94 144 / 5%);
+  border: 1px solid transparent;
+  border-radius: 9px;
 }
 
 .list-add-btn:hover:not(:disabled) {
@@ -1420,7 +1452,6 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
 @media (max-width: 1200px) {
   .topbar {
     justify-content: flex-start;
-    padding: 4px 8px;
     gap: 4px 6px;
   }
 
@@ -1516,19 +1547,18 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   .sidebar {
     position: absolute;
     top: 0;
-    right: var(--studio-dock-width);
-    bottom: 0;
+    right: calc(var(--studio-dock-width) + 2 * var(--studio-inset));
     width: min(276px, calc(100vw - var(--tool-rail-width) - var(--studio-dock-width) - 10px));
     max-width: calc(100vw - var(--studio-dock-width) - 10px);
     z-index: 30;
-    box-shadow: -10px 0 32px rgba(15, 23, 42, 0.16);
+    background-color: var(--studio-drawer);
   }
 
   .sidebar-backdrop {
     display: block;
     position: absolute;
     inset: 0;
-    background: rgba(15, 23, 42, 0.24);
+    background: rgb(20 35 65 / 14%);
     z-index: 25;
   }
 
@@ -1544,7 +1574,6 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   }
 
   .topbar {
-    padding: 4px 6px;
     gap: 4px 5px;
   }
 
@@ -1585,6 +1614,27 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
 }
 
 @media (max-height: 760px) {
+  .sidebar {
+    gap: 5px;
+  }
+
+  .studio-sidebar-header {
+    padding-top: 2px;
+  }
+
+  .sidebar .material-editor,
+  #brush-panel {
+    gap: 6px;
+  }
+
+  .sidebar .material-editor {
+    padding-top: 5px;
+  }
+
+  .material-editor .control-block {
+    gap: 3px;
+  }
+
   .tool-rail {
     padding: 6px 4px;
     gap: 4px;
@@ -1663,21 +1713,25 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   align-items: center;
   gap: 6px;
   padding: 5px 6px;
-  border-radius: 7px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: rgb(63 84 119 / 5%);
+  border: 1px solid transparent;
   cursor: pointer;
   transition: background 0.12s ease, border-color 0.12s ease;
 }
 
 .layer-item:hover {
-  border-color: var(--border-strong);
-  background: #f9fafc;
+  background: rgb(56 75 110 / 9%);
 }
 
 .layer-item.is-active {
-  background: var(--accent-soft);
-  border-color: rgba(37, 99, 235, 0.42);
+  background: rgb(48 110 245 / 14%);
+  color: #193e93;
+}
+
+.layer-item .btn-icon:not(:hover) {
+  background: transparent;
+  border-color: transparent;
 }
 
 .layer-item.is-hidden-layer .layer-info {
@@ -1870,20 +1924,20 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   align-items: center;
   gap: 7px;
   padding: 7px;
-  border-radius: 7px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: rgb(63 84 119 / 5%);
+  border: 1px solid transparent;
   cursor: pointer;
   transition: border-color 0.12s ease, background 0.12s ease;
 }
 
 .material-item:hover {
-  border-color: var(--border-strong);
+  background: rgb(56 75 110 / 9%);
 }
 
 .material-item.is-active {
-  background: var(--accent-soft);
-  border-color: rgba(37, 99, 235, 0.42);
+  background: rgb(48 110 245 / 14%);
+  color: #193e93;
 }
 
 .material-delete-btn {
