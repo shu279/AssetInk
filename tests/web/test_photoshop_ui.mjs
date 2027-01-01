@@ -600,7 +600,6 @@ test('All primary topbar, tool-rail, studio-dock, and extension icon buttons car
       'tool-rect-select',
       'tool-lasso',
       'btn-lasso-delete',
-      'btn-lasso-clear',
       'editor-btn-topbar-pause',
       'editor-btn-topbar-stop',
       'dock-tab-essentials',
@@ -632,6 +631,12 @@ test('All primary topbar, tool-rail, studio-dock, and extension icon buttons car
         `Button #${id} must not leave a duplicate native title attribute alongside custom tooltip`
       );
     }
+
+    assert.equal(
+      doc.getElementById('btn-lasso-clear'),
+      null,
+      'Clear Selection button (#btn-lasso-clear) must not be mounted in the tool rail (Issue #71)'
+    );
 
     // Also verify status pill and zoom-reset have rich tooltip metadata
     for (const id of ['btn-zoom-reset', 'editor-topbar-status']) {

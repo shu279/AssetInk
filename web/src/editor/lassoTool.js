@@ -13,7 +13,7 @@
  *   from `materials[]`.
  * - Switching from Rect/Lasso (`M`/`L`) to Paint Bucket (`G`), Brush (`B`), Eraser (`E`), or Pan (`H`)
  *   preserves the active selection mask so Paint Bucket fills or partial AI finishes work seamlessly.
- * - Supports Photoshop deselect (`Cmd+D` / `Ctrl+D`), `Esc`, and `#btn-lasso-clear`.
+ * - Supports Photoshop deselect (`Cmd+D` / `Ctrl+D`), `Esc`, and single tap/click on canvas.
  */
 
 import { decodePngBase64 } from '../canvas/layerStore.js';
@@ -25,6 +25,9 @@ export const SELECTION_MODES = Object.freeze({
   LASSO: 'lasso',
   RECT: 'rect',
 });
+
+export const TAP_DRAG_THRESHOLD_PX = 3;
+const TAP_DRAG_THRESHOLD_SQ = TAP_DRAG_THRESHOLD_PX * TAP_DRAG_THRESHOLD_PX;
 
 function defaultCreateCanvas(width, height) {
   const canvas = document.createElement('canvas');
@@ -271,6 +274,8 @@ export class LassoTool {
 
     this.points = [];
     this._prevPointsBeforeTrace = null;
+    this._pointerDownClient = null;
+    this._maxScreenDragDistSq = 0;
     this._rectStart = null;
     this._rectCurrent = null;
     this._rectConstrainSquare = false;
@@ -529,6 +534,17 @@ export class LassoTool {
     return true;
   }
 
+  _recordScreenDrag(clientX, clientY) {
+    if (!this._pointerDownClient) return;
+    if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return;
+    const dx = clientX - this._pointerDownClient.x;
+    const dy = clientY - this._pointerDownClient.y;
+    const d2 = dx * dx + dy * dy;
+    if (d2 > this._maxScreenDragDistSq) {
+      this._maxScreenDragDistSq = d2;
+    }
+  }
+
   _handlePointerDown(e) {
     if (!this._shouldInterceptPointer(e)) return;
     if (e.pointerType === 'mouse' && e.button !== 0) return;
@@ -541,6 +557,11 @@ export class LassoTool {
 
     const pt = this._engine.screenToCanvas(e.clientX, e.clientY);
     this._prevPointsBeforeTrace = this.points.map((p) => ({ x: p.x, y: p.y }));
+    this._pointerDownClient =
+      Number.isFinite(e.clientX) && Number.isFinite(e.clientY)
+        ? { x: e.clientX, y: e.clientY }
+        : null;
+    this._maxScreenDragDistSq = 0;
     this.isTracing = true;
     this._activePointerId = e.pointerId;
 
@@ -576,6 +597,9 @@ export class LassoTool {
     e.stopPropagation();
 
     const samples = extractCoalesced(e);
+    for (const sample of samples) {
+      this._recordScreenDrag(sample.clientX, sample.clientY);
+    }
     if (this.mode === SELECTION_MODES.RECT) {
       const last = samples[samples.length - 1];
       const pt = this._engine.screenToCanvas(last.clientX, last.clientY);
@@ -609,11 +633,32 @@ export class LassoTool {
     e.preventDefault();
     e.stopPropagation();
 
+    this._recordScreenDrag(e.clientX, e.clientY);
+    const isSingleTap = Boolean(
+      this._pointerDownClient && this._maxScreenDragDistSq < TAP_DRAG_THRESHOLD_SQ
+    );
+    this._pointerDownClient = null;
+    this._maxScreenDragDistSq = 0;
+
     const pt = this._engine.screenToCanvas(e.clientX, e.clientY);
     const pid = this._activePointerId;
     this.isTracing = false;
     this._activePointerId = null;
     this._releaseCaptureSafe(pid);
+
+    if (isSingleTap) {
+      this._prevPointsBeforeTrace = null;
+      this._rectStart = null;
+      this._rectCurrent = null;
+      this._rectConstrainSquare = false;
+      this._liveRect = null;
+      const cleared = this.clearSelection();
+      if (!cleared) {
+        this._emitState();
+        this._engine.render();
+      }
+      return;
+    }
 
     if (this.mode === SELECTION_MODES.RECT) {
       this._rectCurrent = { x: pt.x, y: pt.y };
@@ -652,6 +697,8 @@ export class LassoTool {
     const pid = this._activePointerId;
     const prevPoints = this._prevPointsBeforeTrace;
     this._prevPointsBeforeTrace = null;
+    this._pointerDownClient = null;
+    this._maxScreenDragDistSq = 0;
     this.isTracing = false;
     this._activePointerId = null;
     this._releaseCaptureSafe(pid);
@@ -1101,7 +1148,7 @@ export class LassoTool {
 }
 
 /**
- * Mount the Rectangular Marquee (`M`), Freehand Lasso (`L`), and Clear Selection buttons
+ * Mount the Rectangular Marquee (`M`), Freehand Lasso (`L`), and Delete Selection buttons
  * into the `toolRail` extension slot.
  */
 export function mountLassoToolButton({ app, lassoTool, root = document }) {
@@ -1212,40 +1259,9 @@ export function mountLassoToolButton({ app, lassoTool, root = document }) {
   }
   btnDelete.appendChild(delSvg);
 
-  const btnClear = doc.createElement('button');
-  btnClear.id = 'btn-lasso-clear';
-  btnClear.className = 'btn btn-icon btn-xs btn-subtle editor-lasso-clear-btn';
-  btnClear.type = 'button';
-  btnClear.disabled = true;
-  setTooltipAttrs(btnClear, {
-    title: 'Clear Selection',
-    desc: 'Deselect the current marquee or lasso selection mask',
-    disabledDesc: 'No active selection to clear',
-    shortcut: '⌘D',
-    placement: 'right',
-  });
-
-  const clearSvg = doc.createElementNS(svgNS, 'svg');
-  clearSvg.setAttribute('viewBox', '0 0 24 24');
-  clearSvg.setAttribute('width', '14');
-  clearSvg.setAttribute('height', '14');
-  clearSvg.setAttribute('fill', 'none');
-  clearSvg.setAttribute('stroke', 'currentColor');
-  clearSvg.setAttribute('stroke-width', '2');
-  clearSvg.setAttribute('stroke-linecap', 'round');
-  clearSvg.setAttribute('aria-hidden', 'true');
-  const clearP1 = doc.createElementNS(svgNS, 'path');
-  clearP1.setAttribute('d', 'M18 6L6 18');
-  const clearP2 = doc.createElementNS(svgNS, 'path');
-  clearP2.setAttribute('d', 'M6 6l12 12');
-  clearSvg.appendChild(clearP1);
-  clearSvg.appendChild(clearP2);
-  btnClear.appendChild(clearSvg);
-
   wrap.appendChild(btnRect);
   wrap.appendChild(btnLasso);
   wrap.appendChild(btnDelete);
-  wrap.appendChild(btnClear);
 
   btnRect.addEventListener('click', () => {
     lassoTool.toggle(SELECTION_MODES.RECT);
@@ -1262,10 +1278,6 @@ export function mountLassoToolButton({ app, lassoTool, root = document }) {
     }
   });
 
-  btnClear.addEventListener('click', () => {
-    lassoTool.clearSelection();
-  });
-
   function syncRailHighlight(st) {
     const isRectActive = Boolean(st.active && st.mode === SELECTION_MODES.RECT);
     const isLassoActive = Boolean(st.active && st.mode === SELECTION_MODES.LASSO);
@@ -1275,7 +1287,6 @@ export function mountLassoToolButton({ app, lassoTool, root = document }) {
     btnLasso.classList.toggle('is-active', isLassoActive);
     btnLasso.setAttribute('aria-pressed', String(isLassoActive));
     btnDelete.disabled = !st.hasSelection;
-    btnClear.disabled = !st.hasSelection;
 
     if (root && typeof root.querySelectorAll === 'function') {
       const coreButtons = root.querySelectorAll('.tool-btn[data-tool]');
@@ -1311,7 +1322,6 @@ export function mountLassoToolButton({ app, lassoTool, root = document }) {
     btnRect,
     btnLasso,
     btnDelete,
-    btnClear,
     destroy() {
       unsub();
       if (unsubEngineState) unsubEngineState();
