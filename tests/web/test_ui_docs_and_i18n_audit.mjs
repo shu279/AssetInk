@@ -757,7 +757,7 @@ test('web/help.html documents current main tools, Studio tabs, #153-#172 UI upda
     'without dragging to deselect',
     'Brush controls are grouped inside <strong>Palette</strong>',
     '<strong>Diagnostics</strong>',
-    'at the bottom of <strong>Brush &amp; Fill</strong>',
+    'at the bottom of <strong>Palette</strong>',
     // Studio tabs (#143)
     '<strong>Palette Tab</strong>',
     'Layers Tab',
