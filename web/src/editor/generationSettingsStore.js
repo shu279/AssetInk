@@ -1,19 +1,23 @@
 /**
- * Reactive Generation Settings Store for AssetInk (Issues #74 & #77).
+ * Reactive Generation Settings Store for AssetInk (Issues #74, #76, #77 & #86).
  *
  * Manages user-adjustable generation `settings.strength` (how strongly AI reshapes/details
- * vs preserves the original drawing) and opt-in `settings.interior_alpha_mode` (interior
- * material translucency for lace openwork and tinted glass), strictly separate from
- * Reference Image style `weight`.
+ * vs preserves the original drawing), opt-in `settings.interior_alpha_mode` (interior
+ * material translucency for lace openwork and tinted glass), opt-in
+ * `settings.crop_detail_mode` (small-region crop-upscale detail refinement), and opt-in
+ * `settings.synthesis_mode` (standard regional img2img vs layout-guided per-object
+ * synthesis), strictly separate from Reference Image style `weight`.
  *
  * Guarantees:
  * - `strengthOverride === null` means Default mode (omits `settings.strength` so the server
  *   applies `modes.<mode>.defaults.strength`, while exposing the exact resolved default value
  *   and live `effective_steps = Math.floor(steps * strength)`).
- * - `interiorAlphaMode === 'preserve'` is the default (omits `settings.interior_alpha_mode`
+ * - `interiorAlphaMode === 'preserve'`, `cropDetailMode === 'off'`, and
+ *   `synthesisMode === 'standard'` are defaults (omitted from `POST /generate` `settings`
  *   so requests stay byte-compatible with existing tests and older servers).
- * - Automatically syncs `modes.<mode>.defaults`, `modes.<mode>.limits.strength`, and
- *   `features.interior_alpha_translucency` from `ConnectionManager.capabilities` with clean
+ * - Automatically syncs `modes.<mode>.defaults`, `modes.<mode>.limits.strength`,
+ *   `features.interior_alpha_translucency`, `features.crop_detail_refinement`, and
+ *   `features.layout_guided_synthesis` from `ConnectionManager.capabilities` with clean
  *   offline fallbacks.
  * - Clamps custom overrides strictly to server-supported `limits.strength` bounds per mode.
  * - Clean JSON round-trip (`toJSON` / `fromJSON`) for `.assetink.json` persistence.
@@ -29,6 +33,12 @@ export const VALID_INTERIOR_ALPHA_MODES = Object.freeze([
   'tinted_glass',
 ]);
 export const DEFAULT_INTERIOR_ALPHA_MODE = 'preserve';
+
+export const VALID_CROP_DETAIL_MODES = Object.freeze(['off', 'auto', 'force']);
+export const DEFAULT_CROP_DETAIL_MODE = 'off';
+
+export const VALID_SYNTHESIS_MODES = Object.freeze(['standard', 'layout_guided']);
+export const DEFAULT_SYNTHESIS_MODE = 'standard';
 
 export const VALID_PREVIEW_MODES = Object.freeze([
   'poll_5s',
@@ -160,6 +170,54 @@ function normalizeInteriorAlphaMode(mode) {
   return VALID_INTERIOR_ALPHA_MODES.includes(trimmed) ? trimmed : null;
 }
 
+function extractSupportsCropDetail(capabilities) {
+  if (!capabilities || typeof capabilities !== 'object') {
+    return false;
+  }
+  if (capabilities.features && typeof capabilities.features === 'object') {
+    if (capabilities.features.crop_detail_refinement === true) {
+      return true;
+    }
+    if (capabilities.features.crop_detail_refinement === false) {
+      return false;
+    }
+  }
+  return (
+    Array.isArray(capabilities.crop_detail_modes) &&
+    capabilities.crop_detail_modes.some((m) => m === 'auto' || m === 'force')
+  );
+}
+
+function normalizeCropDetailMode(mode) {
+  if (typeof mode !== 'string') return null;
+  const trimmed = mode.trim();
+  return VALID_CROP_DETAIL_MODES.includes(trimmed) ? trimmed : null;
+}
+
+function extractSupportsLayoutGuidedSynthesis(capabilities) {
+  if (!capabilities || typeof capabilities !== 'object') {
+    return false;
+  }
+  if (capabilities.features && typeof capabilities.features === 'object') {
+    if (capabilities.features.layout_guided_synthesis === true) {
+      return true;
+    }
+    if (capabilities.features.layout_guided_synthesis === false) {
+      return false;
+    }
+  }
+  return (
+    Array.isArray(capabilities.synthesis_modes) &&
+    capabilities.synthesis_modes.includes('layout_guided')
+  );
+}
+
+function normalizeSynthesisMode(mode) {
+  if (typeof mode !== 'string') return null;
+  const trimmed = mode.trim();
+  return VALID_SYNTHESIS_MODES.includes(trimmed) ? trimmed : null;
+}
+
 function extractSupportsStreamDiffusion(capabilities) {
   if (!capabilities || typeof capabilities !== 'object') {
     return false;
@@ -195,10 +253,14 @@ export class GenerationSettingsStore {
     capabilities = null,
     strengthOverride = null,
     interiorAlphaMode = DEFAULT_INTERIOR_ALPHA_MODE,
+    cropDetailMode = DEFAULT_CROP_DETAIL_MODE,
+    synthesisMode = DEFAULT_SYNTHESIS_MODE,
     previewMode = DEFAULT_PREVIEW_MODE,
   } = {}) {
     this.strengthOverride = null;
     this.interiorAlphaMode = DEFAULT_INTERIOR_ALPHA_MODE;
+    this.cropDetailMode = DEFAULT_CROP_DETAIL_MODE;
+    this.synthesisMode = DEFAULT_SYNTHESIS_MODE;
     this.previewMode = DEFAULT_PREVIEW_MODE;
     this.version = 0;
     this._capabilities = null;
@@ -221,6 +283,12 @@ export class GenerationSettingsStore {
     }
     if (interiorAlphaMode !== null && interiorAlphaMode !== undefined) {
       this.setInteriorAlphaMode(interiorAlphaMode, { silent: true });
+    }
+    if (cropDetailMode !== null && cropDetailMode !== undefined) {
+      this.setCropDetailMode(cropDetailMode, { silent: true });
+    }
+    if (synthesisMode !== null && synthesisMode !== undefined) {
+      this.setSynthesisMode(synthesisMode, { silent: true });
     }
     if (previewMode !== null && previewMode !== undefined) {
       this.setPreviewMode(previewMode, { silent: true });
@@ -261,11 +329,17 @@ export class GenerationSettingsStore {
     const nextHasCaps = Boolean(nextCaps);
     const prevSupportsInteriorAlpha = extractSupportsInteriorAlpha(this._capabilities);
     const nextSupportsInteriorAlpha = extractSupportsInteriorAlpha(nextCaps);
+    const prevSupportsCropDetail = extractSupportsCropDetail(this._capabilities);
+    const nextSupportsCropDetail = extractSupportsCropDetail(nextCaps);
+    const prevSupportsLayoutGuided = extractSupportsLayoutGuidedSynthesis(this._capabilities);
+    const nextSupportsLayoutGuided = extractSupportsLayoutGuidedSynthesis(nextCaps);
     const prevSupportsStreamDiffusion = extractSupportsStreamDiffusion(this._capabilities);
     const nextSupportsStreamDiffusion = extractSupportsStreamDiffusion(nextCaps);
     const configsChanged =
       prevHasCaps !== nextHasCaps ||
       prevSupportsInteriorAlpha !== nextSupportsInteriorAlpha ||
+      prevSupportsCropDetail !== nextSupportsCropDetail ||
+      prevSupportsLayoutGuided !== nextSupportsLayoutGuided ||
       prevSupportsStreamDiffusion !== nextSupportsStreamDiffusion ||
       !modeConfigEqual(this._modeConfigs.preview, nextPreview) ||
       !modeConfigEqual(this._modeConfigs.finish, nextFinish);
@@ -297,9 +371,13 @@ export class GenerationSettingsStore {
         capabilitiesChanged: configsChanged,
         strengthChanged,
         interiorAlphaChanged: false,
+        cropDetailChanged: false,
+        synthesisModeChanged: false,
         previewModeChanged: false,
         strengthOverride: this.strengthOverride,
         interiorAlphaMode: this.interiorAlphaMode,
+        cropDetailMode: this.cropDetailMode,
+        synthesisMode: this.synthesisMode,
         previewMode: this.previewMode,
       });
     }
@@ -360,9 +438,13 @@ export class GenerationSettingsStore {
         capabilitiesChanged: false,
         strengthChanged: true,
         interiorAlphaChanged: false,
+        cropDetailChanged: false,
+        synthesisModeChanged: false,
         previewModeChanged: false,
         strengthOverride: this.strengthOverride,
         interiorAlphaMode: this.interiorAlphaMode,
+        cropDetailMode: this.cropDetailMode,
+        synthesisMode: this.synthesisMode,
         previewMode: this.previewMode,
       });
     }
@@ -385,9 +467,13 @@ export class GenerationSettingsStore {
         capabilitiesChanged: false,
         strengthChanged: true,
         interiorAlphaChanged: false,
+        cropDetailChanged: false,
+        synthesisModeChanged: false,
         previewModeChanged: false,
         strengthOverride: null,
         interiorAlphaMode: this.interiorAlphaMode,
+        cropDetailMode: this.cropDetailMode,
+        synthesisMode: this.synthesisMode,
         previewMode: this.previewMode,
       });
     }
@@ -426,9 +512,13 @@ export class GenerationSettingsStore {
         capabilitiesChanged: false,
         strengthChanged: false,
         interiorAlphaChanged: true,
+        cropDetailChanged: false,
+        synthesisModeChanged: false,
         previewModeChanged: false,
         strengthOverride: this.strengthOverride,
         interiorAlphaMode: this.interiorAlphaMode,
+        cropDetailMode: this.cropDetailMode,
+        synthesisMode: this.synthesisMode,
         previewMode: this.previewMode,
       });
     }
@@ -451,13 +541,165 @@ export class GenerationSettingsStore {
         capabilitiesChanged: false,
         strengthChanged: false,
         interiorAlphaChanged: true,
+        cropDetailChanged: false,
+        synthesisModeChanged: false,
         previewModeChanged: false,
         strengthOverride: this.strengthOverride,
         interiorAlphaMode: this.interiorAlphaMode,
+        cropDetailMode: this.cropDetailMode,
+        synthesisMode: this.synthesisMode,
         previewMode: this.previewMode,
       });
     }
     return this.interiorAlphaMode;
+  }
+
+  getCropDetailMode() {
+    return this.cropDetailMode;
+  }
+
+  supportsCropDetail() {
+    return extractSupportsCropDetail(this._capabilities);
+  }
+
+  /**
+   * Set the opt-in Small-Region Detail mode (`off` | `auto` | `force`).
+   * Passing null/undefined/'' resets back to `'off'`. Invalid values are ignored.
+   */
+  setCropDetailMode(mode, { silent = false } = {}) {
+    if (this._destroyed) return this.cropDetailMode;
+    if (mode === null || mode === undefined || mode === '') {
+      return this.resetCropDetailMode({ silent });
+    }
+    const normalized = normalizeCropDetailMode(mode);
+    if (!normalized) {
+      return this.cropDetailMode;
+    }
+    if (this.cropDetailMode === normalized) {
+      return this.cropDetailMode;
+    }
+    this.cropDetailMode = normalized;
+    this.version += 1;
+    if (!silent) {
+      this._emit({
+        type: 'crop_detail:change',
+        capabilitiesChanged: false,
+        strengthChanged: false,
+        interiorAlphaChanged: false,
+        cropDetailChanged: true,
+        synthesisModeChanged: false,
+        previewModeChanged: false,
+        strengthOverride: this.strengthOverride,
+        interiorAlphaMode: this.interiorAlphaMode,
+        cropDetailMode: this.cropDetailMode,
+        synthesisMode: this.synthesisMode,
+        previewMode: this.previewMode,
+      });
+    }
+    return this.cropDetailMode;
+  }
+
+  /**
+   * Reset Small-Region Detail refinement back to `'off'` (default disabled).
+   */
+  resetCropDetailMode({ silent = false } = {}) {
+    if (this._destroyed) return this.cropDetailMode;
+    if (this.cropDetailMode === DEFAULT_CROP_DETAIL_MODE) {
+      return this.cropDetailMode;
+    }
+    this.cropDetailMode = DEFAULT_CROP_DETAIL_MODE;
+    this.version += 1;
+    if (!silent) {
+      this._emit({
+        type: 'crop_detail:reset',
+        capabilitiesChanged: false,
+        strengthChanged: false,
+        interiorAlphaChanged: false,
+        cropDetailChanged: true,
+        synthesisModeChanged: false,
+        previewModeChanged: false,
+        strengthOverride: this.strengthOverride,
+        interiorAlphaMode: this.interiorAlphaMode,
+        cropDetailMode: this.cropDetailMode,
+        synthesisMode: this.synthesisMode,
+        previewMode: this.previewMode,
+      });
+    }
+    return this.cropDetailMode;
+  }
+
+  getSynthesisMode() {
+    return this.synthesisMode;
+  }
+
+  supportsLayoutGuidedSynthesis() {
+    return extractSupportsLayoutGuidedSynthesis(this._capabilities);
+  }
+
+  /**
+   * Set the opt-in Synthesis Mode (`standard` | `layout_guided`).
+   * Passing null/undefined/'' resets back to `'standard'`. Invalid values are ignored.
+   */
+  setSynthesisMode(mode, { silent = false } = {}) {
+    if (this._destroyed) return this.synthesisMode;
+    if (mode === null || mode === undefined || mode === '') {
+      return this.resetSynthesisMode({ silent });
+    }
+    const normalized = normalizeSynthesisMode(mode);
+    if (!normalized) {
+      return this.synthesisMode;
+    }
+    if (this.synthesisMode === normalized) {
+      return this.synthesisMode;
+    }
+    this.synthesisMode = normalized;
+    this.version += 1;
+    if (!silent) {
+      this._emit({
+        type: 'synthesis_mode:change',
+        capabilitiesChanged: false,
+        strengthChanged: false,
+        interiorAlphaChanged: false,
+        cropDetailChanged: false,
+        synthesisModeChanged: true,
+        previewModeChanged: false,
+        strengthOverride: this.strengthOverride,
+        interiorAlphaMode: this.interiorAlphaMode,
+        cropDetailMode: this.cropDetailMode,
+        synthesisMode: this.synthesisMode,
+        previewMode: this.previewMode,
+      });
+    }
+    return this.synthesisMode;
+  }
+
+  /**
+   * Reset Synthesis Mode back to `'standard'` (default regional img2img).
+   */
+  resetSynthesisMode({ silent = false } = {}) {
+    if (this._destroyed) return this.synthesisMode;
+    if (this.synthesisMode === DEFAULT_SYNTHESIS_MODE) {
+      return this.synthesisMode;
+    }
+    this.synthesisMode = DEFAULT_SYNTHESIS_MODE;
+    this.version += 1;
+    if (!silent) {
+      this._emit({
+        type: 'synthesis_mode:reset',
+        capabilitiesChanged: false,
+        strengthChanged: false,
+        interiorAlphaChanged: false,
+        cropDetailChanged: false,
+        synthesisModeChanged: true,
+        previewModeChanged: false,
+        strengthOverride: this.strengthOverride,
+        interiorAlphaMode: this.interiorAlphaMode,
+        cropDetailMode: this.cropDetailMode,
+        synthesisMode: this.synthesisMode,
+        previewMode: this.previewMode,
+      });
+    }
+    return this.synthesisMode;
   }
 
   getPreviewMode() {
@@ -492,9 +734,13 @@ export class GenerationSettingsStore {
         capabilitiesChanged: false,
         strengthChanged: false,
         interiorAlphaChanged: false,
+        cropDetailChanged: false,
+        synthesisModeChanged: false,
         previewModeChanged: true,
         strengthOverride: this.strengthOverride,
         interiorAlphaMode: this.interiorAlphaMode,
+        cropDetailMode: this.cropDetailMode,
+        synthesisMode: this.synthesisMode,
         previewMode: this.previewMode,
       });
     }
@@ -517,9 +763,13 @@ export class GenerationSettingsStore {
         capabilitiesChanged: false,
         strengthChanged: false,
         interiorAlphaChanged: false,
+        cropDetailChanged: false,
+        synthesisModeChanged: false,
         previewModeChanged: true,
         strengthOverride: this.strengthOverride,
         interiorAlphaMode: this.interiorAlphaMode,
+        cropDetailMode: this.cropDetailMode,
+        synthesisMode: this.synthesisMode,
         previewMode: this.previewMode,
       });
     }
@@ -538,6 +788,34 @@ export class GenerationSettingsStore {
       return null;
     }
     return this.interiorAlphaMode;
+  }
+
+  /**
+   * Return `crop_detail_mode` to send in `POST /generate` `settings`, or `null` when
+   * in `'off'` default mode or connected to a server that does not advertise support.
+   */
+  getRequestCropDetailMode() {
+    if (this.cropDetailMode === DEFAULT_CROP_DETAIL_MODE) {
+      return null;
+    }
+    if (this._capabilities && !this.supportsCropDetail()) {
+      return null;
+    }
+    return this.cropDetailMode;
+  }
+
+  /**
+   * Return `synthesis_mode` to send in `POST /generate` `settings`, or `null` when
+   * in `'standard'` default mode or connected to a server that does not advertise support.
+   */
+  getRequestSynthesisMode() {
+    if (this.synthesisMode === DEFAULT_SYNTHESIS_MODE) {
+      return null;
+    }
+    if (this._capabilities && !this.supportsLayoutGuidedSynthesis()) {
+      return null;
+    }
+    return this.synthesisMode;
   }
 
   /**
@@ -564,8 +842,9 @@ export class GenerationSettingsStore {
   }
 
   /**
-   * Merge resolved generation strength and opt-in interior translucency mode into an optional
-   * caller-provided `settings` object without overriding explicit caller-supplied keys.
+   * Merge resolved generation strength and opt-in interior translucency, small-region detail,
+   * and synthesis modes into an optional caller-provided `settings` object without overriding
+   * explicit caller-supplied keys.
    * Returns `undefined` when all settings are in default/omitted state and no explicit settings
    * were provided, preserving 100% byte-compatibility with existing requests and older servers.
    */
@@ -573,6 +852,8 @@ export class GenerationSettingsStore {
     const hasExplicit = Boolean(explicitSettings && typeof explicitSettings === 'object');
     const reqStrength = this.getRequestStrength(mode);
     const reqInteriorAlpha = this.getRequestInteriorAlphaMode();
+    const reqCropDetail = this.getRequestCropDetailMode();
+    const reqSynthesisMode = this.getRequestSynthesisMode();
 
     if (hasExplicit) {
       const out = { ...explicitSettings };
@@ -582,10 +863,21 @@ export class GenerationSettingsStore {
       if (out.interior_alpha_mode === undefined && reqInteriorAlpha !== null) {
         out.interior_alpha_mode = reqInteriorAlpha;
       }
+      if (out.crop_detail_mode === undefined && reqCropDetail !== null) {
+        out.crop_detail_mode = reqCropDetail;
+      }
+      if (out.synthesis_mode === undefined && reqSynthesisMode !== null) {
+        out.synthesis_mode = reqSynthesisMode;
+      }
       return out;
     }
 
-    if (reqStrength === null && reqInteriorAlpha === null) {
+    if (
+      reqStrength === null &&
+      reqInteriorAlpha === null &&
+      reqCropDetail === null &&
+      reqSynthesisMode === null
+    ) {
       return undefined;
     }
     const out = {};
@@ -594,6 +886,12 @@ export class GenerationSettingsStore {
     }
     if (reqInteriorAlpha !== null) {
       out.interior_alpha_mode = reqInteriorAlpha;
+    }
+    if (reqCropDetail !== null) {
+      out.crop_detail_mode = reqCropDetail;
+    }
+    if (reqSynthesisMode !== null) {
+      out.synthesis_mode = reqSynthesisMode;
     }
     return out;
   }
@@ -618,6 +916,12 @@ export class GenerationSettingsStore {
     if (this.interiorAlphaMode !== DEFAULT_INTERIOR_ALPHA_MODE) {
       out.interior_alpha_mode = this.interiorAlphaMode;
     }
+    if (this.cropDetailMode !== DEFAULT_CROP_DETAIL_MODE) {
+      out.crop_detail_mode = this.cropDetailMode;
+    }
+    if (this.synthesisMode !== DEFAULT_SYNTHESIS_MODE) {
+      out.synthesis_mode = this.synthesisMode;
+    }
     return out;
   }
 
@@ -625,6 +929,8 @@ export class GenerationSettingsStore {
     if (this._destroyed) return this.strengthOverride;
     let rawStrength = null;
     let nextInteriorAlpha = DEFAULT_INTERIOR_ALPHA_MODE;
+    let nextCropDetail = DEFAULT_CROP_DETAIL_MODE;
+    let nextSynthesisMode = DEFAULT_SYNTHESIS_MODE;
 
     if (typeof data === 'number') {
       rawStrength = data;
@@ -645,6 +951,24 @@ export class GenerationSettingsStore {
       if (normalizedMode) {
         nextInteriorAlpha = normalizedMode;
       }
+
+      const rawCrop =
+        data.crop_detail_mode !== undefined
+          ? data.crop_detail_mode
+          : data.cropDetailMode;
+      const normalizedCrop = normalizeCropDetailMode(rawCrop);
+      if (normalizedCrop) {
+        nextCropDetail = normalizedCrop;
+      }
+
+      const rawSynth =
+        data.synthesis_mode !== undefined
+          ? data.synthesis_mode
+          : data.synthesisMode;
+      const normalizedSynth = normalizeSynthesisMode(rawSynth);
+      if (normalizedSynth) {
+        nextSynthesisMode = normalizedSynth;
+      }
     }
 
     let nextStrength = null;
@@ -658,13 +982,22 @@ export class GenerationSettingsStore {
 
     const strengthChanged = this.strengthOverride !== nextStrength;
     const interiorAlphaChanged = this.interiorAlphaMode !== nextInteriorAlpha;
+    const cropDetailChanged = this.cropDetailMode !== nextCropDetail;
+    const synthesisModeChanged = this.synthesisMode !== nextSynthesisMode;
 
-    if (!strengthChanged && !interiorAlphaChanged) {
+    if (
+      !strengthChanged &&
+      !interiorAlphaChanged &&
+      !cropDetailChanged &&
+      !synthesisModeChanged
+    ) {
       return this.strengthOverride;
     }
 
     this.strengthOverride = nextStrength;
     this.interiorAlphaMode = nextInteriorAlpha;
+    this.cropDetailMode = nextCropDetail;
+    this.synthesisMode = nextSynthesisMode;
     this.version += 1;
     if (!silent) {
       this._emit({
@@ -672,9 +1005,13 @@ export class GenerationSettingsStore {
         capabilitiesChanged: false,
         strengthChanged,
         interiorAlphaChanged,
+        cropDetailChanged,
+        synthesisModeChanged,
         previewModeChanged: false,
         strengthOverride: this.strengthOverride,
         interiorAlphaMode: this.interiorAlphaMode,
+        cropDetailMode: this.cropDetailMode,
+        synthesisMode: this.synthesisMode,
         previewMode: this.previewMode,
       });
     }
@@ -692,6 +1029,10 @@ export class GenerationSettingsStore {
       isDefault: this.strengthOverride === null,
       interiorAlphaMode: this.interiorAlphaMode,
       supportsInteriorAlpha: this.supportsInteriorAlpha(),
+      cropDetailMode: this.cropDetailMode,
+      supportsCropDetail: this.supportsCropDetail(),
+      synthesisMode: this.synthesisMode,
+      supportsLayoutGuidedSynthesis: this.supportsLayoutGuidedSynthesis(),
       previewMode: this.previewMode,
       supportsStreamDiffusion: this.supportsStreamDiffusion(),
       hasCapabilities: Boolean(this._capabilities),
