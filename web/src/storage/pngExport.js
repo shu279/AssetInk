@@ -635,7 +635,7 @@ export class RegenerateExportController {
       });
       this.lastExported = exported;
       this.lastError = null;
-      this.lastStatusMessage = `確定結果を透過 PNG として書き出しました: ${exported.filename}（${exported.width}×${exported.height}）`;
+      this.lastStatusMessage = `確定結果の透過 PNG を作成しました（${exported.width}×${exported.height}）`;
       this._emitState();
       return exported;
     } catch (err) {
@@ -656,6 +656,7 @@ export class RegenerateExportController {
   }
 
   clearFeedback() {
+    this.lastExported = null;
     this.lastStatusMessage = '';
     this.lastError = null;
   }
@@ -710,6 +711,7 @@ export class RegenerateExportController {
 
     this.pending = null;
     this.isGenerating = true;
+    this.lastExported = null;
     this.lastError = null;
     this.lastStatusMessage = `仕上げ候補を生成中（${layer.id} · ${resolvedScope === FINISH_SCOPES.LASSO ? '投げ縄の内側' : 'キャンバス全体'}）... 確定するまで元絵とファイルは変わりません。`;
     this._emitState();

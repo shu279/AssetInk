@@ -262,19 +262,40 @@ export function mountExportPanel({
     return DEFAULT_EXPORT_PREFIX;
   }
 
-  function showStatus(msg) {
+  // An anchor click only requests a download. Chrome may silently block later
+  // files in a batch. Keep the exact encoded PNGs available for manual saving.
+  const saveUrls = [];
+  function clearSaveLinks() {
+    for (const url of saveUrls) URL.revokeObjectURL(url);
+    saveUrls.length = 0;
+    statusEl.textContent = '';
+  }
+
+  function showStatus(msg, items = []) {
+    clearSaveLinks();
     errorBanner.classList.add('is-hidden');
     if (!msg) {
-      statusEl.textContent = '';
       statusEl.classList.add('is-hidden');
       return;
     }
     statusEl.textContent = msg;
+    if (items.length && typeof URL.createObjectURL === 'function') {
+      statusEl.appendChild(createEl(doc, 'span', {
+        text: 'ダウンロード履歴を確認してください。足りないファイルは下のリンクを右クリックし、「リンク先を別名で保存」を選んでください。',
+      }));
+      for (const item of items) {
+        const link = createEl(doc, 'a', { className: 'export-save-link', text: item.filename });
+        link.download = item.filename;
+        link.href = URL.createObjectURL(item.blob);
+        saveUrls.push(link.href);
+        statusEl.appendChild(link);
+      }
+    }
     statusEl.classList.remove('is-hidden');
   }
 
   function showError(code, msg) {
-    statusEl.textContent = '';
+    clearSaveLinks();
     statusEl.classList.add('is-hidden');
     errorCodeEl.textContent = code || 'EXPORT_ERROR';
     errorMsgEl.textContent = msg || '透過 PNG の書き出しに失敗しました。';
@@ -367,7 +388,7 @@ export function mountExportPanel({
       if (st.lastError) {
         showError(st.lastError.code, st.lastError.message);
       } else {
-        showStatus(st.lastStatusMessage);
+        showStatus(st.lastStatusMessage, st.lastExported ? [st.lastExported] : []);
       }
     }
   }
@@ -388,7 +409,8 @@ export function mountExportPanel({
         revokeDelayMs,
       });
       showStatus(
-        `書き出しました: ${res.filename}（${res.width}×${res.height} · ${formatBytes(res.byteLength)} · 再生成なし）`
+        `透過 PNG を作成しました（${res.width}×${res.height} · ${formatBytes(res.byteLength)} · 再生成なし）`,
+        [res]
       );
       return res;
     } catch (err) {
@@ -422,9 +444,9 @@ export function mountExportPanel({
         showError(res.code, res.message);
         return res;
       }
-      const names = res.items.map((item) => item.filename).join(', ');
       showStatus(
-        `${res.count} 枚の透過 PNG を書き出しました（${app.layerStore.width}×${app.layerStore.height} · 再生成なし）: ${names}`
+        `${res.count} 枚の透過 PNG を作成しました（${app.layerStore.width}×${app.layerStore.height} · 再生成なし）`,
+        res.items
       );
       return res;
     } catch (err) {
@@ -486,7 +508,13 @@ export function mountExportPanel({
   if (app.layerStore && typeof app.layerStore.subscribe === 'function') {
     unsubs.push(
       app.layerStore.subscribe((ev) => {
-        if (ev && (ev.type === 'layer:active' || ev.type === 'document:reset')) {
+        const reset = ev?.type === 'document:reset' || ev?.detail?.action === 'restore_project';
+        if (reset) {
+          controller.clearFeedback();
+          lastRenderedFeedbackKey = '';
+          showStatus('');
+        }
+        if (reset || ev?.type === 'layer:active') {
           selectedLayerId = app.layerStore.activeLayerId;
         }
         syncLayerSelect();
@@ -529,6 +557,7 @@ export function mountExportPanel({
     runDirectLayerExport,
     runDirectAllExport,
     destroy() {
+      clearSaveLinks();
       layerSelect.removeEventListener('change', onLayerSelectChange);
       btnDirectLayer.removeEventListener('click', onDirectLayerClick);
       btnDirectAll.removeEventListener('click', onDirectAllClick);
