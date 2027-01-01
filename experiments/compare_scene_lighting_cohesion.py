@@ -108,6 +108,11 @@ MAX_STYLE_GLOBAL_REFERENCE_WEIGHT = 0.42
 DEFAULT_LIGHTING_PRIOR_STRENGTH = 0.22
 LASSO_FROSTED_CONSISTENCY_MAX_L1 = 20.0
 
+DEFAULT_LASSO_SWEEP_MARGINS_PX: tuple[int, ...] = (0, 16, 32, 48)
+DEFAULT_LASSO_SWEEP_STRENGTHS: tuple[float, ...] = (0.45, 0.55, 0.65)
+DEFAULT_LASSO_SWEEP_BASELINE_MARGIN_PX = 32
+DEFAULT_LASSO_SWEEP_BASELINE_STRENGTH = 0.55
+
 _NONZERO_TO_FF = b"\x00" + b"\xff" * 255
 _ZERO_TO_FF = b"\xff" + b"\x00" * 255
 _EQ255_TO_FF = b"\x00" * 255 + b"\xff"
@@ -1806,6 +1811,139 @@ def count_changed_outside_mask(base: RgbaImage, output: RgbaImage, lasso_mask: b
     return changed
 
 
+def measure_bottle_banding_metrics(
+    image: RgbaImage,
+    mask: bytes,
+    bbox: tuple[int, int, int, int],
+) -> dict[str, Any]:
+    """Measure interior vertical-banding / dark-cleft smoothness across horizontal scanlines."""
+    w, h = image.width, image.height
+    px = image.pixels
+    bx0 = max(0, int(bbox[0]))
+    by0 = max(0, int(bbox[1]))
+    bx1 = min(w, int(bbox[2]))
+    by1 = min(h, int(bbox[3]))
+
+    min_drops: list[float] = []
+    mean_adj_grads: list[float] = []
+    max_adj_grads: list[float] = []
+    all_lumas: list[float] = []
+
+    for y in range(by0, by1):
+        row = y * w
+        row_lumas: list[float] = []
+        for x in range(bx0, bx1):
+            idx = row + x
+            if mask[idx] == 0:
+                continue
+            off = idx * 4
+            if px[off + 3] == 0:
+                continue
+            luma = 0.299 * px[off] + 0.587 * px[off + 1] + 0.114 * px[off + 2]
+            row_lumas.append(luma)
+            all_lumas.append(luma)
+
+        if len(row_lumas) < 3:
+            continue
+
+        row_mean = sum(row_lumas) / float(len(row_lumas))
+        row_min = min(row_lumas)
+        min_drops.append(row_mean - row_min)
+        adj_diffs = [abs(row_lumas[i + 1] - row_lumas[i]) for i in range(len(row_lumas) - 1)]
+        mean_adj_grads.append(sum(adj_diffs) / float(len(adj_diffs)))
+        max_adj_grads.append(max(adj_diffs))
+
+    if not all_lumas or not min_drops:
+        return {
+            "scanline_count": 0,
+            "mean_min_luma_drop": 0.0,
+            "max_min_luma_drop": 0.0,
+            "mean_adjacent_luma_grad": 0.0,
+            "max_adjacent_luma_grad": 0.0,
+            "min_interior_luma": 0.0,
+            "luma_std": 0.0,
+        }
+
+    mean_all = sum(all_lumas) / float(len(all_lumas))
+    var_all = sum((v - mean_all) ** 2 for v in all_lumas) / float(len(all_lumas))
+    return {
+        "scanline_count": len(min_drops),
+        "mean_min_luma_drop": round(sum(min_drops) / float(len(min_drops)), 3),
+        "max_min_luma_drop": round(max(min_drops), 3),
+        "mean_adjacent_luma_grad": round(sum(mean_adj_grads) / float(len(mean_adj_grads)), 3),
+        "max_adjacent_luma_grad": round(max(max_adj_grads), 3),
+        "min_interior_luma": round(min(all_lumas), 3),
+        "luma_std": round(math.sqrt(var_all), 3),
+    }
+
+
+def _crop_rgba(img: RgbaImage, crop_box: tuple[int, int, int, int]) -> RgbaImage:
+    cx0, cy0, cx1, cy1 = crop_box
+    cw = cx1 - cx0
+    ch = cy1 - cy0
+    src = img.pixels
+    sw = img.width
+    out = bytearray(cw * ch * 4)
+    row_bytes = cw * 4
+    for dy in range(ch):
+        src_off = ((cy0 + dy) * sw + cx0) * 4
+        dst_off = dy * row_bytes
+        out[dst_off : dst_off + row_bytes] = src[src_off : src_off + row_bytes]
+    return RgbaImage(width=cw, height=ch, pixels=bytes(out))
+
+
+def _crop_mask(mask: bytes, width: int, crop_box: tuple[int, int, int, int]) -> bytes:
+    cx0, cy0, cx1, cy1 = crop_box
+    cw = cx1 - cx0
+    ch = cy1 - cy0
+    out = bytearray(cw * ch)
+    for dy in range(ch):
+        src_off = (cy0 + dy) * width + cx0
+        dst_off = dy * cw
+        out[dst_off : dst_off + cw] = mask[src_off : src_off + cw]
+    return bytes(out)
+
+
+def _clip_bbox_to_crop(
+    bbox: tuple[int, int, int, int],
+    crop_box: tuple[int, int, int, int],
+) -> tuple[int, int, int, int] | None:
+    cx0, cy0, cx1, cy1 = crop_box
+    ix0 = max(bbox[0], cx0)
+    iy0 = max(bbox[1], cy0)
+    ix1 = min(bbox[2], cx1)
+    iy1 = min(bbox[3], cy1)
+    if ix1 <= ix0 or iy1 <= iy0:
+        return None
+    return (ix0 - cx0, iy0 - cy0, ix1 - cx0, iy1 - cy0)
+
+
+def _paste_rgba_crop_with_mask(
+    base: RgbaImage,
+    crop_out: RgbaImage,
+    crop_box: tuple[int, int, int, int],
+    full_lasso_mask: bytes,
+) -> RgbaImage:
+    """Paste `crop_out` back into `base` strictly where `full_lasso_mask > 0`."""
+    cx0, cy0, cx1, cy1 = crop_box
+    cw = cx1 - cx0
+    w = base.width
+    out = bytearray(base.pixels)
+    cpx = crop_out.pixels
+    for y in range(cy0, cy1):
+        row = y * w
+        dy = y - cy0
+        crow = dy * cw
+        for x in range(cx0, cx1):
+            idx = row + x
+            if full_lasso_mask[idx] == 0:
+                continue
+            c_off = (crow + (x - cx0)) * 4
+            d_off = idx * 4
+            out[d_off : d_off + 4] = cpx[c_off : c_off + 4]
+    return RgbaImage(width=w, height=base.height, pixels=bytes(out))
+
+
 # ---------------------------------------------------------------------------
 # Pure-Python Contact Sheet Renderer
 # ---------------------------------------------------------------------------
@@ -1901,6 +2039,241 @@ def build_contact_sheet(
 
 
 # ---------------------------------------------------------------------------
+# Issue #156 Mac-Codex Lasso Context & Strength Sweep
+# ---------------------------------------------------------------------------
+
+
+def _run_lasso_context_sweep(
+    *,
+    runner: SceneCohesionBackend,
+    fixture: ApothecaryFixture,
+    base_scene: RgbaImage,
+    plan_sweep: SceneCohesionPlan,
+    seed: int,
+    steps: int,
+    guidance_scale: float,
+    lighting_prior_strength: float,
+    mode: str,
+    save_png_fn: Any,
+) -> dict[str, Any]:
+    """Compare full-bottle finish vs cropped lasso finish across context margins & strengths."""
+    w, h = fixture.size, fixture.size
+    lasso_mask = fixture.lasso_bottle_tall_mask
+    bottle_bbox = fixture.bboxes[BOTTLE_TALL_ID]
+    bottle_mask = fixture.masks[BOTTLE_TALL_ID]
+    lasso_seed_image = composite_rgba_with_mask(base_scene, fixture.image, lasso_mask)
+    sweep_steps = max(steps, 12 if mode == "finish" else steps)
+
+    margins = DEFAULT_LASSO_SWEEP_MARGINS_PX
+    strengths = DEFAULT_LASSO_SWEEP_STRENGTHS
+    base_margin = DEFAULT_LASSO_SWEEP_BASELINE_MARGIN_PX
+    base_strength = DEFAULT_LASSO_SWEEP_BASELINE_STRENGTH
+
+    # 1. Full-bottle finish baselines at each strength (full canvas, sketch/prompt/seed fixed)
+    full_conditions: list[dict[str, Any]] = []
+    full_by_strength: dict[float, RgbaImage] = {}
+    for s_val in strengths:
+        res_full = runner.render_scene(
+            fixture.image,
+            fixture.masks,
+            fixture.bboxes,
+            plan_sweep,
+            seed=seed,
+            steps=sweep_steps,
+            strength=s_val,
+            guidance_scale=guidance_scale,
+            mode="finish",
+            global_reference=None,
+            lighting_prior_strength=lighting_prior_strength,
+        )
+        full_by_strength[s_val] = res_full.image
+        s_tag = f"{int(round(s_val * 100)):03d}"
+        cond_id = f"full_s{s_tag}"
+        art = save_png_fn(f"lasso_sweep_{cond_id}_png", f"sweep_{cond_id}.png", res_full.image)
+        alpha_inv = check_alpha_and_bg_invariants(fixture.image, res_full.image)
+        full_conditions.append(
+            {
+                "condition_id": cond_id,
+                "kind": "full_bottle_finish",
+                "strength": s_val,
+                "context_margin_px": None,
+                "output_png": art["path"],
+                "output_sha256": art["sha256"],
+                "wall_ms": res_full.wall_ms,
+                "gpu_ms": res_full.gpu_ms,
+                **alpha_inv,
+                "banding_metrics": measure_bottle_banding_metrics(
+                    res_full.image, bottle_mask, bottle_bbox
+                ),
+                "object_metrics": measure_object_lighting_metrics(
+                    res_full.image, bottle_mask, bottle_bbox
+                ),
+            }
+        )
+
+    # 2. One-factor-at-a-time cropped lasso matrix:
+    #    - Sweep context margin (0, 16, 32, 48) at baseline strength 0.55
+    #    - Sweep generation strength (0.45, 0.55, 0.65) at baseline margin 32
+    ofat_matrix: list[tuple[str, int, float]] = [
+        ("margin", m_px, base_strength) for m_px in margins
+    ]
+    for s_val in strengths:
+        if abs(s_val - base_strength) > 1e-6:
+            ofat_matrix.append(("strength", base_margin, s_val))
+
+    bx0, by0, bx1, by1 = bottle_bbox
+    cropped_conditions: list[dict[str, Any]] = []
+    cropped_images: dict[tuple[int, float], RgbaImage] = {}
+    max_outside_changed = 0
+
+    for axis, m_px, s_val in ofat_matrix:
+        crop_box = (
+            max(0, bx0 - m_px),
+            max(0, by0 - m_px),
+            min(w, bx1 + m_px),
+            min(h, by1 + m_px),
+        )
+        cw = crop_box[2] - crop_box[0]
+        ch = crop_box[3] - crop_box[1]
+        crop_seed = _crop_rgba(lasso_seed_image, crop_box)
+        crop_preserve = _crop_rgba(base_scene, crop_box)
+        crop_lasso = _crop_mask(lasso_mask, w, crop_box)
+        crop_masks: dict[str, bytes] = {}
+        crop_bboxes: dict[str, tuple[int, int, int, int]] = {}
+        for oid, omask in fixture.masks.items():
+            cbox = _clip_bbox_to_crop(fixture.bboxes[oid], crop_box)
+            if cbox is None:
+                continue
+            cmask = _crop_mask(omask, w, crop_box)
+            if any(cmask):
+                crop_masks[oid] = cmask
+                crop_bboxes[oid] = cbox
+
+        res_crop = runner.render_scene(
+            crop_seed,
+            crop_masks,
+            crop_bboxes,
+            plan_sweep,
+            seed=seed,
+            steps=sweep_steps,
+            strength=s_val,
+            guidance_scale=guidance_scale,
+            mode="finish",
+            global_reference=None,
+            region_mask_weights=crop_lasso,
+            preserve_outside_image=crop_preserve,
+            lighting_prior_strength=lighting_prior_strength,
+        )
+        full_out = _paste_rgba_crop_with_mask(base_scene, res_crop.image, crop_box, lasso_mask)
+        cropped_images[(m_px, s_val)] = full_out
+
+        outside_changed = count_changed_outside_mask(base_scene, full_out, lasso_mask)
+        max_outside_changed = max(max_outside_changed, outside_changed)
+        alpha_inv = check_alpha_and_bg_invariants(base_scene, full_out)
+        vs_full_l1, vs_full_px = compute_region_l1_rgba(
+            full_by_strength[s_val], full_out, bottle_mask
+        )
+
+        s_tag = f"{int(round(s_val * 100)):03d}"
+        cond_id = f"crop_m{m_px}_s{s_tag}"
+        art = save_png_fn(f"lasso_sweep_{cond_id}_png", f"sweep_{cond_id}.png", full_out)
+        cropped_conditions.append(
+            {
+                "condition_id": cond_id,
+                "kind": "cropped_lasso_finish",
+                "sweep_axis": (
+                    "margin+strength_baseline"
+                    if (m_px == base_margin and abs(s_val - base_strength) <= 1e-6)
+                    else axis
+                ),
+                "context_margin_px": m_px,
+                "strength": s_val,
+                "crop_box": list(crop_box),
+                "crop_size": [cw, ch],
+                "output_png": art["path"],
+                "output_sha256": art["sha256"],
+                "outside_lasso_changed_pixels": outside_changed,
+                "vs_full_bottle_inside_l1": vs_full_l1,
+                "vs_full_bottle_inside_changed_pixels": vs_full_px,
+                "wall_ms": res_crop.wall_ms,
+                "gpu_ms": res_crop.gpu_ms,
+                **alpha_inv,
+                "banding_metrics": measure_bottle_banding_metrics(
+                    full_out, bottle_mask, bottle_bbox
+                ),
+                "object_metrics": measure_object_lighting_metrics(
+                    full_out, bottle_mask, bottle_bbox
+                ),
+            }
+        )
+
+    # 3. Side-by-side zoomed contact sheet around the tall bottle for visual stripe inspection
+    inspect_pad = max(margins)
+    inspect_box = (
+        max(0, bx0 - inspect_pad),
+        max(0, by0 - inspect_pad),
+        min(w, bx1 + inspect_pad),
+        min(h, by1 + inspect_pad),
+    )
+    sheet_panels: list[tuple[str, RgbaImage]] = [
+        ("BASE SCENE", _crop_rgba(base_scene, inspect_box)),
+    ]
+    for s_val in strengths:
+        sheet_panels.append(
+            (f"FULL S:{s_val:.2f}", _crop_rgba(full_by_strength[s_val], inspect_box))
+        )
+    for m_px in margins:
+        sheet_panels.append(
+            (
+                f"CROP M:{m_px} S:{base_strength:.2f}",
+                _crop_rgba(cropped_images[(m_px, base_strength)], inspect_box),
+            )
+        )
+    for s_val in strengths:
+        if abs(s_val - base_strength) > 1e-6:
+            sheet_panels.append(
+                (
+                    f"CROP M:{base_margin} S:{s_val:.2f}",
+                    _crop_rgba(cropped_images[(base_margin, s_val)], inspect_box),
+                )
+            )
+
+    sweep_sheet = build_contact_sheet(
+        sheet_panels,
+        tile_size=min(224, max(128, w // 2)),
+        cols=5,
+    )
+    sheet_art = save_png_fn(
+        "lasso_context_sweep_sheet_png",
+        "lasso_context_sweep_sheet.png",
+        sweep_sheet,
+    )
+
+    return {
+        "enabled": True,
+        "target_object_id": BOTTLE_TALL_ID,
+        "fixed_conditions": {
+            "prompt": WARM_LEFT_GLOBAL_PROMPT,
+            "compiled_prompt": plan_sweep.global_compiled_prompt,
+            "seed": seed,
+            "steps": sweep_steps,
+            "guidance_scale": guidance_scale,
+            "lighting_prior_strength": lighting_prior_strength,
+            "baseline_margin_px": base_margin,
+            "baseline_strength": base_strength,
+        },
+        "context_margins_px": list(margins),
+        "strengths": list(strengths),
+        "inspection_crop_box": list(inspect_box),
+        "contact_sheet_png": sheet_art,
+        "all_cropped_outside_lasso_zero": bool(max_outside_changed == 0),
+        "max_outside_lasso_changed_pixels": max_outside_changed,
+        "full_bottle_conditions": full_conditions,
+        "cropped_lasso_conditions": cropped_conditions,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Main orchestrator
 # ---------------------------------------------------------------------------
 
@@ -1920,6 +2293,7 @@ def run_scene_lighting_cohesion_comparison(
     guidance_scale: float = 5.0,
     lighting_prior_strength: float = DEFAULT_LIGHTING_PRIOR_STRENGTH,
     mode: str = "preview",
+    lasso_context_sweep: bool = False,
     output_dir: str | Path | None = None,
     command_line: str = "",
     backend_instance: SceneCohesionBackend | None = None,
@@ -2335,6 +2709,27 @@ def run_scene_lighting_cohesion_comparison(
         "frosted_more_diffused_than_clear": frosted_comparison["frosted_more_diffused_than_clear"],
     }
 
+    sweep_result: dict[str, Any] | None = None
+    if lasso_context_sweep:
+        sweep_result = _run_lasso_context_sweep(
+            runner=runner,
+            fixture=fixture,
+            base_scene=res_warm_left.image,
+            plan_sweep=plan_warm_left,
+            seed=seed,
+            steps=steps,
+            guidance_scale=guidance_scale,
+            lighting_prior_strength=lighting_prior_strength,
+            mode=mode,
+            save_png_fn=_save_png,
+        )
+        invariants["lasso_context_sweep_max_outside_changed_pixels"] = sweep_result[
+            "max_outside_lasso_changed_pixels"
+        ]
+        invariants["lasso_context_sweep_all_zero_outside"] = sweep_result[
+            "all_cropped_outside_lasso_zero"
+        ]
+
     execution_mode = "dry_run" if runner.backend_name == "stub" else "gpu_diffusers"
     manifest: dict[str, Any] = {
         "schema_version": "1.0",
@@ -2373,6 +2768,8 @@ def run_scene_lighting_cohesion_comparison(
         },
         "scenarios": scenarios_manifest,
     }
+    if sweep_result is not None:
+        manifest["lasso_context_sweep"] = sweep_result
 
     (out_dir / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
@@ -2427,6 +2824,33 @@ def run_scene_lighting_cohesion_comparison(
             "",
         ]
     )
+    if sweep_result is not None:
+        summary_lines.extend(
+            [
+                "## Lasso Context & Strength Sweep (`--lasso-context-sweep`)",
+                "",
+                f"- **Contact Sheet**: `{sweep_result['contact_sheet_png']['path']}` (`sha256={sweep_result['contact_sheet_png']['sha256'][:12]}...`)",
+                f"- **All Cropped Outside-Lasso == 0 px**: `{sweep_result['all_cropped_outside_lasso_zero']}` (`max={sweep_result['max_outside_lasso_changed_pixels']}`)",
+                "",
+                "| Condition | Axis | Margin (px) | Strength | Outside Diff (px) | Vs Full L1 | Mean Min-Luma Drop | Max Min-Luma Drop | Max Adj Grad |",
+                "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for rec in sweep_result["full_bottle_conditions"]:
+            bm = rec["banding_metrics"]
+            summary_lines.append(
+                f"| `{rec['condition_id']}` | `full` | `-` | {rec['strength']:.2f} | `0` | `0.000` | "
+                f"{bm['mean_min_luma_drop']:.2f} | {bm['max_min_luma_drop']:.2f} | {bm['max_adjacent_luma_grad']:.2f} |"
+            )
+        for rec in sweep_result["cropped_lasso_conditions"]:
+            bm = rec["banding_metrics"]
+            summary_lines.append(
+                f"| `{rec['condition_id']}` | `{rec['sweep_axis']}` | {rec['context_margin_px']} | {rec['strength']:.2f} | "
+                f"`{rec['outside_lasso_changed_pixels']}` | {rec['vs_full_bottle_inside_l1']:.3f} | "
+                f"{bm['mean_min_luma_drop']:.2f} | {bm['max_min_luma_drop']:.2f} | {bm['max_adjacent_luma_grad']:.2f} |"
+            )
+        summary_lines.append("")
+
     (out_dir / "summary.md").write_text("\n".join(summary_lines), encoding="utf-8")
 
     return manifest
@@ -2524,6 +2948,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Base generation mode label. Default: preview.",
     )
     parser.add_argument(
+        "--lasso-context-sweep",
+        action="store_true",
+        help=(
+            "Run the Issue #156 full-bottle vs cropped-lasso one-factor-at-a-time "
+            "context-margin & generation-strength sweep, writing lasso_context_sweep_sheet.png "
+            "and banding metrics to manifest.json & summary.md."
+        ),
+    )
+    parser.add_argument(
         "--output-dir",
         type=Path,
         default=None,
@@ -2569,6 +3002,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             guidance_scale=args.guidance_scale,
             lighting_prior_strength=args.lighting_prior_strength,
             mode=args.mode,
+            lasso_context_sweep=args.lasso_context_sweep,
             output_dir=args.output_dir,
             command_line=cmd_str,
         )
