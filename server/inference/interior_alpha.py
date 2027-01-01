@@ -12,9 +12,12 @@ opaque materials, white highlights, lasso boundaries, and `"preserve"` mode:
 - `apply_interior_material_translucency(...)`:
   * `"preserve"`: leaves material alpha bit-for-bit identical to input.
   * `"lace_mesh"`: punches clean openwork holes where uniform backdrop-matching
-    openings appear inside the lace mask, protects white/colored lace threads and
-    1-pixel bright highlights via local uniformity + chroma guards, anti-aliases
-    hole rims via color-line projection, and decontaminates straight-alpha RGB.
+    openings OR adaptive local-contrast / low-chroma recessed inter-thread pores
+    appear inside the lace mask, protects white/colored lace threads, dark
+    embroidered floral motifs, and 1-pixel bright highlights via directional
+    enclosure + luminance/saturation-drop guards, anti-aliases hole rims via
+    color-line projection, and decontaminates straight-alpha RGB toward the
+    surrounding lace thread color (zero dark rim halo / color fringe).
   * `"tinted_glass"`: preserves crisp specular highlights and dark rims while
     applying smooth Beer-Lambert-guided semi-transparent interior alpha and
     clip-free straight-alpha background decontamination.
@@ -22,6 +25,9 @@ opaque materials, white highlights, lasso boundaries, and `"preserve"` mode:
     outside translucent materials, canonical `(0, 0, 0, 0)` transparent pixels,
     and min-safe composition when `exterior_refined=True` (no double-attenuation
     of #70's feathered exterior silhouette).
+- `augment_lace_mesh_prompt(...)`:
+  Compactly reinforces `lace_mesh` prompts with clear openwork perforation cues
+  within CLIP's 77-token budget while leaving opaque/preserve prompts untouched.
 - `check_multi_background_fringe(...)`:
   Quantifies transparent-hole bleed and semi-transparent halo cleanliness across
   multiple compositing backgrounds (default white, dark slate, and green).
@@ -78,8 +84,8 @@ _OPAQUE_NEGATION_RE = re.compile(
 
 _LACE_MESH_RE = re.compile(
     r"(?:"
-    r"\b(?:lace|lacy|lacework|mesh|net|netting|fishnet|openwork|eyelet|tulle|gauze|veiling|filigree|embroidery|embroidered|crochet|doily|macrame|bobbinet)\b"
-    r"|レース|網目|網状|メッシュ|チュール|透かし|刺繍|レース編み|レース模様|ネット編み"
+    r"\b(?:lace|lacy|lacework|mesh|net|netting|fishnet|openwork|eyelet|tulle|gauze|veiling|filigree|embroidery|embroidered|crochet|doily|macrame|bobbinet|tatting|guipure|chantilly|perforated\s+lace)\b"
+    r"|レース|網目|網状|メッシュ|チュール|透かし|刺繍|レース編み|レース模様|ネット編み|透かしレース|アイレット|クロシェ|ボビンレース"
     r")",
     re.IGNORECASE,
 )
@@ -101,12 +107,86 @@ _TINTED_GLASS_JP_RE = re.compile(
 
 _OPAQUE_MATERIAL_RE = re.compile(
     r"(?:"
-    r"\b(?:wood|wooden|timber|oak|pine|mahogany|walnut|bark|metal|metallic|iron|steel|silver|gold|golden|brass|bronze|copper|chrome|titanium|aluminum|aluminium|stone|rock|granite|marble|brick|concrete|slate|cloth|fabric|cotton|linen|wool|silk|velvet|denim|canvas|leather|suede|ceramic|porcelain|clay|pottery|paper|cardboard|rubber|matte|opaque)\b"
-    r"|木材|木目|木製|金属|鉄|鋼|銀|金製|黄金|真鍮|青銅|銅|石材|岩石|大理石|煉瓦|レンガ|布地|布|綿|麻|ウール|絹|レザー|革|陶器|磁器|粘土|紙"
+    r"\b(?:wood|wooden|timber|oak|pine|mahogany|walnut|bark|metal|metallic|iron|steel|silver|gold|golden|brass|bronze|copper|chrome|titanium|aluminum|aluminium|stone|rock|granite|marble|brick|concrete|slate|cloth|fabric|cotton|linen|wool|silk|velvet|denim|canvas|leather|suede|skin|flesh|fur|plastic|vinyl|ceramic|porcelain|clay|pottery|paper|cardboard|rubber|matte|opaque)\b"
+    r"|木材|木目|木製|金属|鉄|鋼|銀|金製|黄金|真鍮|青銅|銅|石材|岩石|大理石|煉瓦|レンガ|布地|布|綿|麻|ウール|絹|レザー|革|皮膚|肌|毛皮|プラスチック|陶器|磁器|粘土|紙"
     r"|(?<![透])木(?![綿])"
     r")",
     re.IGNORECASE,
 )
+
+# ---------------------------------------------------------------------------
+# Compact CLIP-77-safe openwork prompt cue helper for `lace_mesh` (Issue #77)
+# ---------------------------------------------------------------------------
+
+LACE_MESH_OPENWORK_PROMPT_CUE = (
+    "openwork lace mesh with clear perforations between fine threads"
+)
+
+_LACE_OPENWORK_CUE_CANDIDATES: tuple[str, ...] = (
+    LACE_MESH_OPENWORK_PROMPT_CUE,
+    "openwork mesh perforations between fine threads",
+    "openwork mesh perforations",
+)
+_LACE_HAS_OPENWORK_RE = re.compile(r"\b(?:openwork|eyelet|bobbinet|guipure)\b", re.IGNORECASE)
+_LACE_HAS_PERFORATION_RE = re.compile(
+    r"\b(?:perforation|perforations|perforated|holes|gaps|see[- ]?through\s+mesh|mesh\s+openings)\b",
+    re.IGNORECASE,
+)
+_CLIP_TOKEN_PIECE_RE = re.compile(r"[A-Za-z0-9]+|[^\sA-Za-z0-9]")
+
+
+def _estimate_clip_token_count(text: str) -> int:
+    """Conservative stdlib CLIP BPE token count estimate (excludes BOS/EOS)."""
+    total = 0
+    for piece in _CLIP_TOKEN_PIECE_RE.findall(text or ""):
+        if piece.isascii() and piece.isalnum():
+            total += max(1, (len(piece) + 5) // 6)
+        elif piece.isascii():
+            total += 1
+        else:
+            # Non-ASCII UTF-8 characters typically expand to 2-3 BPE byte tokens
+            total += len(piece.encode("utf-8"))
+    return total
+
+
+def augment_lace_mesh_prompt(
+    prompt: str,
+    *,
+    mode: str = "auto",
+    name: str = "",
+    opacity: float = 1.0,
+    max_clip_tokens: int = 77,
+) -> str:
+    """Reinforce a `lace_mesh` prompt with compact openwork perforation cues.
+
+    - Leaves `"preserve"`, `"tinted_glass"`, and opaque materials verbatim.
+    - Stays idempotent if openwork + perforation cues are already present.
+    - Respects SDXL's CLIP 77-token budget (leaving 2 tokens for BOS/EOS).
+    """
+    norm_mode = _normalize_mode(mode)
+    eff_mode = (
+        infer_material_translucency_mode(prompt=prompt, name=name, opacity=opacity)
+        if norm_mode == "auto"
+        else norm_mode
+    )
+    if eff_mode != "lace_mesh":
+        return prompt
+
+    base = (prompt or "").strip()
+    if base and _LACE_HAS_OPENWORK_RE.search(base) and _LACE_HAS_PERFORATION_RE.search(base):
+        return prompt
+
+    # Reserve 2 tokens for CLIP <|startoftext|> and <|endoftext|>
+    budget = max(0, int(max_clip_tokens) - 2)
+    base_tokens = _estimate_clip_token_count(base)
+    if base_tokens >= budget:
+        return prompt
+
+    for cue in _LACE_OPENWORK_CUE_CANDIDATES:
+        candidate = f"{base}, {cue}" if base else cue
+        if _estimate_clip_token_count(candidate) <= budget:
+            return candidate
+    return prompt
 
 
 def _normalize_mode(mode: str) -> str:
@@ -255,6 +335,12 @@ def _smoothstep(edge0: float, edge1: float, x: float) -> float:
     return t * t * (3.0 - 2.0 * t)
 
 
+def _smoothstep_numpy(edge0: float, edge1: float, x: Any) -> Any:
+    assert _NP is not None
+    t = _NP.clip((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
 def _bbox_from_mask_bytes(mask: bytes, width: int, height: int) -> tuple[int, int, int, int] | None:
     if _NP is not None:
         arr = _NP.frombuffer(mask, dtype=_NP.uint8).reshape(height, width)
@@ -307,6 +393,66 @@ _LACE_RIM_MAX_PERP_SQ = 30.0 * 30.0
 _LACE_MIN_PROJECTION_ALPHA = 0.06
 _LACE_OPAQUE_PROJECTION_ALPHA = 0.95
 
+# Adaptive local-contrast / low-chroma inter-thread shaded pore detection (Issue #77)
+_LACE_PORE_RAY_SCALES: tuple[tuple[int, int], ...] = ((1, 5), (4, 12))
+_LACE_PORE_MIN_RAY_COUNT = 2
+_LACE_PORE_DIR_MIN_DELTA_Y = 10.0
+_LACE_PORE_MIN_REF_Y = 100.0
+_LACE_PORE_MIN_DELTA_Y = 14.0
+_LACE_PORE_NEUTRAL_MIN_DELTA_Y = 22.0
+_LACE_PORE_MAX_CHROMA = 32
+_LACE_PORE_MAX_SAT = 0.18
+_LACE_PORE_CHROMATIC_MIN_REF_SAT = 0.085
+_LACE_PORE_CHROMATIC_MIN_REF_CHROMA = 18.0
+_LACE_PORE_MAX_SAT_RATIO = 0.78
+_LACE_PORE_MAX_CHROMA_RATIO = 0.72
+_LACE_PORE_MIN_CHROMA_DROP = 8.0
+_LACE_PORE_NEUTRAL_MAX_CHROMA = 14
+_LACE_PORE_NEUTRAL_MAX_SAT = 0.075
+_LACE_PORE_OPEN_STRENGTH = 0.88
+_LACE_PORE_RIM_MIN_V_SQ = 100.0
+_LACE_PORE_RIM_MIN_T = 0.05
+_LACE_PORE_RIM_MAX_T = 0.92
+# Chromatic-enclosed near-backdrop neutral openings inside colored lace
+_LACE_OFFWHITE_MAX_D = 30.0
+_LACE_OFFWHITE_MAX_D_CHR = 8.0
+_LACE_OFFWHITE_MAX_CHROMA = 12
+_LACE_OFFWHITE_MAX_SAT = 0.06
+_LACE_OFFWHITE_MIN_REF_CHROMA = 24.0
+_LACE_OFFWHITE_MIN_REF_SAT = 0.11
+_LACE_OFFWHITE_MIN_CHROMA_DROP = 16.0
+_LACE_OFFWHITE_MAX_SAT_RATIO = 0.45
+
+
+def _build_prefix_2d_stdlib(grid: list[int], rh: int, rw: int) -> list[int]:
+    w1 = rw + 1
+    p = [0] * ((rh + 1) * w1)
+    for y in range(rh):
+        row_acc = 0
+        g_off = y * rw
+        p_cur = (y + 1) * w1
+        p_prev = y * w1
+        for x in range(rw):
+            row_acc += grid[g_off + x]
+            p[p_cur + x + 1] = p[p_prev + x + 1] + row_acc
+    return p
+
+
+def _rect_sum_stdlib(p: list[int], w1: int, y0: int, x0: int, y1: int, x1: int) -> int:
+    return p[y1 * w1 + x1] - p[y0 * w1 + x1] - p[y1 * w1 + x0] + p[y0 * w1 + x0]
+
+
+def _build_prefix_2d_numpy(grid: Any) -> Any:
+    assert _NP is not None
+    rh, rw = grid.shape
+    p = _NP.zeros((rh + 1, rw + 1), dtype=_NP.int64)
+    p[1:, 1:] = _NP.cumsum(_NP.cumsum(grid.astype(_NP.int64), axis=0), axis=1)
+    return p
+
+
+def _rect_sum_numpy(p: Any, y0: Any, x0: Any, y1: Any, x1: Any) -> Any:
+    return p[y1, x1] - p[y0, x1] - p[y1, x0] + p[y0, x0]
+
 
 def _apply_lace_mesh_stdlib(
     gen_r: bytes,
@@ -334,6 +480,7 @@ def _apply_lace_mesh_stdlib(
     rw = rx1 - rx0
     rh = ry1 - ry0
     roi_n = rw * rh
+    w1 = rw + 1
 
     br, bg, bb = backdrop_rgb
     b_rg = br - bg
@@ -344,6 +491,13 @@ def _apply_lace_mesh_stdlib(
     d_arr = [0.0] * roi_n
     c_arr = [0.0] * roi_n
     bg_cand = bytearray(roi_n)
+    roi_r = [0] * roi_n
+    roi_g = [0] * roi_n
+    roi_b = [0] * roi_n
+    roi_y_int = [0] * roi_n
+    roi_m_int = [0] * roi_n
+    roi_c_int = [0] * roi_n
+    roi_s = [0.0] * roi_n
 
     for ly in range(rh):
         gy = ry0 + ly
@@ -362,6 +516,17 @@ def _apply_lace_mesh_stdlib(
             pr = gen_r[gidx]
             pg = gen_g[gidx]
             pb = gen_b[gidx]
+            roi_r[lidx] = pr
+            roi_g[lidx] = pg
+            roi_b[lidx] = pb
+            roi_y_int[lidx] = 299 * pr + 587 * pg + 114 * pb
+            cmax = pr if pr >= pg and pr >= pb else (pg if pg >= pb else pb)
+            cmin = pr if pr <= pg and pr <= pb else (pg if pg <= pb else pb)
+            c_int = cmax - cmin
+            roi_m_int[lidx] = cmax
+            roi_c_int[lidx] = c_int
+            roi_s[lidx] = (float(c_int) / float(cmax)) if cmax > 0 else 0.0
+
             dr = pr - br
             dg = pg - bg
             db = pb - bb
@@ -376,7 +541,10 @@ def _apply_lace_mesh_stdlib(
             if d_val <= _LACE_BG_CAND_D and d_chr <= _LACE_BG_CAND_CHROMA:
                 bg_cand[lidx] = 1
 
-    # Pass 1: identify confirmed uniform mesh opening cores (protects 1px highlights & white thread spines)
+    if b"\x01" not in in_lace:
+        return gen_r, gen_g, gen_b, gen_a
+
+    # Pass 1A: identify confirmed uniform backdrop-matching mesh opening cores
     hole_core = bytearray(roi_n)
     for ly in range(rh):
         l_row = ly * rw
@@ -389,7 +557,6 @@ def _apply_lace_mesh_stdlib(
             if d_val > _LACE_FLAT_CORE_D or d_chr > _LACE_FLAT_CORE_CHROMA:
                 continue
 
-            # Count 8-connected background-matching neighbors inside the lace mask
             bg_n8 = 0
             for dy in (-1, 0, 1):
                 ny = ly + dy
@@ -408,7 +575,6 @@ def _apply_lace_mesh_stdlib(
                 hole_core[lidx] = 1
                 continue
 
-            # Check 4-neighbor uniformity for noisy diffusion backdrop interiors
             max_n4_d = 0.0
             for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
                 nx = lx + dx
@@ -420,17 +586,489 @@ def _apply_lace_mesh_stdlib(
             if max_n4_d <= _LACE_FLAT_NEIGHBOR_D:
                 hole_core[lidx] = 1
 
-    # Fast exit if no mesh openings were detected
-    if b"\x01" not in hole_core:
-        return gen_r, gen_g, gen_b, gen_a
+    # Pass 1B: detect chromatic-enclosed near-backdrop neutral openings inside colored lace
+    ow_raw = bytearray(roi_n)
+    has_ow_raw = False
+    for lidx in range(roi_n):
+        if (
+            in_lace[lidx]
+            and not hole_core[lidx]
+            and d_arr[lidx] <= _LACE_OFFWHITE_MAX_D
+            and c_arr[lidx] <= _LACE_OFFWHITE_MAX_D_CHR
+            and roi_c_int[lidx] <= _LACE_OFFWHITE_MAX_CHROMA
+            and roi_s[lidx] <= _LACE_OFFWHITE_MAX_SAT
+        ):
+            ow_raw[lidx] = 1
+            has_ow_raw = True
 
-    # Pass 2: identify 1px anti-aliased rim directly adjacent (8-connected) to hole cores
+    if has_ow_raw:
+        ref_1b = [1 if (in_lace[i] and not hole_core[i]) else 0 for i in range(roi_n)]
+        c_1b = [roi_c_int[i] if ref_1b[i] else 0 for i in range(roi_n)]
+        m_1b = [roi_m_int[i] if ref_1b[i] else 0 for i in range(roi_n)]
+        p_cnt_1b = _build_prefix_2d_stdlib(ref_1b, rh, rw)
+        p_c_1b = _build_prefix_2d_stdlib(c_1b, rh, rw)
+        p_m_1b = _build_prefix_2d_stdlib(m_1b, rh, rw)
+
+        ow_cand = bytearray(roi_n)
+        for ly in range(rh):
+            l_row = ly * rw
+            for lx in range(rw):
+                lidx = l_row + lx
+                if not ow_raw[lidx]:
+                    continue
+                c_px = float(roi_c_int[lidx])
+                s_px = roi_s[lidx]
+                enc_cnt = 0
+                has_v = False
+                has_h = False
+                for d_idx in range(4):
+                    best_c = -1.0
+                    best_s = 0.0
+                    for r_in, r_out in _LACE_PORE_RAY_SCALES:
+                        if d_idx == 0:
+                            q_y0 = 0 if ly < r_out else ly - r_out
+                            q_y1 = 0 if ly < r_in else ly - r_in
+                            q_x0, q_x1 = lx, lx + 1
+                        elif d_idx == 1:
+                            q_y0 = rh if ly + r_in + 1 > rh else ly + r_in + 1
+                            q_y1 = rh if ly + r_out + 1 > rh else ly + r_out + 1
+                            q_x0, q_x1 = lx, lx + 1
+                        elif d_idx == 2:
+                            q_y0, q_y1 = ly, ly + 1
+                            q_x0 = 0 if lx < r_out else lx - r_out
+                            q_x1 = 0 if lx < r_in else lx - r_in
+                        else:
+                            q_y0, q_y1 = ly, ly + 1
+                            q_x0 = rw if lx + r_in + 1 > rw else lx + r_in + 1
+                            q_x1 = rw if lx + r_out + 1 > rw else lx + r_out + 1
+                        if q_y1 <= q_y0 or q_x1 <= q_x0:
+                            continue
+                        cnt = _rect_sum_stdlib(p_cnt_1b, w1, q_y0, q_x0, q_y1, q_x1)
+                        if cnt < _LACE_PORE_MIN_RAY_COUNT:
+                            continue
+                        cs = _rect_sum_stdlib(p_c_1b, w1, q_y0, q_x0, q_y1, q_x1)
+                        cd = float(cs) / float(cnt)
+                        if cd > best_c:
+                            ms = _rect_sum_stdlib(p_m_1b, w1, q_y0, q_x0, q_y1, q_x1)
+                            best_c = cd
+                            best_s = (float(cs) / float(ms)) if ms > 0 else 0.0
+                    if (
+                        best_c >= _LACE_OFFWHITE_MIN_REF_CHROMA
+                        and best_s >= _LACE_OFFWHITE_MIN_REF_SAT
+                        and (best_c - c_px) >= _LACE_OFFWHITE_MIN_CHROMA_DROP
+                        and (s_px / best_s) <= _LACE_OFFWHITE_MAX_SAT_RATIO
+                    ):
+                        enc_cnt += 1
+                        if d_idx < 2:
+                            has_v = True
+                        else:
+                            has_h = True
+                if enc_cnt >= 3 and has_v and has_h:
+                    ow_cand[lidx] = 1
+
+        if b"\x01" in ow_cand:
+            ow_add = bytearray(roi_n)
+            for ly in range(rh):
+                l_row = ly * rw
+                for lx in range(rw):
+                    lidx = l_row + lx
+                    if not ow_cand[lidx]:
+                        continue
+                    n8 = 0
+                    for dy in (-1, 0, 1):
+                        ny = ly + dy
+                        if 0 <= ny < rh:
+                            n_row = ny * rw
+                            for dx in (-1, 0, 1):
+                                if dx == 0 and dy == 0:
+                                    continue
+                                nx = lx + dx
+                                if 0 <= nx < rw and (ow_cand[n_row + nx] or hole_core[n_row + nx]):
+                                    n8 += 1
+                    if n8 >= 3:
+                        ow_add[lidx] = 1
+            for lidx in range(roi_n):
+                if ow_add[lidx]:
+                    hole_core[lidx] = 1
+
+    out_r = bytearray(gen_r)
+    out_g = bytearray(gen_g)
+    out_b = bytearray(gen_b)
+    out_a = bytearray(gen_a)
     rim_mask = bytearray(roi_n)
+
+    # Pass 1C: apply backdrop-matching hole cores & 1px AA rims with decontamination
+    if b"\x01" in hole_core:
+        for ly in range(rh):
+            l_row = ly * rw
+            for lx in range(rw):
+                lidx = l_row + lx
+                if not in_lace[lidx] or hole_core[lidx]:
+                    continue
+                adj = False
+                for dy in (-1, 0, 1):
+                    ny = ly + dy
+                    if 0 <= ny < rh:
+                        n_row = ny * rw
+                        for dx in (-1, 0, 1):
+                            if dx == 0 and dy == 0:
+                                continue
+                            nx = lx + dx
+                            if 0 <= nx < rw and hole_core[n_row + nx]:
+                                adj = True
+                                break
+                        if adj:
+                            break
+                if adj:
+                    rim_mask[lidx] = 1
+
+        for ly in range(rh):
+            gy = ry0 + ly
+            g_row = gy * width
+            l_row = ly * rw
+            for lx in range(rw):
+                lidx = l_row + lx
+                if not in_lace[lidx]:
+                    continue
+                gx = rx0 + lx
+                gidx = g_row + gx
+                mw = mat_weights[gidx]
+                a_in = gen_a[gidx]
+
+                if hole_core[lidx]:
+                    if mw == 255:
+                        out_r[gidx] = 0
+                        out_g[gidx] = 0
+                        out_b[gidx] = 0
+                        out_a[gidx] = 0
+                    else:
+                        inv_m = 255 - mw
+                        a_new = (a_in * inv_m + 127) // 255
+                        if a_new == 0:
+                            out_r[gidx] = 0
+                            out_g[gidx] = 0
+                            out_b[gidx] = 0
+                            out_a[gidx] = 0
+                        else:
+                            out_a[gidx] = a_new
+                    continue
+
+                if not rim_mask[lidx]:
+                    continue
+
+                pr = gen_r[gidx]
+                pg = gen_g[gidx]
+                pb = gen_b[gidx]
+                ux = float(pr - br)
+                uy = float(pg - bg)
+                uz = float(pb - bb)
+                u_sq = ux * ux + uy * uy + uz * uz
+
+                best_key: tuple[int, float, float] | None = None
+                best_perp_sq = 1e18
+                best_v_sq = 0.0
+                best_fg: tuple[int, int, int] | None = None
+
+                for dy in (-2, -1, 0, 1, 2):
+                    ny = ly + dy
+                    if not (0 <= ny < rh):
+                        continue
+                    ngy = ry0 + ny
+                    n_row = ny * rw
+                    ng_row = ngy * width
+                    for dx in (-2, -1, 0, 1, 2):
+                        nx = lx + dx
+                        if not (0 <= nx < rw):
+                            continue
+                        nidx = n_row + nx
+                        if not in_lace[nidx] or hole_core[nidx] or rim_mask[nidx]:
+                            continue
+                        ngidx = ng_row + (rx0 + nx)
+                        fr = gen_r[ngidx]
+                        fg = gen_g[ngidx]
+                        fb = gen_b[ngidx]
+                        vx = float(fr - br)
+                        vy = float(fg - bg)
+                        vz = float(fb - bb)
+                        v_sq = vx * vx + vy * vy + vz * vz
+                        if v_sq < 64.0:
+                            continue
+                        dot = ux * vx + uy * vy + uz * vz
+                        t = dot / v_sq
+                        if t < 0.0:
+                            t = 0.0
+                        elif t > 1.0:
+                            t = 1.0
+                        ex = ux - t * vx
+                        ey = uy - t * vy
+                        ez = uz - t * vz
+                        perp_sq = ex * ex + ey * ey + ez * ez
+                        cand_key = (0, -v_sq, perp_sq) if perp_sq <= 4.0 else (1, perp_sq, -v_sq)
+                        if best_key is None or cand_key < best_key:
+                            best_key = cand_key
+                            best_perp_sq = perp_sq
+                            best_v_sq = v_sq
+                            best_fg = (fr, fg, fb)
+
+                if best_fg is None or best_perp_sq > _LACE_RIM_MAX_PERP_SQ:
+                    continue
+
+                fr, fg, fb = best_fg
+                if u_sq >= best_v_sq * 0.96:
+                    continue
+
+                vx = float(fr - br)
+                vy = float(fg - bg)
+                vz = float(fb - bb)
+                a_proj = (ux * vx + uy * vy + uz * vz) / best_v_sq
+                if a_proj < 0.0:
+                    a_proj = 0.0
+                elif a_proj > 1.0:
+                    a_proj = 1.0
+
+                if a_proj >= _LACE_OPAQUE_PROJECTION_ALPHA:
+                    continue
+
+                if a_proj < _LACE_MIN_PROJECTION_ALPHA:
+                    a_target = 0
+                    nr, ng, nb = 0, 0, 0
+                else:
+                    a_target = max(1, min(254, _round_u8_float(a_proj * 255.0)))
+                    if exterior_refined and a_in < 255:
+                        if a_in <= a_target:
+                            continue
+                        nr, ng, nb = pr, pg, pb
+                    else:
+                        inv_a = 1.0 - a_proj
+                        ur = (float(pr) - inv_a * float(br)) / a_proj
+                        ug = (float(pg) - inv_a * float(bg)) / a_proj
+                        ub = (float(pb) - inv_a * float(bb)) / a_proj
+                        ur = 0.0 if ur < 0.0 else (255.0 if ur > 255.0 else ur)
+                        ug = 0.0 if ug < 0.0 else (255.0 if ug > 255.0 else ug)
+                        ub = 0.0 if ub < 0.0 else (255.0 if ub > 255.0 else ub)
+                        if a_proj < 0.25:
+                            pull = (0.25 - a_proj) / 0.25
+                            keep = 1.0 - pull
+                            ur = keep * ur + pull * float(fr)
+                            ug = keep * ug + pull * float(fg)
+                            ub = keep * ub + pull * float(fb)
+                        nr = _round_u8_float(ur)
+                        ng = _round_u8_float(ug)
+                        nb = _round_u8_float(ub)
+
+                a_eff = a_target if a_target < a_in else a_in
+
+                if mw == 255:
+                    if a_eff == 0:
+                        out_r[gidx] = 0
+                        out_g[gidx] = 0
+                        out_b[gidx] = 0
+                        out_a[gidx] = 0
+                    else:
+                        out_r[gidx] = nr
+                        out_g[gidx] = ng
+                        out_b[gidx] = nb
+                        out_a[gidx] = a_eff
+                else:
+                    inv_m = 255 - mw
+                    a_blend = (a_in * inv_m + a_eff * mw + 127) // 255
+                    if a_blend == 0:
+                        out_r[gidx] = 0
+                        out_g[gidx] = 0
+                        out_b[gidx] = 0
+                        out_a[gidx] = 0
+                    else:
+                        wo = a_in * inv_m
+                        wn = a_eff * mw
+                        wt = wo + wn
+                        half = wt >> 1
+                        out_r[gidx] = (pr * wo + nr * wn + half) // wt
+                        out_g[gidx] = (pg * wo + ng * wn + half) // wt
+                        out_b[gidx] = (pb * wo + nb * wn + half) // wt
+                        out_a[gidx] = a_blend
+
+    # Pass 2: adaptive local-contrast / low-chroma recessed inter-thread pores
+    valid_ref = [0] * roi_n
+    valid_cnt = 0
+    min_y_int = 255000
+    max_y_int = 0
+    for i in range(roi_n):
+        if in_lace[i] and not hole_core[i] and not rim_mask[i]:
+            valid_ref[i] = 1
+            valid_cnt += 1
+            yv = roi_y_int[i]
+            if yv < min_y_int:
+                min_y_int = yv
+            if yv > max_y_int:
+                max_y_int = yv
+
+    min_delta_y_int = int(_LACE_PORE_MIN_DELTA_Y * 1000.0)
+    if valid_cnt < 16 or (max_y_int - min_y_int) < min_delta_y_int:
+        return bytes(out_r), bytes(out_g), bytes(out_b), bytes(out_a)
+
+    vr_y = [roi_y_int[i] if valid_ref[i] else 0 for i in range(roi_n)]
+    vr_c = [roi_c_int[i] if valid_ref[i] else 0 for i in range(roi_n)]
+    vr_m = [roi_m_int[i] if valid_ref[i] else 0 for i in range(roi_n)]
+    p_cnt = _build_prefix_2d_stdlib(valid_ref, rh, rw)
+    p_y = _build_prefix_2d_stdlib(vr_y, rh, rw)
+    p_c = _build_prefix_2d_stdlib(vr_c, rh, rw)
+    p_m = _build_prefix_2d_stdlib(vr_m, rh, rw)
+
+    pore_cand = bytearray(roi_n)
+    pore_str = [0.0] * roi_n
+
     for ly in range(rh):
         l_row = ly * rw
         for lx in range(rw):
             lidx = l_row + lx
-            if not in_lace[lidx] or hole_core[lidx]:
+            if not valid_ref[lidx]:
+                continue
+            c_px_i = roi_c_int[lidx]
+            if c_px_i > _LACE_PORE_MAX_CHROMA:
+                continue
+            s_px = roi_s[lidx]
+            if s_px > _LACE_PORE_MAX_SAT:
+                continue
+            y_px_i = roi_y_int[lidx]
+            if (max_y_int - y_px_i) < min_delta_y_int:
+                continue
+            y_px = float(y_px_i) / 1000.0
+            c_px = float(c_px_i)
+
+            y_sum_b = 0.0
+            c_sum_b = 0.0
+            s_sum_b = 0.0
+            b_cnt = 0
+            has_v = False
+            has_h = False
+
+            for d_idx in range(4):
+                best_y = -1.0
+                best_c = 0.0
+                best_s = 0.0
+                for r_in, r_out in _LACE_PORE_RAY_SCALES:
+                    if d_idx == 0:
+                        q_y0 = 0 if ly < r_out else ly - r_out
+                        q_y1 = 0 if ly < r_in else ly - r_in
+                        q_x0, q_x1 = lx, lx + 1
+                    elif d_idx == 1:
+                        q_y0 = rh if ly + r_in + 1 > rh else ly + r_in + 1
+                        q_y1 = rh if ly + r_out + 1 > rh else ly + r_out + 1
+                        q_x0, q_x1 = lx, lx + 1
+                    elif d_idx == 2:
+                        q_y0, q_y1 = ly, ly + 1
+                        q_x0 = 0 if lx < r_out else lx - r_out
+                        q_x1 = 0 if lx < r_in else lx - r_in
+                    else:
+                        q_y0, q_y1 = ly, ly + 1
+                        q_x0 = rw if lx + r_in + 1 > rw else lx + r_in + 1
+                        q_x1 = rw if lx + r_out + 1 > rw else lx + r_out + 1
+                    if q_y1 <= q_y0 or q_x1 <= q_x0:
+                        continue
+                    cnt = _rect_sum_stdlib(p_cnt, w1, q_y0, q_x0, q_y1, q_x1)
+                    if cnt < _LACE_PORE_MIN_RAY_COUNT:
+                        continue
+                    ys = _rect_sum_stdlib(p_y, w1, q_y0, q_x0, q_y1, q_x1)
+                    yd = float(ys) / (1000.0 * float(cnt))
+                    if yd > best_y:
+                        cs = _rect_sum_stdlib(p_c, w1, q_y0, q_x0, q_y1, q_x1)
+                        ms = _rect_sum_stdlib(p_m, w1, q_y0, q_x0, q_y1, q_x1)
+                        best_y = yd
+                        best_c = float(cs) / float(cnt)
+                        best_s = (float(cs) / float(ms)) if ms > 0 else 0.0
+
+                if best_y >= 0.0 and (best_y - y_px) >= _LACE_PORE_DIR_MIN_DELTA_Y:
+                    y_sum_b += best_y
+                    c_sum_b += best_c
+                    s_sum_b += best_s
+                    b_cnt += 1
+                    if d_idx < 2:
+                        has_v = True
+                    else:
+                        has_h = True
+
+            if b_cnt < 3 or not (has_v and has_h):
+                continue
+
+            nb = float(b_cnt)
+            y_ref = y_sum_b / nb
+            c_ref = c_sum_b / nb
+            s_ref = s_sum_b / nb
+            if y_ref < _LACE_PORE_MIN_REF_Y:
+                continue
+            delta_y = y_ref - y_px
+            if delta_y < _LACE_PORE_MIN_DELTA_Y:
+                continue
+
+            if s_ref >= _LACE_PORE_CHROMATIC_MIN_REF_SAT and c_ref >= _LACE_PORE_CHROMATIC_MIN_REF_CHROMA:
+                sat_ratio = s_px / s_ref
+                c_ratio = c_px / c_ref
+                if (
+                    sat_ratio > _LACE_PORE_MAX_SAT_RATIO
+                    or c_ratio > _LACE_PORE_MAX_CHROMA_RATIO
+                    or (c_ref - c_px) < _LACE_PORE_MIN_CHROMA_DROP
+                ):
+                    continue
+                s_lum = _smoothstep(12.0, 28.0, delta_y)
+                s_sat = _smoothstep(_LACE_PORE_MAX_SAT_RATIO, 0.42, sat_ratio)
+                strength = s_lum * (0.45 + 0.55 * s_sat)
+            else:
+                if (
+                    c_px_i > _LACE_PORE_NEUTRAL_MAX_CHROMA
+                    or s_px > _LACE_PORE_NEUTRAL_MAX_SAT
+                    or c_px > c_ref + 3.0
+                    or delta_y < _LACE_PORE_NEUTRAL_MIN_DELTA_Y
+                ):
+                    continue
+                s_lum = _smoothstep(20.0, 44.0, delta_y)
+                s_sat = 1.0 - _smoothstep(0.035, _LACE_PORE_NEUTRAL_MAX_SAT, s_px)
+                strength = s_lum * (0.50 + 0.50 * s_sat)
+
+            if strength > 0.02:
+                pore_cand[lidx] = 1
+                pore_str[lidx] = strength
+
+    if b"\x01" not in pore_cand:
+        return bytes(out_r), bytes(out_g), bytes(out_b), bytes(out_a)
+
+    # Spatial coherence filter (n8 >= 3 rejects 1px dark pinpricks & thin seam artifacts)
+    pore_core = bytearray(roi_n)
+    core_a_target = [255] * roi_n
+    for ly in range(rh):
+        l_row = ly * rw
+        for lx in range(rw):
+            lidx = l_row + lx
+            if not pore_cand[lidx]:
+                continue
+            n8 = 0
+            for dy in (-1, 0, 1):
+                ny = ly + dy
+                if 0 <= ny < rh:
+                    n_row = ny * rw
+                    for dx in (-1, 0, 1):
+                        if dx == 0 and dy == 0:
+                            continue
+                        nx = lx + dx
+                        if 0 <= nx < rw and pore_cand[n_row + nx]:
+                            n8 += 1
+            if n8 >= 3:
+                pore_core[lidx] = 1
+                st = pore_str[lidx]
+                if st >= _LACE_PORE_OPEN_STRENGTH:
+                    core_a_target[lidx] = 0
+                else:
+                    core_a_target[lidx] = max(1, min(254, _round_u8_float((1.0 - st) * 255.0)))
+
+    if b"\x01" not in pore_core:
+        return bytes(out_r), bytes(out_g), bytes(out_b), bytes(out_a)
+
+    # 1px transition rim around shaded pore cores
+    pore_rim = bytearray(roi_n)
+    for ly in range(rh):
+        l_row = ly * rw
+        for lx in range(rw):
+            lidx = l_row + lx
+            if not valid_ref[lidx] or pore_core[lidx]:
                 continue
             adj = False
             for dy in (-1, 0, 1):
@@ -441,171 +1079,209 @@ def _apply_lace_mesh_stdlib(
                         if dx == 0 and dy == 0:
                             continue
                         nx = lx + dx
-                        if 0 <= nx < rw and hole_core[n_row + nx]:
+                        if 0 <= nx < rw and pore_core[n_row + nx]:
                             adj = True
                             break
                     if adj:
                         break
             if adj:
-                rim_mask[lidx] = 1
+                pore_rim[lidx] = 1
 
-    out_r = bytearray(gen_r)
-    out_g = bytearray(gen_g)
-    out_b = bytearray(gen_b)
-    out_a = bytearray(gen_a)
+    # Exact integer prefix sums for clean surrounding solid thread color F_local & pore shadow S_local
+    st_cnt_grid = [0] * roi_n
+    st_r_grid = [0] * roi_n
+    st_g_grid = [0] * roi_n
+    st_b_grid = [0] * roi_n
+    st_tot_cnt = 0
+    st_tot_r = 0
+    st_tot_g = 0
+    st_tot_b = 0
 
-    # Pass 3: compute hole core & anti-aliased rim straight RGBA with decontamination
+    pc_cnt_grid = [0] * roi_n
+    pc_r_grid = [0] * roi_n
+    pc_g_grid = [0] * roi_n
+    pc_b_grid = [0] * roi_n
+    pc_a_grid = [0] * roi_n
+
+    for i in range(roi_n):
+        if valid_ref[i] and not pore_core[i] and not pore_rim[i]:
+            st_cnt_grid[i] = 1
+            rv, gv, bv = roi_r[i], roi_g[i], roi_b[i]
+            st_r_grid[i] = rv
+            st_g_grid[i] = gv
+            st_b_grid[i] = bv
+            st_tot_cnt += 1
+            st_tot_r += rv
+            st_tot_g += gv
+            st_tot_b += bv
+        elif pore_core[i]:
+            pc_cnt_grid[i] = 1
+            pc_r_grid[i] = roi_r[i]
+            pc_g_grid[i] = roi_g[i]
+            pc_b_grid[i] = roi_b[i]
+            pc_a_grid[i] = core_a_target[i]
+
+    p_st_cnt = _build_prefix_2d_stdlib(st_cnt_grid, rh, rw)
+    p_st_r = _build_prefix_2d_stdlib(st_r_grid, rh, rw)
+    p_st_g = _build_prefix_2d_stdlib(st_g_grid, rh, rw)
+    p_st_b = _build_prefix_2d_stdlib(st_b_grid, rh, rw)
+
+    p_pc_cnt = _build_prefix_2d_stdlib(pc_cnt_grid, rh, rw)
+    p_pc_r = _build_prefix_2d_stdlib(pc_r_grid, rh, rw)
+    p_pc_g = _build_prefix_2d_stdlib(pc_g_grid, rh, rw)
+    p_pc_b = _build_prefix_2d_stdlib(pc_b_grid, rh, rw)
+    p_pc_a = _build_prefix_2d_stdlib(pc_a_grid, rh, rw)
+
+    if st_tot_cnt > 0:
+        fb_r = (st_tot_r + (st_tot_cnt >> 1)) // st_tot_cnt
+        fb_g = (st_tot_g + (st_tot_cnt >> 1)) // st_tot_cnt
+        fb_b = (st_tot_b + (st_tot_cnt >> 1)) // st_tot_cnt
+    else:
+        fb_r = fb_g = fb_b = 0
+
+    def _local_thread_rgb(ly_i: int, lx_i: int, pr_i: int, pg_i: int, pb_i: int) -> tuple[int, int, int]:
+        for rad in (4, 9):
+            q_y0 = 0 if ly_i < rad else ly_i - rad
+            q_y1 = rh if ly_i + rad + 1 > rh else ly_i + rad + 1
+            q_x0 = 0 if lx_i < rad else lx_i - rad
+            q_x1 = rw if lx_i + rad + 1 > rw else lx_i + rad + 1
+            cnt_s = _rect_sum_stdlib(p_st_cnt, w1, q_y0, q_x0, q_y1, q_x1)
+            if cnt_s > 0:
+                half_s = cnt_s >> 1
+                return (
+                    (_rect_sum_stdlib(p_st_r, w1, q_y0, q_x0, q_y1, q_x1) + half_s) // cnt_s,
+                    (_rect_sum_stdlib(p_st_g, w1, q_y0, q_x0, q_y1, q_x1) + half_s) // cnt_s,
+                    (_rect_sum_stdlib(p_st_b, w1, q_y0, q_x0, q_y1, q_x1) + half_s) // cnt_s,
+                )
+        if st_tot_cnt > 0:
+            return fb_r, fb_g, fb_b
+        return pr_i, pg_i, pb_i
+
+    # Apply smooth alpha reduction & local-thread RGB decontamination on shaded pores & rims
     for ly in range(rh):
         gy = ry0 + ly
         g_row = gy * width
         l_row = ly * rw
         for lx in range(rw):
             lidx = l_row + lx
-            if not in_lace[lidx]:
+            is_core = pore_core[lidx] != 0
+            is_rim = pore_rim[lidx] != 0
+            if not is_core and not is_rim:
                 continue
+
             gx = rx0 + lx
             gidx = g_row + gx
             mw = mat_weights[gidx]
             a_in = gen_a[gidx]
+            pr = roi_r[lidx]
+            pg = roi_g[lidx]
+            pb = roi_b[lidx]
 
-            if hole_core[lidx]:
-                # Target alpha is 0 inside a confirmed mesh opening
-                if mw == 255:
-                    out_r[gidx] = 0
-                    out_g[gidx] = 0
-                    out_b[gidx] = 0
-                    out_a[gidx] = 0
-                else:
-                    inv_m = 255 - mw
-                    a_new = (a_in * inv_m + 127) // 255
-                    if a_new == 0:
+            if is_core:
+                a_target = core_a_target[lidx]
+                if a_target == 0:
+                    if mw == 255:
                         out_r[gidx] = 0
                         out_g[gidx] = 0
                         out_b[gidx] = 0
                         out_a[gidx] = 0
                     else:
-                        out_a[gidx] = a_new
-                continue
-
-            if not rim_mask[lidx]:
-                continue
-
-            # Find best solid thread reference pixel in 5x5 neighborhood (not in hole_core or rim_mask)
-            pr = gen_r[gidx]
-            pg = gen_g[gidx]
-            pb = gen_b[gidx]
-            ux = float(pr - br)
-            uy = float(pg - bg)
-            uz = float(pb - bb)
-            u_sq = ux * ux + uy * uy + uz * uz
-
-            best_key: tuple[int, float, float] | None = None
-            best_perp_sq = 1e18
-            best_v_sq = 0.0
-            best_fg: tuple[int, int, int] | None = None
-
-            for dy in (-2, -1, 0, 1, 2):
-                ny = ly + dy
-                if not (0 <= ny < rh):
+                        inv_m = 255 - mw
+                        a_new = (a_in * inv_m + 127) // 255
+                        if a_new == 0:
+                            out_r[gidx] = 0
+                            out_g[gidx] = 0
+                            out_b[gidx] = 0
+                            out_a[gidx] = 0
+                        else:
+                            out_a[gidx] = a_new
                     continue
-                ngy = ry0 + ny
-                n_row = ny * rw
-                ng_row = ngy * width
-                for dx in (-2, -1, 0, 1, 2):
-                    nx = lx + dx
-                    if not (0 <= nx < rw):
-                        continue
-                    nidx = n_row + nx
-                    if not in_lace[nidx] or hole_core[nidx] or rim_mask[nidx]:
-                        continue
-                    ngidx = ng_row + (rx0 + nx)
-                    fr = gen_r[ngidx]
-                    fg = gen_g[ngidx]
-                    fb = gen_b[ngidx]
-                    vx = float(fr - br)
-                    vy = float(fg - bg)
-                    vz = float(fb - bb)
-                    v_sq = vx * vx + vy * vy + vz * vz
-                    if v_sq < 64.0:
-                        continue
-                    dot = ux * vx + uy * vy + uz * vz
-                    t = dot / v_sq
-                    if t < 0.0:
-                        t = 0.0
-                    elif t > 1.0:
-                        t = 1.0
-                    ex = ux - t * vx
-                    ey = uy - t * vy
-                    ez = uz - t * vz
-                    perp_sq = ex * ex + ey * ey + ez * ez
-                    cand_key = (0, -v_sq, perp_sq) if perp_sq <= 4.0 else (1, perp_sq, -v_sq)
-                    if best_key is None or cand_key < best_key:
-                        best_key = cand_key
-                        best_perp_sq = perp_sq
-                        best_v_sq = v_sq
-                        best_fg = (fr, fg, fb)
 
-            if best_fg is None or best_perp_sq > _LACE_RIM_MAX_PERP_SQ:
-                continue
-
-            fr, fg, fb = best_fg
-            if u_sq >= best_v_sq * 0.96:
-                continue
-
-            vx = float(fr - br)
-            vy = float(fg - bg)
-            vz = float(fb - bb)
-            a_proj = (ux * vx + uy * vy + uz * vz) / best_v_sq
-            if a_proj < 0.0:
-                a_proj = 0.0
-            elif a_proj > 1.0:
-                a_proj = 1.0
-
-            if a_proj >= _LACE_OPAQUE_PROJECTION_ALPHA:
-                continue
-
-            if a_proj < _LACE_MIN_PROJECTION_ALPHA:
-                a_target = 0
-                nr, ng, nb = 0, 0, 0
-            else:
-                a_target = max(1, min(254, _round_u8_float(a_proj * 255.0)))
                 if exterior_refined and a_in < 255:
                     if a_in <= a_target:
-                        # Preserve #70 exterior feathered pixel without double attenuation or re-decontamination
                         continue
+                    a_eff = a_target
                     nr, ng, nb = pr, pg, pb
                 else:
-                    inv_a = 1.0 - a_proj
-                    ur = (float(pr) - inv_a * float(br)) / a_proj
-                    ug = (float(pg) - inv_a * float(bg)) / a_proj
-                    ub = (float(pb) - inv_a * float(bb)) / a_proj
+                    a_eff = a_target if a_target < a_in else a_in
+                    nr, ng, nb = _local_thread_rgb(ly, lx, pr, pg, pb)
+            else:
+                q_y0 = 0 if ly < 1 else ly - 1
+                q_y1 = rh if ly + 2 > rh else ly + 2
+                q_x0 = 0 if lx < 1 else lx - 1
+                q_x1 = rw if lx + 2 > rw else lx + 2
+                pc_cnt = _rect_sum_stdlib(p_pc_cnt, w1, q_y0, q_x0, q_y1, q_x1)
+                if pc_cnt <= 0:
+                    continue
+                half_pc = pc_cnt >> 1
+                sr = (_rect_sum_stdlib(p_pc_r, w1, q_y0, q_x0, q_y1, q_x1) + half_pc) // pc_cnt
+                sg = (_rect_sum_stdlib(p_pc_g, w1, q_y0, q_x0, q_y1, q_x1) + half_pc) // pc_cnt
+                sb = (_rect_sum_stdlib(p_pc_b, w1, q_y0, q_x0, q_y1, q_x1) + half_pc) // pc_cnt
+                a_core_mean = float(_rect_sum_stdlib(p_pc_a, w1, q_y0, q_x0, q_y1, q_x1)) / (
+                    255.0 * float(pc_cnt)
+                )
+
+                fr, fg, fb = _local_thread_rgb(ly, lx, pr, pg, pb)
+                fmax = fr if fr >= fg and fr >= fb else (fg if fg >= fb else fb)
+                fmin = fr if fr <= fg and fr <= fb else (fg if fg <= fb else fb)
+                c_f = fmax - fmin
+                if roi_c_int[lidx] > c_f + 6:
+                    continue
+
+                vx = float(fr - sr)
+                vy = float(fg - sg)
+                vz = float(fb - sb)
+                v_sq = vx * vx + vy * vy + vz * vz
+                if v_sq < _LACE_PORE_RIM_MIN_V_SQ:
+                    continue
+
+                ux = float(pr - sr)
+                uy = float(pg - sg)
+                uz = float(pb - sb)
+                t = (ux * vx + uy * vy + uz * vz) / v_sq
+                if t <= _LACE_PORE_RIM_MIN_T or t >= _LACE_PORE_RIM_MAX_T:
+                    continue
+
+                ex = ux - t * vx
+                ey = uy - t * vy
+                ez = uz - t * vz
+                if (ex * ex + ey * ey + ez * ez) > _LACE_RIM_MAX_PERP_SQ:
+                    continue
+
+                a_target_f = a_core_mean + (1.0 - a_core_mean) * t
+                if a_target_f >= _LACE_OPAQUE_PROJECTION_ALPHA:
+                    continue
+                a_target = max(1, min(254, _round_u8_float(a_target_f * 255.0)))
+
+                if exterior_refined and a_in < 255:
+                    if a_in <= a_target:
+                        continue
+                    a_eff = a_target
+                    nr, ng, nb = pr, pg, pb
+                else:
+                    a_eff = a_target if a_target < a_in else a_in
+                    inv_t = 1.0 - t
+                    ur = (float(pr) - inv_t * float(sr)) / t
+                    ug = (float(pg) - inv_t * float(sg)) / t
+                    ub = (float(pb) - inv_t * float(sb)) / t
                     ur = 0.0 if ur < 0.0 else (255.0 if ur > 255.0 else ur)
                     ug = 0.0 if ug < 0.0 else (255.0 if ug > 255.0 else ug)
                     ub = 0.0 if ub < 0.0 else (255.0 if ub > 255.0 else ub)
-                    if a_proj < 0.25:
-                        pull = (0.25 - a_proj) / 0.25
-                        keep = 1.0 - pull
-                        ur = keep * ur + pull * float(fr)
-                        ug = keep * ug + pull * float(fg)
-                        ub = keep * ub + pull * float(fb)
-                    nr = _round_u8_float(ur)
-                    ng = _round_u8_float(ug)
-                    nb = _round_u8_float(ub)
-
-            # Min-safe composition with input/exterior alpha (never raises alpha above a_in)
-            a_eff = a_target if a_target < a_in else a_in
+                    pull = (
+                        1.0
+                        if t < 0.35
+                        else (0.35 + 0.65 * (_LACE_PORE_RIM_MAX_T - t) / (_LACE_PORE_RIM_MAX_T - 0.35))
+                    )
+                    keep = 1.0 - pull
+                    nr = _round_u8_float(keep * ur + pull * float(fr))
+                    ng = _round_u8_float(keep * ug + pull * float(fg))
+                    nb = _round_u8_float(keep * ub + pull * float(fb))
 
             if mw == 255:
-                if a_eff == 0:
-                    out_r[gidx] = 0
-                    out_g[gidx] = 0
-                    out_b[gidx] = 0
-                    out_a[gidx] = 0
-                else:
-                    out_r[gidx] = nr
-                    out_g[gidx] = ng
-                    out_b[gidx] = nb
-                    out_a[gidx] = a_eff
+                out_r[gidx] = nr
+                out_g[gidx] = ng
+                out_b[gidx] = nb
+                out_a[gidx] = a_eff
             else:
                 inv_m = 255 - mw
                 a_blend = (a_in * inv_m + a_eff * mw + 127) // 255
@@ -659,9 +1335,12 @@ def _apply_lace_mesh_numpy(
     a_full = _NP.frombuffer(gen_a, dtype=_NP.uint8).reshape(height, width)
     mw_full = _NP.frombuffer(mat_weights, dtype=_NP.uint8).reshape(height, width)
 
-    r_roi = r_full[ry0:ry1, rx0:rx1].astype(_NP.float64)
-    g_roi = g_full[ry0:ry1, rx0:rx1].astype(_NP.float64)
-    b_roi = b_full[ry0:ry1, rx0:rx1].astype(_NP.float64)
+    r_u8 = r_full[ry0:ry1, rx0:rx1]
+    g_u8 = g_full[ry0:ry1, rx0:rx1]
+    b_u8 = b_full[ry0:ry1, rx0:rx1]
+    r_roi = r_u8.astype(_NP.float64)
+    g_roi = g_u8.astype(_NP.float64)
+    b_roi = b_u8.astype(_NP.float64)
     a_roi = a_full[ry0:ry1, rx0:rx1]
     mw_roi = mw_full[ry0:ry1, rx0:rx1]
 
@@ -672,6 +1351,16 @@ def _apply_lace_mesh_numpy(
 
     if not bool(in_lace.any()):
         return gen_r, gen_g, gen_b, gen_a
+
+    r_i64 = r_u8.astype(_NP.int64)
+    g_i64 = g_u8.astype(_NP.int64)
+    b_i64 = b_u8.astype(_NP.int64)
+    y_int = _NP.where(in_lace, 299 * r_i64 + 587 * g_i64 + 114 * b_i64, 0)
+    m_int = _NP.where(in_lace, _NP.maximum(_NP.maximum(r_i64, g_i64), b_i64), 0)
+    min_int = _NP.where(in_lace, _NP.minimum(_NP.minimum(r_i64, g_i64), b_i64), 0)
+    c_int = _NP.where(in_lace, m_int - min_int, 0)
+    safe_m_f = _NP.where(m_int > 0, m_int.astype(_NP.float64), 1.0)
+    s_roi = _NP.where(in_lace & (m_int > 0), c_int.astype(_NP.float64) / safe_m_f, 0.0)
 
     br, bg, bb = float(backdrop_rgb[0]), float(backdrop_rgb[1]), float(backdrop_rgb[2])
     b_rg = br - bg
@@ -725,22 +1414,90 @@ def _apply_lace_mesh_numpy(
         & (max_n4_d <= _LACE_FLAT_NEIGHBOR_D)
     )
     hole_core = strict_core | flat_core
-    if not bool(hole_core.any()):
-        return gen_r, gen_g, gen_b, gen_a
 
-    # 8-connected dilation of hole_core -> 1px AA rim
-    hc_pad = _NP.pad(hole_core, ((1, 1), (1, 1)), mode="constant", constant_values=False)
-    hc_dil = (
-        hc_pad[0:rh, 0:rw]
-        | hc_pad[0:rh, 1 : rw + 1]
-        | hc_pad[0:rh, 2 : rw + 2]
-        | hc_pad[1 : rh + 1, 0:rw]
-        | hc_pad[1 : rh + 1, 2 : rw + 2]
-        | hc_pad[2 : rh + 2, 0:rw]
-        | hc_pad[2 : rh + 2, 1 : rw + 1]
-        | hc_pad[2 : rh + 2, 2 : rw + 2]
+    ys = _NP.arange(rh, dtype=_NP.intp)[:, None]
+    xs = _NP.arange(rw, dtype=_NP.intp)[None, :]
+
+    # Pass 1B: detect chromatic-enclosed near-backdrop neutral openings inside colored lace
+    ow_raw = (
+        in_lace
+        & (~hole_core)
+        & (d_val <= _LACE_OFFWHITE_MAX_D)
+        & (d_chr_masked <= _LACE_OFFWHITE_MAX_D_CHR)
+        & (c_int <= _LACE_OFFWHITE_MAX_CHROMA)
+        & (s_roi <= _LACE_OFFWHITE_MAX_SAT)
     )
-    rim_mask = in_lace & (~hole_core) & hc_dil
+    if bool(ow_raw.any()):
+        ref_1b = in_lace & (~hole_core)
+        p_cnt_1b = _build_prefix_2d_numpy(ref_1b.astype(_NP.int64))
+        p_c_1b = _build_prefix_2d_numpy(_NP.where(ref_1b, c_int, 0))
+        p_m_1b = _build_prefix_2d_numpy(_NP.where(ref_1b, m_int, 0))
+
+        enc_cnt = _NP.zeros((rh, rw), dtype=_NP.int32)
+        has_v = _NP.zeros((rh, rw), dtype=_NP.bool_)
+        has_h = _NP.zeros((rh, rw), dtype=_NP.bool_)
+        c_f = c_int.astype(_NP.float64)
+
+        for d_idx in range(4):
+            best_c = _NP.full((rh, rw), -1.0, dtype=_NP.float64)
+            best_s = _NP.zeros((rh, rw), dtype=_NP.float64)
+            for r_in, r_out in _LACE_PORE_RAY_SCALES:
+                if d_idx == 0:
+                    q_y0 = _NP.maximum(0, ys - r_out)
+                    q_y1 = _NP.maximum(0, ys - r_in)
+                    q_x0, q_x1 = xs, xs + 1
+                elif d_idx == 1:
+                    q_y0 = _NP.minimum(rh, ys + r_in + 1)
+                    q_y1 = _NP.minimum(rh, ys + r_out + 1)
+                    q_x0, q_x1 = xs, xs + 1
+                elif d_idx == 2:
+                    q_y0, q_y1 = ys, ys + 1
+                    q_x0 = _NP.maximum(0, xs - r_out)
+                    q_x1 = _NP.maximum(0, xs - r_in)
+                else:
+                    q_y0, q_y1 = ys, ys + 1
+                    q_x0 = _NP.minimum(rw, xs + r_in + 1)
+                    q_x1 = _NP.minimum(rw, xs + r_out + 1)
+                cnt = _rect_sum_numpy(p_cnt_1b, q_y0, q_x0, q_y1, q_x1)
+                ok = cnt >= _LACE_PORE_MIN_RAY_COUNT
+                safe_cnt = _NP.where(ok, cnt, 1).astype(_NP.float64)
+                cs = _rect_sum_numpy(p_c_1b, q_y0, q_x0, q_y1, q_x1)
+                cd = _NP.where(ok, cs.astype(_NP.float64) / safe_cnt, -1.0)
+                better = ok & (cd > best_c)
+                ms = _rect_sum_numpy(p_m_1b, q_y0, q_x0, q_y1, q_x1)
+                safe_ms = _NP.where(ms > 0, ms, 1).astype(_NP.float64)
+                sd = _NP.where(ms > 0, cs.astype(_NP.float64) / safe_ms, 0.0)
+                best_c = _NP.where(better, cd, best_c)
+                best_s = _NP.where(better, sd, best_s)
+
+            safe_bs = _NP.where(best_s > 0.0, best_s, 1.0)
+            enc_dir = (
+                (best_c >= _LACE_OFFWHITE_MIN_REF_CHROMA)
+                & (best_s >= _LACE_OFFWHITE_MIN_REF_SAT)
+                & ((best_c - c_f) >= _LACE_OFFWHITE_MIN_CHROMA_DROP)
+                & ((s_roi / safe_bs) <= _LACE_OFFWHITE_MAX_SAT_RATIO)
+            )
+            enc_cnt = enc_cnt + enc_dir.astype(_NP.int32)
+            if d_idx < 2:
+                has_v = has_v | enc_dir
+            else:
+                has_h = has_h | enc_dir
+
+        ow_cand = ow_raw & (enc_cnt >= 3) & has_v & has_h
+        if bool(ow_cand.any()):
+            ow_union = ow_cand | hole_core
+            ou_pad = _NP.pad(ow_union.astype(_NP.uint8), ((1, 1), (1, 1)), mode="constant", constant_values=0)
+            ou_n8 = (
+                ou_pad[0:rh, 0:rw]
+                + ou_pad[0:rh, 1 : rw + 1]
+                + ou_pad[0:rh, 2 : rw + 2]
+                + ou_pad[1 : rh + 1, 0:rw]
+                + ou_pad[1 : rh + 1, 2 : rw + 2]
+                + ou_pad[2 : rh + 2, 0:rw]
+                + ou_pad[2 : rh + 2, 1 : rw + 1]
+                + ou_pad[2 : rh + 2, 2 : rw + 2]
+            )
+            hole_core = hole_core | (ow_cand & (ou_n8 >= 3))
 
     out_r = r_full.copy()
     out_g = g_full.copy()
@@ -752,151 +1509,539 @@ def _apply_lace_mesh_numpy(
     ob_roi = out_b[ry0:ry1, rx0:rx1]
     oa_roi = out_a[ry0:ry1, rx0:rx1]
 
-    # Apply hole core transparency
-    core_full = hole_core & (mw_roi == 255)
-    or_roi[core_full] = 0
-    og_roi[core_full] = 0
-    ob_roi[core_full] = 0
-    oa_roi[core_full] = 0
+    rim_mask = _NP.zeros((rh, rw), dtype=_NP.bool_)
 
-    core_soft = hole_core & (mw_roi < 255)
-    if bool(core_soft.any()):
-        inv_m = 255 - mw_roi[core_soft].astype(_NP.int32)
-        a_new = ((a_roi[core_soft].astype(_NP.int32) * inv_m + 127) // 255).astype(_NP.uint8)
-        oa_roi[core_soft] = a_new
-        zero_soft = core_soft.copy()
-        zero_soft[core_soft] = a_new == 0
-        or_roi[zero_soft] = 0
-        og_roi[zero_soft] = 0
-        ob_roi[zero_soft] = 0
+    # Pass 1C: apply backdrop-matching hole cores & 1px AA rims
+    if bool(hole_core.any()):
+        hc_pad = _NP.pad(hole_core, ((1, 1), (1, 1)), mode="constant", constant_values=False)
+        hc_dil = (
+            hc_pad[0:rh, 0:rw]
+            | hc_pad[0:rh, 1 : rw + 1]
+            | hc_pad[0:rh, 2 : rw + 2]
+            | hc_pad[1 : rh + 1, 0:rw]
+            | hc_pad[1 : rh + 1, 2 : rw + 2]
+            | hc_pad[2 : rh + 2, 0:rw]
+            | hc_pad[2 : rh + 2, 1 : rw + 1]
+            | hc_pad[2 : rh + 2, 2 : rw + 2]
+        )
+        rim_mask = in_lace & (~hole_core) & hc_dil
 
-    # Apply 1px anti-aliased rim color-line projection + decontamination
-    if bool(rim_mask.any()):
-        solid_thread = in_lace & (~hole_core) & (~rim_mask)
-        rim_ys, rim_xs = _NP.nonzero(rim_mask)
-        for ly_i, lx_i in zip(rim_ys.tolist(), rim_xs.tolist()):
-            pr = int(r_full[ry0 + ly_i, rx0 + lx_i])
-            pg = int(g_full[ry0 + ly_i, rx0 + lx_i])
-            pb = int(b_full[ry0 + ly_i, rx0 + lx_i])
-            a_in = int(a_roi[ly_i, lx_i])
-            mw = int(mw_roi[ly_i, lx_i])
-            ux = float(pr) - br
-            uy = float(pg) - bg
-            uz = float(pb) - bb
-            u_sq = ux * ux + uy * uy + uz * uz
+        core_full = hole_core & (mw_roi == 255)
+        or_roi[core_full] = 0
+        og_roi[core_full] = 0
+        ob_roi[core_full] = 0
+        oa_roi[core_full] = 0
 
-            best_key: tuple[int, float, float] | None = None
-            best_perp_sq = 1e18
-            best_v_sq = 0.0
-            best_fg: tuple[int, int, int] | None = None
+        core_soft = hole_core & (mw_roi < 255)
+        if bool(core_soft.any()):
+            inv_m = 255 - mw_roi[core_soft].astype(_NP.int32)
+            a_new = ((a_roi[core_soft].astype(_NP.int32) * inv_m + 127) // 255).astype(_NP.uint8)
+            oa_roi[core_soft] = a_new
+            zero_soft = core_soft.copy()
+            zero_soft[core_soft] = a_new == 0
+            or_roi[zero_soft] = 0
+            og_roi[zero_soft] = 0
+            ob_roi[zero_soft] = 0
 
-            y_lo = 0 if ly_i < 2 else ly_i - 2
-            y_hi = rh if ly_i + 3 > rh else ly_i + 3
-            x_lo = 0 if lx_i < 2 else lx_i - 2
-            x_hi = rw if lx_i + 3 > rw else lx_i + 3
+        if bool(rim_mask.any()):
+            solid_thread_bd = in_lace & (~hole_core) & (~rim_mask)
+            rim_ys, rim_xs = _NP.nonzero(rim_mask)
+            for ly_i, lx_i in zip(rim_ys.tolist(), rim_xs.tolist()):
+                pr = int(r_full[ry0 + ly_i, rx0 + lx_i])
+                pg = int(g_full[ry0 + ly_i, rx0 + lx_i])
+                pb = int(b_full[ry0 + ly_i, rx0 + lx_i])
+                a_in = int(a_roi[ly_i, lx_i])
+                mw = int(mw_roi[ly_i, lx_i])
+                ux = float(pr) - br
+                uy = float(pg) - bg
+                uz = float(pb) - bb
+                u_sq = ux * ux + uy * uy + uz * uz
 
-            for ny in range(y_lo, y_hi):
-                for nx in range(x_lo, x_hi):
-                    if not solid_thread[ny, nx]:
-                        continue
-                    fr = int(r_full[ry0 + ny, rx0 + nx])
-                    fg = int(g_full[ry0 + ny, rx0 + nx])
-                    fb = int(b_full[ry0 + ny, rx0 + nx])
-                    vx = float(fr) - br
-                    vy = float(fg) - bg
-                    vz = float(fb) - bb
-                    v_sq = vx * vx + vy * vy + vz * vz
-                    if v_sq < 64.0:
-                        continue
-                    t = (ux * vx + uy * vy + uz * vz) / v_sq
-                    if t < 0.0:
-                        t = 0.0
-                    elif t > 1.0:
-                        t = 1.0
-                    ex = ux - t * vx
-                    ey = uy - t * vy
-                    ez = uz - t * vz
-                    perp_sq = ex * ex + ey * ey + ez * ez
-                    cand_key = (0, -v_sq, perp_sq) if perp_sq <= 4.0 else (1, perp_sq, -v_sq)
-                    if best_key is None or cand_key < best_key:
-                        best_key = cand_key
-                        best_perp_sq = perp_sq
-                        best_v_sq = v_sq
-                        best_fg = (fr, fg, fb)
+                best_key: tuple[int, float, float] | None = None
+                best_perp_sq = 1e18
+                best_v_sq = 0.0
+                best_fg: tuple[int, int, int] | None = None
 
-            if best_fg is None or best_perp_sq > _LACE_RIM_MAX_PERP_SQ:
-                continue
-            fr, fg, fb = best_fg
-            if u_sq >= best_v_sq * 0.96:
-                continue
-            vx = float(fr) - br
-            vy = float(fg) - bg
-            vz = float(fb) - bb
-            a_proj = (ux * vx + uy * vy + uz * vz) / best_v_sq
-            if a_proj < 0.0:
-                a_proj = 0.0
-            elif a_proj > 1.0:
-                a_proj = 1.0
-            if a_proj >= _LACE_OPAQUE_PROJECTION_ALPHA:
-                continue
+                y_lo = 0 if ly_i < 2 else ly_i - 2
+                y_hi = rh if ly_i + 3 > rh else ly_i + 3
+                x_lo = 0 if lx_i < 2 else lx_i - 2
+                x_hi = rw if lx_i + 3 > rw else lx_i + 3
 
-            if a_proj < _LACE_MIN_PROJECTION_ALPHA:
-                a_target = 0
-                nr, ng, nb = 0, 0, 0
+                for ny in range(y_lo, y_hi):
+                    for nx in range(x_lo, x_hi):
+                        if not solid_thread_bd[ny, nx]:
+                            continue
+                        fr = int(r_full[ry0 + ny, rx0 + nx])
+                        fg = int(g_full[ry0 + ny, rx0 + nx])
+                        fb = int(b_full[ry0 + ny, rx0 + nx])
+                        vx = float(fr) - br
+                        vy = float(fg) - bg
+                        vz = float(fb) - bb
+                        v_sq = vx * vx + vy * vy + vz * vz
+                        if v_sq < 64.0:
+                            continue
+                        t = (ux * vx + uy * vy + uz * vz) / v_sq
+                        if t < 0.0:
+                            t = 0.0
+                        elif t > 1.0:
+                            t = 1.0
+                        ex = ux - t * vx
+                        ey = uy - t * vy
+                        ez = uz - t * vz
+                        perp_sq = ex * ex + ey * ey + ez * ez
+                        cand_key = (0, -v_sq, perp_sq) if perp_sq <= 4.0 else (1, perp_sq, -v_sq)
+                        if best_key is None or cand_key < best_key:
+                            best_key = cand_key
+                            best_perp_sq = perp_sq
+                            best_v_sq = v_sq
+                            best_fg = (fr, fg, fb)
+
+                if best_fg is None or best_perp_sq > _LACE_RIM_MAX_PERP_SQ:
+                    continue
+                fr, fg, fb = best_fg
+                if u_sq >= best_v_sq * 0.96:
+                    continue
+                vx = float(fr) - br
+                vy = float(fg) - bg
+                vz = float(fb) - bb
+                a_proj = (ux * vx + uy * vy + uz * vz) / best_v_sq
+                if a_proj < 0.0:
+                    a_proj = 0.0
+                elif a_proj > 1.0:
+                    a_proj = 1.0
+                if a_proj >= _LACE_OPAQUE_PROJECTION_ALPHA:
+                    continue
+
+                if a_proj < _LACE_MIN_PROJECTION_ALPHA:
+                    a_target = 0
+                    nr, ng, nb = 0, 0, 0
+                else:
+                    a_target = max(1, min(254, _round_u8_float(a_proj * 255.0)))
+                    if exterior_refined and a_in < 255:
+                        if a_in <= a_target:
+                            continue
+                        nr, ng, nb = pr, pg, pb
+                    else:
+                        inv_a = 1.0 - a_proj
+                        ur = (float(pr) - inv_a * br) / a_proj
+                        ug = (float(pg) - inv_a * bg) / a_proj
+                        ub = (float(pb) - inv_a * bb) / a_proj
+                        ur = 0.0 if ur < 0.0 else (255.0 if ur > 255.0 else ur)
+                        ug = 0.0 if ug < 0.0 else (255.0 if ug > 255.0 else ug)
+                        ub = 0.0 if ub < 0.0 else (255.0 if ub > 255.0 else ub)
+                        if a_proj < 0.25:
+                            pull = (0.25 - a_proj) / 0.25
+                            keep = 1.0 - pull
+                            ur = keep * ur + pull * float(fr)
+                            ug = keep * ug + pull * float(fg)
+                            ub = keep * ub + pull * float(fb)
+                        nr = _round_u8_float(ur)
+                        ng = _round_u8_float(ug)
+                        nb = _round_u8_float(ub)
+
+                a_eff = a_target if a_target < a_in else a_in
+
+                if mw == 255:
+                    if a_eff == 0:
+                        or_roi[ly_i, lx_i] = 0
+                        og_roi[ly_i, lx_i] = 0
+                        ob_roi[ly_i, lx_i] = 0
+                        oa_roi[ly_i, lx_i] = 0
+                    else:
+                        or_roi[ly_i, lx_i] = nr
+                        og_roi[ly_i, lx_i] = ng
+                        ob_roi[ly_i, lx_i] = nb
+                        oa_roi[ly_i, lx_i] = a_eff
+                else:
+                    inv_m = 255 - mw
+                    a_blend = (a_in * inv_m + a_eff * mw + 127) // 255
+                    if a_blend == 0:
+                        or_roi[ly_i, lx_i] = 0
+                        og_roi[ly_i, lx_i] = 0
+                        ob_roi[ly_i, lx_i] = 0
+                        oa_roi[ly_i, lx_i] = 0
+                    else:
+                        wo = a_in * inv_m
+                        wn = a_eff * mw
+                        wt = wo + wn
+                        half = wt >> 1
+                        or_roi[ly_i, lx_i] = (pr * wo + nr * wn + half) // wt
+                        og_roi[ly_i, lx_i] = (pg * wo + ng * wn + half) // wt
+                        ob_roi[ly_i, lx_i] = (pb * wo + nb * wn + half) // wt
+                        oa_roi[ly_i, lx_i] = a_blend
+
+    # Pass 2: adaptive local-contrast / low-chroma recessed inter-thread pores
+    valid_ref = in_lace & (~hole_core) & (~rim_mask)
+    valid_cnt = int(_NP.count_nonzero(valid_ref))
+    min_delta_y_int = int(_LACE_PORE_MIN_DELTA_Y * 1000.0)
+    if valid_cnt < 16:
+        return out_r.tobytes(), out_g.tobytes(), out_b.tobytes(), out_a.tobytes()
+
+    y_valid = y_int[valid_ref]
+    min_y_int = int(y_valid.min())
+    max_y_int = int(y_valid.max())
+    if (max_y_int - min_y_int) < min_delta_y_int:
+        return out_r.tobytes(), out_g.tobytes(), out_b.tobytes(), out_a.tobytes()
+
+    p_cnt = _build_prefix_2d_numpy(valid_ref.astype(_NP.int64))
+    p_y = _build_prefix_2d_numpy(_NP.where(valid_ref, y_int, 0))
+    p_c = _build_prefix_2d_numpy(_NP.where(valid_ref, c_int, 0))
+    p_m = _build_prefix_2d_numpy(_NP.where(valid_ref, m_int, 0))
+
+    y_px = y_int.astype(_NP.float64) / 1000.0
+    c_px_f = c_int.astype(_NP.float64)
+
+    y_sum_b = _NP.zeros((rh, rw), dtype=_NP.float64)
+    c_sum_b = _NP.zeros((rh, rw), dtype=_NP.float64)
+    s_sum_b = _NP.zeros((rh, rw), dtype=_NP.float64)
+    b_cnt = _NP.zeros((rh, rw), dtype=_NP.int32)
+    has_v = _NP.zeros((rh, rw), dtype=_NP.bool_)
+    has_h = _NP.zeros((rh, rw), dtype=_NP.bool_)
+
+    for d_idx in range(4):
+        best_y = _NP.full((rh, rw), -1.0, dtype=_NP.float64)
+        best_c = _NP.zeros((rh, rw), dtype=_NP.float64)
+        best_s = _NP.zeros((rh, rw), dtype=_NP.float64)
+        for r_in, r_out in _LACE_PORE_RAY_SCALES:
+            if d_idx == 0:
+                q_y0 = _NP.maximum(0, ys - r_out)
+                q_y1 = _NP.maximum(0, ys - r_in)
+                q_x0, q_x1 = xs, xs + 1
+            elif d_idx == 1:
+                q_y0 = _NP.minimum(rh, ys + r_in + 1)
+                q_y1 = _NP.minimum(rh, ys + r_out + 1)
+                q_x0, q_x1 = xs, xs + 1
+            elif d_idx == 2:
+                q_y0, q_y1 = ys, ys + 1
+                q_x0 = _NP.maximum(0, xs - r_out)
+                q_x1 = _NP.maximum(0, xs - r_in)
             else:
-                a_target = max(1, min(254, _round_u8_float(a_proj * 255.0)))
-                if exterior_refined and a_in < 255:
-                    if a_in <= a_target:
-                        continue
-                    nr, ng, nb = pr, pg, pb
-                else:
-                    inv_a = 1.0 - a_proj
-                    ur = (float(pr) - inv_a * br) / a_proj
-                    ug = (float(pg) - inv_a * bg) / a_proj
-                    ub = (float(pb) - inv_a * bb) / a_proj
-                    ur = 0.0 if ur < 0.0 else (255.0 if ur > 255.0 else ur)
-                    ug = 0.0 if ug < 0.0 else (255.0 if ug > 255.0 else ug)
-                    ub = 0.0 if ub < 0.0 else (255.0 if ub > 255.0 else ub)
-                    if a_proj < 0.25:
-                        pull = (0.25 - a_proj) / 0.25
-                        keep = 1.0 - pull
-                        ur = keep * ur + pull * float(fr)
-                        ug = keep * ug + pull * float(fg)
-                        ub = keep * ub + pull * float(fb)
-                    nr = _round_u8_float(ur)
-                    ng = _round_u8_float(ug)
-                    nb = _round_u8_float(ub)
+                q_y0, q_y1 = ys, ys + 1
+                q_x0 = _NP.minimum(rw, xs + r_in + 1)
+                q_x1 = _NP.minimum(rw, xs + r_out + 1)
+            cnt = _rect_sum_numpy(p_cnt, q_y0, q_x0, q_y1, q_x1)
+            ok = cnt >= _LACE_PORE_MIN_RAY_COUNT
+            safe_cnt = _NP.where(ok, cnt, 1).astype(_NP.float64)
+            y_sum = _rect_sum_numpy(p_y, q_y0, q_x0, q_y1, q_x1)
+            yd = _NP.where(ok, y_sum.astype(_NP.float64) / (1000.0 * safe_cnt), -1.0)
+            better = ok & (yd > best_y)
+            cs = _rect_sum_numpy(p_c, q_y0, q_x0, q_y1, q_x1)
+            ms = _rect_sum_numpy(p_m, q_y0, q_x0, q_y1, q_x1)
+            cd = cs.astype(_NP.float64) / safe_cnt
+            safe_ms = _NP.where(ms > 0, ms, 1).astype(_NP.float64)
+            sd = _NP.where(ms > 0, cs.astype(_NP.float64) / safe_ms, 0.0)
+            best_y = _NP.where(better, yd, best_y)
+            best_c = _NP.where(better, cd, best_c)
+            best_s = _NP.where(better, sd, best_s)
 
-            a_eff = a_target if a_target < a_in else a_in
+        bright = (best_y >= 0.0) & ((best_y - y_px) >= _LACE_PORE_DIR_MIN_DELTA_Y)
+        y_sum_b = _NP.where(bright, y_sum_b + best_y, y_sum_b)
+        c_sum_b = _NP.where(bright, c_sum_b + best_c, c_sum_b)
+        s_sum_b = _NP.where(bright, s_sum_b + best_s, s_sum_b)
+        b_cnt = b_cnt + bright.astype(_NP.int32)
+        if d_idx < 2:
+            has_v = has_v | bright
+        else:
+            has_h = has_h | bright
 
-            if mw == 255:
-                if a_eff == 0:
-                    or_roi[ly_i, lx_i] = 0
-                    og_roi[ly_i, lx_i] = 0
-                    ob_roi[ly_i, lx_i] = 0
-                    oa_roi[ly_i, lx_i] = 0
-                else:
-                    or_roi[ly_i, lx_i] = nr
-                    og_roi[ly_i, lx_i] = ng
-                    ob_roi[ly_i, lx_i] = nb
-                    oa_roi[ly_i, lx_i] = a_eff
+    eligible = (
+        valid_ref
+        & (c_int <= _LACE_PORE_MAX_CHROMA)
+        & (s_roi <= _LACE_PORE_MAX_SAT)
+        & ((max_y_int - y_int) >= min_delta_y_int)
+        & (b_cnt >= 3)
+        & has_v
+        & has_h
+    )
+    safe_nb = _NP.where(b_cnt > 0, b_cnt, 1).astype(_NP.float64)
+    y_ref = y_sum_b / safe_nb
+    c_ref = c_sum_b / safe_nb
+    s_ref = s_sum_b / safe_nb
+    delta_y = y_ref - y_px
+
+    base_ok = eligible & (y_ref >= _LACE_PORE_MIN_REF_Y) & (delta_y >= _LACE_PORE_MIN_DELTA_Y)
+    is_chrom = (s_ref >= _LACE_PORE_CHROMATIC_MIN_REF_SAT) & (c_ref >= _LACE_PORE_CHROMATIC_MIN_REF_CHROMA)
+
+    safe_s_ref = _NP.where(s_ref > 0.0, s_ref, 1.0)
+    safe_c_ref = _NP.where(c_ref > 0.0, c_ref, 1.0)
+    sat_ratio = s_roi / safe_s_ref
+    c_ratio = c_px_f / safe_c_ref
+
+    chrom_ok = (
+        base_ok
+        & is_chrom
+        & (sat_ratio <= _LACE_PORE_MAX_SAT_RATIO)
+        & (c_ratio <= _LACE_PORE_MAX_CHROMA_RATIO)
+        & ((c_ref - c_px_f) >= _LACE_PORE_MIN_CHROMA_DROP)
+    )
+    chrom_str = _smoothstep_numpy(12.0, 28.0, delta_y) * (
+        0.45 + 0.55 * _smoothstep_numpy(_LACE_PORE_MAX_SAT_RATIO, 0.42, sat_ratio)
+    )
+
+    neut_ok = (
+        base_ok
+        & (~is_chrom)
+        & (c_int <= _LACE_PORE_NEUTRAL_MAX_CHROMA)
+        & (s_roi <= _LACE_PORE_NEUTRAL_MAX_SAT)
+        & (c_px_f <= (c_ref + 3.0))
+        & (delta_y >= _LACE_PORE_NEUTRAL_MIN_DELTA_Y)
+    )
+    neut_str = _smoothstep_numpy(20.0, 44.0, delta_y) * (
+        0.50 + 0.50 * (1.0 - _smoothstep_numpy(0.035, _LACE_PORE_NEUTRAL_MAX_SAT, s_roi))
+    )
+
+    pore_str = _NP.where(chrom_ok, chrom_str, _NP.where(neut_ok, neut_str, 0.0))
+    pore_cand = (chrom_ok | neut_ok) & (pore_str > 0.02)
+    if not bool(pore_cand.any()):
+        return out_r.tobytes(), out_g.tobytes(), out_b.tobytes(), out_a.tobytes()
+
+    pc_pad = _NP.pad(pore_cand.astype(_NP.uint8), ((1, 1), (1, 1)), mode="constant", constant_values=0)
+    pc_n8 = (
+        pc_pad[0:rh, 0:rw]
+        + pc_pad[0:rh, 1 : rw + 1]
+        + pc_pad[0:rh, 2 : rw + 2]
+        + pc_pad[1 : rh + 1, 0:rw]
+        + pc_pad[1 : rh + 1, 2 : rw + 2]
+        + pc_pad[2 : rh + 2, 0:rw]
+        + pc_pad[2 : rh + 2, 1 : rw + 1]
+        + pc_pad[2 : rh + 2, 2 : rw + 2]
+    )
+    pore_core = pore_cand & (pc_n8 >= 3)
+    if not bool(pore_core.any()):
+        return out_r.tobytes(), out_g.tobytes(), out_b.tobytes(), out_a.tobytes()
+
+    semi_a = _NP.clip(_NP.floor((1.0 - pore_str) * 255.0 + 0.5), 1.0, 254.0).astype(_NP.int64)
+    core_a_target = _NP.where(
+        pore_core,
+        _NP.where(pore_str >= _LACE_PORE_OPEN_STRENGTH, 0, semi_a),
+        255,
+    )
+
+    pcore_pad = _NP.pad(pore_core, ((1, 1), (1, 1)), mode="constant", constant_values=False)
+    pcore_dil = (
+        pcore_pad[0:rh, 0:rw]
+        | pcore_pad[0:rh, 1 : rw + 1]
+        | pcore_pad[0:rh, 2 : rw + 2]
+        | pcore_pad[1 : rh + 1, 0:rw]
+        | pcore_pad[1 : rh + 1, 2 : rw + 2]
+        | pcore_pad[2 : rh + 2, 0:rw]
+        | pcore_pad[2 : rh + 2, 1 : rw + 1]
+        | pcore_pad[2 : rh + 2, 2 : rw + 2]
+    )
+    pore_rim = valid_ref & (~pore_core) & pcore_dil
+    solid_thread = valid_ref & (~pore_core) & (~pore_rim)
+
+    # Exact integer prefix sums for local solid thread color F_local & pore shadow S_local
+    p_st_cnt = _build_prefix_2d_numpy(solid_thread.astype(_NP.int64))
+    p_st_r = _build_prefix_2d_numpy(_NP.where(solid_thread, r_i64, 0))
+    p_st_g = _build_prefix_2d_numpy(_NP.where(solid_thread, g_i64, 0))
+    p_st_b = _build_prefix_2d_numpy(_NP.where(solid_thread, b_i64, 0))
+
+    st_tot_cnt = int(p_st_cnt[rh, rw])
+    if st_tot_cnt > 0:
+        fb_r = (int(p_st_r[rh, rw]) + (st_tot_cnt >> 1)) // st_tot_cnt
+        fb_g = (int(p_st_g[rh, rw]) + (st_tot_cnt >> 1)) // st_tot_cnt
+        fb_b = (int(p_st_b[rh, rw]) + (st_tot_cnt >> 1)) // st_tot_cnt
+    else:
+        fb_r = fb_g = fb_b = 0
+
+    # Local thread RGB from 9x9 -> 19x19 -> ROI fallback -> pixel
+    if st_tot_cnt > 0:
+        f_r = _NP.full((rh, rw), fb_r, dtype=_NP.int64)
+        f_g = _NP.full((rh, rw), fb_g, dtype=_NP.int64)
+        f_b = _NP.full((rh, rw), fb_b, dtype=_NP.int64)
+    else:
+        f_r = r_i64.copy()
+        f_g = g_i64.copy()
+        f_b = b_i64.copy()
+    for rad in (9, 4):
+        q_y0 = _NP.maximum(0, ys - rad)
+        q_y1 = _NP.minimum(rh, ys + rad + 1)
+        q_x0 = _NP.maximum(0, xs - rad)
+        q_x1 = _NP.minimum(rw, xs + rad + 1)
+        cnt_s = _rect_sum_numpy(p_st_cnt, q_y0, q_x0, q_y1, q_x1)
+        has_s = cnt_s > 0
+        safe_s = _NP.where(has_s, cnt_s, 1)
+        half_s = safe_s >> 1
+        f_r = _NP.where(has_s, (_rect_sum_numpy(p_st_r, q_y0, q_x0, q_y1, q_x1) + half_s) // safe_s, f_r)
+        f_g = _NP.where(has_s, (_rect_sum_numpy(p_st_g, q_y0, q_x0, q_y1, q_x1) + half_s) // safe_s, f_g)
+        f_b = _NP.where(has_s, (_rect_sum_numpy(p_st_b, q_y0, q_x0, q_y1, q_x1) + half_s) // safe_s, f_b)
+
+    # Apply pore_core: zero-alpha openings
+    pc_zero = pore_core & (core_a_target == 0)
+    pc_zero_full = pc_zero & (mw_roi == 255)
+    or_roi[pc_zero_full] = 0
+    og_roi[pc_zero_full] = 0
+    ob_roi[pc_zero_full] = 0
+    oa_roi[pc_zero_full] = 0
+
+    pc_zero_soft = pc_zero & (mw_roi < 255)
+    if bool(pc_zero_soft.any()):
+        inv_m = 255 - mw_roi[pc_zero_soft].astype(_NP.int32)
+        a_new = ((a_roi[pc_zero_soft].astype(_NP.int32) * inv_m + 127) // 255).astype(_NP.uint8)
+        oa_roi[pc_zero_soft] = a_new
+        z_soft = pc_zero_soft.copy()
+        z_soft[pc_zero_soft] = a_new == 0
+        or_roi[z_soft] = 0
+        og_roi[z_soft] = 0
+        ob_roi[z_soft] = 0
+
+    # Apply pore_core: semi-transparent shaded pores with clean F_local straight RGB
+    pc_semi = pore_core & (core_a_target > 0)
+    if bool(pc_semi.any()):
+        a_roi_i = a_roi.astype(_NP.int64)
+        if exterior_refined:
+            keep_ext = pc_semi & (a_roi_i < 255) & (a_roi_i <= core_a_target)
+            act_semi = pc_semi & (~keep_ext)
+            a_eff_s = _NP.where(a_roi_i < 255, core_a_target, _NP.minimum(core_a_target, a_roi_i))
+            nr_s = _NP.where(a_roi_i < 255, r_i64, f_r)
+            ng_s = _NP.where(a_roi_i < 255, g_i64, f_g)
+            nb_s = _NP.where(a_roi_i < 255, b_i64, f_b)
+        else:
+            act_semi = pc_semi
+            a_eff_s = _NP.minimum(core_a_target, a_roi_i)
+            nr_s, ng_s, nb_s = f_r, f_g, f_b
+
+        s_full = act_semi & (mw_roi == 255)
+        or_roi[s_full] = nr_s[s_full].astype(_NP.uint8)
+        og_roi[s_full] = ng_s[s_full].astype(_NP.uint8)
+        ob_roi[s_full] = nb_s[s_full].astype(_NP.uint8)
+        oa_roi[s_full] = a_eff_s[s_full].astype(_NP.uint8)
+
+        s_soft = act_semi & (mw_roi < 255)
+        if bool(s_soft.any()):
+            mw_s = mw_roi[s_soft].astype(_NP.int64)
+            inv_s = 255 - mw_s
+            ai_s = a_roi_i[s_soft]
+            ae_s = a_eff_s[s_soft]
+            a_bl = (ai_s * inv_s + ae_s * mw_s + 127) // 255
+            wo = ai_s * inv_s
+            wn = ae_s * mw_s
+            wt = wo + wn
+            safe_wt = _NP.where(wt > 0, wt, 1)
+            half_wt = safe_wt >> 1
+            r_bl = ((r_i64[s_soft] * wo + nr_s[s_soft] * wn + half_wt) // safe_wt).astype(_NP.uint8)
+            g_bl = ((g_i64[s_soft] * wo + ng_s[s_soft] * wn + half_wt) // safe_wt).astype(_NP.uint8)
+            b_bl = ((b_i64[s_soft] * wo + nb_s[s_soft] * wn + half_wt) // safe_wt).astype(_NP.uint8)
+            nz_bl = a_bl > 0
+            or_roi[s_soft] = _NP.where(nz_bl, r_bl, _NP.uint8(0))
+            og_roi[s_soft] = _NP.where(nz_bl, g_bl, _NP.uint8(0))
+            ob_roi[s_soft] = _NP.where(nz_bl, b_bl, _NP.uint8(0))
+            oa_roi[s_soft] = a_bl.astype(_NP.uint8)
+
+    # Apply pore_rim: 1px smooth color-line projection & local-thread RGB decontamination
+    if bool(pore_rim.any()):
+        p_pc_cnt = _build_prefix_2d_numpy(pore_core.astype(_NP.int64))
+        p_pc_r = _build_prefix_2d_numpy(_NP.where(pore_core, r_i64, 0))
+        p_pc_g = _build_prefix_2d_numpy(_NP.where(pore_core, g_i64, 0))
+        p_pc_b = _build_prefix_2d_numpy(_NP.where(pore_core, b_i64, 0))
+        p_pc_a = _build_prefix_2d_numpy(_NP.where(pore_core, core_a_target, 0))
+
+        q_y0 = _NP.maximum(0, ys - 1)
+        q_y1 = _NP.minimum(rh, ys + 2)
+        q_x0 = _NP.maximum(0, xs - 1)
+        q_x1 = _NP.minimum(rw, xs + 2)
+        pc_cnt = _rect_sum_numpy(p_pc_cnt, q_y0, q_x0, q_y1, q_x1)
+        safe_pc = _NP.where(pc_cnt > 0, pc_cnt, 1)
+        half_pc = safe_pc >> 1
+        sr = (_rect_sum_numpy(p_pc_r, q_y0, q_x0, q_y1, q_x1) + half_pc) // safe_pc
+        sg = (_rect_sum_numpy(p_pc_g, q_y0, q_x0, q_y1, q_x1) + half_pc) // safe_pc
+        sb = (_rect_sum_numpy(p_pc_b, q_y0, q_x0, q_y1, q_x1) + half_pc) // safe_pc
+        a_core_mean = _rect_sum_numpy(p_pc_a, q_y0, q_x0, q_y1, q_x1).astype(_NP.float64) / (
+            255.0 * safe_pc.astype(_NP.float64)
+        )
+
+        fmax = _NP.maximum(_NP.maximum(f_r, f_g), f_b)
+        fmin = _NP.minimum(_NP.minimum(f_r, f_g), f_b)
+        c_f = fmax - fmin
+
+        vx = (f_r - sr).astype(_NP.float64)
+        vy = (f_g - sg).astype(_NP.float64)
+        vz = (f_b - sb).astype(_NP.float64)
+        v_sq = vx * vx + vy * vy + vz * vz
+        safe_v_sq = _NP.where(v_sq >= _LACE_PORE_RIM_MIN_V_SQ, v_sq, 1.0)
+
+        ux = (r_i64 - sr).astype(_NP.float64)
+        uy = (g_i64 - sg).astype(_NP.float64)
+        uz = (b_i64 - sb).astype(_NP.float64)
+        t = (ux * vx + uy * vy + uz * vz) / safe_v_sq
+        ex = ux - t * vx
+        ey = uy - t * vy
+        ez = uz - t * vz
+        perp_sq = ex * ex + ey * ey + ez * ez
+        a_target_f = a_core_mean + (1.0 - a_core_mean) * t
+
+        rim_ok = (
+            pore_rim
+            & (pc_cnt > 0)
+            & (c_int <= (c_f + 6))
+            & (v_sq >= _LACE_PORE_RIM_MIN_V_SQ)
+            & (t > _LACE_PORE_RIM_MIN_T)
+            & (t < _LACE_PORE_RIM_MAX_T)
+            & (perp_sq <= _LACE_RIM_MAX_PERP_SQ)
+            & (a_target_f < _LACE_OPAQUE_PROJECTION_ALPHA)
+        )
+        if bool(rim_ok.any()):
+            a_target_r = _NP.clip(_NP.floor(a_target_f * 255.0 + 0.5), 1.0, 254.0).astype(_NP.int64)
+            safe_t = _NP.where(rim_ok, t, 1.0)
+            inv_t = 1.0 - safe_t
+            ur = _NP.clip((r_roi - inv_t * sr.astype(_NP.float64)) / safe_t, 0.0, 255.0)
+            ug = _NP.clip((g_roi - inv_t * sg.astype(_NP.float64)) / safe_t, 0.0, 255.0)
+            ub = _NP.clip((b_roi - inv_t * sb.astype(_NP.float64)) / safe_t, 0.0, 255.0)
+            pull = _NP.where(
+                safe_t < 0.35,
+                1.0,
+                0.35 + 0.65 * (_LACE_PORE_RIM_MAX_T - safe_t) / (_LACE_PORE_RIM_MAX_T - 0.35),
+            )
+            keep = 1.0 - pull
+            nr_r = _NP.clip(_NP.floor(keep * ur + pull * f_r.astype(_NP.float64) + 0.5), 0.0, 255.0).astype(
+                _NP.int64
+            )
+            ng_r = _NP.clip(_NP.floor(keep * ug + pull * f_g.astype(_NP.float64) + 0.5), 0.0, 255.0).astype(
+                _NP.int64
+            )
+            nb_r = _NP.clip(_NP.floor(keep * ub + pull * f_b.astype(_NP.float64) + 0.5), 0.0, 255.0).astype(
+                _NP.int64
+            )
+
+            a_roi_i = a_roi.astype(_NP.int64)
+            if exterior_refined:
+                keep_ext_r = rim_ok & (a_roi_i < 255) & (a_roi_i <= a_target_r)
+                act_rim = rim_ok & (~keep_ext_r)
+                a_eff_r = _NP.where(a_roi_i < 255, a_target_r, _NP.minimum(a_target_r, a_roi_i))
+                nr_r = _NP.where(a_roi_i < 255, r_i64, nr_r)
+                ng_r = _NP.where(a_roi_i < 255, g_i64, ng_r)
+                nb_r = _NP.where(a_roi_i < 255, b_i64, nb_r)
             else:
-                inv_m = 255 - mw
-                a_blend = (a_in * inv_m + a_eff * mw + 127) // 255
-                if a_blend == 0:
-                    or_roi[ly_i, lx_i] = 0
-                    og_roi[ly_i, lx_i] = 0
-                    ob_roi[ly_i, lx_i] = 0
-                    oa_roi[ly_i, lx_i] = 0
-                else:
-                    wo = a_in * inv_m
-                    wn = a_eff * mw
-                    wt = wo + wn
-                    half = wt >> 1
-                    or_roi[ly_i, lx_i] = (pr * wo + nr * wn + half) // wt
-                    og_roi[ly_i, lx_i] = (pg * wo + ng * wn + half) // wt
-                    ob_roi[ly_i, lx_i] = (pb * wo + nb * wn + half) // wt
-                    oa_roi[ly_i, lx_i] = a_blend
+                act_rim = rim_ok
+                a_eff_r = _NP.minimum(a_target_r, a_roi_i)
+
+            r_full_m = act_rim & (mw_roi == 255)
+            or_roi[r_full_m] = nr_r[r_full_m].astype(_NP.uint8)
+            og_roi[r_full_m] = ng_r[r_full_m].astype(_NP.uint8)
+            ob_roi[r_full_m] = nb_r[r_full_m].astype(_NP.uint8)
+            oa_roi[r_full_m] = a_eff_r[r_full_m].astype(_NP.uint8)
+
+            r_soft_m = act_rim & (mw_roi < 255)
+            if bool(r_soft_m.any()):
+                mw_s = mw_roi[r_soft_m].astype(_NP.int64)
+                inv_s = 255 - mw_s
+                ai_s = a_roi_i[r_soft_m]
+                ae_s = a_eff_r[r_soft_m]
+                a_bl = (ai_s * inv_s + ae_s * mw_s + 127) // 255
+                wo = ai_s * inv_s
+                wn = ae_s * mw_s
+                wt = wo + wn
+                safe_wt = _NP.where(wt > 0, wt, 1)
+                half_wt = safe_wt >> 1
+                r_bl = ((r_i64[r_soft_m] * wo + nr_r[r_soft_m] * wn + half_wt) // safe_wt).astype(_NP.uint8)
+                g_bl = ((g_i64[r_soft_m] * wo + ng_r[r_soft_m] * wn + half_wt) // safe_wt).astype(_NP.uint8)
+                b_bl = ((b_i64[r_soft_m] * wo + nb_r[r_soft_m] * wn + half_wt) // safe_wt).astype(_NP.uint8)
+                nz_bl = a_bl > 0
+                or_roi[r_soft_m] = _NP.where(nz_bl, r_bl, _NP.uint8(0))
+                og_roi[r_soft_m] = _NP.where(nz_bl, g_bl, _NP.uint8(0))
+                ob_roi[r_soft_m] = _NP.where(nz_bl, b_bl, _NP.uint8(0))
+                oa_roi[r_soft_m] = a_bl.astype(_NP.uint8)
 
     return out_r.tobytes(), out_g.tobytes(), out_b.tobytes(), out_a.tobytes()
 
@@ -1152,12 +2297,6 @@ def _apply_tinted_glass_stdlib(
                     out_a[gidx] = a_blend
 
     return bytes(out_r), bytes(out_g), bytes(out_b), bytes(out_a)
-
-
-def _smoothstep_numpy(edge0: float, edge1: float, x: Any) -> Any:
-    assert _NP is not None
-    t = _NP.clip((x - edge0) / (edge1 - edge0), 0.0, 1.0)
-    return t * t * (3.0 - 2.0 * t)
 
 
 def _apply_tinted_glass_numpy(
