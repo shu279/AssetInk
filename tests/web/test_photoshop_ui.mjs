@@ -952,25 +952,20 @@ test('Object Palette owns brush and fill colors and uses a trailing + swatch but
   });
 });
 
-test('The toolbar shows only the current layer name, including after edits and renames', async () => {
+test('Layer changes stay in Layers and leave the project title unchanged', async () => {
   await withMockStudioApp({ width: 1069, height: 744 }, async ({ app, doc }) => {
-    const badge = doc.getElementById('layer-badge');
+    const title = doc.getElementById('active-project-name');
+    const projectName = title.textContent;
     const first = app.layerStore.activeLayerId;
-    assert.equal(badge.textContent, 'Layer 1');
-    for (let i = 0; i < 7; i++) app.layerStore.incrementEditRevision(first);
-    assert.equal(app.layerStore.getLayer(first).editRevision, 7);
-    assert.equal(badge.textContent, 'Layer 1');
+    assert.equal(doc.getElementById('layer-badge'), null);
     app.engine.addLayer();
-    assert.equal(badge.textContent, 'Layer 2');
     const second = app.layerStore.activeLayerId;
     app.engine.renameLayer(second, 'Glass');
-    app.engine.setLayerVisible(second, false);
-    assert.equal(badge.textContent, 'Glass');
+    assert.equal(doc.querySelector('.layer-name').textContent, 'Glass');
+    assert.equal(title.textContent, projectName);
     app.engine.setActiveLayer(first);
-    assert.equal(badge.textContent, 'Layer 1');
-    for (const attr of ['title', 'data-tooltip-title', 'data-tooltip-desc']) {
-      assert.equal(badge.getAttribute(attr), null);
-    }
+    assert.equal(doc.getElementById('layer-badge'), null);
+    assert.equal(title.textContent, projectName);
   });
 });
 

@@ -788,14 +788,12 @@ test('Main Menu mounts over the editor and supports thumbnail open, inline renam
     assert.equal(menuView.classList.contains('is-hidden'), true);
     assert.equal(doc.getElementById('active-project-name').textContent, 'Potion');
 
-    // Project dimensions are informational. Only the library creates a fresh canvas.
+    // The library sets the canvas size without adding a dimension badge to the editor.
     assert.equal(doc.getElementById('btn-new-canvas'), null);
     assert.equal(doc.getElementById('new-canvas-dialog'), null);
-    const size = doc.getElementById('doc-badge');
-    assert.equal(size.textContent, '512 × 512 px');
-    assert.equal(size.classList.contains('badge-interactive'), false);
-    assert.equal(size.getAttribute('data-tooltip-desc'), null);
-    size.click();
+    assert.equal(doc.getElementById('doc-badge'), null);
+    assert.equal(app.layerStore.width, 512);
+    assert.equal(app.layerStore.height, 512);
     assert.equal(app.projectSession.activeProjectId, (await libraryStore.listProjects())[0].id);
     assert.equal(app.projectMenu.isAnyModalOpen(), false);
 
@@ -818,7 +816,8 @@ test('Main Menu mounts over the editor and supports thumbnail open, inline renam
     await app.projectMenu.submitNewProject();
     assert.equal(app.projectSession.view, WORKSPACE_VIEWS.EDITOR);
     assert.equal(app.layerStore.width, 256);
-    assert.equal(size.textContent, '256 × 256 px');
+    assert.equal(app.layerStore.height, 256);
+    assert.equal(doc.getElementById('doc-badge'), null);
     assert.equal(app.layerStore.getLayers().length, 1);
     assert.equal(app.paletteStore.globalPrompt, '');
 
@@ -1044,6 +1043,8 @@ test('Only the icon needs a library hint; project names and labeled buttons spea
     await app.projectMenu.submitNewProject();
     const name = doc.getElementById('active-project-name');
     assert.equal(name.textContent, 'Crystal Sword');
+    assert.ok(name.classList.contains('project-title'));
+    assert.equal(name.classList.contains('badge'), false);
     assert.equal(name.getAttribute('aria-label'), null);
     assert.equal(name.getAttribute('aria-description'), 'Return to Library');
     name.click();
