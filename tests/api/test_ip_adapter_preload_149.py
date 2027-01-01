@@ -233,6 +233,9 @@ class TestIpAdapterPreload149(unittest.TestCase):
             self.assertGreater(body_done["ip_adapter_preload_ms"], 500.0)
             self.assertEqual(body_done["ip_adapter_load_count"], 1)
             self.assertTrue(engine.ip_adapter_manager.is_loaded)
+            self.assertIn("prompt_embed_cache", body_done)
+            self.assertIsInstance(body_done["prompt_embed_cache"], dict)
+            self.assertIn("enabled", body_done["prompt_embed_cache"])
             self.assertFalse(engine.ip_adapter_manager.is_attached)
         finally:
             srv.shutdown()
