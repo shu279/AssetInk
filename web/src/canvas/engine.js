@@ -44,6 +44,9 @@ import {
 } from './fill.js';
 import {
   TRANSFORM_HANDLES,
+  ROTATION_HANDLE_OFFSET,
+  computeRotation,
+  normalizeAngle,
   computeTargetBounds,
   extractTransformTarget,
   computeMovedRect,
@@ -54,6 +57,21 @@ import {
   computeTransformDirtyRect,
   composeTransformedLayer,
 } from './transform.js';
+
+function rotateAroundCenter(ctx, rect, angle) {
+  if (!angle) return;
+  const cx = rect.x + rect.width / 2;
+  const cy = rect.y + rect.height / 2;
+  ctx.translate(cx, cy);
+  ctx.rotate(angle);
+  ctx.translate(-cx, -cy);
+}
+
+function createMaskOverlay(data, width, height) {
+  const mask = new SemanticMaskBuffer(width, height);
+  mask.data.set(data);
+  return mask.renderDiagnosticOverlay(createOffscreenCanvas(width, height));
+}
 
 // Sidecar on Chrome can release capture 2–3 ms before pointerup, a few CSS pixels apart.
 const PEN_LIFT_WAIT_MS = 24;
@@ -922,7 +940,7 @@ export class CanvasEngine {
     }
   }
 
-  // --- Move & Aspect-Ratio Transform Tool (Issue #89) ---
+  // --- Move, scale and rotate (Issue #89) ---
 
   _makeImageData(data, width, height) {
     return typeof ImageData !== 'undefined'
@@ -1116,7 +1134,10 @@ export class CanvasEngine {
       return false;
     }
 
+    const angle = normalizeAngle(nextBounds.angle ?? session.currentBounds.angle ?? 0);
+    if (!Number.isFinite(angle)) return false;
     session.currentBounds = { x, y, width: w, height: h };
+    if (angle) session.currentBounds.angle = angle;
     session.isDirty = isTransformDirty(session.sourceBounds, session.currentBounds);
     this._displayTransformBounds = { ...session.currentBounds };
 
@@ -1140,7 +1161,7 @@ export class CanvasEngine {
 
   /**
    * Programmatically update the active transform session by explicit bounds `{ x, y, width, height }`
-   * or relative `{ deltaX, deltaY, scale }` (preserving exact aspect ratio).
+   * or relative `{ deltaX, deltaY, scale }`. Optional angle is clockwise in radians.
    */
   updateTransform(patch = {}) {
     if (!this._transformSession) {
@@ -1179,6 +1200,7 @@ export class CanvasEngine {
       };
     }
 
+    if (Number.isFinite(patch?.angle)) nextBounds.angle = patch.angle;
     this._applyTransformBounds(nextBounds);
     return {
       ok: true,
@@ -1372,7 +1394,7 @@ export class CanvasEngine {
     const isScaled =
       Math.abs(dstBounds.width - sourceBounds.width) > 1e-3 ||
       Math.abs(dstBounds.height - sourceBounds.height) > 1e-3;
-    const label = isScaled
+    const label = isScaled || dstBounds.angle
       ? hasSelection
         ? 'Transform Selection'
         : 'Transform Layer'
@@ -1546,12 +1568,17 @@ export class CanvasEngine {
     this.scheduleRender();
   }
 
-  _updateTransformDragFromPoint(canvasPos) {
+  _updateTransformDragFromPoint(canvasPos, shiftKey = false) {
     const session = this._transformSession;
     if (!session || !session.drag) return;
     const drag = session.drag;
     let nextBounds;
-    if (drag.mode === 'move') {
+    if (drag.mode === 'rotate') {
+      const rect = drag.startRect;
+      const radius = Math.hypot(canvasPos.x - rect.x - rect.width / 2, canvasPos.y - rect.y - rect.height / 2);
+      if (radius * this.viewport.zoom < 2) return;
+      nextBounds = { ...rect, angle: computeRotation(rect, drag.startPointer, canvasPos, shiftKey) };
+    } else if (drag.mode === 'move') {
       const isUnscaled =
         Math.abs(drag.startRect.width - session.sourceBounds.width) < 1e-4 &&
         Math.abs(drag.startRect.height - session.sourceBounds.height) < 1e-4;
@@ -2426,7 +2453,7 @@ export class CanvasEngine {
       const lastSample = samples[samples.length - 1];
       const lastPos = this.screenToCanvas(lastSample.clientX, lastSample.clientY);
       this._hoverCanvasPos = lastPos;
-      this._updateTransformDragFromPoint(lastPos);
+      this._updateTransformDragFromPoint(lastPos, e.shiftKey);
       this.diagnostics.recordPointerEvent('pointermove', e, lastPos, {
         isDrawing: false,
         role: 'transform',
@@ -2550,7 +2577,7 @@ export class CanvasEngine {
     ) {
       const canvasPos = this.screenToCanvas(e.clientX, e.clientY);
       this._hoverCanvasPos = canvasPos;
-      this._updateTransformDragFromPoint(canvasPos);
+      this._updateTransformDragFromPoint(canvasPos, e.shiftKey);
       this.diagnostics.recordPointerEvent('pointerup', e, canvasPos, {
         isDrawing: false,
         role: 'transform',
@@ -3010,6 +3037,7 @@ export class CanvasEngine {
         // Live non-destructive transform preview (base layer + floating transformed pixels)
         ctx.drawImage(activeTransform.baseCompositeCanvas, 0, 0);
         const dst = activeTransform.currentBounds;
+        rotateAroundCenter(ctx, dst, dst.angle);
         ctx.drawImage(
           activeTransform.liftedCompositeCanvas,
           dst.x,
@@ -3049,8 +3077,23 @@ export class CanvasEngine {
 
     // Optional display-only semantic material mask diagnostic overlay (#6)
     if (this.showSemanticOverlay && activeLayer && activeLayer.visible && activeLayer.semanticMask) {
-      activeLayer.semanticMask.renderDiagnosticOverlay(this.semanticOverlayCanvas, 115);
-      ctx.drawImage(this.semanticOverlayCanvas, 0, 0);
+      if (activeTransform) {
+        // Split the diagnostic colors only once, then move them with the floating artwork.
+        const t = activeTransform;
+        const src = t.sourceBounds;
+        const dst = t.currentBounds;
+        t.baseOverlay ??= createMaskOverlay(t.baseSemanticData, t.width, t.height);
+        t.liftedOverlay ??= createMaskOverlay(t.liftedSemanticData, src.width, src.height);
+        ctx.save();
+        ctx.drawImage(t.baseOverlay, 0, 0);
+        rotateAroundCenter(ctx, dst, dst.angle);
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(t.liftedOverlay, dst.x, dst.y, dst.width, dst.height);
+        ctx.restore();
+      } else {
+        activeLayer.semanticMask.renderDiagnosticOverlay(this.semanticOverlayCanvas, 115);
+        ctx.drawImage(this.semanticOverlayCanvas, 0, 0);
+      }
     }
 
     for (const renderer of this._overlayRenderers.values()) {
@@ -3082,6 +3125,7 @@ export class CanvasEngine {
       if (boxRect) {
         const sr = canvasRectToScreenRect(boxRect.x, boxRect.y, boxRect.width, boxRect.height, vp);
         ctx.save();
+        rotateAroundCenter(ctx, sr, boxRect.angle);
         ctx.setLineDash([]);
         // Subtle white halo for visibility over both dark and light art
         ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
@@ -3092,12 +3136,25 @@ export class CanvasEngine {
         ctx.lineWidth = 1.5;
         ctx.strokeRect(sr.x, sr.y, sr.width, sr.height);
 
-        const corners = getTransformHandlePositions(boxRect);
+        const corners = getTransformHandlePositions(sr);
         const handleSize = 8;
         const half = handleSize / 2;
         const activeHandle = activeTransform && activeTransform.drag
           ? activeTransform.drag.mode
           : this._transformHoverHit;
+
+        // Keep the stem and grip the same size on screen at every zoom level.
+        const gripX = sr.x + sr.width / 2;
+        const gripY = sr.y - ROTATION_HANDLE_OFFSET;
+        ctx.beginPath();
+        ctx.moveTo(gripX, sr.y);
+        ctx.lineTo(gripX, gripY);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(gripX, gripY, 5, 0, Math.PI * 2);
+        ctx.fillStyle = activeHandle === 'rotate' ? '#2563eb' : '#ffffff';
+        ctx.fill();
+        ctx.stroke();
 
         for (const key of [
           TRANSFORM_HANDLES.NW,
@@ -3105,9 +3162,7 @@ export class CanvasEngine {
           TRANSFORM_HANDLES.SE,
           TRANSFORM_HANDLES.SW,
         ]) {
-          const pt = corners[key];
-          const hx = pt.x * vp.zoom + vp.panX;
-          const hy = pt.y * vp.zoom + vp.panY;
+          const { x: hx, y: hy } = corners[key];
           const isHighlighted = activeHandle === key;
           ctx.fillStyle = isHighlighted ? '#2563eb' : '#ffffff';
           ctx.strokeStyle = '#2563eb';

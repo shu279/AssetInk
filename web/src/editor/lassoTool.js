@@ -956,7 +956,7 @@ export class LassoTool {
   }
 
   /**
-   * Move and/or scale the active selection mask and contour in exact lockstep with
+   * Move, scale and rotate the active selection mask and contour in lockstep with
    * `sourceBounds -> dstRect` from an immutable `baseSnapshot` captured at transform start.
    */
   applyTransformedSelection(baseSnapshot, sourceBounds, dstRect) {
@@ -1000,6 +1000,10 @@ export class LassoTool {
     ctx.putImageData(img, 0, 0);
 
     this.selectionShape = baseSnapshot.selectionShape || 'imported';
+    // After rotation an axis-aligned bounding box no longer describes the marquee.
+    if (this.selectionShape === SELECTION_MODES.RECT && dstRect.angle) {
+      this.selectionShape = SELECTION_MODES.LASSO;
+    }
     if (this.selectionShape === SELECTION_MODES.RECT) {
       this.points = this._rectBoundsToPoints(transformed.bounds);
     } else if (Array.isArray(baseSnapshot.points) && baseSnapshot.points.length >= 3) {

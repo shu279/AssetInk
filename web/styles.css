@@ -633,6 +633,18 @@ body {
   cursor: move;
 }
 
+.display-canvas.cursor-rotate {
+  cursor: url("./assets/rotate-cursor.svg") 16 16, grab;
+}
+
+.display-canvas.cursor-ew {
+  cursor: ew-resize;
+}
+
+.display-canvas.cursor-ns {
+  cursor: ns-resize;
+}
+
 .display-canvas.cursor-nwse {
   cursor: nwse-resize;
 }

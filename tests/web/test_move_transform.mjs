@@ -26,6 +26,9 @@ import {
   computeScaledRect,
   computeMinTransformScale,
   getTransformHandlePositions,
+  hitTestTransformBox,
+  computeRotation,
+  ROTATION_HANDLE_OFFSET,
 } from '../../web/src/canvas/transform.js';
 import { createAssetInkApp } from '../../web/src/app.js';
 import { AutoPreviewScheduler } from '../../web/src/editor/autoPreviewScheduler.js';
@@ -314,6 +317,7 @@ class Soft2DContext {
   resetTransform() {}
   scale() {}
   translate() {}
+  rotate(angle) { this.lastRotation = angle; }
   clip() {}
   setLineDash() {}
   stroke() {}
@@ -1918,7 +1922,7 @@ test('7. Zoom+pan pointer accuracy, off-viewport pixel preservation, Space+drag 
 // 8. .assetink.json Lossless Save/Reload & Per-Layer Transparent PNG Export After Transforms
 // =============================================================================
 
-test('8. .assetink.json save/reload and per-layer transparent PNG export stay pixel-exact after Move & Transform', async () => {
+test('8. .assetink.json save/reload and per-layer transparent PNG export stay pixel-exact after moving, scaling and rotating', async () => {
   let savedJson = null;
   let expectedLayer1Draw = null;
   let expectedLayer1Mask = null;
@@ -1956,7 +1960,7 @@ test('8. .assetink.json save/reload and per-layer transparent PNG export stay pi
     // serializeProject MUST auto-commit it cleanly!)
     lassoTool.setRect({ x: 8, y: 8, width: 16, height: 16 });
     win.dispatchKeyDown({ key: 'v' });
-    engine.updateTransform({ deltaX: 10, deltaY: 12, scale: 0.75 });
+    engine.updateTransform({ deltaX: 10, deltaY: 12, scale: 0.75, angle: Math.PI / 6 });
     assert.equal(engine.hasActiveTransform(), true, 'Transform pending before save');
 
     // Save .assetink.json (auto-commits pending transform!)
@@ -2022,5 +2026,136 @@ test('8. .assetink.json save/reload and per-layer transparent PNG export stay pi
     assert.equal(countByteDiffs(cloneCanvasPixels(l2.committedCanvas), expectedLayer2Comm), 0);
     assert.equal(countByteDiffs(l2.semanticMask.data, expectedLayer2Mask), 0);
     assert.deepEqual(app.lassoTool.getState().maskBounds, expectedSelBounds);
+  });
+});
+
+test('Rotation grip and top edge use CSS pixels and preserve all four scale anchors', () => {
+  const rect = { x: 12, y: 20, width: 100, height: 40 };
+  for (const zoom of [0.5, 1, 4]) {
+    const grip = { x: 62, y: 20 - ROTATION_HANDLE_OFFSET / zoom };
+    assert.equal(hitTestTransformBox(grip, rect, zoom), 'rotate');
+    assert.equal(hitTestTransformBox({ x: 62, y: 20 - 4 / zoom }, rect, zoom), 'rotate');
+    assert.equal(hitTestTransformBox({ x: 62, y: 20 - 55 / zoom }, rect, zoom), null);
+    assert.equal(hitTestTransformBox({ x: 62, y: 40 }, rect, zoom), 'move');
+    assert.equal(hitTestTransformBox({ x: 12, y: 20 }, rect, zoom), 'nw');
+    assert.equal(computeRotation(rect, grip, { x: 22, y: 40 }), -Math.PI / 2);
+  }
+  const rotated = { ...rect, angle: Math.PI / 3 };
+  const handles = getTransformHandlePositions(rotated);
+  for (const [moving, fixed] of [['nw', 'se'], ['ne', 'sw'], ['se', 'nw'], ['sw', 'ne']]) {
+    const anchor = handles[fixed];
+    const end = {
+      x: anchor.x + 1.5 * (handles[moving].x - anchor.x),
+      y: anchor.y + 1.5 * (handles[moving].y - anchor.y),
+    };
+    assert.equal(hitTestTransformBox(handles[moving], rotated, 1), moving);
+    const scaled = computeScaledRect(rect, rotated, moving, end);
+    assert.ok(Math.abs(scaled.scale - 1.5) < 1e-8);
+    const after = getTransformHandlePositions(scaled);
+    assert.ok(Math.hypot(after[fixed].x - anchor.x, after[fixed].y - anchor.y) < 1e-8);
+    assert.ok(Math.hypot(after[moving].x - end.x, after[moving].y - end.y) < 1e-8);
+  }
+});
+
+test('Lasso rotation after zoom and pan keeps drawing, committed pixels and materials aligned through undo/redo', async () => {
+  await withTransformStudioApp({}, async ({ app, doc, win, displayCanvas }) => {
+    const { engine, lassoTool, layerStore } = app;
+    const bg = layerStore.getActiveLayer();
+    paintRectWithMaterial(bg, 0, 0, 64, 64, '#FF0000', 1);
+    const layer = engine.addLayer().layer;
+    paintRectWithMaterial(layer, 16, 24, 16, 16, '#00FF00', 1);
+    paintRectWithMaterial(layer, 32, 24, 16, 16, '#0000FF', 2, { committed: true });
+    paintRectWithMaterial(layer, 4, 4, 3, 3, '#FF0000', 1);
+    layerStore.incrementEditRevision(layer.id);
+    lassoTool.setPolygon([[14, 22], [50, 22], [50, 42], [18, 42], [14, 38]]);
+    engine.setZoom(4);
+    engine.panBy(-24, 35);
+    win.dispatchKeyDown({ key: 'v' });
+    engine.render();
+    const before = engine.history.undoCount;
+    const sel = cloneCanvasPixels(lassoTool.getRegionMaskCanvas());
+    const raw = cloneCanvasPixels(layer.drawingCanvas);
+    const originalMask = layer.semanticMask.cloneData();
+    const send = (type, x, y, opts) => displayCanvas.dispatchEvent(makePointer(type, engine, x, y, opts));
+    send('pointermove', 32, 18, { buttons: 0 });
+    assert.ok(displayCanvas.classList.contains('cursor-rotate'));
+    send('pointerdown', 32, 18);
+    send('pointermove', 46, 31, { shiftKey: true });
+    assert.equal(engine.getTransformState().dragMode, 'rotate');
+    assert.equal(doc.getElementById('topbar-transform-readout').textContent, '90°');
+    send('pointerup', 46, 31, { shiftKey: true });
+    assert.equal(displayCanvas.getContext('2d').lastRotation, Math.PI / 2);
+    assert.equal(engine.history.undoCount, before);
+    assert.equal(countByteDiffs(raw, cloneCanvasPixels(layer.drawingCanvas)), 0);
+    assert.equal(countByteDiffs(originalMask, layer.semanticMask.data), 0);
+    win.dispatchKeyDown({ key: 'Enter' });
+    assert.equal(engine.history.undoCount, before + 1);
+    assert.deepEqual(getPixel(layer.drawingCanvas, 32, 16), [0, 255, 0, 255]);
+    assert.deepEqual(getPixel(layer.committedCanvas, 32, 47), [0, 0, 255, 255]);
+    assert.equal(layer.semanticMask.get(32, 16), 1);
+    assert.equal(layer.semanticMask.get(32, 47), 2);
+    assert.equal(layer.semanticMask.get(16, 32), 0);
+    assert.deepEqual(getPixel(layer.drawingCanvas, 4, 4), [255, 0, 0, 255]);
+    assert.deepEqual(getPixel(bg.drawingCanvas, 32, 32), [255, 0, 0, 255]);
+    const rotated = cloneCanvasPixels(lassoTool.getRegionMaskCanvas());
+    for (let y = 0; y < 64; y++) {
+      for (let x = 0; x < 64; x++) {
+        assert.equal(rotated[(y * 64 + x) * 4 + 3], sel[((63 - x) * 64 + y) * 4 + 3]);
+      }
+    }
+    engine.undo();
+    assert.equal(countByteDiffs(raw, cloneCanvasPixels(layer.drawingCanvas)), 0);
+    assert.equal(countByteDiffs(originalMask, layer.semanticMask.data), 0);
+    assert.equal(countByteDiffs(sel, cloneCanvasPixels(lassoTool.getRegionMaskCanvas())), 0);
+    engine.redo();
+    assert.equal(countByteDiffs(rotated, cloneCanvasPixels(lassoTool.getRegionMaskCanvas())), 0);
+    assert.deepEqual(getPixel(layer.committedCanvas, 32, 47), [0, 0, 255, 255]);
+  });
+});
+
+test('Rotated marquee stays tilted through scale and move, cancels cleanly and clips only at commit', async () => {
+  await withTransformStudioApp({}, async ({ app, win }) => {
+    const { engine, lassoTool, layerStore } = app;
+    const layer = layerStore.getActiveLayer();
+    paintRectWithMaterial(layer, 8, 4, 40, 10, '#00FF00', 1);
+    layerStore.incrementEditRevision(layer.id);
+    lassoTool.setRect({ x: 8, y: 4, width: 40, height: 10 });
+    const raw = cloneCanvasPixels(layer.drawingCanvas);
+    const before = engine.history.undoCount;
+    win.dispatchKeyDown({ key: 'v' });
+    engine.updateTransform({ angle: Math.PI / 4 });
+    engine.updateTransform({ deltaY: 16, scale: 0.75 });
+    assert.equal(engine.getTransformState().currentBounds.angle, Math.PI / 4);
+    const points = lassoTool.getState().points;
+    assert.ok(Math.abs(points[0].y - points[1].y) > 20);
+    win.dispatchKeyDown({ key: 'Escape' });
+    assert.equal(countByteDiffs(raw, cloneCanvasPixels(layer.drawingCanvas)), 0);
+    assert.equal(engine.history.undoCount, before);
+    assert.deepEqual(lassoTool.getState().maskBounds, { x: 8, y: 4, width: 40, height: 10 });
+    engine.applyLayerTransform({ angle: Math.PI * 2 });
+    assert.equal(engine.history.undoCount, before);
+    engine.applyLayerTransform({ angle: -Math.PI / 2 });
+    assert.deepEqual(engine.getTransformTargetBounds(), { x: 23, y: 0, width: 10, height: 29 });
+    assert.equal(layer.semanticMask.get(25, 0), 1);
+    engine.undo();
+    assert.equal(countByteDiffs(raw, cloneCanvasPixels(layer.drawingCanvas)), 0);
+  });
+});
+
+test('A 90° layer rotation preserves single pixel details with mixed odd and even dimensions', async () => {
+  await withTransformStudioApp({}, async ({ app }) => {
+    const { engine, layerStore } = app;
+    const layer = layerStore.getActiveLayer();
+    paintRectWithMaterial(layer, 14, 18, 1, 1, '#FF0000', 1);
+    paintRectWithMaterial(layer, 15, 18, 1, 1, '#0000FF', 2);
+    layerStore.incrementEditRevision(layer.id);
+    engine.applyLayerTransform({ angle: Math.PI / 2 });
+    const { x, y, width, height } = engine.getTransformTargetBounds();
+    assert.equal(width, 1);
+    assert.equal(height, 2);
+    assert.deepEqual(getPixel(layer.drawingCanvas, x, y), [255, 0, 0, 255]);
+    assert.deepEqual(getPixel(layer.drawingCanvas, x, y + 1), [0, 0, 255, 255]);
+    assert.equal(layer.semanticMask.get(x, y), 1);
+    assert.equal(layer.semanticMask.get(x, y + 1), 2);
   });
 });
