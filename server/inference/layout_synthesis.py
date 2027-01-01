@@ -3074,12 +3074,27 @@ def _recover_concave_specular_highlights_01(
     seed_alpha: bytes,
     width: int,
     height: int,
+    *,
+    bg_reached_01: bytes | None = None,
 ) -> bytes:
-    """Restore bright specular object highlights inside `seed_alpha > 0` that sit in concave silhouette pockets."""
+    """Restore bright specular object highlights inside `seed_alpha > 0` that sit in concave silhouette pockets.
+
+    Handles both:
+    - Non-strict pale specular notches along outer rims (`hits >= 5` of 8 rays), and
+    - Pure-white specular reflection bands splitting a painted solid body (`seed_alpha > 0`,
+      `lum >= 224`, horizontally bridged by painted-core foreground (`seed_alpha > 0`) on both
+      left and right within 45% of `seed_bbox` width, vertically anchored inside `seed_alpha > 0`
+      with `hits >= 5`, and flanked by a bright lit face `lum >= 185`) — prevents vertical
+      specular canyons on glossy ceramic mugs while never filling background outside narrow
+      bottle necks, cork shoulders, or slender crystals near border washes.
+    """
     bbox = _bbox_from_mask_bytes(fg_kept_01, width, height)
     if bbox is None:
         return fg_kept_01
     x0, y0, x1, y1 = bbox
+    seed_bbox = _bbox_from_mask_bytes(seed_alpha, width, height)
+    seed_w = max(1, (seed_bbox[2] - seed_bbox[0]) if seed_bbox is not None else (x1 - x0))
+    max_bridge_span = max(12, (seed_w * 45) // 100)
     ray_len = max(12, min(width, height) // 2)
     out_fg = bytearray(fg_kept_01)
     dirs = ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1))
@@ -3090,6 +3105,8 @@ def _recover_concave_specular_highlights_01(
             p = ro + x
             if fg_kept_01[p] or seed_alpha[p] == 0:
                 continue
+            if bg_reached_01 is not None and not bg_reached_01[p]:
+                continue
             o3 = p * 3
             rv, gv, bv = generated_rgb[o3], generated_rgb[o3 + 1], generated_rgb[o3 + 2]
             lum_px = (77 * rv + 150 * gv + 29 * bv) >> 8
@@ -3099,23 +3116,77 @@ def _recover_concave_specular_highlights_01(
             lum_bg = (77 * br_v + 150 * bg_v + 29 * bb_v) >> 8
             c_px = max(rv, gv, bv) - min(rv, gv, bv)
             c_bg = max(br_v, bg_v, bb_v) - min(br_v, bg_v, bb_v)
-            if strict_01[p] and lum_px <= lum_bg + 4 and (c_px - c_bg) <= 6:
+            is_strict_flat = bool(strict_01[p] and lum_px <= lum_bg + 4 and (c_px - c_bg) <= 6)
+            if is_strict_flat and lum_px < 224:
                 continue
 
             hits = 0
-            for dx, dy in dirs:
+            hit_l = False
+            hit_r = False
+            hit_u = False
+            hit_d = False
+            hit_l_in_seed = False
+            hit_r_in_seed = False
+            hit_v_in_seed = False
+            dist_l = 0
+            dist_r = 0
+            wall_lum_l = 0
+            wall_lum_r = 0
+            for d_idx, (dx, dy) in enumerate(dirs):
                 cx, cy = x + dx, y + dy
                 steps = 0
                 while steps < ray_len and 0 <= cx < width and 0 <= cy < height:
-                    if fg_kept_01[cy * width + cx]:
+                    np_idx = cy * width + cx
+                    if fg_kept_01[np_idx]:
                         hits += 1
+                        if d_idx == 0:
+                            hit_l = True
+                            if seed_alpha[np_idx] > 0:
+                                hit_l_in_seed = True
+                            dist_l = steps + 1
+                            no3 = np_idx * 3
+                            wall_lum_l = (
+                                77 * generated_rgb[no3]
+                                + 150 * generated_rgb[no3 + 1]
+                                + 29 * generated_rgb[no3 + 2]
+                            ) >> 8
+                        elif d_idx == 1:
+                            hit_r = True
+                            if seed_alpha[np_idx] > 0:
+                                hit_r_in_seed = True
+                            dist_r = steps + 1
+                            no3 = np_idx * 3
+                            wall_lum_r = (
+                                77 * generated_rgb[no3]
+                                + 150 * generated_rgb[no3 + 1]
+                                + 29 * generated_rgb[no3 + 2]
+                            ) >> 8
+                        elif d_idx == 2:
+                            hit_u = True
+                            if seed_alpha[np_idx] > 0:
+                                hit_v_in_seed = True
+                        elif d_idx == 3:
+                            hit_d = True
+                            if seed_alpha[np_idx] > 0:
+                                hit_v_in_seed = True
                         break
                     cx += dx
                     cy += dy
                     steps += 1
-                if hits >= 5:
+                if (not is_strict_flat) and hits >= 5 and ((hit_l and hit_r) or (hit_u and hit_d)):
                     out_fg[p] = 1
                     break
+
+            if is_strict_flat:
+                if (
+                    hit_l_in_seed
+                    and hit_r_in_seed
+                    and hit_v_in_seed
+                    and hits >= 5
+                    and (dist_l + dist_r) <= max_bridge_span
+                    and (wall_lum_l >= 185 or wall_lum_r >= 185)
+                ):
+                    out_fg[p] = 1
 
     return bytes(out_fg)
 
@@ -3137,11 +3208,12 @@ def _peel_outer_chroma_aura_01(
 
     Targets low-gradient colored studio aura halos (e.g. cyan/blue or pink/magenta outer glow
     from coarse-color guidance) clinging outside crisp object boundaries while strictly protecting:
-    - Painted layout core pixels (`seed_alpha > 0` never starts peeling; at most 30% of any
-      peeled component and 25% of painted core may enter narrow-neck concave pockets)
+    - Painted layout core pixels (`seed_alpha > 0` never starts peeling; at most 40% of any
+      peeled component and 45% of painted core may enter narrow-neck concave pockets)
     - Bottle stoppers and contrasting ornaments (strict integer hue alignment with object core)
-    - Crystal facets and outline-free solid objects (core-relative chroma cap + inner silhouette
-      barrier verification requiring sharp wall contrast along >= 65% of inner contact)
+    - Crystal facets and outline-free solid objects (core-relative chroma cap + 3-px inner
+      silhouette barrier verification requiring sharp wall contrast along >= 65% of inner
+      contact, or >= 58% with very smooth interior and strong wall step >= 54)
     - Protruding same-hue knobs/spires and thin decorative rims (clinging perimeter ratio >= 28%
       and minimum depth >= 3 for saturated aura components + pinched-filament guard)
 
@@ -3216,11 +3288,14 @@ def _peel_outer_chroma_aura_01(
         vdz = 3 * dominant_rgb[2] - ds
         vd_n2 = vdx * vdx + vdy * vdy + vdz * vdz
 
-        # Local smoothness among 4-connected foreground neighbors (step <= 18)
+        # Local smoothness among 4-connected foreground neighbors (step <= 18); outer 1-px AA pixels
+        # directly adjacent to `bg_reached_01` may bridge up to `step_lim = 64` into smooth aura.
         fg_2d = fg_arr.reshape(height, width)
+        bg_outer_2d = (_NP.frombuffer(bg_reached_01, dtype=_NP.uint8) > 0).reshape(height, width) & (~fg_2d)
         gen_2d = gen_u8.reshape(height, width, 3).astype(_NP.int16)
         fg_nbs = _NP.zeros((height, width), dtype=_NP.uint8)
         smooth_nbs = _NP.zeros((height, width), dtype=_NP.uint8)
+        adj_bg_2d = _NP.zeros((height, width), dtype=_NP.bool_)
         if width > 1:
             dx_fg = fg_2d[:, 1:] & fg_2d[:, :-1]
             dx_sm = dx_fg & (_NP.max(_NP.abs(gen_2d[:, 1:, :] - gen_2d[:, :-1, :]), axis=2) <= 18)
@@ -3230,6 +3305,8 @@ def _peel_outer_chroma_aura_01(
             fg_nbs[:, :-1] += dx_fg_u8
             smooth_nbs[:, 1:] += dx_sm_u8
             smooth_nbs[:, :-1] += dx_sm_u8
+            adj_bg_2d[:, 1:] |= bg_outer_2d[:, :-1]
+            adj_bg_2d[:, :-1] |= bg_outer_2d[:, 1:]
         if height > 1:
             dy_fg = fg_2d[1:, :] & fg_2d[:-1, :]
             dy_sm = dy_fg & (_NP.max(_NP.abs(gen_2d[1:, :, :] - gen_2d[:-1, :, :]), axis=2) <= 18)
@@ -3239,11 +3316,13 @@ def _peel_outer_chroma_aura_01(
             fg_nbs[:-1, :] += dy_fg_u8
             smooth_nbs[1:, :] += dy_sm_u8
             smooth_nbs[:-1, :] += dy_sm_u8
-        smooth_ok = (fg_nbs.reshape(n) == 0) | (smooth_nbs.reshape(n) > 0)
+            adj_bg_2d[1:, :] |= bg_outer_2d[:-1, :]
+            adj_bg_2d[:-1, :] |= bg_outer_2d[1:, :]
+        smooth_ok = (fg_nbs.reshape(n) == 0) | (smooth_nbs.reshape(n) > 0) | adj_bg_2d.reshape(n)
 
-        lum_floor_sat = max(132, min(172, core_lum - 16))
+        lum_floor_sat = max(108, min(168, core_lum - 24))
         sat_chroma_cap = (
-            min(138, (core_chroma * 84) // 100, core_chroma - 14) if core_chroma >= 55 else 0
+            min(142, (core_chroma * 86) // 100, core_chroma - 12) if core_chroma >= 55 else 0
         )
         in_seed_chroma_cap = min(88, (core_chroma * 58) // 100) if core_chroma >= 40 else 32
         pale_cap = _NP.maximum(_NP.int32(56), chroma_bg + _NP.int32(52))
@@ -3257,8 +3336,10 @@ def _peel_outer_chroma_aura_01(
         dot_c = vpx * vcx + vpy * vcy + vpz * vcz
         dot_d = vpx * vdx + vpy * vdy + vpz * vdz
 
-        base_ok = fg_arr & smooth_ok & (lum_bg >= 140) & (lum_px <= lum_bg + 12)
-        in_seed_floor = _NP.maximum(_NP.int32(core_lum + 22), lum_bg - _NP.int32(56))
+        # On light studio backdrops (`lum_bg >= 140`), allow glowing inner backlight up to 255
+        # so shaded backdrops (`lum_bg ~ 185..225`) never clip the bright inner halo layer.
+        base_ok = fg_arr & smooth_ok & (lum_bg >= 140)
+        in_seed_floor = _NP.maximum(_NP.int32(core_lum + 16), lum_bg - _NP.int32(56))
         in_seed_m = base_ok & seed_arr & (lum_px >= in_seed_floor) & (chroma_px <= in_seed_chroma_cap)
 
         out_base = base_ok & (~seed_arr)
@@ -3268,7 +3349,7 @@ def _peel_outer_chroma_aura_01(
         pale_hue_ok = (chroma_px < 30) | ((vc_n2 == 0) & (vd_n2 == 0)) | aligned_c | aligned_d
         out_pale_m = out_base & (chroma_px <= pale_cap) & (lum_px >= pale_floor) & pale_hue_ok
 
-        sat_floor = _NP.maximum(_NP.int32(lum_floor_sat), lum_bg - _NP.int32(115))
+        sat_floor = _NP.maximum(_NP.int32(lum_floor_sat), lum_bg - _NP.int32(138))
         out_sat_m = (
             out_base
             & (~out_pale_m)
@@ -3359,9 +3440,9 @@ def _peel_outer_chroma_aura_01(
         vdz = 3 * dominant_rgb[2] - ds
         vd_n2 = vdx * vdx + vdy * vdy + vdz * vdz
 
-        lum_floor_sat = max(132, min(172, core_lum - 16))
+        lum_floor_sat = max(108, min(168, core_lum - 24))
         sat_chroma_cap = (
-            min(138, (core_chroma * 84) // 100, core_chroma - 14) if core_chroma >= 55 else 0
+            min(142, (core_chroma * 86) // 100, core_chroma - 12) if core_chroma >= 55 else 0
         )
         in_seed_chroma_cap = min(88, (core_chroma * 58) // 100) if core_chroma >= 40 else 32
 
@@ -3376,124 +3457,140 @@ def _peel_outer_chroma_aura_01(
             lum_bg = (77 * br_v + 150 * bg_v + 29 * bb_v) >> 8
             if lum_bg >= 140:
                 lum_px = (77 * rv + 150 * gv + 29 * bv) >> 8
-                if lum_px <= lum_bg + 12:
-                    y = p // width
-                    x = p - y * width
-                    fg_nbs = 0
-                    smooth_nbs = 0
-                    if x > 0 and fg_kept_01[p - 1]:
+                y = p // width
+                x = p - y * width
+                fg_nbs = 0
+                smooth_nbs = 0
+                adj_outer_bg = False
+                if x > 0:
+                    nb_i = p - 1
+                    if fg_kept_01[nb_i]:
                         fg_nbs += 1
                         if (
-                            abs(rv - gen_r_0[p - 1]) <= 18
-                            and abs(gv - gen_g_0[p - 1]) <= 18
-                            and abs(bv - gen_b_0[p - 1]) <= 18
+                            abs(rv - gen_r_0[nb_i]) <= 18
+                            and abs(gv - gen_g_0[nb_i]) <= 18
+                            and abs(bv - gen_b_0[nb_i]) <= 18
                         ):
                             smooth_nbs += 1
-                    if x + 1 < width and fg_kept_01[p + 1]:
+                    elif bg_reached_01[nb_i]:
+                        adj_outer_bg = True
+                if x + 1 < width:
+                    nb_i = p + 1
+                    if fg_kept_01[nb_i]:
                         fg_nbs += 1
                         if (
-                            abs(rv - gen_r_0[p + 1]) <= 18
-                            and abs(gv - gen_g_0[p + 1]) <= 18
-                            and abs(bv - gen_b_0[p + 1]) <= 18
+                            abs(rv - gen_r_0[nb_i]) <= 18
+                            and abs(gv - gen_g_0[nb_i]) <= 18
+                            and abs(bv - gen_b_0[nb_i]) <= 18
                         ):
                             smooth_nbs += 1
-                    if y > 0 and fg_kept_01[p - width]:
+                    elif bg_reached_01[nb_i]:
+                        adj_outer_bg = True
+                if y > 0:
+                    nb_i = p - width
+                    if fg_kept_01[nb_i]:
                         fg_nbs += 1
                         if (
-                            abs(rv - gen_r_0[p - width]) <= 18
-                            and abs(gv - gen_g_0[p - width]) <= 18
-                            and abs(bv - gen_b_0[p - width]) <= 18
+                            abs(rv - gen_r_0[nb_i]) <= 18
+                            and abs(gv - gen_g_0[nb_i]) <= 18
+                            and abs(bv - gen_b_0[nb_i]) <= 18
                         ):
                             smooth_nbs += 1
-                    if y + 1 < height and fg_kept_01[p + width]:
+                    elif bg_reached_01[nb_i]:
+                        adj_outer_bg = True
+                if y + 1 < height:
+                    nb_i = p + width
+                    if fg_kept_01[nb_i]:
                         fg_nbs += 1
                         if (
-                            abs(rv - gen_r_0[p + width]) <= 18
-                            and abs(gv - gen_g_0[p + width]) <= 18
-                            and abs(bv - gen_b_0[p + width]) <= 18
+                            abs(rv - gen_r_0[nb_i]) <= 18
+                            and abs(gv - gen_g_0[nb_i]) <= 18
+                            and abs(bv - gen_b_0[nb_i]) <= 18
                         ):
                             smooth_nbs += 1
-                    if fg_nbs == 0 or smooth_nbs > 0:
-                        c_hi_v = rv if rv >= gv else gv
-                        if bv > c_hi_v:
-                            c_hi_v = bv
-                        c_lo_v = rv if rv <= gv else gv
-                        if bv < c_lo_v:
-                            c_lo_v = bv
-                        chroma_px = c_hi_v - c_lo_v
-                        b_hi_v = br_v if br_v >= bg_v else bg_v
-                        if bb_v > b_hi_v:
-                            b_hi_v = bb_v
-                        b_lo_v = br_v if br_v <= bg_v else bg_v
-                        if bb_v < b_lo_v:
-                            b_lo_v = bb_v
-                        chroma_bg = b_hi_v - b_lo_v
-                        pale_cap = 56 if (chroma_bg + 52) < 56 else (chroma_bg + 52)
+                    elif bg_reached_01[nb_i]:
+                        adj_outer_bg = True
+                if fg_nbs == 0 or smooth_nbs > 0 or adj_outer_bg:
+                    c_hi_v = rv if rv >= gv else gv
+                    if bv > c_hi_v:
+                        c_hi_v = bv
+                    c_lo_v = rv if rv <= gv else gv
+                    if bv < c_lo_v:
+                        c_lo_v = bv
+                    chroma_px = c_hi_v - c_lo_v
+                    b_hi_v = br_v if br_v >= bg_v else bg_v
+                    if bb_v > b_hi_v:
+                        b_hi_v = bb_v
+                    b_lo_v = br_v if br_v <= bg_v else bg_v
+                    if bb_v < b_lo_v:
+                        b_lo_v = bb_v
+                    chroma_bg = b_hi_v - b_lo_v
+                    pale_cap = 56 if (chroma_bg + 52) < 56 else (chroma_bg + 52)
 
-                        if seed_alpha[p] > 0:
-                            in_floor = (
-                                (core_lum + 22)
-                                if (core_lum + 22) >= (lum_bg - 56)
-                                else (lum_bg - 56)
-                            )
-                            if lum_px >= in_floor and chroma_px <= in_seed_chroma_cap:
+                    if seed_alpha[p] > 0:
+                        in_floor = (
+                            (core_lum + 16)
+                            if (core_lum + 16) >= (lum_bg - 56)
+                            else (lum_bg - 56)
+                        )
+                        if lum_px >= in_floor and chroma_px <= in_seed_chroma_cap:
+                            cand_buf[p] = 1
+                            any_cand = True
+                            if chroma_px > pale_cap:
+                                sat_buf[p] = 1
+                    else:
+                        pale_floor = 168 if (lum_bg - 76) < 168 else (lum_bg - 76)
+                        matched_pale = False
+                        if chroma_px <= pale_cap and lum_px >= pale_floor:
+                            pale_ok = True
+                            if chroma_px >= 30 and (vc_n2 > 0 or vd_n2 > 0):
+                                ps = rv + gv + bv
+                                vpx = 3 * rv - ps
+                                vpy = 3 * gv - ps
+                                vpz = 3 * bv - ps
+                                vp_n2 = vpx * vpx + vpy * vpy + vpz * vpz
+                                pale_ok = False
+                                if vp_n2 > 0 and vc_n2 > 0:
+                                    dot_c = vpx * vcx + vpy * vcy + vpz * vcz
+                                    if dot_c > 0 and 100 * dot_c * dot_c >= 42 * vp_n2 * vc_n2:
+                                        pale_ok = True
+                                if (not pale_ok) and vp_n2 > 0 and vd_n2 > 0:
+                                    dot_d = vpx * vdx + vpy * vdy + vpz * vdz
+                                    if dot_d > 0 and 100 * dot_d * dot_d >= 42 * vp_n2 * vd_n2:
+                                        pale_ok = True
+                            if pale_ok:
                                 cand_buf[p] = 1
                                 any_cand = True
-                                if chroma_px > pale_cap:
-                                    sat_buf[p] = 1
-                        else:
-                            pale_floor = 168 if (lum_bg - 76) < 168 else (lum_bg - 76)
-                            matched_pale = False
-                            if chroma_px <= pale_cap and lum_px >= pale_floor:
-                                pale_ok = True
-                                if chroma_px >= 30 and (vc_n2 > 0 or vd_n2 > 0):
-                                    ps = rv + gv + bv
-                                    vpx = 3 * rv - ps
-                                    vpy = 3 * gv - ps
-                                    vpz = 3 * bv - ps
-                                    vp_n2 = vpx * vpx + vpy * vpy + vpz * vpz
-                                    pale_ok = False
-                                    if vp_n2 > 0 and vc_n2 > 0:
-                                        dot_c = vpx * vcx + vpy * vcy + vpz * vcz
-                                        if dot_c > 0 and 100 * dot_c * dot_c >= 42 * vp_n2 * vc_n2:
-                                            pale_ok = True
-                                    if (not pale_ok) and vp_n2 > 0 and vd_n2 > 0:
-                                        dot_d = vpx * vdx + vpy * vdy + vpz * vdz
-                                        if dot_d > 0 and 100 * dot_d * dot_d >= 42 * vp_n2 * vd_n2:
-                                            pale_ok = True
-                                if pale_ok:
+                                matched_pale = True
+                        if (
+                            (not matched_pale)
+                            and sat_chroma_cap > pale_cap
+                            and chroma_px <= sat_chroma_cap
+                        ):
+                            sat_floor = (
+                                lum_floor_sat
+                                if lum_floor_sat >= (lum_bg - 138)
+                                else (lum_bg - 138)
+                            )
+                            if lum_px >= sat_floor:
+                                ps = rv + gv + bv
+                                vpx = 3 * rv - ps
+                                vpy = 3 * gv - ps
+                                vpz = 3 * bv - ps
+                                vp_n2 = vpx * vpx + vpy * vpy + vpz * vpz
+                                aligned = False
+                                if vp_n2 > 0 and vc_n2 > 0:
+                                    dot_c = vpx * vcx + vpy * vcy + vpz * vcz
+                                    if dot_c > 0 and 100 * dot_c * dot_c >= 42 * vp_n2 * vc_n2:
+                                        aligned = True
+                                if (not aligned) and vp_n2 > 0 and vd_n2 > 0:
+                                    dot_d = vpx * vdx + vpy * vdy + vpz * vdz
+                                    if dot_d > 0 and 100 * dot_d * dot_d >= 42 * vp_n2 * vd_n2:
+                                        aligned = True
+                                if aligned:
                                     cand_buf[p] = 1
+                                    sat_buf[p] = 1
                                     any_cand = True
-                                    matched_pale = True
-                            if (
-                                (not matched_pale)
-                                and sat_chroma_cap > pale_cap
-                                and chroma_px <= sat_chroma_cap
-                            ):
-                                sat_floor = (
-                                    lum_floor_sat
-                                    if lum_floor_sat >= (lum_bg - 115)
-                                    else (lum_bg - 115)
-                                )
-                                if lum_px >= sat_floor:
-                                    ps = rv + gv + bv
-                                    vpx = 3 * rv - ps
-                                    vpy = 3 * gv - ps
-                                    vpz = 3 * bv - ps
-                                    vp_n2 = vpx * vpx + vpy * vpy + vpz * vpz
-                                    aligned = False
-                                    if vp_n2 > 0 and vc_n2 > 0:
-                                        dot_c = vpx * vcx + vpy * vcy + vpz * vcz
-                                        if dot_c > 0 and 100 * dot_c * dot_c >= 42 * vp_n2 * vc_n2:
-                                            aligned = True
-                                    if (not aligned) and vp_n2 > 0 and vd_n2 > 0:
-                                        dot_d = vpx * vdx + vpy * vdy + vpz * vdz
-                                        if dot_d > 0 and 100 * dot_d * dot_d >= 42 * vp_n2 * vd_n2:
-                                            aligned = True
-                                    if aligned:
-                                        cand_buf[p] = 1
-                                        sat_buf[p] = 1
-                                        any_cand = True
             p = fg_kept_01.find(1, p + 1)
         if not any_cand:
             return fg_kept_01
@@ -3507,7 +3604,6 @@ def _peel_outer_chroma_aura_01(
     gen_r = generated_rgb[0::3]
     gen_g = generated_rgb[1::3]
     gen_b = generated_rgb[2::3]
-    max_inner_step = 26
 
     p = aura_cand_01.find(1, 0)
     while p != -1:
@@ -3536,6 +3632,7 @@ def _peel_outer_chroma_aura_01(
         cx = cur - cy * width
         cr, cg, cb = gen_r[cur], gen_g[cur], gen_b[cur]
         nd = d_cur + 1
+        step_lim = 64 if d_cur == 1 else 32
         for nb in (
             cur - 1 if cx > 0 else -1,
             cur + 1 if cx + 1 < width else -1,
@@ -3564,9 +3661,9 @@ def _peel_outer_chroma_aura_01(
                 if h_pinched or v_pinched:
                     continue
                 if (
-                    abs(gen_r[nb] - cr) <= max_inner_step
-                    and abs(gen_g[nb] - cg) <= max_inner_step
-                    and abs(gen_b[nb] - cb) <= max_inner_step
+                    abs(gen_r[nb] - cr) <= step_lim
+                    and abs(gen_g[nb] - cg) <= step_lim
+                    and abs(gen_b[nb] - cb) <= step_lim
                 ):
                     depth[nb] = nd
                     if nd > max_depth:
@@ -3638,7 +3735,7 @@ def _peel_outer_chroma_aura_01(
             if (
                 comp_len >= 12
                 and in_seed_cnt * 100 <= seed_fg_total * 45
-                and in_seed_cnt * 100 <= comp_len * 30
+                and in_seed_cnt * 100 <= comp_len * 40
             ):
                 int_step_sum = 0
                 int_edges = 0
@@ -3681,19 +3778,22 @@ def _peel_outer_chroma_aura_01(
                                 if db > best_s:
                                     best_s = db
                                 qr, qg, qb = gen_r[nb], gen_g[nb], gen_b[nb]
-                                nx2, ny2 = nx + dx, ny + dy
-                                if 0 <= nx2 < width and 0 <= ny2 < height:
-                                    nb2 = ny2 * width + nx2
-                                    if fg_kept_01[nb2] and not elig_b[nb2]:
-                                        dr2 = abs(pr - gen_r[nb2])
-                                        dg2 = abs(pg - gen_g[nb2])
-                                        db2 = abs(pb - gen_b[nb2])
-                                        s2 = dr2 if dr2 >= dg2 else dg2
-                                        if db2 > s2:
-                                            s2 = db2
-                                        if s2 > best_s:
-                                            best_s = s2
-                                            qr, qg, qb = gen_r[nb2], gen_g[nb2], gen_b[nb2]
+                                for step_k in (2, 3):
+                                    nxk, nyk = px + dx * step_k, py + dy * step_k
+                                    if 0 <= nxk < width and 0 <= nyk < height:
+                                        nbk = nyk * width + nxk
+                                        if fg_kept_01[nbk] and not elig_b[nbk]:
+                                            drk = abs(pr - gen_r[nbk])
+                                            dgk = abs(pg - gen_g[nbk])
+                                            dbk = abs(pb - gen_b[nbk])
+                                            sk = drk if drk >= dgk else dgk
+                                            if dbk > sk:
+                                                sk = dbk
+                                            if sk > best_s:
+                                                best_s = sk
+                                                qr, qg, qb = gen_r[nbk], gen_g[nbk], gen_b[nbk]
+                                    else:
+                                        break
                                 ql = (77 * qr + 150 * qg + 29 * qb) >> 8
                                 qc_hi = qr if qr >= qg else qg
                                 if qb > qc_hi:
@@ -3723,18 +3823,558 @@ def _peel_outer_chroma_aura_01(
                         and cling_ok
                         and mean_int <= 14.0
                         and bar_tot > 0
-                        and bar_ratio >= 0.65
-                        and mean_ws >= min_ws
+                        and (
+                            (bar_ratio >= 0.65 and mean_ws >= min_ws)
+                            or (bar_ratio >= 0.58 and mean_ws >= 54.0 and mean_int <= 8.0)
+                        )
                     )
                 else:
-                    should_peel = (
-                        mean_int <= 16.0
-                        and (bar_tot == 0 or (bar_ratio >= 0.55 and mean_ws >= 24.0))
-                    )
+                    if in_seed_cnt > 0:
+                        should_peel = (
+                            comp_len >= 60
+                            and cling_ok
+                            and mean_int <= 15.0
+                            and bar_tot > 0
+                            and bar_ratio >= 0.65
+                            and mean_ws >= 36.0
+                        )
+                    else:
+                        should_peel = (
+                            mean_int <= 16.0
+                            and (bar_tot == 0 or (bar_ratio >= 0.55 and mean_ws >= 26.0))
+                        )
                 if should_peel:
                     for idx_p in comp:
                         out_fg[idx_p] = 0
         pos = elig_b.find(1, pos + 1)
+
+    fg_cnt = fg_kept_01.count(1)
+    out_cnt = out_fg.count(1)
+    if out_cnt == 0 or (out_cnt * 100 < fg_cnt * 15):
+        return fg_kept_01
+    return bytes(out_fg)
+
+
+def _peel_border_backdrop_wash_01(
+    fg_kept_01: bytes,
+    generated_rgb: bytes,
+    bg_field_rgb: bytes,
+    seed_alpha: bytes,
+    dominant_rgb: tuple[int, int, int],
+    width: int,
+    height: int,
+    *,
+    border_pad_margin: int = 8,
+    min_border_touch: int = 8,
+    min_comp_area: int = 40,
+) -> bytes:
+    """Peel smooth tinted studio backdrop corner washes flush with padded crop borders.
+
+    Targets residual colored backdrop corners (e.g. cyan/blue studio corner wash in
+    `REDREF BLUE` preview where the crop center is bright white while left/right corners
+    retain saturated backdrop tint) while strictly protecting:
+    - Painted object cores (seeding is strictly `seed_alpha == 0` on padded crop borders;
+      only bright pale near-white narrow-neck shoulder pockets <= 20% of the component may
+      be traversed inside `seed_alpha > 0`, never saturated painted body pixels)
+    - Objects legitimately clamped against a canvas edge (only crop border edges separated
+      from `seed_alpha` bbox by at least `border_pad_margin` pixels may seed)
+    - Wooden corks, crystal facets, mug bodies, and protruding interior parts (never touch
+      >= `min_border_touch` padded crop border pixels AND lack crisp dark inner silhouette wall)
+
+    Strict 0-LSB NumPy/stdlib parity via 100% integer classification.
+    """
+    n = width * height
+    if n == 0 or width < 4 or height < 4:
+        return fg_kept_01
+    seed_bbox = _bbox_from_mask_bytes(seed_alpha, width, height)
+    if seed_bbox is None:
+        return fg_kept_01
+    sx0, sy0, sx1, sy1 = seed_bbox
+    pad_left = sx0 >= border_pad_margin
+    pad_right = (width - sx1) >= border_pad_margin
+    pad_top = sy0 >= border_pad_margin
+    pad_bot = (height - sy1) >= border_pad_margin
+    if not (pad_left or pad_right or pad_top or pad_bot):
+        return fg_kept_01
+
+    if _NP is not None:
+        fg_arr = _NP.frombuffer(fg_kept_01, dtype=_NP.uint8) > 0
+        seed_arr = _NP.frombuffer(seed_alpha, dtype=_NP.uint8) > 0
+        fg_seed = fg_arr & seed_arr
+        seed_fg_total = int(_NP.count_nonzero(fg_seed))
+        if seed_fg_total == 0:
+            return fg_kept_01
+
+        gen_u8 = _NP.frombuffer(generated_rgb, dtype=_NP.uint8).reshape(n, 3)
+        bg_u8 = _NP.frombuffer(bg_field_rgb, dtype=_NP.uint8).reshape(n, 3)
+        gen_i = gen_u8.astype(_NP.int32)
+        bg_i = bg_u8.astype(_NP.int32)
+        lum_px = (77 * gen_i[:, 0] + 150 * gen_i[:, 1] + 29 * gen_i[:, 2]) >> 8
+        lum_bg = (77 * bg_i[:, 0] + 150 * bg_i[:, 1] + 29 * bg_i[:, 2]) >> 8
+        c_hi = _NP.maximum(_NP.maximum(gen_u8[:, 0], gen_u8[:, 1]), gen_u8[:, 2]).astype(_NP.int32)
+        c_lo = _NP.minimum(_NP.minimum(gen_u8[:, 0], gen_u8[:, 1]), gen_u8[:, 2]).astype(_NP.int32)
+        chroma_px = c_hi - c_lo
+
+        chroma_hist = _NP.bincount(chroma_px[fg_seed], minlength=256)
+        target_p50 = (seed_fg_total * 50) // 100
+        target_p75 = (seed_fg_total * 75) // 100
+        acc = 0
+        p50_c = -1
+        p75_c = 0
+        for c_bin in range(256):
+            acc += int(chroma_hist[c_bin])
+            if p50_c < 0 and acc >= target_p50 and acc > 0:
+                p50_c = c_bin
+            if acc >= target_p75 and acc > 0:
+                p75_c = c_bin
+                break
+        if p50_c < 0:
+            p50_c = 0
+
+        core_m = fg_seed & (chroma_px >= p50_c)
+        sc_cnt = int(_NP.count_nonzero(core_m))
+        if sc_cnt == 0:
+            return fg_kept_01
+        sr = int(gen_i[core_m, 0].astype(_NP.int64).sum())
+        sg = int(gen_i[core_m, 1].astype(_NP.int64).sum())
+        sb = int(gen_i[core_m, 2].astype(_NP.int64).sum())
+        sl = int(lum_px[core_m].astype(_NP.int64).sum())
+        core_r = (sr + (sc_cnt >> 1)) // sc_cnt
+        core_g = (sg + (sc_cnt >> 1)) // sc_cnt
+        core_b = (sb + (sc_cnt >> 1)) // sc_cnt
+        core_lum = (sl + (sc_cnt >> 1)) // sc_cnt
+        core_chroma = p75_c
+
+        cs = core_r + core_g + core_b
+        vcx = 3 * core_r - cs
+        vcy = 3 * core_g - cs
+        vcz = 3 * core_b - cs
+        vc_n2 = vcx * vcx + vcy * vcy + vcz * vcz
+
+        ds = dominant_rgb[0] + dominant_rgb[1] + dominant_rgb[2]
+        vdx = 3 * dominant_rgb[0] - ds
+        vdy = 3 * dominant_rgb[1] - ds
+        vdz = 3 * dominant_rgb[2] - ds
+        vd_n2 = vdx * vdx + vdy * vdy + vdz * vdz
+
+        fg_2d = fg_arr.reshape(height, width)
+        gen_2d = gen_u8.reshape(height, width, 3).astype(_NP.int16)
+        fg_nbs = _NP.zeros((height, width), dtype=_NP.uint8)
+        smooth_nbs = _NP.zeros((height, width), dtype=_NP.uint8)
+        if width > 1:
+            dx_fg = fg_2d[:, 1:] & fg_2d[:, :-1]
+            dx_sm = dx_fg & (_NP.max(_NP.abs(gen_2d[:, 1:, :] - gen_2d[:, :-1, :]), axis=2) <= 18)
+            fg_nbs[:, 1:] += dx_fg.astype(_NP.uint8)
+            fg_nbs[:, :-1] += dx_fg.astype(_NP.uint8)
+            smooth_nbs[:, 1:] += dx_sm.astype(_NP.uint8)
+            smooth_nbs[:, :-1] += dx_sm.astype(_NP.uint8)
+        if height > 1:
+            dy_fg = fg_2d[1:, :] & fg_2d[:-1, :]
+            dy_sm = dy_fg & (_NP.max(_NP.abs(gen_2d[1:, :, :] - gen_2d[:-1, :, :]), axis=2) <= 18)
+            fg_nbs[1:, :] += dy_fg.astype(_NP.uint8)
+            fg_nbs[:-1, :] += dy_fg.astype(_NP.uint8)
+            smooth_nbs[1:, :] += dy_sm.astype(_NP.uint8)
+            smooth_nbs[:-1, :] += dy_sm.astype(_NP.uint8)
+        smooth_ok = (fg_nbs.reshape(n) == 0) | (smooth_nbs.reshape(n) > 0)
+
+        wash_lum_floor = max(92, core_lum - 74)
+        wash_chroma_cap = max(60, core_chroma - 4) if core_chroma >= 64 else max(48, core_chroma)
+        in_seed_wash_chroma = min(52, (core_chroma * 45) // 100) if core_chroma >= 40 else 24
+
+        gen_i64 = gen_u8.astype(_NP.int64)
+        ps = gen_i64[:, 0] + gen_i64[:, 1] + gen_i64[:, 2]
+        vpx = 3 * gen_i64[:, 0] - ps
+        vpy = 3 * gen_i64[:, 1] - ps
+        vpz = 3 * gen_i64[:, 2] - ps
+        vp_n2 = vpx * vpx + vpy * vpy + vpz * vpz
+        dot_c = vpx * vcx + vpy * vcy + vpz * vcz
+        dot_d = vpx * vdx + vpy * vdy + vpz * vdz
+        aligned_c = (vp_n2 > 0) & (vc_n2 > 0) & (dot_c > 0) & (100 * dot_c * dot_c >= 42 * vp_n2 * vc_n2)
+        aligned_d = (vp_n2 > 0) & (vd_n2 > 0) & (dot_d > 0) & (100 * dot_d * dot_d >= 42 * vp_n2 * vd_n2)
+        hue_ok = (chroma_px < 30) | ((vc_n2 == 0) & (vd_n2 == 0)) | aligned_c | aligned_d
+
+        core_l1 = (
+            _NP.abs(gen_i[:, 0] - _NP.int32(core_r))
+            + _NP.abs(gen_i[:, 1] - _NP.int32(core_g))
+            + _NP.abs(gen_i[:, 2] - _NP.int32(core_b))
+        )
+        out_wash_m = (
+            fg_arr
+            & (~seed_arr)
+            & smooth_ok
+            & (lum_bg >= 140)
+            & (lum_px >= wash_lum_floor)
+            & (chroma_px <= wash_chroma_cap)
+            & (core_l1 > 36)
+            & hue_ok
+        )
+        in_seed_floor = _NP.maximum(_NP.int32(core_lum + 26), lum_bg - _NP.int32(42))
+        in_seed_wash_m = (
+            fg_arr
+            & seed_arr
+            & smooth_ok
+            & (lum_bg >= 140)
+            & (lum_px >= in_seed_floor)
+            & (chroma_px <= in_seed_wash_chroma)
+        )
+        wash_m = out_wash_m | in_seed_wash_m
+        if not bool(wash_m.any()):
+            return fg_kept_01
+        wash_cand_01 = _NP.where(wash_m, _NP.uint8(1), _NP.uint8(0)).tobytes()
+    else:
+        gen_r_0 = generated_rgb[0::3]
+        gen_g_0 = generated_rgb[1::3]
+        gen_b_0 = generated_rgb[2::3]
+        chroma_hist_l = [0] * 256
+        seed_fg_total = 0
+        p = fg_kept_01.find(1, 0)
+        while p != -1:
+            if seed_alpha[p] > 0:
+                rv, gv, bv = gen_r_0[p], gen_g_0[p], gen_b_0[p]
+                c_hi_v = rv if rv >= gv else gv
+                if bv > c_hi_v:
+                    c_hi_v = bv
+                c_lo_v = rv if rv <= gv else gv
+                if bv < c_lo_v:
+                    c_lo_v = bv
+                chroma_hist_l[c_hi_v - c_lo_v] += 1
+                seed_fg_total += 1
+            p = fg_kept_01.find(1, p + 1)
+        if seed_fg_total == 0:
+            return fg_kept_01
+
+        target_p50 = (seed_fg_total * 50) // 100
+        target_p75 = (seed_fg_total * 75) // 100
+        acc = 0
+        p50_c = -1
+        p75_c = 0
+        for c_bin in range(256):
+            acc += chroma_hist_l[c_bin]
+            if p50_c < 0 and acc >= target_p50 and acc > 0:
+                p50_c = c_bin
+            if acc >= target_p75 and acc > 0:
+                p75_c = c_bin
+                break
+        if p50_c < 0:
+            p50_c = 0
+
+        sr = sg = sb = sl = sc_cnt = 0
+        p = fg_kept_01.find(1, 0)
+        while p != -1:
+            if seed_alpha[p] > 0:
+                rv, gv, bv = gen_r_0[p], gen_g_0[p], gen_b_0[p]
+                c_hi_v = rv if rv >= gv else gv
+                if bv > c_hi_v:
+                    c_hi_v = bv
+                c_lo_v = rv if rv <= gv else gv
+                if bv < c_lo_v:
+                    c_lo_v = bv
+                if (c_hi_v - c_lo_v) >= p50_c:
+                    sr += rv
+                    sg += gv
+                    sb += bv
+                    sl += (77 * rv + 150 * gv + 29 * bv) >> 8
+                    sc_cnt += 1
+            p = fg_kept_01.find(1, p + 1)
+        if sc_cnt == 0:
+            return fg_kept_01
+
+        core_r = (sr + (sc_cnt >> 1)) // sc_cnt
+        core_g = (sg + (sc_cnt >> 1)) // sc_cnt
+        core_b = (sb + (sc_cnt >> 1)) // sc_cnt
+        core_lum = (sl + (sc_cnt >> 1)) // sc_cnt
+        core_chroma = p75_c
+
+        cs = core_r + core_g + core_b
+        vcx = 3 * core_r - cs
+        vcy = 3 * core_g - cs
+        vcz = 3 * core_b - cs
+        vc_n2 = vcx * vcx + vcy * vcy + vcz * vcz
+
+        ds = dominant_rgb[0] + dominant_rgb[1] + dominant_rgb[2]
+        vdx = 3 * dominant_rgb[0] - ds
+        vdy = 3 * dominant_rgb[1] - ds
+        vdz = 3 * dominant_rgb[2] - ds
+        vd_n2 = vdx * vdx + vdy * vdy + vdz * vdz
+
+        wash_lum_floor = max(92, core_lum - 74)
+        wash_chroma_cap = max(60, core_chroma - 4) if core_chroma >= 64 else max(48, core_chroma)
+        in_seed_wash_chroma = min(52, (core_chroma * 45) // 100) if core_chroma >= 40 else 24
+
+        cand_buf = bytearray(n)
+        any_cand = False
+        p = fg_kept_01.find(1, 0)
+        while p != -1:
+            o = p * 3
+            br_v, bg_v, bb_v = bg_field_rgb[o], bg_field_rgb[o + 1], bg_field_rgb[o + 2]
+            lum_bg = (77 * br_v + 150 * bg_v + 29 * bb_v) >> 8
+            if lum_bg >= 140:
+                rv, gv, bv = gen_r_0[p], gen_g_0[p], gen_b_0[p]
+                lum_px = (77 * rv + 150 * gv + 29 * bv) >> 8
+                c_hi_v = rv if rv >= gv else gv
+                if bv > c_hi_v:
+                    c_hi_v = bv
+                c_lo_v = rv if rv <= gv else gv
+                if bv < c_lo_v:
+                    c_lo_v = bv
+                chroma_px = c_hi_v - c_lo_v
+                is_in_seed = seed_alpha[p] > 0
+                if is_in_seed:
+                    in_floor = (
+                        (core_lum + 26)
+                        if (core_lum + 26) >= (lum_bg - 42)
+                        else (lum_bg - 42)
+                    )
+                    pre_ok = lum_px >= in_floor and chroma_px <= in_seed_wash_chroma
+                else:
+                    core_l1_v = abs(rv - core_r) + abs(gv - core_g) + abs(bv - core_b)
+                    pre_ok = lum_px >= wash_lum_floor and chroma_px <= wash_chroma_cap and core_l1_v > 36
+                if pre_ok:
+                    y = p // width
+                    x = p - y * width
+                    fg_nbs = 0
+                    smooth_nbs = 0
+                    if x > 0 and fg_kept_01[p - 1]:
+                        fg_nbs += 1
+                        if (
+                            abs(rv - gen_r_0[p - 1]) <= 18
+                            and abs(gv - gen_g_0[p - 1]) <= 18
+                            and abs(bv - gen_b_0[p - 1]) <= 18
+                        ):
+                            smooth_nbs += 1
+                    if x + 1 < width and fg_kept_01[p + 1]:
+                        fg_nbs += 1
+                        if (
+                            abs(rv - gen_r_0[p + 1]) <= 18
+                            and abs(gv - gen_g_0[p + 1]) <= 18
+                            and abs(bv - gen_b_0[p + 1]) <= 18
+                        ):
+                            smooth_nbs += 1
+                    if y > 0 and fg_kept_01[p - width]:
+                        fg_nbs += 1
+                        if (
+                            abs(rv - gen_r_0[p - width]) <= 18
+                            and abs(gv - gen_g_0[p - width]) <= 18
+                            and abs(bv - gen_b_0[p - width]) <= 18
+                        ):
+                            smooth_nbs += 1
+                    if y + 1 < height and fg_kept_01[p + width]:
+                        fg_nbs += 1
+                        if (
+                            abs(rv - gen_r_0[p + width]) <= 18
+                            and abs(gv - gen_g_0[p + width]) <= 18
+                            and abs(bv - gen_b_0[p + width]) <= 18
+                        ):
+                            smooth_nbs += 1
+                    if fg_nbs == 0 or smooth_nbs > 0:
+                        if is_in_seed:
+                            cand_buf[p] = 1
+                            any_cand = True
+                        else:
+                            hue_ok = True
+                            if chroma_px >= 30 and (vc_n2 > 0 or vd_n2 > 0):
+                                ps = rv + gv + bv
+                                vpx = 3 * rv - ps
+                                vpy = 3 * gv - ps
+                                vpz = 3 * bv - ps
+                                vp_n2 = vpx * vpx + vpy * vpy + vpz * vpz
+                                hue_ok = False
+                                if vp_n2 > 0 and vc_n2 > 0:
+                                    dot_c = vpx * vcx + vpy * vcy + vpz * vcz
+                                    if dot_c > 0 and 100 * dot_c * dot_c >= 42 * vp_n2 * vc_n2:
+                                        hue_ok = True
+                                if (not hue_ok) and vp_n2 > 0 and vd_n2 > 0:
+                                    dot_d = vpx * vdx + vpy * vdy + vpz * vdz
+                                    if dot_d > 0 and 100 * dot_d * dot_d >= 42 * vp_n2 * vd_n2:
+                                        hue_ok = True
+                            if hue_ok:
+                                cand_buf[p] = 1
+                                any_cand = True
+            p = fg_kept_01.find(1, p + 1)
+        if not any_cand:
+            return fg_kept_01
+        wash_cand_01 = bytes(cand_buf)
+
+    # Seed strictly from padded outer crop border edges (`seed_alpha == 0` guaranteed)
+    gen_r = generated_rgb[0::3]
+    gen_g = generated_rgb[1::3]
+    gen_b = generated_rgb[2::3]
+    reached = bytearray(n)
+    queue: deque[int] = deque()
+
+    def _seed_border(idx_b: int) -> None:
+        if seed_alpha[idx_b] == 0 and wash_cand_01[idx_b] and not reached[idx_b]:
+            reached[idx_b] = 1
+            queue.append(idx_b)
+
+    if pad_top:
+        for x in range(width):
+            _seed_border(x)
+    if pad_bot:
+        bo = (height - 1) * width
+        for x in range(width):
+            _seed_border(bo + x)
+    if pad_left:
+        for y in range(height):
+            _seed_border(y * width)
+    if pad_right:
+        for y in range(height):
+            _seed_border(y * width + (width - 1))
+
+    if not queue:
+        return fg_kept_01
+
+    while queue:
+        cur = queue.popleft()
+        cy = cur // width
+        cx = cur - cy * width
+        cr, cg, cb = gen_r[cur], gen_g[cur], gen_b[cur]
+        for nb in (
+            cur - 1 if cx > 0 else -1,
+            cur + 1 if cx + 1 < width else -1,
+            cur - width if cy > 0 else -1,
+            cur + width if cy + 1 < height else -1,
+        ):
+            if nb >= 0 and wash_cand_01[nb] and not reached[nb]:
+                ny = nb // width
+                nx = nb - ny * width
+                h_pinched = (
+                    nx > 0
+                    and nx + 1 < width
+                    and fg_kept_01[nb - 1]
+                    and (not wash_cand_01[nb - 1])
+                    and fg_kept_01[nb + 1]
+                    and (not wash_cand_01[nb + 1])
+                )
+                v_pinched = (
+                    ny > 0
+                    and ny + 1 < height
+                    and fg_kept_01[nb - width]
+                    and (not wash_cand_01[nb - width])
+                    and fg_kept_01[nb + width]
+                    and (not wash_cand_01[nb + width])
+                )
+                if h_pinched or v_pinched:
+                    continue
+                nr, ng, nb_v = gen_r[nb], gen_g[nb], gen_b[nb]
+                if seed_alpha[nb] > 0:
+                    step_w = 14
+                else:
+                    nhi = nr if nr >= ng else ng
+                    if nb_v > nhi:
+                        nhi = nb_v
+                    nlo = nr if nr <= ng else ng
+                    if nb_v < nlo:
+                        nlo = nb_v
+                    step_w = 32 if (nhi - nlo) <= 75 else 22
+                if (
+                    abs(nr - cr) <= step_w
+                    and abs(ng - cg) <= step_w
+                    and abs(nb_v - cb) <= step_w
+                ):
+                    reached[nb] = 1
+                    queue.append(nb)
+
+    reached_b = bytes(reached)
+    vis = bytearray(n)
+    out_fg = bytearray(fg_kept_01)
+    pos = reached_b.find(1, 0)
+    while pos != -1:
+        if not vis[pos]:
+            comp: list[int] = []
+            stack = [pos]
+            vis[pos] = 1
+            border_cnt = 0
+            in_seed_w = 0
+            while stack:
+                c = stack.pop()
+                comp.append(c)
+                if seed_alpha[c] > 0:
+                    in_seed_w += 1
+                cy = c // width
+                cx = c - cy * width
+                if (
+                    (pad_left and cx == 0)
+                    or (pad_right and cx == width - 1)
+                    or (pad_top and cy == 0)
+                    or (pad_bot and cy == height - 1)
+                ):
+                    border_cnt += 1
+                for nb in (
+                    c - 1 if cx > 0 else -1,
+                    c + 1 if cx + 1 < width else -1,
+                    c - width if cy > 0 else -1,
+                    c + width if cy + 1 < height else -1,
+                ):
+                    if nb >= 0 and reached_b[nb] and not vis[nb]:
+                        vis[nb] = 1
+                        stack.append(nb)
+
+            comp_len_w = len(comp)
+            if (
+                comp_len_w >= min_comp_area
+                and border_cnt >= min_border_touch
+                and in_seed_w * 100 <= comp_len_w * 20
+                and in_seed_w * 100 <= seed_fg_total * 30
+            ):
+                int_step_sum = 0
+                int_edges = 0
+                bar_hits = 0
+                bar_tot = 0
+                wall_step_sum = 0
+                for idx_p in comp:
+                    py = idx_p // width
+                    px = idx_p - py * width
+                    pr, pg, pb = gen_r[idx_p], gen_g[idx_p], gen_b[idx_p]
+                    pl = (77 * pr + 150 * pg + 29 * pb) >> 8
+                    for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                        nx, ny = px + dx, py + dy
+                        if 0 <= nx < width and 0 <= ny < height:
+                            nb = ny * width + nx
+                            if reached_b[nb]:
+                                if nb > idx_p:
+                                    dr = abs(pr - gen_r[nb])
+                                    dg = abs(pg - gen_g[nb])
+                                    db = abs(pb - gen_b[nb])
+                                    md = dr if dr >= dg else dg
+                                    if db > md:
+                                        md = db
+                                    int_step_sum += md
+                                    int_edges += 1
+                            elif fg_kept_01[nb]:
+                                bar_tot += 1
+                                dr = abs(pr - gen_r[nb])
+                                dg = abs(pg - gen_g[nb])
+                                db = abs(pb - gen_b[nb])
+                                best_s = dr if dr >= dg else dg
+                                if db > best_s:
+                                    best_s = db
+                                qr, qg, qb = gen_r[nb], gen_g[nb], gen_b[nb]
+                                nx2, ny2 = nx + dx, ny + dy
+                                if 0 <= nx2 < width and 0 <= ny2 < height:
+                                    nb2 = ny2 * width + nx2
+                                    if fg_kept_01[nb2] and not reached_b[nb2]:
+                                        dr2 = abs(pr - gen_r[nb2])
+                                        dg2 = abs(pg - gen_g[nb2])
+                                        db2 = abs(pb - gen_b[nb2])
+                                        s2 = dr2 if dr2 >= dg2 else dg2
+                                        if db2 > s2:
+                                            s2 = db2
+                                        if s2 > best_s:
+                                            best_s = s2
+                                            qr, qg, qb = gen_r[nb2], gen_g[nb2], gen_b[nb2]
+                                ql = (77 * qr + 150 * qg + 29 * qb) >> 8
+                                wall_step_sum += best_s
+                                if best_s >= 30 or ql <= pl - 26:
+                                    bar_hits += 1
+
+                mean_int = (int_step_sum / float(int_edges)) if int_edges > 0 else 0.0
+                bar_ratio = (bar_hits / float(bar_tot)) if bar_tot > 0 else 0.0
+                mean_ws = (wall_step_sum / float(bar_tot)) if bar_tot > 0 else 0.0
+                if mean_int <= 11.0 and (bar_tot == 0 or (bar_ratio >= 0.65 and mean_ws >= 36.0)):
+                    for idx_p in comp:
+                        out_fg[idx_p] = 0
+        pos = reached_b.find(1, pos + 1)
 
     fg_cnt = fg_kept_01.count(1)
     out_cnt = out_fg.count(1)
@@ -3754,14 +4394,16 @@ def _peel_outer_pale_mist_01(
     *,
     max_depth: int = 48,
     dominant_rgb: tuple[int, int, int] | None = None,
+    seed_alpha: bytes | None = None,
 ) -> bytes:
-    """Peel thin outer-boundary pale tinted mist halos connected to outer background without touching interiors.
+    """Peel outer-boundary pale tinted mist halos connected to outer background without eating object bodies.
 
-    Only peels pixels strictly connected to `bg_reached_01` within `max_depth` pixels that have high
-    luminance, low chroma, moderate proximity to `bg_field_rgb` (beyond `relax_thresh`), and smooth
-    local gradient. Any connected pale region extending deeper than `max_depth` is preserved intact
-    so solid pale/white objects are never eroded. When `dominant_rgb` is supplied, contrasting-hue
-    highlights (e.g. warm wooden cork top highlights on a blue/pink bottle) are strictly protected.
+    Verifies per-component inner silhouette barrier contrast (`bar_ratio` + `mean_ws`) and
+    painted layout core protection (`seed_alpha` overlap requires either a thin `<= 4`-px outer
+    mist ring backed by a crisp dark outline `ql <= 115`, or `<= 30%` core overlap with strong
+    barrier contrast `bar_ratio >= 0.65, mean_ws >= 36.0`) so bright lit specular body faces
+    (e.g. glossy ceramic mugs), outline-free crystal facets, and contrasting-hue stoppers
+    (e.g. warm wooden cork highlights) suffer zero nibble.
     Strict 0-LSB NumPy/stdlib parity.
     """
     n = width * height
@@ -3840,7 +4482,6 @@ def _peel_outer_pale_mist_01(
             & hue_ok
             & (lum_bg >= 140)
             & (lum_px >= lum_floor)
-            & (lum_px <= lum_bg + 12)
             & (chroma_excess.astype(_NP.float64) <= max_mist_chroma_excess)
             & (chroma_px <= chroma_cap)
             & (d_field > min_mist_d)
@@ -3861,7 +4502,7 @@ def _peel_outer_pale_mist_01(
             if lum_bg >= 140:
                 lum_px = (77 * rv + 150 * gv + 29 * bv) >> 8
                 lum_floor = 172 if (lum_bg - 72) < 172 else (lum_bg - 72)
-                if lum_floor <= lum_px <= lum_bg + 12:
+                if lum_px >= lum_floor:
                     c_hi = rv if rv >= gv else gv
                     if bv > c_hi:
                         c_hi = bv
@@ -4019,10 +4660,122 @@ def _peel_outer_pale_mist_01(
                 protected_deep[nb] = 1
                 deep_seeds.append(nb)
 
-    out_fg = bytearray(fg_kept_01)
+    elig_m = bytearray(n)
+    any_elig_m = False
     for idx_p in range(n):
         if 1 <= depth[idx_p] <= max_depth and not protected_deep[idx_p]:
-            out_fg[idx_p] = 0
+            elig_m[idx_p] = 1
+            any_elig_m = True
+    if not any_elig_m:
+        return fg_kept_01
+
+    elig_mb = bytes(elig_m)
+    vis_m = bytearray(n)
+    out_fg = bytearray(fg_kept_01)
+    pos = elig_mb.find(1, 0)
+    while pos != -1:
+        if not vis_m[pos]:
+            comp_m: list[int] = []
+            stack_m = [pos]
+            vis_m[pos] = 1
+            in_seed_m = 0
+            comp_md = 0
+            while stack_m:
+                c = stack_m.pop()
+                comp_m.append(c)
+                if seed_alpha is not None and seed_alpha[c] > 0:
+                    in_seed_m += 1
+                if depth[c] > comp_md:
+                    comp_md = depth[c]
+                cy = c // width
+                cx = c - cy * width
+                for nb in (
+                    c - 1 if cx > 0 else -1,
+                    c + 1 if cx + 1 < width else -1,
+                    c - width if cy > 0 else -1,
+                    c + width if cy + 1 < height else -1,
+                ):
+                    if nb >= 0 and elig_mb[nb] and not vis_m[nb]:
+                        vis_m[nb] = 1
+                        stack_m.append(nb)
+
+            bar_hits_m = 0
+            dark_hits_m = 0
+            bar_tot_m = 0
+            wall_step_m = 0
+            for idx_p in comp_m:
+                py = idx_p // width
+                px = idx_p - py * width
+                pr, pg, pb = gen_r[idx_p], gen_g[idx_p], gen_b[idx_p]
+                pl = (77 * pr + 150 * pg + 29 * pb) >> 8
+                pc_hi = pr if pr >= pg else pg
+                if pb > pc_hi:
+                    pc_hi = pb
+                pc_lo = pr if pr <= pg else pg
+                if pb < pc_lo:
+                    pc_lo = pb
+                pc = pc_hi - pc_lo
+                for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                    nx, ny = px + dx, py + dy
+                    if 0 <= nx < width and 0 <= ny < height:
+                        nb = ny * width + nx
+                        if fg_kept_01[nb] and not elig_mb[nb]:
+                            bar_tot_m += 1
+                            dr = abs(pr - gen_r[nb])
+                            dg = abs(pg - gen_g[nb])
+                            db = abs(pb - gen_b[nb])
+                            best_s = dr if dr >= dg else dg
+                            if db > best_s:
+                                best_s = db
+                            qr, qg, qb = gen_r[nb], gen_g[nb], gen_b[nb]
+                            nx2, ny2 = nx + dx, ny + dy
+                            if 0 <= nx2 < width and 0 <= ny2 < height:
+                                nb2 = ny2 * width + nx2
+                                if fg_kept_01[nb2] and not elig_mb[nb2]:
+                                    dr2 = abs(pr - gen_r[nb2])
+                                    dg2 = abs(pg - gen_g[nb2])
+                                    db2 = abs(pb - gen_b[nb2])
+                                    s2 = dr2 if dr2 >= dg2 else dg2
+                                    if db2 > s2:
+                                        s2 = db2
+                                    if s2 > best_s:
+                                        best_s = s2
+                                        qr, qg, qb = gen_r[nb2], gen_g[nb2], gen_b[nb2]
+                            ql = (77 * qr + 150 * qg + 29 * qb) >> 8
+                            qc_hi = qr if qr >= qg else qg
+                            if qb > qc_hi:
+                                qc_hi = qb
+                            qc_lo = qr if qr <= qg else qg
+                            if qb < qc_lo:
+                                qc_lo = qb
+                            qc = qc_hi - qc_lo
+                            wall_step_m += best_s
+                            if best_s >= 30 or ql <= pl - 24 or qc >= pc + 28:
+                                bar_hits_m += 1
+                            if ql <= 115 and ql <= pl - 70:
+                                dark_hits_m += 1
+
+            bar_ratio_m = (bar_hits_m / float(bar_tot_m)) if bar_tot_m > 0 else 0.0
+            dark_ratio_m = (dark_hits_m / float(bar_tot_m)) if bar_tot_m > 0 else 0.0
+            mean_ws_m = (wall_step_m / float(bar_tot_m)) if bar_tot_m > 0 else 0.0
+            comp_len_m = len(comp_m)
+            if in_seed_m > 0:
+                if comp_md <= 4 and bar_tot_m > 0 and dark_ratio_m >= 0.70 and mean_ws_m >= 60.0:
+                    ok_m = True
+                else:
+                    ok_m = (
+                        in_seed_m * 100 <= comp_len_m * 30
+                        and bar_tot_m > 0
+                        and bar_ratio_m >= 0.65
+                        and mean_ws_m >= 36.0
+                    )
+            else:
+                ok_m = bar_tot_m == 0 or (bar_ratio_m >= 0.55 and mean_ws_m >= 26.0)
+            if ok_m:
+                for idx_p in comp_m:
+                    out_fg[idx_p] = 0
+        pos = elig_mb.find(1, pos + 1)
+
     fg_cnt = fg_kept_01.count(1)
     out_cnt = out_fg.count(1)
     if out_cnt == 0 or (out_cnt * 100 < fg_cnt * 15):
@@ -4147,10 +4900,11 @@ def _carve_interior_openings(
         lum_bg = (77 * bg_i[:, 0] + 150 * bg_i[:, 1] + 29 * bg_i[:, 2]) >> 8
         lum_diff = lum_px - lum_bg
         is_light_bg = lum_bg >= 140
-        lum_ok_strict = _NP.where(is_light_bg, lum_diff <= 6, (lum_diff <= 36) & (lum_px < 190))
+        lum_hi_light = (lum_diff <= 6) | ((lum_bg < 236) & (lum_diff <= 24) & (lum_px <= 246))
+        lum_ok_strict = _NP.where(is_light_bg, lum_hi_light, (lum_diff <= 36) & (lum_px < 190))
         lum_ok_relax = _NP.where(
             is_light_bg,
-            (lum_diff >= -82) & (lum_diff <= 6),
+            (lum_diff >= -82) & lum_hi_light,
             (lum_diff >= -24) & (lum_diff <= 34),
         )
         strict_m = (
@@ -4217,8 +4971,9 @@ def _carve_interior_openings(
             lum_bg = (77 * br_v + 150 * bg_v + 29 * bb_v) >> 8
             lum_diff = lum_px - lum_bg
             if lum_bg >= 140:
-                lum_ok_strict = lum_diff <= 6
-                lum_ok_relax = -82 <= lum_diff <= 6
+                lum_hi_ok = (lum_diff <= 6) or (lum_bg < 236 and lum_diff <= 24 and lum_px <= 246)
+                lum_ok_strict = lum_hi_ok
+                lum_ok_relax = (lum_diff >= -82) and lum_hi_ok
             else:
                 lum_ok_strict = (lum_diff <= 36) and (lum_px < 190)
                 lum_ok_relax = -24 <= lum_diff <= 34
@@ -4422,7 +5177,10 @@ def _carve_interior_openings(
                 # local saturation / backdrop-proximity contrast against the surrounding ring.
                 is_specular = False
                 if comp_mean_bg_lum >= 140.0 and (
-                    comp_mean_lum >= comp_mean_bg_lum + 4.0
+                    (
+                        comp_mean_lum >= comp_mean_bg_lum + 4.0
+                        and (outside_seed * 2 < comp_len or comp_mean_bg_lum >= 236.0 or comp_mean_lum >= 246.0)
+                    )
                     or (
                         outside_seed * 4 < comp_len
                         and (bright_cnt * 2 >= comp_len or comp_mean_lum >= comp_mean_bg_lum - 2.0)
@@ -4535,7 +5293,7 @@ def _carve_tinted_ao_handle_openings(
 
     strict_hole_thresh = max(18.0, min(46.0, 18.0 + 2.0 * model.bg_spread + 1.8 * model.bg_local_var))
     relaxed_hole_thresh = max(98.0, min(115.0, strict_hole_thresh * 2.1 + 42.0))
-    tinted_hole_thresh = min(192.0, max(170.0, relaxed_hole_thresh + 70.0))
+    tinted_hole_thresh = min(218.0, max(210.0, relaxed_hole_thresh + 98.0))
     dark_tinted_thresh = min(160.0, relaxed_hole_thresh + 45.0)
 
     if _NP is not None:
@@ -4564,9 +5322,20 @@ def _carve_tinted_ao_handle_openings(
 
         body_m = fg_arr & (d_field > strict_hole_thresh)
         body_cnt = int(_NP.count_nonzero(body_m))
-        body_c_sum = int(chroma_px[body_m].astype(_NP.int64).sum()) if body_cnt > 0 else 0
-        has_body_c_cap = body_cnt > 0 and body_c_sum >= body_cnt * 35
-        body_c_cap = (body_c_sum * 90) // (body_cnt * 100) if has_body_c_cap else 255
+        if body_cnt > 0:
+            c_hist = _NP.bincount(chroma_px[body_m], minlength=256)
+            target_p75 = (body_cnt * 75) // 100
+            acc = 0
+            body_p75_c = 0
+            for c_bin in range(256):
+                acc += int(c_hist[c_bin])
+                if acc >= target_p75 and acc > 0:
+                    body_p75_c = c_bin
+                    break
+        else:
+            body_p75_c = 0
+        has_body_c_cap = body_cnt > 0 and body_p75_c >= 40
+        body_c_cap = max(0, min((body_p75_c * 88) // 100, body_p75_c - 10)) if has_body_c_cap else 255
 
         gen_i = gen_u8.astype(_NP.int32)
         bg_i = bg_u8.astype(_NP.int32)
@@ -4575,16 +5344,17 @@ def _carve_tinted_ao_handle_openings(
         lum_diff = lum_px - lum_bg
 
         is_light = lum_bg >= 140
-        light_c_cap = _NP.maximum(_NP.int32(56), _NP.minimum(_NP.int32(88), chroma_bg + _NP.int32(84)))
+        light_c_cap = _NP.maximum(_NP.int32(56), _NP.minimum(_NP.int32(92), chroma_bg + _NP.int32(88)))
         if has_body_c_cap:
             light_c_cap = _NP.minimum(light_c_cap, _NP.int32(body_c_cap))
         dark_c_cap = _NP.maximum(_NP.int32(46), _NP.minimum(_NP.int32(72), chroma_bg + _NP.int32(42)))
 
+        lum_hi_light = (lum_diff <= 6) | ((lum_bg < 236) & (lum_diff <= 24) & (lum_px <= 246))
         light_m = (
             fg_arr
             & is_light
-            & (lum_diff >= -104)
-            & (lum_diff <= 6)
+            & (lum_diff >= -124)
+            & lum_hi_light
             & (d_field <= tinted_hole_thresh)
             & (chroma_px <= light_c_cap)
         )
@@ -4606,7 +5376,7 @@ def _carve_tinted_ao_handle_openings(
         gen_g_0 = generated_rgb[1::3]
         gen_b_0 = generated_rgb[2::3]
         body_cnt = 0
-        body_c_sum = 0
+        c_hist_l = [0] * 256
         p = fg_kept_01.find(1, 0)
         while p != -1:
             o = p * 3
@@ -4627,12 +5397,23 @@ def _carve_tinted_ao_handle_openings(
                 c_lo = rv if rv <= gv else gv
                 if bv < c_lo:
                     c_lo = bv
-                body_c_sum += c_hi - c_lo
+                c_hist_l[c_hi - c_lo] += 1
                 body_cnt += 1
             p = fg_kept_01.find(1, p + 1)
 
-        has_body_c_cap = body_cnt > 0 and body_c_sum >= body_cnt * 35
-        body_c_cap = (body_c_sum * 90) // (body_cnt * 100) if has_body_c_cap else 255
+        if body_cnt > 0:
+            target_p75 = (body_cnt * 75) // 100
+            acc = 0
+            body_p75_c = 0
+            for c_bin in range(256):
+                acc += c_hist_l[c_bin]
+                if acc >= target_p75 and acc > 0:
+                    body_p75_c = c_bin
+                    break
+        else:
+            body_p75_c = 0
+        has_body_c_cap = body_cnt > 0 and body_p75_c >= 40
+        body_c_cap = max(0, min((body_p75_c * 88) // 100, body_p75_c - 10)) if has_body_c_cap else 255
 
         cand_buf = bytearray(n)
         cand_cnt = 0
@@ -4660,10 +5441,12 @@ def _carve_tinted_ao_handle_openings(
             c_bg = b_hi - b_lo
 
             if lum_bg >= 140:
-                if -104 <= lum_diff <= 6:
-                    c_cap = c_bg + 84
-                    if c_cap > 88:
-                        c_cap = 88
+                if lum_diff >= -124 and (
+                    lum_diff <= 6 or (lum_bg < 236 and lum_diff <= 24 and lum_px <= 246)
+                ):
+                    c_cap = c_bg + 88
+                    if c_cap > 92:
+                        c_cap = 92
                     if c_cap < 56:
                         c_cap = 56
                     if has_body_c_cap and body_c_cap < c_cap:
@@ -4695,7 +5478,7 @@ def _carve_tinted_ao_handle_openings(
         return fg_kept_01, 0
     fg_min_dim = min(fg_bbox[2] - fg_bbox[0], fg_bbox[3] - fg_bbox[1])
     max_arch_px = max(14, (fg_min_dim * 28) // 100)
-    body_mean_c = (body_c_sum / float(body_cnt)) if body_cnt > 0 else 0.0
+    body_ref_c = float(body_p75_c)
 
     gen_r = generated_rgb[0::3]
     gen_g = generated_rgb[1::3]
@@ -4709,7 +5492,8 @@ def _carve_tinted_ao_handle_openings(
     while pos != -1:
         if not visited[pos]:
             comp: list[int] = []
-            touches_border = False
+            touches_crop_edge = False
+            bg_touch_cnt = 0
             outside_seed = 0
             stack = [pos]
             visited[pos] = 1
@@ -4721,7 +5505,7 @@ def _carve_tinted_ao_handle_openings(
                 cy = cur // width
                 cx = cur - cy * width
                 if cx == 0 or cy == 0 or cx == width - 1 or cy == height - 1:
-                    touches_border = True
+                    touches_crop_edge = True
                 for nb in (
                     cur - 1 if cx > 0 else -1,
                     cur + 1 if cx + 1 < width else -1,
@@ -4730,13 +5514,17 @@ def _carve_tinted_ao_handle_openings(
                 ):
                     if nb >= 0:
                         if not fg_kept_01[nb]:
-                            touches_border = True
+                            bg_touch_cnt += 1
                         elif cand_01[nb] and not visited[nb]:
                             visited[nb] = 1
                             stack.append(nb)
 
             comp_len = len(comp)
-            if (not touches_border) and min_hole_area <= comp_len <= max_hole_area:
+            if (
+                (not touches_crop_edge)
+                and bg_touch_cnt <= 3
+                and min_hole_area <= comp_len <= max_hole_area
+            ):
                 comp_set = set(comp)
                 comp_d_sum = 0.0
                 comp_lum_sum = 0
@@ -4825,23 +5613,33 @@ def _carve_tinted_ao_handle_openings(
                                 if db > best_s:
                                     best_s = db
                                 qr, qg, qb = gen_r[nb], gen_g[nb], gen_b[nb]
-                                nx2, ny2 = nx + dx, ny + dy
-                                if 0 <= nx2 < width and 0 <= ny2 < height:
-                                    nb2 = ny2 * width + nx2
-                                    if fg_kept_01[nb2] and nb2 not in comp_set:
-                                        dr2 = abs(rv - gen_r[nb2])
-                                        dg2 = abs(gv - gen_g[nb2])
-                                        db2 = abs(bv - gen_b[nb2])
-                                        s2 = dr2 if dr2 >= dg2 else dg2
-                                        if db2 > s2:
-                                            s2 = db2
-                                        if s2 > best_s:
-                                            best_s = s2
-                                            qr, qg, qb = gen_r[nb2], gen_g[nb2], gen_b[nb2]
+                                for step_k in (2, 3):
+                                    nxk, nyk = px + dx * step_k, py + dy * step_k
+                                    if 0 <= nxk < width and 0 <= nyk < height:
+                                        nbk = nyk * width + nxk
+                                        if fg_kept_01[nbk] and nbk not in comp_set:
+                                            drk = abs(rv - gen_r[nbk])
+                                            dgk = abs(gv - gen_g[nbk])
+                                            dbk = abs(bv - gen_b[nbk])
+                                            sk = drk if drk >= dgk else dgk
+                                            if dbk > sk:
+                                                sk = dbk
+                                            if sk > best_s:
+                                                best_s = sk
+                                                qr, qg, qb = gen_r[nbk], gen_g[nbk], gen_b[nbk]
+                                    else:
+                                        break
                                 ql = (77 * qr + 150 * qg + 29 * qb) >> 8
+                                qc_hi = qr if qr >= qg else qg
+                                if qb > qc_hi:
+                                    qc_hi = qb
+                                qc_lo = qr if qr <= qg else qg
+                                if qb < qc_lo:
+                                    qc_lo = qb
+                                qc = qc_hi - qc_lo
                                 lgap = (lp - ql) if lb >= 140 else (ql - lp)
                                 wall_step_sum += best_s
-                                if best_s >= 24 or lgap >= 20:
+                                if best_s >= 22 or lgap >= 18 or (qc - c_px) >= 22:
                                     wall_hits += 1
                                     side_hits[sidx] += 1
                     if is_bnd:
@@ -4908,12 +5706,23 @@ def _carve_tinted_ao_handle_openings(
                         1 for k in range(4) if side_tot[k] > 0 and side_hits[k] * 2 >= side_tot[k]
                     )
 
+                    mostly_out = outside_seed * 2 >= comp_len
                     is_spec = comp_mean_bg_lum >= 140.0 and (
-                        comp_mean_lum >= comp_mean_bg_lum - 4.0
-                        or bright_cnt * 4 >= comp_len
+                        comp_mean_lum >= 246.0
+                        or (
+                            (not mostly_out or comp_mean_bg_lum >= 236.0)
+                            and (
+                                comp_mean_lum >= comp_mean_bg_lum - 4.0
+                                or bright_cnt * 4 >= comp_len
+                            )
+                        )
                         or (outside_seed * 4 < comp_len and bright_peak_cnt * 10 >= comp_len)
                     )
-                    mostly_out = outside_seed * 2 >= comp_len
+                    enclosure_ok = (bg_touch_cnt == 0) or (
+                        mostly_out
+                        and bg_touch_cnt * 20 <= wall_tot
+                        and wall_ratio >= 0.72
+                    )
 
                     # Inside-seed defense-in-depth: require thin-arch proximity & tighter chroma ratio
                     interior_ok = True
@@ -4940,14 +5749,15 @@ def _carve_tinted_ao_handle_openings(
                                 break
                         neutral_ok = comp_mean_chroma <= max(44.0, comp_mean_bg_chroma + 38.0)
                         tinted_arch_ok = (
-                            comp_mean_chroma <= 72.0
-                            and body_mean_c >= 50.0
-                            and comp_mean_chroma <= body_mean_c * 0.65
+                            comp_mean_chroma <= 78.0
+                            and body_ref_c >= 50.0
+                            and comp_mean_chroma <= body_ref_c * 0.65
                         )
                         interior_ok = near_outer_arch and (neutral_ok or tinted_arch_ok)
 
                     if (
                         (not is_spec)
+                        and enclosure_ok
                         and interior_ok
                         and mean_int <= 12.0
                         and wall_ratio >= 0.65
@@ -5142,12 +5952,10 @@ def extract_object_foreground_rgba(
         else:
             fg_kept_01 = b"\x00" * n
 
-    # 3b. Guard bright specular highlights sitting inside concave silhouette pockets, then peel
-    #     diffuse colored outer aura/glow + pale mist halos connected to the outer background,
-    #     and prune any outer halo fragments detached from the primary painted core.
-    fg_kept_01 = _recover_concave_specular_highlights_01(
-        fg_kept_01, strict_01, generated_rgb, bg_field_rgb, seed_alpha, gw, gh
-    )
+    # 3b. Peel diffuse colored outer aura/glow and padded-border backdrop washes connected to
+    #     outer background, restore bright specular highlights sitting inside concave painted-core
+    #     pockets (only from original `bg_reached_01`, never undoing freshly peeled halos/washes),
+    #     peel residual outer pale mist halos, and prune any detached outer halo fragments.
     fg_kept_before_peel_01 = fg_kept_01
     fg_after_chroma_01 = _peel_outer_chroma_aura_01(
         fg_kept_01,
@@ -5160,24 +5968,43 @@ def extract_object_foreground_rgba(
         gh,
         model,
     )
-    if fg_after_chroma_01 != fg_kept_01:
+    fg_after_wash_01 = _peel_border_backdrop_wash_01(
+        fg_after_chroma_01,
+        generated_rgb,
+        bg_field_rgb,
+        seed_alpha,
+        layout.dominant_rgb,
+        gw,
+        gh,
+    )
+    fg_after_rec_01 = _recover_concave_specular_highlights_01(
+        fg_after_wash_01,
+        strict_01,
+        generated_rgb,
+        bg_field_rgb,
+        seed_alpha,
+        gw,
+        gh,
+        bg_reached_01=bg_reached_01,
+    )
+    if fg_after_rec_01 != fg_kept_01:
         if _NP is not None:
             bg_after_chroma_01 = _NP.where(
                 (_NP.frombuffer(bg_reached_01, dtype=_NP.uint8) > 0)
-                | (_NP.frombuffer(fg_after_chroma_01, dtype=_NP.uint8) == 0),
+                | (_NP.frombuffer(fg_after_rec_01, dtype=_NP.uint8) == 0),
                 _NP.uint8(1),
                 _NP.uint8(0),
             ).tobytes()
         else:
             all_m_c = int.from_bytes(b"\xff" * n, "little")
-            not_fg_c = all_m_c ^ int.from_bytes(fg_after_chroma_01.translate(_NONZERO_TO_FF), "little")
+            not_fg_c = all_m_c ^ int.from_bytes(fg_after_rec_01.translate(_NONZERO_TO_FF), "little")
             bg_c_i = int.from_bytes(bg_reached_01.translate(_NONZERO_TO_FF), "little") | not_fg_c
             bg_after_chroma_01 = bg_c_i.to_bytes(n, "little").translate(_NONZERO_TO_01)
     else:
         bg_after_chroma_01 = bg_reached_01
 
     fg_kept_01 = _peel_outer_pale_mist_01(
-        fg_after_chroma_01,
+        fg_after_rec_01,
         bg_after_chroma_01,
         generated_rgb,
         bg_field_rgb,
@@ -5185,6 +6012,7 @@ def extract_object_foreground_rgba(
         gh,
         model,
         dominant_rgb=layout.dominant_rgb,
+        seed_alpha=seed_alpha,
     )
 
     if fg_kept_01 != fg_kept_before_peel_01 and fg_seeds:
