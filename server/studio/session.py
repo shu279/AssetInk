@@ -7,7 +7,7 @@ import secrets
 import threading
 import time
 
-from .gce import Compute, NAME, URL, ZONE, StudioError
+from .gce import Compute, NAME, URL, ZONE, StudioError, _max_run_seconds
 
 IDLE_SECONDS = 1800
 # Tokyo on-demand estimates in USD. Display storage independently of GPU uptime.
@@ -46,6 +46,7 @@ class Session:
         self.lock = threading.RLock()
         self.cancel = threading.Event()
         self.worker = None
+        self._closing = False
         self.state = "off"
         self.error = ""
         self.reason = ""
@@ -95,7 +96,7 @@ class Session:
     def action(self, action, session):
         with self.lock:
             if action == "start":
-                if self.state not in ("off", "error"):
+                if self._closing or self.state not in ("off", "error"):
                     return False
                 self.cancel.clear()
                 self.session = secrets.token_hex(12)
@@ -121,24 +122,31 @@ class Session:
     def _wait(self, seconds):
         if self.cancel.wait(seconds):
             raise Stopped
-        if self._seconds() >= min(self.minutes * 60, 20 * 60):
+        with self.lock:
+            elapsed = self._seconds()
+        if elapsed >= min(self.minutes * 60, 20 * 60):
             raise StudioError("Startup timed out.")
 
     def _run(self):
         try:
-            vm = self.cloud.preflight(self.record["id"])
-            self._wait(0)
             with self.lock:
+                vm_id = self.record["id"]
+            vm = self.cloud.preflight(vm_id)
+            with self.lock:
+                if self.cancel.is_set():
+                    raise Stopped
                 self.state = "starting" if vm else "creating"
                 self.record.update(active=True, since=self.clock(), limit=self.minutes * 60)
                 self._save()
             self._wait(0)
             self.cloud.power_on(vm)
-            vm = self.cloud.owned(self.record["id"])
+            with self.lock:
+                vm_id = self.record["id"]
+            vm = self.cloud.owned(vm_id)
             with self.lock:
                 self.record["id"] = vm["id"]
                 self._save()
-            if int(vm["scheduling"]["maxRunDuration"]["seconds"]) != self.minutes * 60:
+            if _max_run_seconds(vm) != self.minutes * 60:
                 raise StudioError("Cloud run limit does not match the approved session.")
             self._phase("ssh")
             self.cloud.boot(self._wait, self._phase)
@@ -147,15 +155,19 @@ class Session:
             while not self.cloud.ready():
                 self._wait(3)
             self.cloud.renew()
-            self.last_input = self.clock()
-            self._phase("ready")
+            with self.lock:
+                if not self.cancel.is_set():
+                    self.last_input = self.clock()
+                    self.state = "ready"
             self._monitor()
         except Stopped:
             pass
         except StudioError as exc:
-            self.error = str(exc)
+            with self.lock:
+                self.error = str(exc)
         except Exception:
-            self.error = "Unexpected startup or connection error. Check Studio and Compute Engine."
+            with self.lock:
+                self.error = "Unexpected startup or connection error. Check Studio and Compute Engine."
         finally:
             self._shutdown()
 
@@ -163,46 +175,71 @@ class Session:
         renewed = checked = self.clock()
         while not self.cancel.wait(1):
             now = self.clock()
-            if now - self.last_input >= IDLE_SECONDS:
-                self.reason = "idle"
+            with self.lock:
+                last_input = self.last_input
+                elapsed = self._seconds()
+            if now - last_input >= IDLE_SECONDS:
+                with self.lock:
+                    self.reason = "idle"
                 return
-            if self._seconds() >= self.minutes * 60:
-                self.reason = "limit"
+            if elapsed >= self.minutes * 60:
+                with self.lock:
+                    self.reason = "limit"
                 return
             if now - checked >= 15:
                 checked = now
                 if not self.cloud.ready():
                     raise StudioError("Lost the GPU connection.")
             # Only real input can renew the guest's independent shutdown timer.
-            if self.last_input > renewed and now - renewed >= 45:
+            with self.lock:
+                last_input = self.last_input
+            if last_input > renewed and now - renewed >= 45:
                 self.cloud.renew()
                 renewed = now
 
     def _shutdown(self):
-        self.state = "stopping"
+        with self.lock:
+            self.state = "stopping"
         try:
             self.cloud.close()
         except OSError:
-            self.error = "Could not close the SSH tunnel."
-        if self.record["active"]:
+            with self.lock:
+                self.error = "Could not close the SSH tunnel."
+        with self.lock:
+            active = self.record["active"]
             previous = self.error
+            vm_id = self.record["id"]
+        if active:
             while True:
                 try:
-                    vm_id = self.cloud.power_off(self.record["id"])
+                    vm_id = self.cloud.power_off(vm_id)
                     break
                 except Exception:
-                    self.state = "unconfirmed"
-                    self.error = f"Stop not confirmed. Check {NAME} in Compute Engine. Retrying…"
+                    with self.lock:
+                        self.state = "unconfirmed"
+                        self.error = f"Stop not confirmed. Check {NAME} in Compute Engine. Retrying…"
                     time.sleep(12)
-            self.error = previous
-            self.record.update(elapsed=self._seconds(), active=False, id=vm_id)
-            self._save()
         with self.lock:
-            self.session = None
-            self.state = "error" if self.error else "off"
+            try:
+                if active:
+                    self.error = previous
+                    self.record.update(elapsed=self._seconds(), active=False, id=vm_id)
+                    self._save()
+            finally:
+                self.session = None
+                self.state = "error" if self.error else "off"
+                if self._closing and not self.lockfile.closed:
+                    self.lockfile.close()
 
-    def close(self):
-        self.cancel.set()
-        if self.worker:
-            self.worker.join(timeout=200)
-        self.lockfile.close()
+    def close(self, timeout=200):
+        with self.lock:
+            self._closing = True
+            self.cancel.set()
+            worker = self.worker
+        if worker:
+            worker.join(timeout=timeout)
+        with self.lock:
+            if self.worker is not None and self.worker.is_alive():
+                return
+            if not self.lockfile.closed:
+                self.lockfile.close()
