@@ -39,7 +39,6 @@ from typing import Any, Callable, Mapping, Sequence
 
 from server.inference.prompt_i18n import (
     contains_japanese,
-    merge_negative_prompts,
     translate_prompt_to_english,
 )
 from server.png_codec import RgbaImage
@@ -47,6 +46,10 @@ from server.png_codec import RgbaImage
 CLIP_MAX_TOKENS = 77
 CLIP_SPECIAL_TOKENS = 2  # <|startoftext|> + <|endoftext|>
 CLIP_MAX_CONTENT_TOKENS = CLIP_MAX_TOKENS - CLIP_SPECIAL_TOKENS
+
+MAX_GLOBAL_STYLE_REFERENCE_WEIGHT = 0.42
+MAX_GLOBAL_TEXTURE_REFERENCE_WEIGHT = 0.55
+MAX_GLOBAL_PATTERN_REFERENCE_WEIGHT = 0.65
 
 VALID_LIGHT_DIRECTIONS: tuple[str, ...] = (
     "left",
@@ -896,10 +899,10 @@ _SHAPE_CUE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 _LIGHT_DIRECTION_LABELS: dict[str, str] = {
-    "left": "from the left",
-    "right": "from the right",
-    "top_left": "from the top-left",
-    "top_right": "from the top-right",
+    "left": "from left",
+    "right": "from right",
+    "top_left": "from top-left",
+    "top_right": "from top-right",
     "top": "from above",
     "bottom": "from below",
     "front": "from the front",
@@ -1269,6 +1272,90 @@ def fit_prompt_to_clip_budget(
 # ---------------------------------------------------------------------------
 
 
+def recommended_global_reference_weight(
+    raw_weight: float,
+    *,
+    mode: str = "style",
+) -> float:
+    """Return a conservative effective weight for a Global Style Reference image.
+
+    Caps InstantStyle ``style`` mode at ``<= 0.42`` (``MAX_GLOBAL_STYLE_REFERENCE_WEIGHT``)
+    so geometric motifs or heavy brushstrokes in a global style reference modulate painterly
+    palette/lighting without stamping foreground strokes onto bottles or props.
+    """
+    val = float(raw_weight)
+    if not math.isfinite(val):
+        raise ValueError(f"raw_weight must be finite, got {raw_weight!r}")
+    clamped = max(0.0, min(1.0, val))
+    norm_mode = (mode or "style").strip().lower()
+    if norm_mode == "style":
+        cap = MAX_GLOBAL_STYLE_REFERENCE_WEIGHT
+    elif norm_mode == "texture":
+        cap = MAX_GLOBAL_TEXTURE_REFERENCE_WEIGHT
+    elif norm_mode == "pattern":
+        cap = MAX_GLOBAL_PATTERN_REFERENCE_WEIGHT
+    else:
+        cap = MAX_GLOBAL_STYLE_REFERENCE_WEIGHT
+    return round(min(clamped, cap), 6)
+
+
+def _build_directional_polarity_cue(
+    direction: str,
+    *,
+    direction_explicit: bool,
+    shadow_depth: str,
+    shadow_explicit: bool,
+) -> str:
+    """Build explicit lit-edge vs shadow-side polarity cue when direction is explicit."""
+    if not direction_explicit or direction == "ambient":
+        return ""
+    shadow_phrase = (
+        "soft shadow"
+        if (shadow_explicit and shadow_depth == "soft")
+        else "deep shadow"
+    )
+    polarity_map: dict[str, str] = {
+        "left": f"bright lit left edge, {shadow_phrase} on right side",
+        "right": f"bright lit right edge, {shadow_phrase} on left side",
+        "top_left": f"bright lit top-left edge, {shadow_phrase} on bottom-right side",
+        "top_right": f"bright lit top-right edge, {shadow_phrase} on bottom-left side",
+        "top": f"bright lit top edge, {shadow_phrase} on underside",
+        "bottom": f"bright lit underside, {shadow_phrase} on top side",
+        "back": f"bright backlit rim edge, {shadow_phrase} on front center",
+        "front": "bright lit front surface, shaded edges",
+    }
+    return polarity_map.get(direction, "")
+
+
+def _build_contrastive_lighting_negative_cues(
+    direction: str,
+    *,
+    direction_explicit: bool,
+    temperature: str,
+    temperature_explicit: bool,
+) -> tuple[str, ...]:
+    """Return negative prompt clauses that suppress opposite light direction & temperature."""
+    cues: list[str] = []
+    if direction_explicit and direction != "ambient":
+        dir_neg: dict[str, tuple[str, ...]] = {
+            "left": ("light from right", "right-side highlight"),
+            "right": ("light from left", "left-side highlight"),
+            "top_left": ("light from right", "right-side highlight", "light from below"),
+            "top_right": ("light from left", "left-side highlight", "light from below"),
+            "top": ("light from below", "underlit"),
+            "bottom": ("light from above", "overhead highlight"),
+            "back": ("flat front lighting",),
+            "front": ("strong backlight",),
+        }
+        cues.extend(dir_neg.get(direction, ()))
+    if temperature_explicit or (direction_explicit and direction != "ambient"):
+        if temperature == "cool":
+            cues.extend(("warm amber glow", "orange sunset light"))
+        elif temperature == "warm":
+            cues.extend(("cold blue light", "icy moonlight"))
+    return tuple(cues)
+
+
 @dataclass(frozen=True)
 class GlobalReferenceCue:
     """Non-leaking style/highlight cue metadata extracted from a Global Style Reference."""
@@ -1286,11 +1373,16 @@ class GlobalReferenceCue:
         "reference border frame",
     )
 
+    @property
+    def recommended_weight(self) -> float:
+        return recommended_global_reference_weight(self.weight, mode=self.mode)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "digest": self.digest,
             "mode": self.mode,
             "weight": round(float(self.weight), 4),
+            "recommended_weight": round(self.recommended_weight, 4),
             "dominant_rgb": list(self.dominant_rgb),
             "inferred_temperature": self.inferred_temperature,
             "highlight_contrast": self.highlight_contrast,
@@ -1435,6 +1527,7 @@ class SceneLightingProfile:
     art_style_explicit: bool = False
     matched_terms: tuple[str, ...] = ()
     lighting_cue_prompt: str = ""
+    negative_lighting_cues: tuple[str, ...] = ()
 
     @property
     def has_global_reference(self) -> bool:
@@ -1482,6 +1575,7 @@ class SceneLightingProfile:
             },
             "matched_terms": list(self.matched_terms),
             "lighting_cue_prompt": self.lighting_cue_prompt,
+            "negative_lighting_cues": list(self.negative_lighting_cues),
         }
 
 
@@ -1594,8 +1688,23 @@ def parse_scene_lighting_profile(
         "soft": "gentle shadows",
     }[shadow_depth]
 
+    polarity_cue = _build_directional_polarity_cue(
+        direction,
+        direction_explicit=direction_explicit,
+        shadow_depth=shadow_depth,
+        shadow_explicit=shadow_explicit,
+    )
+    negative_lighting_cues = _build_contrastive_lighting_negative_cues(
+        direction,
+        direction_explicit=direction_explicit,
+        temperature=temperature,
+        temperature_explicit=temperature_explicit,
+    )
+
     if direction == "ambient":
         lighting_cue = f"{hardness_word} {temp_short} light, {shadow_word}"
+    elif polarity_cue:
+        lighting_cue = f"{temp_short} light {origin_phrase}, {polarity_cue}"
     else:
         lighting_cue = f"{temp_short} light {origin_phrase}, {shadow_word}"
 
@@ -1619,7 +1728,156 @@ def parse_scene_lighting_profile(
         art_style_explicit=art_style_explicit,
         matched_terms=tuple(matched),
         lighting_cue_prompt=lighting_cue,
+        negative_lighting_cues=negative_lighting_cues,
     )
+
+
+def apply_directional_lighting_sketch_hint(
+    rgb_bytes: bytes,
+    width: int,
+    height: int,
+    masks: Mapping[str, bytes],
+    bboxes: Mapping[str, tuple[int, int, int, int]],
+    lighting: SceneLightingProfile,
+    *,
+    strength: float = 0.22,
+) -> bytes:
+    """Apply a deterministic directional luminance & color-temperature prior strictly inside object masks.
+
+    Intended to run on the flat sketch RGB buffer *before* img2img denoising when
+    ``lighting.direction_explicit`` or ``lighting.temperature_explicit`` is True, breaking
+    left/right symmetry on narrow vertical bottles and wide flat wooden shelves while:
+    - Leaving every unmasked pixel (``mask[i] == 0``) 100% byte-identical.
+    - Preserving mean painted base hue and ``0.0 px`` geometric centroid drift.
+    - Returning ``rgb_bytes`` unchanged when ``light_direction == "ambient"`` and
+      ``light_temperature == "neutral"``, or when neither direction nor temperature is
+      explicitly requested, or when ``strength <= 0``.
+    """
+    if width <= 0 or height <= 0:
+        raise ValueError(f"width and height must be positive, got {width}x{height}")
+    total_pixels = width * height
+    expected_rgb_len = total_pixels * 3
+    if len(rgb_bytes) != expected_rgb_len:
+        raise ValueError(
+            f"rgb_bytes length {len(rgb_bytes)} does not match {width}x{height}x3 ({expected_rgb_len})"
+        )
+
+    strength_val = float(strength)
+    if not math.isfinite(strength_val):
+        raise ValueError(f"strength must be finite, got {strength!r}")
+    s = max(0.0, min(1.0, strength_val))
+
+    if (
+        s == 0.0
+        or not masks
+        or (lighting.light_direction == "ambient" and lighting.light_temperature == "neutral")
+        or not (lighting.direction_explicit or lighting.temperature_explicit)
+    ):
+        return rgb_bytes
+
+    apply_dir = bool(lighting.direction_explicit and lighting.light_direction != "ambient")
+    apply_temp = bool(
+        (lighting.temperature_explicit or apply_dir)
+        and lighting.light_temperature in ("warm", "cool")
+    )
+    if not apply_dir and not apply_temp:
+        return rgb_bytes
+
+    lx, ly = lighting.light_vector_2d
+    hardness_scale = {"crisp": 1.12, "medium": 1.0, "soft": 0.78}.get(
+        lighting.light_hardness, 1.0
+    )
+    luma_amp = 160.0 * s * hardness_scale if apply_dir else 0.0
+
+    if apply_temp and lighting.light_temperature == "warm":
+        temp_r, temp_g, temp_b = 54.0 * s, 14.0 * s, -48.0 * s
+    elif apply_temp and lighting.light_temperature == "cool":
+        temp_r, temp_g, temp_b = -48.0 * s, 8.0 * s, 54.0 * s
+    else:
+        temp_r = temp_g = temp_b = 0.0
+
+    out = bytearray(rgb_bytes)
+    direction = lighting.light_direction
+
+    for oid, mask in masks.items():
+        if not mask:
+            continue
+        if len(mask) != total_pixels:
+            raise ValueError(
+                f"mask for {oid!r} has length {len(mask)}, expected {total_pixels}"
+            )
+
+        bbox = bboxes.get(oid)
+        if bbox is not None:
+            bx0 = max(0, int(bbox[0]))
+            by0 = max(0, int(bbox[1]))
+            bx1 = min(width, int(bbox[2]))
+            by1 = min(height, int(bbox[3]))
+        else:
+            bx0, by0, bx1, by1 = width, height, 0, 0
+            for yy in range(height):
+                row_off = yy * width
+                for xx in range(width):
+                    if mask[row_off + xx] > 0:
+                        if xx < bx0:
+                            bx0 = xx
+                        if yy < by0:
+                            by0 = yy
+                        if xx + 1 > bx1:
+                            bx1 = xx + 1
+                        if yy + 1 > by1:
+                            by1 = yy + 1
+
+        if bx1 <= bx0 or by1 <= by0:
+            continue
+
+        bw = float(bx1 - bx0)
+        bh = float(by1 - by0)
+
+        for y in range(by0, by1):
+            row_off = y * width
+            ny = ((y - by0 + 0.5) / bh) * 2.0 - 1.0
+            for x in range(bx0, bx1):
+                idx = row_off + x
+                mv = mask[idx]
+                if mv == 0:
+                    continue
+
+                nx = ((x - bx0 + 0.5) / bw) * 2.0 - 1.0
+                if apply_dir:
+                    if direction == "back":
+                        radial = math.hypot(nx, ny)
+                        dir_proj = max(-1.0, min(1.0, (radial - 0.58) * 1.35 + ny * ly * 0.4))
+                    elif direction == "front":
+                        radial = math.hypot(nx, ny)
+                        dir_proj = max(-1.0, min(1.0, 0.55 - radial * 0.75))
+                    else:
+                        dir_proj = max(-1.0, min(1.0, nx * lx + ny * ly))
+                else:
+                    dir_proj = 0.0
+
+                luma_delta = luma_amp * dir_proj
+                # Stronger illuminant color on lit side, gentler tint in shadow; mean = 0.65
+                temp_weight = (0.35 + 0.60 * (0.5 + 0.5 * dir_proj)) if apply_dir else 0.65
+                dr = luma_delta + temp_r * temp_weight
+                dg = luma_delta + temp_g * temp_weight
+                db = luma_delta + temp_b * temp_weight
+
+                if mv != 255:
+                    scale = mv / 255.0
+                    dr *= scale
+                    dg *= scale
+                    db *= scale
+
+                off3 = idx * 3
+                nr = int(round(rgb_bytes[off3] + dr))
+                ng = int(round(rgb_bytes[off3 + 1] + dg))
+                nb = int(round(rgb_bytes[off3 + 2] + db))
+                out[off3] = 0 if nr < 0 else (255 if nr > 255 else nr)
+                out[off3 + 1] = 0 if ng < 0 else (255 if ng > 255 else ng)
+                out[off3 + 2] = 0 if nb < 0 else (255 if nb > 255 else nb)
+
+    return bytes(out)
 
 
 # ---------------------------------------------------------------------------
@@ -1852,13 +2110,13 @@ def _build_material_light_response(
     lit = lighting.lit_side_label
     shad = lighting.shadow_side_label
     is_dir = lighting.light_direction != "ambient"
-    window_tag = "window " if lighting.light_source == "window" else ""
+    has_polarity_cue = bool(lighting.direction_explicit and is_dir)
 
     if category == "glass":
         if "frosted" in ov:
             if is_dir:
                 return (
-                    f"frosted translucent glass, soft diffused {temp} {window_tag}glow on {lit}, satin scatter",
+                    f"frosted translucent glass, soft diffused {temp} glow on {lit}, satin scatter",
                     ("clear transparent glass", "sharp glossy reflection"),
                 )
             return (
@@ -1879,7 +2137,7 @@ def _build_material_light_response(
         spec_strength = "crisp" if lighting.light_hardness != "soft" else "soft luminous"
         if is_dir:
             return (
-                f"clear transparent glass, {spec_strength} {temp} {window_tag}specular highlight on {lit}, refractive rim",
+                f"clear transparent glass, {spec_strength} {temp} specular highlight on {lit}, refractive rim",
                 ("frosted opaque plastic",),
             )
         return (
@@ -1889,12 +2147,22 @@ def _build_material_light_response(
 
     if category == "wood":
         if "glossy" in ov:
+            if has_polarity_cue:
+                return (
+                    f"varnished wood grain, soft {temp} satin sheen on {lit}",
+                    (),
+                )
             return (
                 f"varnished wood grain, soft {temp} satin sheen on {lit}, shaded {shad}",
                 (),
             )
         # Natural matte/satin wood shelf: diffuse light spread softly along grain!
         if is_dir:
+            if has_polarity_cue:
+                return (
+                    f"natural wood grain, soft diffuse {temp} matte light on {lit}",
+                    ("glassy mirror reflection", "chrome metallic glare"),
+                )
             return (
                 f"natural wood grain, soft diffuse {temp} light on {lit}, matte shadow on {shad}",
                 ("glassy mirror reflection", "chrome metallic glare"),
@@ -1906,6 +2174,11 @@ def _build_material_light_response(
 
     if category == "metal":
         if "matte" in ov or "worn" in ov:
+            if has_polarity_cue:
+                return (
+                    f"brushed aged metal, soft {temp} glint on {lit}",
+                    (),
+                )
             return (
                 f"brushed aged metal, soft {temp} glint on {lit}, muted {shad}",
                 (),
@@ -1916,6 +2189,11 @@ def _build_material_light_response(
         )
 
     if category == "fabric_lace":
+        if has_polarity_cue:
+            return (
+                f"woven cloth folds, soft {temp} rim glow on {lit}",
+                ("hard glossy plastic",),
+            )
         return (
             f"woven cloth folds, soft {temp} rim glow on {lit}, gentle shadows on {shad}",
             ("hard glossy plastic",),
@@ -1927,24 +2205,44 @@ def _build_material_light_response(
                 f"matte stoneware ceramic, soft diffuse {temp} light on {lit}",
                 ("mirror glare",),
             )
+        if has_polarity_cue:
+            return (
+                f"glazed ceramic, smooth {temp} sheen on {lit}",
+                (),
+            )
         return (
             f"glazed ceramic, smooth {temp} sheen on {lit}, rounded shadow on {shad}",
             (),
         )
 
     if category == "stone":
+        if has_polarity_cue:
+            return (
+                f"carved stone, matte {temp} relief light on {lit}",
+                ("glossy plastic", "mirror reflection"),
+            )
         return (
             f"carved stone, matte {temp} relief light on {lit}, crisp shadow on {shad}",
             ("glossy plastic", "mirror reflection"),
         )
 
     if category == "foliage":
+        if has_polarity_cue:
+            return (
+                f"organic leaves, translucent {temp} rim light on {lit}",
+                ("metallic gloss",),
+            )
         return (
             f"organic leaves, translucent {temp} rim light on {lit}, natural shadow on {shad}",
             ("metallic gloss",),
         )
 
     if category == "leather":
+        if has_polarity_cue:
+            return (
+                f"grained leather, soft satin {temp} sheen on {lit}",
+                ("glassy reflection",),
+            )
         return (
             f"grained leather, soft satin {temp} sheen on {lit}, shaded {shad}",
             ("glassy reflection",),
@@ -1956,6 +2254,11 @@ def _build_material_light_response(
             ("glossy specular reflection",),
         )
 
+    if has_polarity_cue:
+        return (
+            f"consistent {temp} light on {lit}",
+            (),
+        )
     return (
         f"consistent {temp} light on {lit}, balanced shadow on {shad}",
         (),
@@ -1964,7 +2267,7 @@ def _build_material_light_response(
 
 def _build_override_prompt_clauses(overrides: Sequence[str]) -> tuple[str, ...]:
     mapping = {
-        "frosted": "etched satin glass finish, milky translucency",
+        "frosted": "etched satin finish, milky translucency",
         "matte": "matte non-reflective finish",
         "glossy": "polished glossy finish",
         "worn": "weathered worn antique patina",
@@ -2205,9 +2508,16 @@ def build_scene_cohesion_plan(
         if lighting.global_reference_cue is not None
         else ()
     )
-    global_neg_merged = merge_negative_prompts(base_neg_en, ref_neg_hints)
+    lighting_neg_hints: tuple[str, ...] = lighting.negative_lighting_cues
+    global_neg_clauses: list[tuple[int, str]] = []
+    if base_neg_en:
+        global_neg_clauses.append((3, base_neg_en))
+    if ref_neg_hints:
+        global_neg_clauses.append((2, ", ".join(ref_neg_hints)))
+    if lighting_neg_hints:
+        global_neg_clauses.append((2, ", ".join(lighting_neg_hints)))
     global_neg_prompt, global_neg_tokens, _ = fit_prompt_to_clip_budget(
-        [(1, global_neg_merged)],
+        global_neg_clauses,
         max_tokens=max_clip_tokens,
         tokenizer=tokenizer,
     )
@@ -2289,12 +2599,18 @@ def build_scene_cohesion_plan(
             tokenizer=tokenizer,
         )
 
-        obj_neg_merged = merge_negative_prompts(
-            global_neg_merged,
-            (*prof.negative_hints, *mat_neg_hints),
-        )
+        obj_neg_clauses: list[tuple[int, str]] = []
+        if base_neg_en:
+            obj_neg_clauses.append((3, base_neg_en))
+        if ref_neg_hints:
+            obj_neg_clauses.append((2, ", ".join(ref_neg_hints)))
+        if lighting_neg_hints:
+            obj_neg_clauses.append((2, ", ".join(lighting_neg_hints)))
+        private_neg_hints = (*prof.negative_hints, *mat_neg_hints)
+        if private_neg_hints:
+            obj_neg_clauses.append((1, ", ".join(private_neg_hints)))
         obj_neg_prompt, obj_neg_tokens, _ = fit_prompt_to_clip_budget(
-            [(1, obj_neg_merged)],
+            obj_neg_clauses,
             max_tokens=max_clip_tokens,
             tokenizer=tokenizer,
         )
