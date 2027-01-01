@@ -81,7 +81,15 @@ _CLAUSE_SPLIT_RE = re.compile(r"[、。，．,.;；/\／\n\r\t・]+")
 _PUNCT_STRIP_RE = re.compile(
     r"[\s、。，．,.;；:：!！?？/\／\\\-‐‑–—―・'\"「」『』【】（）()\[\]{}]+",
 )
-_LEADING_BULLET_RE = re.compile(r"^\s*(?:[-*•・▪▸]|(?:\d{1,2}|[①-⑨])[.)．、:：])\s*")
+_PUNCT_STRIP_CHARS = " \t\n\r、。，．,.;；:：!！?？/\\-‐‑–—―・'\"`^~「」『』【】（）()[]{}“”‘’"
+_LEADING_BULLET_RE = re.compile(
+    r"^\s*(?:"
+    r"[-*•・▪▸]"
+    r"|(?:\d{1,2}|[①-⑨])(?:[.)．、:：]|\s+)"
+    r"|\[\d{1,2}\]"
+    r"|\(\d{1,2}\)"
+    r")\s*"
+)
 _LEADING_PLACEHOLDER_PREFIX_RE = re.compile(
     r"^\s*(?:"
     r"(?:案|候補|提案|例)\s*(?:\d{1,2}|[①-⑨])\s*[:：.．)）、]"
@@ -98,10 +106,20 @@ _BARE_PLACEHOLDER_RE = re.compile(
     re.IGNORECASE,
 )
 _LIST_ITEM_LINE_RE = re.compile(
-    r"^\s*(?:(?:[-*•▪▸]\s+)|(?:・\s*)|(?:\d{1,2}[.)．、]\s*)|(?:[①-⑨]\s*))(.+?)\s*$"
+    r"^\s*(?:"
+    r"(?:[-*•▪▸]\s+)"
+    r"|(?:・\s*)"
+    r"|(?:\d{1,2}(?:[.)．、:：]|\s+)\s*)"
+    r"|(?:[①-⑨]\s*)"
+    r"|(?:\[\d{1,2}\]\s*)"
+    r"|(?:\(\d{1,2}\)\s*)"
+    r"|(?:(?:案|候補|提案|例)\s*(?:\d{1,2}|[①-⑨])\s*[:：.．)）、]\s*)"
+    r"|(?:(?:option|suggestion|idea|phrase|item|candidate)\s*(?:\d{1,2})\s*[:.)\-–—]\s*)"
+    r")(.+?)\s*$",
+    re.IGNORECASE,
 )
 _QUOTED_LINE_RE = re.compile(
-    r'^\s*(?:"([^"]+)"|\'([^\']+)\'|「([^」]+)」|『([^』]+)』)\s*[,、，]?\s*$'
+    r'^\s*(?:"([^"]+)"|\'([^\']+)\'|「([^」]+)」|『([^』]+)』|“([^”]+)”|‘([^’]+)’)\s*[,、，]?\s*$'
 )
 _WORD_TOKEN_RE = re.compile(r"[a-z0-9]+|[\u3040-\u309f\u30a0-\u30ff\u4e00-\u9fff]{1,2}")
 _PROSE_EXPLANATION_RE = re.compile(
@@ -605,19 +623,17 @@ def _clean_candidate_phrase(raw: str, *, max_length: int = 36) -> str | None:
     if not isinstance(raw, str):
         return None
     text = unicodedata.normalize("NFKC", raw).strip()
-    text = re.sub(r"^\*\*(.+?)\*\*$", r"\1", text).strip()
-    text = text.strip("\"'`「」『』[]()")
-    # Iteratively strip leading bullets/numbering and placeholder prefixes (e.g. `1. `, `案1:`, `候補1:`).
+    # Iteratively strip enclosing quotes, brackets, bullets, numbering, and placeholder prefixes.
     while True:
-        updated = _LEADING_BULLET_RE.sub("", text).strip()
-        updated = _LEADING_PLACEHOLDER_PREFIX_RE.sub("", updated).strip()
-        if updated == text:
+        prev = text
+        text = text.strip(_PUNCT_STRIP_CHARS)
+        text = re.sub(r"^\*\*(.+?)\*\*$", r"\1", text).strip()
+        text = re.sub(r"^\*(.+?)\*$", r"\1", text).strip()
+        text = _LEADING_BULLET_RE.sub("", text).strip()
+        text = _LEADING_PLACEHOLDER_PREFIX_RE.sub("", text).strip()
+        if text == prev:
             break
-        text = updated
-    text = re.sub(r"^\*\*(.+?)\*\*$", r"\1", text).strip()
-    text = text.strip("\"'`「」『』[]()")
     text = re.sub(r"\s+", " ", text).strip()
-    text = text.rstrip("、。,.!！?？;；")
     if len(text) < 2:
         return None
     if _BARE_PLACEHOLDER_RE.match(text):
@@ -648,13 +664,39 @@ def _clean_candidate_phrase(raw: str, *, max_length: int = 36) -> str | None:
 
 
 def _extract_string_list(parsed: Any) -> list[str]:
-    if not isinstance(parsed, list):
-        return []
-    items: list[str] = []
-    for entry in parsed:
-        if isinstance(entry, str) and entry.strip():
-            items.append(entry.strip())
-    return items
+    if isinstance(parsed, list):
+        items: list[str] = []
+        for entry in parsed:
+            if isinstance(entry, str) and entry.strip():
+                items.append(entry.strip())
+        return items
+    if isinstance(parsed, dict):
+        for key in (
+            "suggestions",
+            "options",
+            "phrases",
+            "ideas",
+            "candidates",
+            "items",
+            "result",
+            "results",
+            "data",
+            "output",
+            "prompts",
+            "細部",
+            "提案",
+            "候補",
+            "案",
+        ):
+            val = parsed.get(key)
+            if isinstance(val, list):
+                extracted = _extract_string_list(val)
+                if extracted:
+                    return extracted
+        val_items = [v.strip() for v in parsed.values() if isinstance(v, str) and v.strip()]
+        if len(val_items) >= 2:
+            return val_items
+    return []
 
 
 def _iter_balanced_bracket_substrings(text: str) -> list[str]:
@@ -869,7 +911,11 @@ def parse_llm_suggestions_with_repair(raw_text: str) -> tuple[list[str], bool]:
     else:
         if isinstance(parsed, list):
             return _extract_string_list(parsed), False
-        # Valid non-list JSON (e.g. `{"not": "an array"}`) is explicitly rejected.
+        if isinstance(parsed, dict):
+            obj_items = _extract_string_list(parsed)
+            if obj_items:
+                return obj_items, True
+        # Arbitrary non-list JSON is explicitly rejected.
         return [], False
 
     # 2. Markdown code fence extraction (`json_repaired=True`).
