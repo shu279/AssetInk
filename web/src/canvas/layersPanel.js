@@ -37,26 +37,20 @@ export function createLayersPanel(engine) {
   section.id = 'layers-panel';
   section.setAttribute('aria-label', 'Layers');
 
-  const header = document.createElement('div');
-  header.className = 'panel-header-row';
-
   const title = document.createElement('h2');
   title.className = 'panel-title';
   title.textContent = 'Layers (1 / 10)';
 
   const addBtn = document.createElement('button');
   addBtn.type = 'button';
-  addBtn.className = 'btn btn-xs btn-primary';
+  addBtn.className = 'btn list-add-btn';
   addBtn.id = 'btn-layer-add';
-  addBtn.textContent = '+ Add';
+  addBtn.textContent = '+';
   setTooltipAttrs(addBtn, {
     title: 'Add Layer',
     desc: 'Create a new transparent layer above the active layer (up to 10)',
     placement: 'left',
   });
-
-  header.appendChild(title);
-  header.appendChild(addBtn);
 
   // Preview visibility controls
   const previewBar = document.createElement('div');
@@ -97,10 +91,11 @@ export function createLayersPanel(engine) {
   listEl.className = 'layers-list';
   listEl.id = 'layers-list';
 
-  section.appendChild(header);
+  section.appendChild(title);
   section.appendChild(previewBar);
-  section.appendChild(feedbackEl);
   section.appendChild(listEl);
+  section.appendChild(addBtn);
+  section.appendChild(feedbackEl);
 
   let feedbackTimer = null;
   function showFeedback(message, isError = false) {
@@ -121,6 +116,7 @@ export function createLayersPanel(engine) {
       showFeedback(`Max ${res.maxLayers} layers reached.`, true);
     } else if (res.ok) {
       showFeedback('');
+      listEl.querySelector('.is-active')?.scrollIntoView?.({ block: 'nearest' });
     }
   });
 

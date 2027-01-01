@@ -962,6 +962,20 @@ body {
   color: var(--text);
 }
 
+.list-add-btn {
+  width: 100%;
+  padding: 0;
+  font-size: 20px;
+  line-height: 1;
+  color: var(--accent);
+  border: 1px dashed var(--border-strong);
+}
+
+.list-add-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
 .control-block {
   display: flex;
   flex-direction: column;
@@ -1733,12 +1747,6 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   gap: 8px;
   min-width: 0;
   max-width: 100%;
-}
-
-.palette-header-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
 }
 
 .palette-overlay-toggle {
