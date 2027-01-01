@@ -2692,6 +2692,97 @@ class TestIssue86A100VisualFailureFixes(unittest.TestCase):
                 self.assertEqual(ext_m.pixels, ext_m_std.pixels, label)
                 self.assertEqual(holes_m, holes_m_std, label)
 
+    def test_edge_touching_bbox_bounds_and_specular_recovery_zero_index_error(self) -> None:
+        # Issue #86 regression: when foreground / seed alpha touch all 4 borders (x=0, x=width-1, y=0, y=height-1),
+        # _bbox_from_mask_bytes returns x1=width, y1=height (exclusive). Iteration must NOT index past width * height.
+        w, h = 64, 64
+        # Full-canvas mask touching x=0, x=w-1, y=0, y=h-1
+        mask_touching = bytearray(w * h)
+        # Border pixels set to 255
+        for x in range(w):
+            mask_touching[0 * w + x] = 255
+            mask_touching[(h - 1) * w + x] = 255
+        for y in range(h):
+            mask_touching[y * w + 0] = 255
+            mask_touching[y * w + (w - 1)] = 255
+        # Add central blob
+        for y in range(16, 48):
+            for x in range(16, 48):
+                mask_touching[y * w + x] = 255
+
+        raw_mask = bytes(mask_touching)
+        # Verify bbox returns exclusive coordinates (0, 0, w, h)
+        bbox = ls_mod._bbox_from_mask_bytes(raw_mask, w, h)
+        self.assertEqual(bbox, (0, 0, w, h))
+
+        # Build RGBA image from mask
+        rgba_bytes = bytearray(w * h * 4)
+        for i in range(w * h):
+            if mask_touching[i]:
+                o = i * 4
+                rgba_bytes[o] = LIGHT_BLUE_RGB[0]
+                rgba_bytes[o + 1] = LIGHT_BLUE_RGB[1]
+                rgba_bytes[o + 2] = LIGHT_BLUE_RGB[2]
+                rgba_bytes[o + 3] = 255
+        img = RgbaImage(w, h, bytes(rgba_bytes))
+        mat = make_material_spec("mat_edge", "マグカップ", JP_MUG_PROMPT, LIGHT_BLUE_HEX, raw_mask, w, h)
+
+        layouts = extract_object_layouts(img, (mat,))
+        self.assertEqual(len(layouts), 1)
+        lay = layouts[0]
+        gw, gh = lay.generation_width, lay.generation_height
+        self.assertEqual((gw, gh), (w, h))
+
+        # Test extract_object_foreground_rgba with bright specular pixels at canvas corners and edges
+        gen_rgb = bytearray(gw * gh * 3)
+        for y in range(gh):
+            for x in range(gw):
+                o3 = (y * gw + x) * 3
+                if x in (0, gw - 1) or y in (0, gh - 1):
+                    # Bright specular white at extreme borders
+                    gen_rgb[o3 : o3 + 3] = b"\xfe\xfe\xfe"
+                elif 16 <= x < 48 and 16 <= y < 48:
+                    gen_rgb[o3 : o3 + 3] = bytes(LIGHT_BLUE_RGB)
+                else:
+                    gen_rgb[o3 : o3 + 3] = b"\xf8\xf8\xfa"
+
+        ext, prot, holes = extract_object_foreground_rgba(lay, bytes(gen_rgb))
+        self.assertEqual(count_invalid_transparent_pixels(ext), 0)
+        self.assertEqual(ext.width, gw)
+        self.assertEqual(ext.height, gh)
+
+        # Test direct call to _recover_concave_specular_highlights_01 with x1=w, y1=h
+        fg_kept = bytearray(w * h)
+        fg_kept[0] = 1
+        fg_kept[w - 1] = 1
+        fg_kept[(h - 1) * w] = 1
+        fg_kept[(h - 1) * w + (w - 1)] = 1
+        seed_alpha = bytes([255] * (w * h))
+        strict_01 = bytes([0] * (w * h))
+        bg_field = bytes([248] * (w * h * 3))
+
+        recovered = ls_mod._recover_concave_specular_highlights_01(
+            bytes(fg_kept),
+            strict_01,
+            bytes(gen_rgb),
+            bg_field,
+            seed_alpha,
+            w,
+            h,
+        )
+        self.assertEqual(len(recovered), w * h)
+
+        # Verify NumPy <-> stdlib parity
+        if ls_mod._NP is not None:
+            saved_np = ls_mod._NP
+            try:
+                ls_mod._NP = None
+                ext_std, prot_std, holes_std = extract_object_foreground_rgba(lay, bytes(gen_rgb))
+            finally:
+                ls_mod._NP = saved_np
+            self.assertEqual(ext.pixels, ext_std.pixels)
+            self.assertEqual((prot, holes), (prot_std, holes_std))
+
 
 if __name__ == "__main__":
     unittest.main()

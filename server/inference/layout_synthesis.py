@@ -3084,9 +3084,9 @@ def _recover_concave_specular_highlights_01(
     out_fg = bytearray(fg_kept_01)
     dirs = ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1))
 
-    for y in range(y0, y1 + 1):
+    for y in range(y0, min(height, y1)):
         ro = y * width
-        for x in range(x0, x1 + 1):
+        for x in range(x0, min(width, x1)):
             p = ro + x
             if fg_kept_01[p] or seed_alpha[p] == 0:
                 continue
