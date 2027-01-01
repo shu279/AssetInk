@@ -1,0 +1,485 @@
+/**
+ * DOM & CSS contract verification suite for Shape (#196), Blur (#197), and Liquify (#199)
+ * UI markup across web/index.html and web/styles.css.
+ *
+ * Enforces:
+ * 1. .tool-rail contains #tool-shape (U), #tool-blur (R), and #tool-liquify (W)
+ *    with SVG icons, English aria-label, and required data-tooltip-* attributes.
+ * 2. Strict Issue #196 requirement: Zero permanent shape, blur, or liquify controls
+ *    exist inside <header class="topbar">.
+ * 3. #shape-tool-options, #blur-tool-options, and #liquify-tool-options live inside
+ *    #brush-panel and initialize with .is-hidden.
+ * 4. #shape-stroke-options starts with .is-hidden because default paint mode
+ *    #shape-mode-fill has aria-pressed="true". Shape type defaults to Rect.
+ * 5. Exact input IDs, types, and min/max/value bounds exist for:
+ *    - Shape Stroke Width (1..64, default 4)
+ *    - Shape Stroke Color (color input, default #1f2937)
+ *    - Blur Size (4..256, default 32)
+ *    - Blur Strength (5..100, default 35)
+ *    - Liquify Size (4..256, default 48)
+ *    - Liquify Strength (5..100, default 60)
+ * 6. web/styles.css defines .tool-options-section, .tool-sub-options, .segmented-group,
+ *    .segmented-btn, .color-swatch-input, and ensures .tool-rail is scrollable
+ *    (overflow-y: auto) on compact viewports.
+ * 7. Zero Japanese / CJK characters appear in any new labels, titles, or tooltips.
+ *
+ * Run with: node --test tests/web/test_tools_196_197_199_ui_markup.mjs
+ */
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const REPO_ROOT = path.resolve(__dirname, '..', '..');
+const INDEX_HTML_PATH = path.join(REPO_ROOT, 'web', 'index.html');
+const STYLES_CSS_PATH = path.join(REPO_ROOT, 'web', 'styles.css');
+
+// Matches CJK punctuation, Hiragana, Katakana, CJK Unified Ideographs, and Fullwidth/Halfwidth forms.
+const JAPANESE_RE = /[\u3000-\u303F\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF\uFF00-\uFFEF]/;
+
+function readText(filePath) {
+  return fs.readFileSync(filePath, 'utf8');
+}
+
+/**
+ * Lightweight attribute extractor for HTML element tags.
+ */
+function parseAttributes(tagHtml) {
+  const attrs = {};
+  const attrRe = /([a-zA-Z0-9:-]+)(?:="([^"]*)")?/g;
+  let match;
+  while ((match = attrRe.exec(tagHtml)) !== null) {
+    if (match[1] === '/') continue;
+    attrs[match[1]] = match[2] !== undefined ? match[2] : '';
+  }
+  return attrs;
+}
+
+/**
+ * Extract an opening tag and its inner HTML block by ID.
+ */
+function extractElementById(html, id) {
+  const idAttr = `id="${id}"`;
+  const idIdx = html.indexOf(idAttr);
+  if (idIdx === -1) return null;
+
+  const tagStart = html.lastIndexOf('<', idIdx);
+  const tagEnd = html.indexOf('>', idIdx);
+  if (tagStart === -1 || tagEnd === -1) return null;
+
+  const openTag = html.slice(tagStart, tagEnd + 1);
+  const tagNameMatch = openTag.match(/^<([a-zA-Z0-9-]+)/);
+  if (!tagNameMatch) return null;
+  const tagName = tagNameMatch[1].toLowerCase();
+
+  const isSelfClosing = openTag.endsWith('/>') || ['input', 'img', 'br', 'hr', 'meta', 'link'].includes(tagName);
+  if (isSelfClosing) {
+    return {
+      id,
+      tagName,
+      openTag,
+      innerHtml: '',
+      fullHtml: openTag,
+      attrs: parseAttributes(openTag),
+    };
+  }
+
+  // Find matching closing tag handling nesting
+  const closeTag = `</${tagName}>`;
+  const openTagPrefix = `<${tagName}`;
+  let depth = 1;
+  let searchIdx = tagEnd + 1;
+
+  while (depth > 0 && searchIdx < html.length) {
+    const nextOpen = html.indexOf(openTagPrefix, searchIdx);
+    const nextClose = html.indexOf(closeTag, searchIdx);
+
+    if (nextClose === -1) break;
+
+    if (nextOpen !== -1 && nextOpen < nextClose) {
+      depth += 1;
+      searchIdx = nextOpen + openTagPrefix.length;
+    } else {
+      depth -= 1;
+      if (depth === 0) {
+        const innerHtml = html.slice(tagEnd + 1, nextClose);
+        const fullHtml = html.slice(tagStart, nextClose + closeTag.length);
+        return {
+          id,
+          tagName,
+          openTag,
+          innerHtml,
+          fullHtml,
+          attrs: parseAttributes(openTag),
+        };
+      }
+      searchIdx = nextClose + closeTag.length;
+    }
+  }
+
+  return {
+    id,
+    tagName,
+    openTag,
+    innerHtml: '',
+    fullHtml: openTag,
+    attrs: parseAttributes(openTag),
+  };
+}
+
+test('Tool rail contains Shape, Blur, and Liquify buttons with valid tool attributes, shortcuts, and SVG icons', () => {
+  const html = readText(INDEX_HTML_PATH);
+
+  // Extract .tool-rail section
+  const toolRailMatch = html.match(/<aside\s+class="[^"]*\btool-rail\b[^"]*"[^>]*>([\s\S]*?)<\/aside>/i);
+  assert.ok(toolRailMatch, '<aside class="tool-rail"> must exist in web/index.html');
+  const toolRailHtml = toolRailMatch[1];
+
+  const tools = [
+    {
+      id: 'tool-shape',
+      dataTool: 'shape',
+      shortcut: 'U',
+      ariaLabel: 'Shape (U)',
+      title: 'Shape',
+      descSubstring: 'Rectangle, Ellipse, or Polygon',
+    },
+    {
+      id: 'tool-blur',
+      dataTool: 'blur',
+      shortcut: 'R',
+      ariaLabel: 'Blur (R)',
+      title: 'Blur',
+      descSubstring: 'Soften only the traced area',
+    },
+    {
+      id: 'tool-liquify',
+      dataTool: 'liquify',
+      shortcut: 'W',
+      ariaLabel: 'Liquify (W)',
+      title: 'Liquify',
+      descSubstring: 'Push and pull silhouettes',
+    },
+  ];
+
+  for (const tool of tools) {
+    assert.ok(
+      toolRailHtml.includes(`id="${tool.id}"`),
+      `#${tool.id} must be placed inside <aside class="tool-rail">`
+    );
+
+    const btn = extractElementById(toolRailHtml, tool.id);
+    assert.ok(btn, `Failed to parse button #${tool.id}`);
+    assert.equal(btn.tagName, 'button', `#${tool.id} must be a <button> tag`);
+
+    const classes = (btn.attrs.class || '').split(/\s+/);
+    assert.ok(classes.includes('tool-btn'), `#${tool.id} must carry .tool-btn class`);
+    assert.equal(btn.attrs.type, 'button', `#${tool.id} must have type="button"`);
+    assert.equal(btn.attrs['data-tool'], tool.dataTool, `#${tool.id} must have data-tool="${tool.dataTool}"`);
+    assert.equal(btn.attrs['aria-label'], tool.ariaLabel, `#${tool.id} must have aria-label="${tool.ariaLabel}"`);
+    assert.equal(btn.attrs['data-tooltip-title'], tool.title, `#${tool.id} must have data-tooltip-title="${tool.title}"`);
+    assert.ok(
+      (btn.attrs['data-tooltip-desc'] || '').includes(tool.descSubstring),
+      `#${tool.id} data-tooltip-desc must describe functionality containing "${tool.descSubstring}"`
+    );
+    assert.equal(
+      btn.attrs['data-tooltip-shortcut'],
+      tool.shortcut,
+      `#${tool.id} must have data-tooltip-shortcut="${tool.shortcut}"`
+    );
+    assert.equal(
+      btn.attrs['data-tooltip-placement'],
+      'right',
+      `#${tool.id} must have data-tooltip-placement="right"`
+    );
+
+    // SVG icon verification
+    const hasSvg = /<svg\b[^>]*>[\s\S]*?<\/svg>/i.test(btn.innerHtml);
+    assert.ok(hasSvg, `#${tool.id} must contain an inline SVG icon element`);
+  }
+});
+
+test('Zero permanent Shape, Blur, or Liquify controls exist inside <header class="topbar"> (strict Issue #196 requirement)', () => {
+  const html = readText(INDEX_HTML_PATH);
+
+  const topbarMatch = html.match(/<header\s+class="[^"]*\btopbar\b[^"]*"[^>]*>([\s\S]*?)<\/header>/i);
+  assert.ok(topbarMatch, '<header class="topbar"> must exist in web/index.html');
+  const topbarHtml = topbarMatch[1];
+
+  // Must not have tool-shape, tool-blur, tool-liquify or any shape/blur/liquify option controls
+  assert.equal(topbarHtml.includes('shape'), false, 'Top action bar must contain zero references to shape');
+  assert.equal(topbarHtml.includes('blur'), false, 'Top action bar must contain zero references to blur');
+  assert.equal(topbarHtml.includes('liquify'), false, 'Top action bar must contain zero references to liquify');
+  assert.equal(
+    /id="[^"]*(?:shape|blur|liquify)[^"]*"/i.test(topbarHtml),
+    false,
+    'Top action bar must not contain any shape, blur, or liquify element IDs'
+  );
+});
+
+test('#shape-tool-options, #blur-tool-options, and #liquify-tool-options live inside #brush-panel and start with .is-hidden', () => {
+  const html = readText(INDEX_HTML_PATH);
+
+  const brushPanel = extractElementById(html, 'brush-panel');
+  assert.ok(brushPanel, '#brush-panel must exist in web/index.html');
+  assert.equal(brushPanel.tagName, 'section', '#brush-panel must be a <section>');
+
+  const optionsSectionIds = [
+    'shape-tool-options',
+    'blur-tool-options',
+    'liquify-tool-options',
+  ];
+
+  for (const id of optionsSectionIds) {
+    assert.ok(
+      brushPanel.innerHtml.includes(`id="${id}"`),
+      `#${id} must be placed inside #brush-panel`
+    );
+
+    const section = extractElementById(brushPanel.innerHtml, id);
+    assert.ok(section, `Failed to parse #${id} inside #brush-panel`);
+    const classes = (section.attrs.class || '').split(/\s+/);
+    assert.ok(
+      classes.includes('tool-options-section'),
+      `#${id} must carry .tool-options-section class`
+    );
+    assert.ok(
+      classes.includes('is-hidden'),
+      `#${id} must start with .is-hidden class by default`
+    );
+  }
+});
+
+test('#shape-tool-options initializes with Rect and Fill active, and #shape-stroke-options starts .is-hidden', () => {
+  const html = readText(INDEX_HTML_PATH);
+  const shapeSection = extractElementById(html, 'shape-tool-options');
+  assert.ok(shapeSection, '#shape-tool-options must exist in web/index.html');
+
+  // Shape Types: Rect, Ellipse, Polygon
+  const rectBtn = extractElementById(shapeSection.innerHtml, 'shape-type-rect');
+  assert.ok(rectBtn, '#shape-type-rect must exist');
+  assert.equal(rectBtn.attrs['data-shape-type'], 'rect');
+  assert.equal(rectBtn.attrs['aria-pressed'], 'true', '#shape-type-rect must start active (aria-pressed="true")');
+
+  const ellipseBtn = extractElementById(shapeSection.innerHtml, 'shape-type-ellipse');
+  assert.ok(ellipseBtn, '#shape-type-ellipse must exist');
+  assert.equal(ellipseBtn.attrs['data-shape-type'], 'ellipse');
+  assert.equal(ellipseBtn.attrs['aria-pressed'], 'false');
+
+  const polygonBtn = extractElementById(shapeSection.innerHtml, 'shape-type-polygon');
+  assert.ok(polygonBtn, '#shape-type-polygon must exist');
+  assert.equal(polygonBtn.attrs['data-shape-type'], 'polygon');
+  assert.equal(polygonBtn.attrs['aria-pressed'], 'false');
+
+  // Paint Modes: Fill, Fill + Stroke, Stroke
+  const fillBtn = extractElementById(shapeSection.innerHtml, 'shape-mode-fill');
+  assert.ok(fillBtn, '#shape-mode-fill must exist');
+  assert.equal(fillBtn.attrs['data-shape-mode'], 'fill');
+  assert.equal(fillBtn.attrs['aria-pressed'], 'true', '#shape-mode-fill must start active (aria-pressed="true")');
+
+  const fillStrokeBtn = extractElementById(shapeSection.innerHtml, 'shape-mode-fill-stroke');
+  assert.ok(fillStrokeBtn, '#shape-mode-fill-stroke must exist');
+  assert.equal(fillStrokeBtn.attrs['data-shape-mode'], 'fill_stroke');
+  assert.equal(fillStrokeBtn.attrs['aria-pressed'], 'false');
+
+  const strokeBtn = extractElementById(shapeSection.innerHtml, 'shape-mode-stroke');
+  assert.ok(strokeBtn, '#shape-mode-stroke must exist');
+  assert.equal(strokeBtn.attrs['data-shape-mode'], 'stroke');
+  assert.equal(strokeBtn.attrs['aria-pressed'], 'false');
+
+  // #shape-stroke-options sub-section
+  const strokeOptions = extractElementById(shapeSection.innerHtml, 'shape-stroke-options');
+  assert.ok(strokeOptions, '#shape-stroke-options must exist inside #shape-tool-options');
+  const strokeClasses = (strokeOptions.attrs.class || '').split(/\s+/);
+  assert.ok(
+    strokeClasses.includes('tool-sub-options'),
+    '#shape-stroke-options must carry .tool-sub-options class'
+  );
+  assert.ok(
+    strokeClasses.includes('is-hidden'),
+    '#shape-stroke-options must start with .is-hidden because default mode is Fill'
+  );
+});
+
+test('Shape, Blur, and Liquify option controls define exact input IDs, types, and min/max/value bounds', () => {
+  const html = readText(INDEX_HTML_PATH);
+
+  const inputContracts = [
+    // Shape Stroke Width: 1..64, default 4
+    {
+      id: 'input-shape-stroke-width-num',
+      type: 'number',
+      min: '1',
+      max: '64',
+      value: '4',
+      classIncludes: 'num-input',
+    },
+    {
+      id: 'input-shape-stroke-width',
+      type: 'range',
+      min: '1',
+      max: '64',
+      value: '4',
+    },
+    // Shape Stroke Color
+    {
+      id: 'input-shape-stroke-color',
+      type: 'color',
+      value: '#1f2937',
+      classIncludes: 'color-swatch-input',
+    },
+    // Blur Size: 4..256, default 32
+    {
+      id: 'input-blur-size-num',
+      type: 'number',
+      min: '4',
+      max: '256',
+      value: '32',
+      classIncludes: 'num-input',
+    },
+    {
+      id: 'input-blur-size',
+      type: 'range',
+      min: '4',
+      max: '256',
+      value: '32',
+    },
+    // Blur Strength: 5..100, default 35
+    {
+      id: 'input-blur-strength-num',
+      type: 'number',
+      min: '5',
+      max: '100',
+      value: '35',
+      classIncludes: 'num-input',
+    },
+    {
+      id: 'input-blur-strength',
+      type: 'range',
+      min: '5',
+      max: '100',
+      value: '35',
+    },
+    // Liquify Size: 4..256, default 48
+    {
+      id: 'input-liquify-size-num',
+      type: 'number',
+      min: '4',
+      max: '256',
+      value: '48',
+      classIncludes: 'num-input',
+    },
+    {
+      id: 'input-liquify-size',
+      type: 'range',
+      min: '4',
+      max: '256',
+      value: '48',
+    },
+    // Liquify Strength: 5..100, default 60
+    {
+      id: 'input-liquify-strength-num',
+      type: 'number',
+      min: '5',
+      max: '100',
+      value: '60',
+      classIncludes: 'num-input',
+    },
+    {
+      id: 'input-liquify-strength',
+      type: 'range',
+      min: '5',
+      max: '100',
+      value: '60',
+    },
+  ];
+
+  for (const contract of inputContracts) {
+    const el = extractElementById(html, contract.id);
+    assert.ok(el, `Expected input #${contract.id} to exist in web/index.html`);
+    assert.equal(el.tagName, 'input', `#${contract.id} must be an <input>`);
+    assert.equal(el.attrs.type, contract.type, `#${contract.id} must have type="${contract.type}"`);
+
+    if (contract.min !== undefined) {
+      assert.equal(el.attrs.min, contract.min, `#${contract.id} must have min="${contract.min}"`);
+    }
+    if (contract.max !== undefined) {
+      assert.equal(el.attrs.max, contract.max, `#${contract.id} must have max="${contract.max}"`);
+    }
+    if (contract.value !== undefined) {
+      assert.equal(el.attrs.value, contract.value, `#${contract.id} must have value="${contract.value}"`);
+    }
+    if (contract.classIncludes) {
+      const classes = (el.attrs.class || '').split(/\s+/);
+      assert.ok(
+        classes.includes(contract.classIncludes),
+        `#${contract.id} must include class "${contract.classIncludes}"`
+      );
+    }
+  }
+});
+
+test('web/styles.css defines tool-options-section, tool-sub-options, segmented buttons, color swatches, and scrollable tool-rail', () => {
+  const css = readText(STYLES_CSS_PATH);
+
+  // Required CSS classes
+  const requiredSelectors = [
+    '.tool-options-section',
+    '.tool-sub-options',
+    '.segmented-group',
+    '.segmented-btn',
+    '.color-swatch-input',
+  ];
+
+  for (const sel of requiredSelectors) {
+    const escaped = sel.replace('.', '\\.');
+    const re = new RegExp(`${escaped}\\b`);
+    assert.ok(re.test(css), `web/styles.css must define rule for ${sel}`);
+  }
+
+  // Hidden state support for tool options sections
+  assert.ok(
+    /\.tool-options-section\.is-hidden/.test(css),
+    'web/styles.css must define .tool-options-section.is-hidden { display: none; }'
+  );
+  assert.ok(
+    /\.tool-sub-options\.is-hidden/.test(css),
+    'web/styles.css must define .tool-sub-options.is-hidden { display: none; }'
+  );
+
+  // Tool rail scrollable contract
+  // .tool-rail must specify overflow-y: auto to stay scrollable on compact viewports
+  assert.ok(
+    /\.tool-rail\s*\{[^}]*overflow-y:\s*auto/m.test(css),
+    '.tool-rail base style must set overflow-y: auto'
+  );
+});
+
+test('Zero Japanese or CJK characters appear in any new tool labels, titles, or tooltips', () => {
+  const html = readText(INDEX_HTML_PATH);
+
+  const inspectedIds = [
+    'tool-shape',
+    'tool-blur',
+    'tool-liquify',
+    'shape-tool-options',
+    'blur-tool-options',
+    'liquify-tool-options',
+    'shape-stroke-options',
+  ];
+
+  for (const id of inspectedIds) {
+    const el = extractElementById(html, id);
+    assert.ok(el, `#${id} must exist in web/index.html`);
+
+    assert.equal(
+      JAPANESE_RE.test(el.fullHtml),
+      false,
+      `#${id} snippet must not contain any Japanese/CJK characters: ${el.fullHtml.slice(0, 100)}...`
+    );
+  }
+});
