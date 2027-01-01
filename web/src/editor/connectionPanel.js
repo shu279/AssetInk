@@ -356,6 +356,7 @@ export function mountEditorPanels({
   const topbarEl = createEl(doc, 'div', {
     id: 'editor-topbar-widget',
     className: 'editor-topbar-widget',
+    attrs: { role: 'group', 'aria-label': 'AI controls' },
   });
 
   const statusPill = createEl(doc, 'button', {
@@ -435,7 +436,29 @@ export function mountEditorPanels({
     }
   });
 
+  function previewButton(id, title, desc, path) {
+    const button = createEl(doc, 'button', {
+      id,
+      className: 'btn btn-icon editor-topbar-btn',
+      attrs: { type: 'button', disabled: 'disabled', 'aria-description': desc },
+    });
+    setTooltipAttrs(button, { title, desc, placement: 'bottom' });
+    button.appendChild(createSvgIcon([path], 16));
+    return button;
+  }
+
+  const rasterizeButton = previewButton(
+    'btn-rasterize', 'Rasterize', 'Apply the preview to the entire active layer as editable pixels.',
+    'M20 6L9 17l-5-5'
+  );
+  const regenerateButton = previewButton(
+    'btn-regenerate', 'Regenerate', 'Regenerate the active layer.',
+    'M21 10a9 9 0 1 0-.6 6M21 4v6h-6'
+  );
+
   topbarEl.appendChild(statusPill);
+  topbarEl.appendChild(rasterizeButton);
+  topbarEl.appendChild(regenerateButton);
   topbarEl.appendChild(btnTopbarPause);
   topbarEl.appendChild(btnTopbarStop);
 
@@ -2797,6 +2820,8 @@ export function mountEditorPanels({
 
   return {
     topbarEl,
+    rasterizeButton,
+    regenerateButton,
     panelEl,
     refPanelEl: hasReferenceSlot ? refPanelEl : null,
     destroy() {

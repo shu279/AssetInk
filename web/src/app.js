@@ -55,8 +55,7 @@ function isNarrowViewport() {
 
 function bindPreviewActions(app, root) {
   const { engine, generationSettings, manualFinish, lassoTool, connectionManager: manager } = app;
-  const button = root.getElementById('btn-rasterize');
-  const retry = root.getElementById('btn-regenerate');
+  const { rasterizeButton: button, regenerateButton: retry } = app.editor.panels;
   const error = root.getElementById('regenerate-error');
   let pending = null;
   let errorTimer;
