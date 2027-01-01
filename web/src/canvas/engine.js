@@ -57,6 +57,69 @@ import {
   computeTransformDirtyRect,
   composeTransformedLayer,
 } from './transform.js';
+import {
+  SHAPE_TYPES,
+  DEFAULT_SHAPE_TYPE,
+  DEFAULT_SHAPE_PAINT_MODE,
+  DEFAULT_SHAPE_STROKE_WIDTH,
+  DEFAULT_POLYGON_CLOSE_RADIUS,
+  ShapeDraftSession,
+  normalizeShapeType,
+  normalizeShapePaintMode,
+  clampShapeStrokeWidth,
+  normalizeShapeColor,
+  paintModeUsesFill,
+  paintModeUsesStroke,
+  rasterizeShapeMask,
+  applyShapeToLayerBuffers,
+} from './shapeTool.js';
+import {
+  MIN_BLUR_STRENGTH,
+  MAX_BLUR_STRENGTH,
+  DEFAULT_BLUR_STRENGTH,
+  BlurBrushSession,
+  clampBlurStrength,
+  compositeUnifiedLayerRgba,
+  extractRgbaRect,
+  unionDirtyRects,
+} from './blurBrush.js';
+import {
+  MIN_LIQUIFY_SIZE,
+  MAX_LIQUIFY_SIZE,
+  DEFAULT_LIQUIFY_SIZE,
+  MIN_LIQUIFY_STRENGTH,
+  MAX_LIQUIFY_STRENGTH,
+  DEFAULT_LIQUIFY_STRENGTH,
+  LiquifyBrushSession,
+  extractSemanticRect,
+} from './liquifyBrush.js';
+
+const ENGINE_DEFAULT_SHAPE_STROKE_COLOR = '#1f2937';
+const MIN_ENGINE_BLUR_SIZE = 4;
+const MAX_ENGINE_BLUR_SIZE = 256;
+const DEFAULT_ENGINE_BLUR_SIZE = 32;
+const MIN_POLYGON_CLOSE_RADIUS_CANVAS = 6;
+const SELECTION_ALPHA_THRESHOLD = 128;
+
+function toFiniteNumeric(value) {
+  if (value === null || value === undefined || typeof value === 'boolean') {
+    return NaN;
+  }
+  if (typeof value === 'string' && value.trim().length === 0) {
+    return NaN;
+  }
+  const num = Number(value);
+  return Number.isFinite(num) ? num : NaN;
+}
+
+function isTextInputFocused() {
+  if (typeof document === 'undefined' || !document.activeElement) {
+    return false;
+  }
+  const el = document.activeElement;
+  const tag = String(el.tagName || '').toUpperCase();
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(el.isContentEditable);
+}
 
 function rotateAroundCenter(ctx, rect, angle) {
   if (!angle) return;
@@ -90,6 +153,9 @@ export const TOOLS = Object.freeze({
   BRUSH: 'brush',
   ERASER: 'eraser',
   FILL: 'fill',
+  SHAPE: 'shape',
+  BLUR: 'blur',
+  LIQUIFY: 'liquify',
   MOVE: 'move',
   PAN: 'pan',
 });
@@ -187,6 +253,14 @@ export class CanvasEngine {
     this.pressureAffectsSize = false;
     this.fillTolerance = DEFAULT_FILL_TOLERANCE;
     this.fillContiguous = true;
+    this.shapeType = DEFAULT_SHAPE_TYPE;
+    this.shapePaintMode = DEFAULT_SHAPE_PAINT_MODE;
+    this.shapeStrokeWidth = DEFAULT_SHAPE_STROKE_WIDTH;
+    this.shapeStrokeColor = ENGINE_DEFAULT_SHAPE_STROKE_COLOR;
+    this.blurSize = DEFAULT_ENGINE_BLUR_SIZE;
+    this.blurStrength = DEFAULT_BLUR_STRENGTH;
+    this.liquifySize = DEFAULT_LIQUIFY_SIZE;
+    this.liquifyStrength = DEFAULT_LIQUIFY_STRENGTH;
     this.showCursorPreview = true;
     this.showPreviews = true;
     this.showSemanticOverlay = false;
@@ -201,6 +275,13 @@ export class CanvasEngine {
     this._activeStrokeSawButtons = false;
     this._activeStrokeId = 0;
     this._currentStrokeMeta = null;
+    this._shapeDraft = null;
+    this._shapeLayerId = null;
+    this._shapePointerId = null;
+    this._shapePointerType = null;
+    this._shapeSawButtons = false;
+    this._blurSession = null;
+    this._liquifySession = null;
     this._transformSession = null;
     this._transformHoverHit = null;
     this._displayTransformBounds = undefined;
@@ -275,6 +356,8 @@ export class CanvasEngine {
     });
     this.scratchCompositeCanvas = createOffscreenCanvas(width, height);
     this.scratchCompositeCtx = this.scratchCompositeCanvas.getContext('2d');
+    this.liveToolCanvas = createOffscreenCanvas(width, height);
+    this.liveToolCtx = this.liveToolCanvas.getContext('2d', { willReadFrequently: true });
     this.semanticOverlayCanvas = createOffscreenCanvas(width, height);
   }
 
@@ -303,9 +386,11 @@ export class CanvasEngine {
     this._onPointerCancel = (e) => this._handlePointerCancel(e);
     this._onLostPointerCapture = (e) => this._handleLostPointerCapture(e);
     this._onPointerLeave = () => this._handlePointerLeave();
+    this._onDblClick = (e) => this._handleDblClick(e);
     this._onWheel = (e) => this._handleWheel(e);
     this._onGesture = (e) => e.preventDefault();
     this._onContextMenu = (e) => e.preventDefault();
+    this._onKeyDown = (e) => this._handleKeyDown(e);
     this._onWindowBlur = () => this._handleInterruption('window-blur');
     this._onVisibilityChange = () => {
       if (typeof document !== 'undefined' && document.hidden) {
@@ -320,6 +405,7 @@ export class CanvasEngine {
     this.displayCanvas.addEventListener('pointercancel', this._onPointerCancel);
     this.displayCanvas.addEventListener('lostpointercapture', this._onLostPointerCapture);
     this.displayCanvas.addEventListener('pointerleave', this._onPointerLeave);
+    this.displayCanvas.addEventListener('dblclick', this._onDblClick);
     this.displayCanvas.addEventListener('wheel', this._onWheel, { passive: false });
     this.displayCanvas.addEventListener('gesturestart', this._onGesture, { passive: false });
     this.displayCanvas.addEventListener('gesturechange', this._onGesture, { passive: false });
@@ -328,6 +414,7 @@ export class CanvasEngine {
     if (typeof window !== 'undefined') {
       window.addEventListener('pointerup', this._onPointerUp);
       window.addEventListener('pointercancel', this._onPointerCancel);
+      window.addEventListener('keydown', this._onKeyDown);
       window.addEventListener('blur', this._onWindowBlur);
       window.addEventListener('resize', this._onWindowResize);
     }
@@ -610,7 +697,15 @@ export class CanvasEngine {
 
   getVisibleActivePreviewLayer() {
     const layer = this.layerStore.getActiveLayer();
-    if (!layer?.visible || layer.opacity <= 0 || this._activeStroke || this.hasActiveTransform()) {
+    if (
+      !layer?.visible ||
+      layer.opacity <= 0 ||
+      this._activeStroke ||
+      this.hasActiveTransform() ||
+      this.hasActiveShapeDraft() ||
+      Boolean(this._blurSession) ||
+      Boolean(this._liquifySession)
+    ) {
       return null;
     }
     return this.showPreviews && layer.previewVisible && this.layerStore.hasFreshPreview(layer.id)
@@ -737,7 +832,12 @@ export class CanvasEngine {
     const res = this.paletteStore.setActiveMaterial(materialId);
     if (!res.ok) return res;
     this._syncBrushFromActiveMaterial();
-    if (switchToBrush && this.tool !== TOOLS.BRUSH && this.tool !== TOOLS.FILL) {
+    if (
+      switchToBrush &&
+      this.tool !== TOOLS.BRUSH &&
+      this.tool !== TOOLS.FILL &&
+      this.tool !== TOOLS.SHAPE
+    ) {
       this.tool = TOOLS.BRUSH;
     }
     this._emit('state', this.getState());
@@ -760,6 +860,7 @@ export class CanvasEngine {
       // A color change within an object must preserve the current Brush & Fill opacity.
       if (patch?.color !== undefined) this.brushColor = res.material.color;
       if (patch?.opacity !== undefined) this.brushOpacity = res.material.opacity;
+      this._syncActiveShapeDraftStyle();
       this._emit('state', this.getState());
     }
     return res;
@@ -874,7 +975,11 @@ export class CanvasEngine {
   setBrushColor(color) {
     if (typeof color !== 'string' || !color.trim()) return;
     this.brushColor = color.trim();
+    this._syncActiveShapeDraftStyle();
     this._emit('state', this.getState());
+    if (this.hasActiveShapeDraft()) {
+      this.scheduleRender();
+    }
   }
 
   setBrushSize(size) {
@@ -885,7 +990,11 @@ export class CanvasEngine {
 
   setBrushOpacity(opacity) {
     this.brushOpacity = clamp(Number(opacity), 0.01, 1.0);
+    this._syncActiveShapeDraftStyle();
     this._emit('state', this.getState());
+    if (this.hasActiveShapeDraft()) {
+      this.scheduleRender();
+    }
   }
 
   setPressureAffectsSize(enabled) {
@@ -907,6 +1016,234 @@ export class CanvasEngine {
     this.fillContiguous = next;
     this._emit('state', this.getState());
     return this.fillContiguous;
+  }
+
+  // --- Shape Tool (#196), Blur Brush (#197), and Liquify / Warp Brush (#199) Controls ---
+
+  _syncActiveShapeDraftStyle() {
+    if (!this._shapeDraft || !this._shapeDraft.isActive) return;
+    const activeMat = this.paletteStore.getActiveMaterial();
+    this._shapeDraft.configure({
+      paintMode: this.shapePaintMode,
+      fillColor: this.brushColor,
+      strokeColor: this.shapeStrokeColor,
+      strokeWidth: this.shapeStrokeWidth,
+      opacity: this.brushOpacity,
+      maskIndex: activeMat ? activeMat.maskIndex : 0,
+    });
+  }
+
+  _getPolygonCloseRadiusCanvas() {
+    const safeZoom =
+      Number.isFinite(this.viewport.zoom) && this.viewport.zoom > 0 ? this.viewport.zoom : 1;
+    return Math.max(MIN_POLYGON_CLOSE_RADIUS_CANVAS, DEFAULT_POLYGON_CLOSE_RADIUS / safeZoom);
+  }
+
+  setShapeType(type) {
+    const next = normalizeShapeType(type, this.shapeType);
+    if (this.shapeType === next) return this.shapeType;
+    if (this.hasActiveShapeDraft()) {
+      this.cancelActiveShape({ silent: true });
+    }
+    this.shapeType = next;
+    this._emit('state', this.getState());
+    this.scheduleRender();
+    return this.shapeType;
+  }
+
+  setShapePaintMode(mode) {
+    const next = normalizeShapePaintMode(mode, this.shapePaintMode);
+    if (this.shapePaintMode === next) return this.shapePaintMode;
+    this.shapePaintMode = next;
+    this._syncActiveShapeDraftStyle();
+    this._emit('state', this.getState());
+    this.scheduleRender();
+    return this.shapePaintMode;
+  }
+
+  setShapeStrokeWidth(w) {
+    const num = toFiniteNumeric(w);
+    if (!Number.isFinite(num)) return this.shapeStrokeWidth;
+    const next = clampShapeStrokeWidth(num, this.shapeStrokeWidth);
+    if (this.shapeStrokeWidth === next) return this.shapeStrokeWidth;
+    this.shapeStrokeWidth = next;
+    this._syncActiveShapeDraftStyle();
+    this._emit('state', this.getState());
+    this.scheduleRender();
+    return this.shapeStrokeWidth;
+  }
+
+  setShapeStrokeColor(hex) {
+    const next = normalizeShapeColor(hex, this.shapeStrokeColor);
+    if (this.shapeStrokeColor === next) return this.shapeStrokeColor;
+    this.shapeStrokeColor = next;
+    this._syncActiveShapeDraftStyle();
+    this._emit('state', this.getState());
+    this.scheduleRender();
+    return this.shapeStrokeColor;
+  }
+
+  hasActiveShapeDraft() {
+    return Boolean(this._shapeDraft && this._shapeDraft.isActive);
+  }
+
+  getShapePreviewGeometry() {
+    if (!this.hasActiveShapeDraft()) return null;
+    return this._shapeDraft.getPreviewGeometry({
+      closeRadiusCanvas: this._getPolygonCloseRadiusCanvas(),
+    });
+  }
+
+  cancelActiveShape({ silent = false } = {}) {
+    if (!this._shapeDraft) {
+      return { ok: false, cancelled: false, reason: 'no_active_shape' };
+    }
+    const hadActive = this._shapeDraft.isActive;
+    const pid = this._shapePointerId;
+    const layerId = this._shapeLayerId;
+    this._shapeDraft.cancel();
+    this._shapeDraft = null;
+    this._shapeLayerId = null;
+    this._shapePointerId = null;
+    this._shapePointerType = null;
+    this._shapeSawButtons = false;
+    if (pid !== null && pid !== undefined) {
+      this._releasePointerCaptureSafe(pid);
+      this._markTrackedPointerEnded(pid, 'shape-cancel', { keepForTrailingUp: true });
+    }
+    if (!silent) {
+      this._emit('shape:cancel', { layerId });
+      this._emit('state', this.getState());
+      this.render();
+    }
+    return { ok: hadActive, cancelled: hadActive, layerId };
+  }
+
+  commitActivePolygon() {
+    if (
+      !this._shapeDraft ||
+      !this._shapeDraft.isActive ||
+      this._shapeDraft.shapeType !== SHAPE_TYPES.POLYGON
+    ) {
+      return { ok: false, committed: false, changed: false, reason: 'no_active_polygon' };
+    }
+    const draft = this._shapeDraft;
+    const layerId = this._shapeLayerId;
+    this._syncActiveShapeDraftStyle();
+    const res = draft.close();
+
+    this._shapeDraft = null;
+    this._shapeLayerId = null;
+    this._shapePointerId = null;
+    this._shapePointerType = null;
+    this._shapeSawButtons = false;
+
+    if (!res.committed || !res.geometry) {
+      this._emit('state', this.getState());
+      this.render();
+      return {
+        ok: false,
+        committed: false,
+        changed: false,
+        reason: res.reason || 'insufficient_vertices',
+      };
+    }
+
+    return this._commitShapeGeometry(layerId, res.geometry, res.style);
+  }
+
+  setBlurSize(px) {
+    const num = toFiniteNumeric(px);
+    if (!Number.isFinite(num)) return this.blurSize;
+    const next = clamp(num, MIN_ENGINE_BLUR_SIZE, MAX_ENGINE_BLUR_SIZE);
+    if (this.blurSize === next) return this.blurSize;
+    this.blurSize = next;
+    this._emit('state', this.getState());
+    this.scheduleRender();
+    return this.blurSize;
+  }
+
+  setBlurStrength(v) {
+    let next;
+    if (typeof v === 'string' && v.trim().endsWith('%')) {
+      next = clampBlurStrength(v, this.blurStrength);
+    } else {
+      const num = toFiniteNumeric(v);
+      if (!Number.isFinite(num)) return this.blurStrength;
+      next = clamp(num, MIN_BLUR_STRENGTH, MAX_BLUR_STRENGTH);
+    }
+    if (this.blurStrength === next) return this.blurStrength;
+    this.blurStrength = next;
+    this._emit('state', this.getState());
+    return this.blurStrength;
+  }
+
+  hasActiveBlurSession() {
+    return Boolean(this._blurSession);
+  }
+
+  cancelActiveBlur({ silent = false } = {}) {
+    const active = this._blurSession;
+    if (!active) {
+      return { ok: false, cancelled: false, reason: 'no_active_blur' };
+    }
+    this._blurSession = null;
+    this._releasePointerCaptureSafe(active.pointerId);
+    this._markTrackedPointerEnded(active.pointerId, 'blur-cancel', { keepForTrailingUp: true });
+    if (this.liveToolCtx) {
+      this.liveToolCtx.clearRect(0, 0, this.layerStore.width, this.layerStore.height);
+    }
+    if (!silent) {
+      this._emit('blur:cancel', { layerId: active.layerId });
+      this._emit('state', this.getState());
+      this.render();
+    }
+    return { ok: true, cancelled: true, layerId: active.layerId };
+  }
+
+  setLiquifySize(px) {
+    const num = toFiniteNumeric(px);
+    if (!Number.isFinite(num)) return this.liquifySize;
+    const next = clamp(num, MIN_LIQUIFY_SIZE, MAX_LIQUIFY_SIZE);
+    if (this.liquifySize === next) return this.liquifySize;
+    this.liquifySize = next;
+    this._emit('state', this.getState());
+    this.scheduleRender();
+    return this.liquifySize;
+  }
+
+  setLiquifyStrength(v) {
+    const num = toFiniteNumeric(v);
+    if (!Number.isFinite(num)) return this.liquifyStrength;
+    const next = clamp(num, MIN_LIQUIFY_STRENGTH, MAX_LIQUIFY_STRENGTH);
+    if (this.liquifyStrength === next) return this.liquifyStrength;
+    this.liquifyStrength = next;
+    this._emit('state', this.getState());
+    return this.liquifyStrength;
+  }
+
+  hasActiveLiquifySession() {
+    return Boolean(this._liquifySession);
+  }
+
+  cancelActiveLiquify({ silent = false } = {}) {
+    const active = this._liquifySession;
+    if (!active) {
+      return { ok: false, cancelled: false, reason: 'no_active_liquify' };
+    }
+    active.session.cancel();
+    this._liquifySession = null;
+    this._releasePointerCaptureSafe(active.pointerId);
+    this._markTrackedPointerEnded(active.pointerId, 'liquify-cancel', { keepForTrailingUp: true });
+    if (this.liveToolCtx) {
+      this.liveToolCtx.clearRect(0, 0, this.layerStore.width, this.layerStore.height);
+    }
+    if (!silent) {
+      this._emit('liquify:cancel', { layerId: active.layerId });
+      this._emit('state', this.getState());
+      this.render();
+    }
+    return { ok: true, cancelled: true, layerId: active.layerId };
   }
 
   /**
@@ -1035,7 +1372,15 @@ export class CanvasEngine {
   beginImagePlacement(image, name) {
     const size = getSourceSize(image);
     if (!size) return { ok: false, reason: 'invalid_image' };
-    if (this._activeStroke || this._transformSession) return { ok: false, reason: 'busy' };
+    if (
+      this._activeStroke ||
+      this._transformSession ||
+      this._blurSession ||
+      this._liquifySession ||
+      this.hasActiveShapeDraft()
+    ) {
+      return { ok: false, reason: 'busy' };
+    }
     const { width, height, layers, maxLayers } = this.layerStore;
     if (layers.length >= maxLayers) return { ok: false, reason: 'max_layers_reached' };
 
@@ -2251,11 +2596,1041 @@ export class CanvasEngine {
     }
   }
 
+  // --- Internal Shape (#196), Blur (#197), and Liquify (#199) Session Handlers ---
+
+  _syncLiveToolCanvasRect(rgbaData, rect) {
+    if (!this.liveToolCtx || !rgbaData || !rect || rect.width <= 0 || rect.height <= 0) {
+      return;
+    }
+    const patch = extractRgbaRect(rgbaData, this.layerStore.width, rect);
+    if (!patch) return;
+    this.liveToolCtx.putImageData(this._makeImageData(patch, rect.width, rect.height), rect.x, rect.y);
+  }
+
+  _handleDblClick(e) {
+    if (this._destroyed) return;
+    if (
+      this.tool === TOOLS.SHAPE &&
+      this.hasActiveShapeDraft() &&
+      this._shapeDraft.shapeType === SHAPE_TYPES.POLYGON &&
+      this._shapeDraft.vertices.length >= 3
+    ) {
+      e.preventDefault();
+      this.commitActivePolygon();
+    }
+  }
+
+  _handleKeyDown(e) {
+    if (this._destroyed || !e) return;
+    if (e.key === 'Escape') {
+      if (this.hasActiveShapeDraft()) {
+        e.preventDefault();
+        this.cancelActiveShape();
+        return;
+      }
+      if (this._blurSession) {
+        e.preventDefault();
+        this.cancelActiveBlur();
+        return;
+      }
+      if (this._liquifySession) {
+        e.preventDefault();
+        this.cancelActiveLiquify();
+        return;
+      }
+    }
+    if (
+      e.key === 'Enter' &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !isTextInputFocused() &&
+      this.hasActiveShapeDraft() &&
+      this._shapeDraft.shapeType === SHAPE_TYPES.POLYGON
+    ) {
+      e.preventDefault();
+      this.commitActivePolygon();
+    }
+  }
+
+  _commitShapeGeometry(layerId, geometry, style = null) {
+    const layer = this.layerStore.getLayer(layerId) || this.layerStore.getActiveLayer();
+    if (!layer || !geometry) {
+      this._emit('state', this.getState());
+      this.render();
+      return { ok: false, committed: false, changed: false, reason: 'no_layer' };
+    }
+
+    const w = this.layerStore.width;
+    const h = this.layerStore.height;
+    const activeMat = this.paletteStore.getActiveMaterial();
+    const paintMode = style?.paintMode ?? this.shapePaintMode;
+    const fillColor = style?.fillColor ?? this.brushColor;
+    const strokeColor = style?.strokeColor ?? this.shapeStrokeColor;
+    const strokeWidth = style?.strokeWidth ?? this.shapeStrokeWidth;
+    const opacity = style?.opacity ?? this.brushOpacity;
+    const maskIndex = activeMat ? activeMat.maskIndex : 0;
+
+    const regionMaskCanvas = this.getSelectionMaskCanvas();
+    const regionMaskData = this._extractRegionMaskData(regionMaskCanvas);
+
+    const raster = rasterizeShapeMask({
+      geometry,
+      shapeType: geometry.shapeType,
+      width: w,
+      height: h,
+      paintMode,
+      strokeWidth,
+      regionMaskData,
+    });
+
+    if (!raster || !raster.bounds || raster.paintedCount <= 0) {
+      this._emit('state', this.getState());
+      this.render();
+      return {
+        ok: false,
+        committed: false,
+        changed: false,
+        reason: (raster && raster.reason) || 'empty',
+        paintedCount: 0,
+        bounds: null,
+      };
+    }
+
+    const rect = raster.bounds;
+    const beforeDrawing = layer.drawingCtx.getImageData(rect.x, rect.y, rect.width, rect.height);
+    const workingData = new Uint8ClampedArray(beforeDrawing.data);
+    const beforeMask = layer.semanticMask.readRect(rect);
+
+    const applyRes = applyShapeToLayerBuffers({
+      width: w,
+      height: h,
+      drawingData: workingData,
+      raster,
+      paintMode,
+      fillColor,
+      strokeColor,
+      strokeWidth,
+      opacity,
+      semanticMask: layer.semanticMask,
+      maskIndex,
+      regionMaskData,
+    });
+
+    if (!applyRes.changed) {
+      this._emit('state', this.getState());
+      this.render();
+      return {
+        ok: false,
+        committed: false,
+        changed: false,
+        reason: applyRes.reason || 'no_change',
+        paintedCount: 0,
+        bounds: null,
+      };
+    }
+
+    if (applyRes.drawingChanged) {
+      layer.drawingCtx.putImageData(
+        this._makeImageData(workingData, rect.width, rect.height),
+        rect.x,
+        rect.y
+      );
+    }
+
+    const afterDrawing = layer.drawingCtx.getImageData(rect.x, rect.y, rect.width, rect.height);
+    const afterMask = layer.semanticMask.readRect(rect);
+    const editRevision = this.layerStore.incrementEditRevision(layer.id);
+
+    const shapeLabel =
+      geometry.shapeType === SHAPE_TYPES.ELLIPSE
+        ? 'Ellipse'
+        : geometry.shapeType === SHAPE_TYPES.POLYGON
+          ? 'Polygon'
+          : 'Rectangle';
+    const label = activeMat ? `Shape ${shapeLabel} (${activeMat.name})` : `Shape ${shapeLabel}`;
+
+    this.history.push({
+      type: 'shape',
+      label,
+      layerId: layer.id,
+      meta: {
+        tool: TOOLS.SHAPE,
+        shapeType: geometry.shapeType,
+        paintMode,
+        strokeWidth,
+        strokeColor,
+        fillColor,
+        opacity,
+        materialId: activeMat ? activeMat.id : null,
+        masked: Boolean(regionMaskCanvas),
+        rect: { ...rect },
+      },
+      undo: () => {
+        const target = this.layerStore.getLayer(layer.id);
+        if (!target) return;
+        this.layerStore.putLayerDrawingImageData(layer.id, beforeDrawing, rect.x, rect.y);
+        target.semanticMask.writeRect(rect, beforeMask);
+        const rev = this.layerStore.incrementEditRevision(layer.id);
+        this._emit('change', {
+          type: 'shape',
+          action: 'undo',
+          layerId: layer.id,
+          editRevision: rev,
+          rect: { ...rect },
+        });
+        this.scheduleRender();
+      },
+      redo: () => {
+        const target = this.layerStore.getLayer(layer.id);
+        if (!target) return;
+        this.layerStore.putLayerDrawingImageData(layer.id, afterDrawing, rect.x, rect.y);
+        target.semanticMask.writeRect(rect, afterMask);
+        const rev = this.layerStore.incrementEditRevision(layer.id);
+        this._emit('change', {
+          type: 'shape',
+          action: 'redo',
+          layerId: layer.id,
+          editRevision: rev,
+          rect: { ...rect },
+        });
+        this.scheduleRender();
+      },
+    });
+
+    const payload = {
+      type: 'shape',
+      action: 'commit',
+      layerId: layer.id,
+      editRevision,
+      shapeType: geometry.shapeType,
+      paintMode,
+      rect: { ...rect },
+      paintedCount: applyRes.paintedCount,
+    };
+    this._emit('shape:commit', payload);
+    this._emit('change', payload);
+    this._emit('state', this.getState());
+    this.render();
+
+    return {
+      ok: true,
+      committed: true,
+      changed: true,
+      layerId: layer.id,
+      editRevision,
+      shapeType: geometry.shapeType,
+      paintedCount: applyRes.paintedCount,
+      bounds: { ...rect },
+    };
+  }
+
+  _handleShapePointerDown(e, canvasPos, incomingType, layer) {
+    e.preventDefault();
+    const activeMat = this.paletteStore.getActiveMaterial();
+
+    if (this.shapeType === SHAPE_TYPES.POLYGON) {
+      if (
+        !this._shapeDraft ||
+        !this._shapeDraft.isActive ||
+        this._shapeDraft.shapeType !== SHAPE_TYPES.POLYGON ||
+        this._shapeLayerId !== layer.id
+      ) {
+        this._shapeDraft = new ShapeDraftSession({
+          shapeType: SHAPE_TYPES.POLYGON,
+          paintMode: this.shapePaintMode,
+          fillColor: this.brushColor,
+          strokeColor: this.shapeStrokeColor,
+          strokeWidth: this.shapeStrokeWidth,
+          opacity: this.brushOpacity,
+          maskIndex: activeMat ? activeMat.maskIndex : 0,
+        });
+        this._shapeLayerId = layer.id;
+      } else {
+        this._syncActiveShapeDraftStyle();
+      }
+
+      const res = this._shapeDraft.pointerDown(canvasPos, {
+        closeRadiusCanvas: this._getPolygonCloseRadiusCanvas(),
+      });
+
+      this._trackedPointers.set(e.pointerId, {
+        role: 'shape',
+        pointerType: incomingType,
+        strokeId: null,
+        active: false,
+        endReason: res.committed ? 'polygon-close' : 'polygon-vertex',
+      });
+      this._pruneTrackedPointers();
+      this.diagnostics.recordPointerEvent('pointerdown', e, canvasPos, {
+        isDrawing: true,
+        role: 'shape',
+      });
+
+      if (res.committed && res.geometry) {
+        const layerId = this._shapeLayerId;
+        this._shapeDraft = null;
+        this._shapeLayerId = null;
+        this._shapePointerId = null;
+        this._shapePointerType = null;
+        this._shapeSawButtons = false;
+        this._commitShapeGeometry(layerId, res.geometry, res.style);
+      } else {
+        this._emit('state', this.getState());
+        this.scheduleRender();
+      }
+      return;
+    }
+
+    // Rectangle / Ellipse drag draft
+    this._setPointerCaptureSafe(e.pointerId);
+    this._shapeDraft = new ShapeDraftSession({
+      shapeType: this.shapeType,
+      paintMode: this.shapePaintMode,
+      fillColor: this.brushColor,
+      strokeColor: this.shapeStrokeColor,
+      strokeWidth: this.shapeStrokeWidth,
+      opacity: this.brushOpacity,
+      maskIndex: activeMat ? activeMat.maskIndex : 0,
+    });
+    this._shapeLayerId = layer.id;
+    this._shapePointerId = e.pointerId;
+    this._shapePointerType = incomingType;
+    this._shapeSawButtons = typeof e.buttons === 'number' && e.buttons > 0;
+
+    this._shapeDraft.pointerDown(canvasPos, { constrain: Boolean(e.shiftKey) });
+
+    this._trackedPointers.set(e.pointerId, {
+      role: 'shape',
+      pointerType: incomingType,
+      strokeId: null,
+      active: true,
+      endReason: null,
+    });
+    this._pruneTrackedPointers();
+    this.diagnostics.recordPointerEvent('pointerdown', e, canvasPos, {
+      isDrawing: true,
+      role: 'shape',
+    });
+    this._emit('state', this.getState());
+    this.scheduleRender();
+  }
+
+  _commitActiveShapeDrag(reason, point = null, { constrain = undefined, keepForTrailingUp = false } = {}) {
+    const draft = this._shapeDraft;
+    if (!draft || !draft.isActive || draft.shapeType === SHAPE_TYPES.POLYGON) {
+      return { ok: false, committed: false, changed: false, reason: 'no_active_shape_drag' };
+    }
+    const pid = this._shapePointerId;
+    const layerId = this._shapeLayerId;
+    const opts = constrain !== undefined ? { constrain: Boolean(constrain) } : {};
+    const res = point ? draft.pointerUp(point, opts) : draft.commit();
+
+    this._shapeDraft = null;
+    this._shapeLayerId = null;
+    this._shapePointerId = null;
+    this._shapePointerType = null;
+    this._shapeSawButtons = false;
+
+    if (pid !== null && pid !== undefined) {
+      this._releasePointerCaptureSafe(pid);
+      this._markTrackedPointerEnded(pid, reason, { keepForTrailingUp });
+    }
+
+    if (!res.committed || !res.geometry) {
+      this._emit('state', this.getState());
+      this.render();
+      return {
+        ok: false,
+        committed: false,
+        changed: false,
+        reason: res.reason || 'degenerate_shape',
+      };
+    }
+
+    return this._commitShapeGeometry(layerId, res.geometry, res.style);
+  }
+
+  _handleBlurPointerDown(e, canvasPos, incomingType, layer) {
+    e.preventDefault();
+    this._setPointerCaptureSafe(e.pointerId);
+
+    const w = this.layerStore.width;
+    const h = this.layerStore.height;
+    const beforeDrawing = layer.drawingCtx.getImageData(0, 0, w, h);
+    const beforeCommitted = layer.committedCtx.getImageData(0, 0, w, h);
+    const beforeUnified = compositeUnifiedLayerRgba(beforeCommitted.data, beforeDrawing.data);
+    const regionMaskCanvas = this.getSelectionMaskCanvas();
+    const regionMaskData = this._extractRegionMaskData(regionMaskCanvas);
+
+    const session = new BlurBrushSession({
+      width: w,
+      height: h,
+      rgbaData: new Uint8ClampedArray(beforeUnified),
+      regionMaskData,
+      brushSize: this.blurSize,
+      strength: this.blurStrength,
+      captureBeforeSnapshot: false,
+    });
+
+    this.liveToolCtx.putImageData(
+      this._makeImageData(new Uint8ClampedArray(beforeUnified), w, h),
+      0,
+      0
+    );
+
+    const stepRes = session.begin(canvasPos.x, canvasPos.y);
+    if (stepRes.stepDirtyRect) {
+      this._syncLiveToolCanvasRect(session.getWorkingData(), stepRes.stepDirtyRect);
+    }
+
+    this._blurSession = {
+      session,
+      layerId: layer.id,
+      pointerId: e.pointerId,
+      pointerType: incomingType,
+      sawButtons: typeof e.buttons === 'number' && e.buttons > 0,
+      beforeDrawing,
+      beforeCommitted,
+      beforeUnified,
+      regionMaskData,
+      blurSize: this.blurSize,
+      blurStrength: this.blurStrength,
+    };
+
+    this._trackedPointers.set(e.pointerId, {
+      role: 'blur',
+      pointerType: incomingType,
+      strokeId: null,
+      active: true,
+      endReason: null,
+    });
+    this._pruneTrackedPointers();
+    this.diagnostics.recordPointerEvent('pointerdown', e, canvasPos, {
+      isDrawing: true,
+      role: 'blur',
+    });
+    this._emit('blur:start', {
+      layerId: layer.id,
+      pointerType: incomingType,
+      point: canvasPos,
+    });
+    this._emit('state', this.getState());
+    this.scheduleRender();
+  }
+
+  _commitActiveBlur(reason, { keepForTrailingUp = false } = {}) {
+    const active = this._blurSession;
+    if (!active) {
+      return { ok: false, changed: false, reason: 'no_active_blur' };
+    }
+    this._blurSession = null;
+    this._releasePointerCaptureSafe(active.pointerId);
+    this._markTrackedPointerEnded(active.pointerId, reason, { keepForTrailingUp });
+
+    const res = active.session.finish();
+    if (this.liveToolCtx) {
+      this.liveToolCtx.clearRect(0, 0, this.layerStore.width, this.layerStore.height);
+    }
+
+    const layer = this.layerStore.getLayer(active.layerId);
+    if (!layer || !res.changed || !res.dirtyRect) {
+      this._emit('state', this.getState());
+      this.render();
+      return {
+        ok: Boolean(layer),
+        changed: false,
+        reason: layer ? 'no_change' : 'layer_deleted',
+      };
+    }
+
+    const w = this.layerStore.width;
+    const rect = res.dirtyRect;
+    const workingData = res.workingData;
+    const beforeUnified = active.beforeUnified;
+    const regionMaskData = active.regionMaskData;
+
+    const beforeDrawingPatch = extractRgbaRect(active.beforeDrawing.data, w, rect);
+    const beforeCommittedPatch = extractRgbaRect(active.beforeCommitted.data, w, rect);
+    const afterDrawingPatch = new Uint8ClampedArray(beforeDrawingPatch);
+    const afterCommittedPatch = new Uint8ClampedArray(beforeCommittedPatch);
+
+    let anyMutated = false;
+    for (let row = 0; row < rect.height; row += 1) {
+      const fullRow = (rect.y + row) * w + rect.x;
+      const rectRow = row * rect.width;
+      for (let col = 0; col < rect.width; col += 1) {
+        const fullIdx = fullRow + col;
+        const fullP = fullIdx * 4;
+        if (regionMaskData && regionMaskData[fullP + 3] < SELECTION_ALPHA_THRESHOLD) {
+          continue;
+        }
+        if (
+          workingData[fullP] !== beforeUnified[fullP] ||
+          workingData[fullP + 1] !== beforeUnified[fullP + 1] ||
+          workingData[fullP + 2] !== beforeUnified[fullP + 2] ||
+          workingData[fullP + 3] !== beforeUnified[fullP + 3]
+        ) {
+          const rectP = (rectRow + col) * 4;
+          afterDrawingPatch[rectP] = workingData[fullP];
+          afterDrawingPatch[rectP + 1] = workingData[fullP + 1];
+          afterDrawingPatch[rectP + 2] = workingData[fullP + 2];
+          afterDrawingPatch[rectP + 3] = workingData[fullP + 3];
+          afterCommittedPatch[rectP] = 0;
+          afterCommittedPatch[rectP + 1] = 0;
+          afterCommittedPatch[rectP + 2] = 0;
+          afterCommittedPatch[rectP + 3] = 0;
+          anyMutated = true;
+        }
+      }
+    }
+
+    if (!anyMutated) {
+      this._emit('state', this.getState());
+      this.render();
+      return { ok: true, changed: false, reason: 'no_change' };
+    }
+
+    const beforeDrawingImg = this._makeImageData(beforeDrawingPatch, rect.width, rect.height);
+    const beforeCommittedImg = this._makeImageData(beforeCommittedPatch, rect.width, rect.height);
+    const afterDrawingImg = this._makeImageData(afterDrawingPatch, rect.width, rect.height);
+    const afterCommittedImg = this._makeImageData(afterCommittedPatch, rect.width, rect.height);
+
+    layer.drawingCtx.putImageData(afterDrawingImg, rect.x, rect.y);
+    layer.committedCtx.putImageData(afterCommittedImg, rect.x, rect.y);
+
+    const editRevision = this.layerStore.incrementEditRevision(layer.id);
+
+    this.history.push({
+      type: 'blur',
+      label: 'Blur',
+      layerId: layer.id,
+      meta: {
+        tool: TOOLS.BLUR,
+        blurSize: active.blurSize,
+        blurStrength: active.blurStrength,
+        masked: Boolean(regionMaskData),
+        finalizeReason: reason,
+        rect: { ...rect },
+      },
+      undo: () => {
+        const target = this.layerStore.getLayer(layer.id);
+        if (!target) return;
+        this.layerStore.putLayerDrawingImageData(layer.id, beforeDrawingImg, rect.x, rect.y);
+        this.layerStore.putLayerCommittedImageData(layer.id, beforeCommittedImg, rect.x, rect.y);
+        const rev = this.layerStore.incrementEditRevision(layer.id);
+        this._emit('change', {
+          type: 'blur',
+          action: 'undo',
+          layerId: layer.id,
+          editRevision: rev,
+          rect: { ...rect },
+        });
+        this.scheduleRender();
+      },
+      redo: () => {
+        const target = this.layerStore.getLayer(layer.id);
+        if (!target) return;
+        this.layerStore.putLayerDrawingImageData(layer.id, afterDrawingImg, rect.x, rect.y);
+        this.layerStore.putLayerCommittedImageData(layer.id, afterCommittedImg, rect.x, rect.y);
+        const rev = this.layerStore.incrementEditRevision(layer.id);
+        this._emit('change', {
+          type: 'blur',
+          action: 'redo',
+          layerId: layer.id,
+          editRevision: rev,
+          rect: { ...rect },
+        });
+        this.scheduleRender();
+      },
+    });
+
+    const payload = {
+      type: 'blur',
+      action: 'commit',
+      layerId: layer.id,
+      editRevision,
+      rect: { ...rect },
+      reason,
+    };
+    this._emit('blur:commit', payload);
+    this._emit('change', payload);
+    this._emit('state', this.getState());
+    this.render();
+
+    return {
+      ok: true,
+      changed: true,
+      layerId: layer.id,
+      editRevision,
+      dirtyRect: { ...rect },
+    };
+  }
+
+  _handleLiquifyPointerDown(e, canvasPos, incomingType, layer) {
+    e.preventDefault();
+    this._setPointerCaptureSafe(e.pointerId);
+
+    const w = this.layerStore.width;
+    const h = this.layerStore.height;
+    const beforeDrawing = layer.drawingCtx.getImageData(0, 0, w, h);
+    const beforeCommitted = layer.committedCtx.getImageData(0, 0, w, h);
+    const beforeUnified = compositeUnifiedLayerRgba(beforeCommitted.data, beforeDrawing.data);
+    const beforeSemanticMask = layer.semanticMask.cloneData();
+    const regionMaskCanvas = this.getSelectionMaskCanvas();
+    const regionMaskData = this._extractRegionMaskData(regionMaskCanvas);
+
+    const session = new LiquifyBrushSession({
+      width: w,
+      height: h,
+      rgbaData: beforeUnified,
+      semanticMaskData: beforeSemanticMask,
+      regionMaskData,
+      brushSize: this.liquifySize,
+      strength: this.liquifyStrength,
+      mutateInPlace: false,
+    });
+    session.begin(canvasPos.x, canvasPos.y);
+
+    this.liveToolCtx.putImageData(
+      this._makeImageData(new Uint8ClampedArray(beforeUnified), w, h),
+      0,
+      0
+    );
+
+    this._liquifySession = {
+      session,
+      layerId: layer.id,
+      pointerId: e.pointerId,
+      pointerType: incomingType,
+      sawButtons: typeof e.buttons === 'number' && e.buttons > 0,
+      beforeDrawing,
+      beforeCommitted,
+      beforeUnified,
+      beforeSemanticMask,
+      regionMaskData,
+      liquifySize: this.liquifySize,
+      liquifyStrength: this.liquifyStrength,
+    };
+
+    this._trackedPointers.set(e.pointerId, {
+      role: 'liquify',
+      pointerType: incomingType,
+      strokeId: null,
+      active: true,
+      endReason: null,
+    });
+    this._pruneTrackedPointers();
+    this.diagnostics.recordPointerEvent('pointerdown', e, canvasPos, {
+      isDrawing: true,
+      role: 'liquify',
+    });
+    this._emit('liquify:start', {
+      layerId: layer.id,
+      pointerType: incomingType,
+      point: canvasPos,
+    });
+    this._emit('state', this.getState());
+    this.scheduleRender();
+  }
+
+  _commitActiveLiquify(reason, { keepForTrailingUp = false } = {}) {
+    const active = this._liquifySession;
+    if (!active) {
+      return { ok: false, changed: false, reason: 'no_active_liquify' };
+    }
+    this._liquifySession = null;
+    this._releasePointerCaptureSafe(active.pointerId);
+    this._markTrackedPointerEnded(active.pointerId, reason, { keepForTrailingUp });
+
+    const res = active.session.finish();
+    if (this.liveToolCtx) {
+      this.liveToolCtx.clearRect(0, 0, this.layerStore.width, this.layerStore.height);
+    }
+
+    const layer = this.layerStore.getLayer(active.layerId);
+    if (!layer || !res.changed || !res.dirtyRect) {
+      this._emit('state', this.getState());
+      this.render();
+      return {
+        ok: Boolean(layer),
+        changed: false,
+        reason: layer ? 'no_change' : 'layer_deleted',
+      };
+    }
+
+    const w = this.layerStore.width;
+    const rect = res.dirtyRect;
+    const workingRgba = res.workingRgba;
+    const workingMask = res.workingSemanticMask;
+    const beforeUnified = active.beforeUnified;
+    const beforeSemanticMask = active.beforeSemanticMask;
+    const regionMaskData = active.regionMaskData;
+
+    const beforeDrawingPatch = extractRgbaRect(active.beforeDrawing.data, w, rect);
+    const beforeCommittedPatch = extractRgbaRect(active.beforeCommitted.data, w, rect);
+    const beforeMaskPatch = extractSemanticRect(beforeSemanticMask, w, rect);
+
+    const afterDrawingPatch = new Uint8ClampedArray(beforeDrawingPatch);
+    const afterCommittedPatch = new Uint8ClampedArray(beforeCommittedPatch);
+    const afterMaskPatch = new Uint16Array(beforeMaskPatch);
+
+    let anyRgbaChanged = false;
+    let anyMaskChanged = false;
+
+    for (let row = 0; row < rect.height; row += 1) {
+      const fullRow = (rect.y + row) * w + rect.x;
+      const rectRow = row * rect.width;
+      for (let col = 0; col < rect.width; col += 1) {
+        const fullIdx = fullRow + col;
+        const fullP = fullIdx * 4;
+        if (regionMaskData && regionMaskData[fullP + 3] < SELECTION_ALPHA_THRESHOLD) {
+          continue;
+        }
+        const rectIdx = rectRow + col;
+        const rectP = rectIdx * 4;
+
+        if (
+          workingRgba[fullP] !== beforeUnified[fullP] ||
+          workingRgba[fullP + 1] !== beforeUnified[fullP + 1] ||
+          workingRgba[fullP + 2] !== beforeUnified[fullP + 2] ||
+          workingRgba[fullP + 3] !== beforeUnified[fullP + 3]
+        ) {
+          afterDrawingPatch[rectP] = workingRgba[fullP];
+          afterDrawingPatch[rectP + 1] = workingRgba[fullP + 1];
+          afterDrawingPatch[rectP + 2] = workingRgba[fullP + 2];
+          afterDrawingPatch[rectP + 3] = workingRgba[fullP + 3];
+          afterCommittedPatch[rectP] = 0;
+          afterCommittedPatch[rectP + 1] = 0;
+          afterCommittedPatch[rectP + 2] = 0;
+          afterCommittedPatch[rectP + 3] = 0;
+          anyRgbaChanged = true;
+        }
+
+        if (workingMask && workingMask[fullIdx] !== beforeSemanticMask[fullIdx]) {
+          afterMaskPatch[rectIdx] = workingMask[fullIdx];
+          anyMaskChanged = true;
+        }
+      }
+    }
+
+    if (!anyRgbaChanged && !anyMaskChanged) {
+      this._emit('state', this.getState());
+      this.render();
+      return { ok: true, changed: false, reason: 'no_change' };
+    }
+
+    const beforeDrawingImg = this._makeImageData(beforeDrawingPatch, rect.width, rect.height);
+    const beforeCommittedImg = this._makeImageData(beforeCommittedPatch, rect.width, rect.height);
+    const afterDrawingImg = this._makeImageData(afterDrawingPatch, rect.width, rect.height);
+    const afterCommittedImg = this._makeImageData(afterCommittedPatch, rect.width, rect.height);
+
+    if (anyRgbaChanged) {
+      layer.drawingCtx.putImageData(afterDrawingImg, rect.x, rect.y);
+      layer.committedCtx.putImageData(afterCommittedImg, rect.x, rect.y);
+    }
+    if (anyMaskChanged) {
+      layer.semanticMask.writeRect(rect, afterMaskPatch);
+    }
+
+    const editRevision = this.layerStore.incrementEditRevision(layer.id);
+
+    this.history.push({
+      type: 'liquify',
+      label: 'Liquify',
+      layerId: layer.id,
+      meta: {
+        tool: TOOLS.LIQUIFY,
+        liquifySize: active.liquifySize,
+        liquifyStrength: active.liquifyStrength,
+        masked: Boolean(regionMaskData),
+        finalizeReason: reason,
+        rect: { ...rect },
+      },
+      undo: () => {
+        const target = this.layerStore.getLayer(layer.id);
+        if (!target) return;
+        this.layerStore.putLayerDrawingImageData(layer.id, beforeDrawingImg, rect.x, rect.y);
+        this.layerStore.putLayerCommittedImageData(layer.id, beforeCommittedImg, rect.x, rect.y);
+        target.semanticMask.writeRect(rect, beforeMaskPatch);
+        const rev = this.layerStore.incrementEditRevision(layer.id);
+        this._emit('change', {
+          type: 'liquify',
+          action: 'undo',
+          layerId: layer.id,
+          editRevision: rev,
+          rect: { ...rect },
+        });
+        this.scheduleRender();
+      },
+      redo: () => {
+        const target = this.layerStore.getLayer(layer.id);
+        if (!target) return;
+        this.layerStore.putLayerDrawingImageData(layer.id, afterDrawingImg, rect.x, rect.y);
+        this.layerStore.putLayerCommittedImageData(layer.id, afterCommittedImg, rect.x, rect.y);
+        target.semanticMask.writeRect(rect, afterMaskPatch);
+        const rev = this.layerStore.incrementEditRevision(layer.id);
+        this._emit('change', {
+          type: 'liquify',
+          action: 'redo',
+          layerId: layer.id,
+          editRevision: rev,
+          rect: { ...rect },
+        });
+        this.scheduleRender();
+      },
+    });
+
+    const payload = {
+      type: 'liquify',
+      action: 'commit',
+      layerId: layer.id,
+      editRevision,
+      rect: { ...rect },
+      reason,
+    };
+    this._emit('liquify:commit', payload);
+    this._emit('change', payload);
+    this._emit('state', this.getState());
+    this.render();
+
+    return {
+      ok: true,
+      changed: true,
+      layerId: layer.id,
+      editRevision,
+      dirtyRect: { ...rect },
+    };
+  }
+
+  _renderShapePreview(ctx, vp, activeLayer, drawX, drawY, drawW, drawH) {
+    const preview = this.getShapePreviewGeometry();
+    if (!preview) return;
+
+    const layerOpacity = activeLayer ? activeLayer.opacity : 1;
+    const usesFill = paintModeUsesFill(preview.paintMode);
+    const usesStroke = paintModeUsesStroke(preview.paintMode);
+    const screenStrokeWidth = Math.max(1, preview.strokeWidth * vp.zoom);
+
+    const traceEllipsePath = (scx, scy, srx, sry) => {
+      ctx.beginPath();
+      if (typeof ctx.ellipse === 'function') {
+        ctx.ellipse(scx, scy, srx, sry, 0, 0, Math.PI * 2);
+      } else if (srx > 0 && sry > 0) {
+        ctx.save();
+        ctx.translate(scx, scy);
+        ctx.scale(srx, sry);
+        ctx.arc(0, 0, 1, 0, Math.PI * 2);
+        ctx.restore();
+      }
+    };
+
+    // Clip shape fill and stroke preview to exact canvas viewport bounds.
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(drawX, drawY, drawW, drawH);
+    ctx.clip();
+
+    if (preview.shapeType === SHAPE_TYPES.RECT && preview.bounds) {
+      const sr = canvasRectToScreenRect(
+        preview.bounds.x,
+        preview.bounds.y,
+        preview.bounds.width,
+        preview.bounds.height,
+        vp
+      );
+      if (usesFill && sr.width > 0 && sr.height > 0 && preview.fillColor) {
+        ctx.save();
+        ctx.globalAlpha = layerOpacity * preview.opacity;
+        ctx.fillStyle = preview.fillColor;
+        ctx.fillRect(sr.x, sr.y, sr.width, sr.height);
+        ctx.restore();
+      }
+      if (usesStroke && sr.width > 0 && sr.height > 0 && preview.strokeColor) {
+        ctx.save();
+        ctx.globalAlpha = layerOpacity * preview.opacity;
+        ctx.strokeStyle = preview.strokeColor;
+        ctx.lineWidth = screenStrokeWidth;
+        ctx.strokeRect(sr.x, sr.y, sr.width, sr.height);
+        ctx.restore();
+      }
+    } else if (preview.shapeType === SHAPE_TYPES.ELLIPSE && preview.bounds) {
+      const scx = preview.cx * vp.zoom + vp.panX;
+      const scy = preview.cy * vp.zoom + vp.panY;
+      const srx = preview.rx * vp.zoom;
+      const sry = preview.ry * vp.zoom;
+      if (srx > 0 && sry > 0) {
+        if (usesFill && preview.fillColor) {
+          ctx.save();
+          ctx.globalAlpha = layerOpacity * preview.opacity;
+          ctx.fillStyle = preview.fillColor;
+          traceEllipsePath(scx, scy, srx, sry);
+          ctx.fill();
+          ctx.restore();
+        }
+        if (usesStroke && preview.strokeColor) {
+          ctx.save();
+          ctx.globalAlpha = layerOpacity * preview.opacity;
+          ctx.strokeStyle = preview.strokeColor;
+          ctx.lineWidth = screenStrokeWidth;
+          traceEllipsePath(scx, scy, srx, sry);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+    } else if (preview.shapeType === SHAPE_TYPES.POLYGON && Array.isArray(preview.vertices)) {
+      const screenVerts = preview.vertices.map((v) => ({
+        x: v.x * vp.zoom + vp.panX,
+        y: v.y * vp.zoom + vp.panY,
+      }));
+      const hoverScreen = preview.hoverPoint
+        ? {
+            x: preview.hoverPoint.x * vp.zoom + vp.panX,
+            y: preview.hoverPoint.y * vp.zoom + vp.panY,
+          }
+        : null;
+      const polyPts =
+        hoverScreen && !preview.nearFirstVertex ? [...screenVerts, hoverScreen] : screenVerts;
+
+      if (polyPts.length >= 2) {
+        if (usesFill && polyPts.length >= 3 && preview.fillColor) {
+          ctx.save();
+          ctx.globalAlpha = layerOpacity * preview.opacity;
+          ctx.fillStyle = preview.fillColor;
+          ctx.beginPath();
+          ctx.moveTo(polyPts[0].x, polyPts[0].y);
+          for (let i = 1; i < polyPts.length; i += 1) {
+            ctx.lineTo(polyPts[i].x, polyPts[i].y);
+          }
+          ctx.closePath();
+          ctx.fill();
+          ctx.restore();
+        }
+        if (usesStroke && preview.strokeColor) {
+          ctx.save();
+          ctx.globalAlpha = layerOpacity * preview.opacity;
+          ctx.strokeStyle = preview.strokeColor;
+          ctx.lineWidth = screenStrokeWidth;
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          ctx.beginPath();
+          ctx.moveTo(polyPts[0].x, polyPts[0].y);
+          for (let i = 1; i < polyPts.length; i += 1) {
+            ctx.lineTo(polyPts[i].x, polyPts[i].y);
+          }
+          if (polyPts.length >= 3) {
+            ctx.closePath();
+          }
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+    }
+
+    ctx.restore();
+
+    // Unclipped crisp viewport-space guide outline and polygon vertex handles
+    ctx.save();
+    if (preview.shapeType === SHAPE_TYPES.RECT && preview.bounds) {
+      const sr = canvasRectToScreenRect(
+        preview.bounds.x,
+        preview.bounds.y,
+        preview.bounds.width,
+        preview.bounds.height,
+        vp
+      );
+      if (sr.width > 0 || sr.height > 0) {
+        ctx.setLineDash([4, 4]);
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(sr.x, sr.y, sr.width, sr.height);
+        ctx.strokeStyle = '#2563eb';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(sr.x, sr.y, sr.width, sr.height);
+      }
+    } else if (preview.shapeType === SHAPE_TYPES.ELLIPSE && preview.bounds) {
+      const scx = preview.cx * vp.zoom + vp.panX;
+      const scy = preview.cy * vp.zoom + vp.panY;
+      const srx = preview.rx * vp.zoom;
+      const sry = preview.ry * vp.zoom;
+      if (srx > 0 && sry > 0) {
+        ctx.setLineDash([4, 4]);
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+        ctx.lineWidth = 2;
+        traceEllipsePath(scx, scy, srx, sry);
+        ctx.stroke();
+        ctx.strokeStyle = '#2563eb';
+        ctx.lineWidth = 1;
+        traceEllipsePath(scx, scy, srx, sry);
+        ctx.stroke();
+      }
+    } else if (preview.shapeType === SHAPE_TYPES.POLYGON && Array.isArray(preview.vertices)) {
+      const screenVerts = preview.vertices.map((v) => ({
+        x: v.x * vp.zoom + vp.panX,
+        y: v.y * vp.zoom + vp.panY,
+      }));
+      if (screenVerts.length >= 2) {
+        ctx.setLineDash([]);
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.moveTo(screenVerts[0].x, screenVerts[0].y);
+        for (let i = 1; i < screenVerts.length; i += 1) {
+          ctx.lineTo(screenVerts[i].x, screenVerts[i].y);
+        }
+        ctx.stroke();
+
+        ctx.strokeStyle = '#2563eb';
+        ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        ctx.moveTo(screenVerts[0].x, screenVerts[0].y);
+        for (let i = 1; i < screenVerts.length; i += 1) {
+          ctx.lineTo(screenVerts[i].x, screenVerts[i].y);
+        }
+        ctx.stroke();
+      }
+
+      if (screenVerts.length >= 1 && preview.hoverPoint) {
+        const last = screenVerts[screenVerts.length - 1];
+        const target = preview.nearFirstVertex
+          ? screenVerts[0]
+          : {
+              x: preview.hoverPoint.x * vp.zoom + vp.panX,
+              y: preview.hoverPoint.y * vp.zoom + vp.panY,
+            };
+        ctx.setLineDash([4, 4]);
+        ctx.strokeStyle = '#2563eb';
+        ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        ctx.moveTo(last.x, last.y);
+        ctx.lineTo(target.x, target.y);
+        ctx.stroke();
+      }
+
+      ctx.setLineDash([]);
+      for (let i = 0; i < screenVerts.length; i += 1) {
+        const pt = screenVerts[i];
+        const isCloseTarget = i === 0 && preview.canClose;
+        const radius = isCloseTarget ? (preview.nearFirstVertex ? 7 : 6) : 3.5;
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, radius, 0, Math.PI * 2);
+        ctx.fillStyle = isCloseTarget && preview.nearFirstVertex ? '#2563eb' : '#ffffff';
+        ctx.fill();
+        ctx.strokeStyle = '#2563eb';
+        ctx.lineWidth = isCloseTarget ? 2 : 1.5;
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
   /**
    * Public interruption handler: safely commits/finalizes any active stroke or pending
    * transform before releasing pointer capture so the next operation starts cleanly.
    */
   interruptActiveStroke(reason = 'interrupt') {
+    let interrupted = false;
+
     if (this._transformSession) {
       // Autosave/export must not accept an unfinished placement.
       if (this._transformSession.placement &&
@@ -2275,10 +3650,70 @@ export class CanvasEngine {
       } else {
         this.commitTransform();
       }
+      interrupted = true;
+    }
+
+    if (this._shapeDraft) {
+      const isPolygonIdlePan =
+        reason === 'pan-start' &&
+        this._shapeDraft.shapeType === SHAPE_TYPES.POLYGON &&
+        this._shapePointerId === null;
+      if (!isPolygonIdlePan) {
+        const shouldCommitDrag =
+          this._shapeDraft.shapeType !== SHAPE_TYPES.POLYGON &&
+          (reason === 'buttons-zero-lift' ||
+            reason === 'lostpointercapture' ||
+            reason === 'window-blur' ||
+            reason === 'visibilitychange' ||
+            reason === 'reentrant-down' ||
+            reason === 'reentrant-down-new-pointer');
+        if (shouldCommitDrag) {
+          this._commitActiveShapeDrag(reason, null, { keepForTrailingUp: true });
+        } else {
+          this.cancelActiveShape({
+            silent: reason === 'new-document' || reason === 'destroy',
+          });
+        }
+        interrupted = true;
+      }
+    }
+
+    if (this._blurSession) {
+      const shouldCancelBlur =
+        reason === 'pointercancel' ||
+        reason === 'esc' ||
+        reason === 'cancel' ||
+        reason === 'new-document' ||
+        reason === 'destroy';
+      if (shouldCancelBlur) {
+        this.cancelActiveBlur({
+          silent: reason === 'new-document' || reason === 'destroy',
+        });
+      } else {
+        this._commitActiveBlur(reason, { keepForTrailingUp: reason !== 'destroy' });
+      }
+      interrupted = true;
+    }
+
+    if (this._liquifySession) {
+      const shouldCancelLiquify =
+        reason === 'pointercancel' ||
+        reason === 'esc' ||
+        reason === 'cancel' ||
+        reason === 'new-document' ||
+        reason === 'destroy';
+      if (shouldCancelLiquify) {
+        this.cancelActiveLiquify({
+          silent: reason === 'new-document' || reason === 'destroy',
+        });
+      } else {
+        this._commitActiveLiquify(reason, { keepForTrailingUp: reason !== 'destroy' });
+      }
+      interrupted = true;
     }
 
     if (!this._activeStroke) {
-      return false;
+      return interrupted;
     }
     const pointerId = this._activePointerId;
     const strokeMeta = this._currentStrokeMeta;
@@ -2359,7 +3794,12 @@ export class CanvasEngine {
 
     const shouldPan = this.tool === TOOLS.PAN || this._spacePressed || e.button === 1;
     if (shouldPan) {
-      if (this._activeStroke) {
+      if (
+        this._activeStroke ||
+        this._blurSession ||
+        this._liquifySession ||
+        this._shapePointerId !== null
+      ) {
         this.interruptActiveStroke('pan-start');
       }
       if (this._transformSession && this._transformSession.drag) {
@@ -2429,6 +3869,39 @@ export class CanvasEngine {
       }
     }
 
+    if (this._blurSession) {
+      if (this._blurSession.pointerId === e.pointerId) {
+        this.interruptActiveStroke('reentrant-down');
+      } else if (this._blurSession.pointerType === 'pen' && incomingType === 'touch') {
+        this.diagnostics.recordIgnoredPointerDown(e, canvasPos, 'palm-rejected');
+        return;
+      } else {
+        this.interruptActiveStroke('reentrant-down-new-pointer');
+      }
+    }
+
+    if (this._liquifySession) {
+      if (this._liquifySession.pointerId === e.pointerId) {
+        this.interruptActiveStroke('reentrant-down');
+      } else if (this._liquifySession.pointerType === 'pen' && incomingType === 'touch') {
+        this.diagnostics.recordIgnoredPointerDown(e, canvasPos, 'palm-rejected');
+        return;
+      } else {
+        this.interruptActiveStroke('reentrant-down-new-pointer');
+      }
+    }
+
+    if (this._shapePointerId !== null) {
+      if (this._shapePointerId === e.pointerId) {
+        this.interruptActiveStroke('reentrant-down');
+      } else if (this._shapePointerType === 'pen' && incomingType === 'touch') {
+        this.diagnostics.recordIgnoredPointerDown(e, canvasPos, 'palm-rejected');
+        return;
+      } else {
+        this.interruptActiveStroke('reentrant-down-new-pointer');
+      }
+    }
+
     const layer = this.layerStore.getActiveLayer();
     if (!layer) return;
 
@@ -2452,6 +3925,21 @@ export class CanvasEngine {
         role: 'fill',
       });
       this.floodFillAt(canvasPos.x, canvasPos.y);
+      return;
+    }
+
+    if (this.tool === TOOLS.SHAPE) {
+      this._handleShapePointerDown(e, canvasPos, incomingType, layer);
+      return;
+    }
+
+    if (this.tool === TOOLS.BLUR) {
+      this._handleBlurPointerDown(e, canvasPos, incomingType, layer);
+      return;
+    }
+
+    if (this.tool === TOOLS.LIQUIFY) {
+      this._handleLiquifyPointerDown(e, canvasPos, incomingType, layer);
       return;
     }
 
@@ -2577,6 +4065,152 @@ export class CanvasEngine {
         role: 'transform',
       });
       return;
+    }
+
+    if (this._blurSession && e.pointerId === this._blurSession.pointerId) {
+      const active = this._blurSession;
+      if (active.sawButtons && typeof e.buttons === 'number' && e.buttons === 0) {
+        const samples = extractCoalescedEvents(e);
+        let stepDirty = null;
+        for (const sample of samples) {
+          if (typeof sample.buttons === 'number' && sample.buttons > 0) {
+            const pos = this.screenToCanvas(sample.clientX, sample.clientY);
+            const res = active.session.moveTo(pos.x, pos.y);
+            if (res.stepDirtyRect) {
+              stepDirty = unionDirtyRects(stepDirty, res.stepDirtyRect);
+            }
+          } else {
+            break;
+          }
+        }
+        if (stepDirty) {
+          this._syncLiveToolCanvasRect(active.session.getWorkingData(), stepDirty);
+        }
+        this._commitActiveBlur('buttons-zero-lift', { keepForTrailingUp: true });
+        this.diagnostics.recordPointerEvent('pointermove', e, topCanvasPos, { isDrawing: false });
+        if (this.showCursorPreview) {
+          this.scheduleRender();
+        }
+        return;
+      }
+      if (typeof e.buttons === 'number' && e.buttons > 0) {
+        active.sawButtons = true;
+      }
+      e.preventDefault();
+      const samples = extractCoalescedEvents(e);
+      let lastPos = topCanvasPos;
+      let stepDirty = null;
+      for (const sample of samples) {
+        lastPos = this.screenToCanvas(sample.clientX, sample.clientY);
+        const res = active.session.moveTo(lastPos.x, lastPos.y);
+        if (res.stepDirtyRect) {
+          stepDirty = unionDirtyRects(stepDirty, res.stepDirtyRect);
+        }
+      }
+      if (stepDirty) {
+        this._syncLiveToolCanvasRect(active.session.getWorkingData(), stepDirty);
+      }
+      this._hoverCanvasPos = lastPos;
+      this.diagnostics.recordPointerEvent('pointermove', e, lastPos, {
+        isDrawing: true,
+        coalescedCount: samples.length,
+        role: 'blur',
+      });
+      this.scheduleRender();
+      return;
+    }
+
+    if (this._liquifySession && e.pointerId === this._liquifySession.pointerId) {
+      const active = this._liquifySession;
+      if (active.sawButtons && typeof e.buttons === 'number' && e.buttons === 0) {
+        const samples = extractCoalescedEvents(e);
+        let stepDirty = null;
+        for (const sample of samples) {
+          if (typeof sample.buttons === 'number' && sample.buttons > 0) {
+            const pos = this.screenToCanvas(sample.clientX, sample.clientY);
+            const res = active.session.moveTo(pos.x, pos.y);
+            if (res.stepDirtyRect) {
+              stepDirty = unionDirtyRects(stepDirty, res.stepDirtyRect);
+            }
+          } else {
+            break;
+          }
+        }
+        if (stepDirty) {
+          this._syncLiveToolCanvasRect(active.session.getWorkingRgba(), stepDirty);
+        }
+        this._commitActiveLiquify('buttons-zero-lift', { keepForTrailingUp: true });
+        this.diagnostics.recordPointerEvent('pointermove', e, topCanvasPos, { isDrawing: false });
+        if (this.showCursorPreview) {
+          this.scheduleRender();
+        }
+        return;
+      }
+      if (typeof e.buttons === 'number' && e.buttons > 0) {
+        active.sawButtons = true;
+      }
+      e.preventDefault();
+      const samples = extractCoalescedEvents(e);
+      let lastPos = topCanvasPos;
+      let stepDirty = null;
+      for (const sample of samples) {
+        lastPos = this.screenToCanvas(sample.clientX, sample.clientY);
+        const res = active.session.moveTo(lastPos.x, lastPos.y);
+        if (res.stepDirtyRect) {
+          stepDirty = unionDirtyRects(stepDirty, res.stepDirtyRect);
+        }
+      }
+      if (stepDirty) {
+        this._syncLiveToolCanvasRect(active.session.getWorkingRgba(), stepDirty);
+      }
+      this._hoverCanvasPos = lastPos;
+      this.diagnostics.recordPointerEvent('pointermove', e, lastPos, {
+        isDrawing: true,
+        coalescedCount: samples.length,
+        role: 'liquify',
+      });
+      this.scheduleRender();
+      return;
+    }
+
+    if (this._shapeDraft && this._shapeDraft.isActive) {
+      if (
+        this._shapeDraft.shapeType !== SHAPE_TYPES.POLYGON &&
+        e.pointerId === this._shapePointerId
+      ) {
+        if (this._shapeSawButtons && typeof e.buttons === 'number' && e.buttons === 0) {
+          this._commitActiveShapeDrag('buttons-zero-lift', null, { keepForTrailingUp: true });
+          this.diagnostics.recordPointerEvent('pointermove', e, topCanvasPos, { isDrawing: false });
+          return;
+        }
+        if (typeof e.buttons === 'number' && e.buttons > 0) {
+          this._shapeSawButtons = true;
+        }
+        e.preventDefault();
+        const samples = extractCoalescedEvents(e);
+        const lastSample = samples[samples.length - 1];
+        const lastPos = this.screenToCanvas(lastSample.clientX, lastSample.clientY);
+        this._hoverCanvasPos = lastPos;
+        this._shapeDraft.pointerMove(lastPos, { constrain: Boolean(e.shiftKey) });
+        this.diagnostics.recordPointerEvent('pointermove', e, lastPos, {
+          isDrawing: true,
+          role: 'shape',
+        });
+        this.scheduleRender();
+        return;
+      }
+
+      if (this._shapeDraft.shapeType === SHAPE_TYPES.POLYGON) {
+        this._shapeDraft.pointerMove(topCanvasPos, {
+          closeRadiusCanvas: this._getPolygonCloseRadiusCanvas(),
+        });
+        this.diagnostics.recordPointerEvent('pointermove', e, topCanvasPos, {
+          isDrawing: true,
+          role: 'shape',
+        });
+        this.scheduleRender();
+        return;
+      }
     }
 
     // Capture has already ended. Never extend a stroke along a hover path.
@@ -2705,6 +4339,58 @@ export class CanvasEngine {
       return;
     }
 
+    if (this._blurSession && e.pointerId === this._blurSession.pointerId) {
+      const canvasPos = this.screenToCanvas(e.clientX, e.clientY);
+      this._hoverCanvasPos = canvasPos;
+      const stepRes = this._blurSession.session.moveTo(canvasPos.x, canvasPos.y);
+      if (stepRes.stepDirtyRect) {
+        this._syncLiveToolCanvasRect(
+          this._blurSession.session.getWorkingData(),
+          stepRes.stepDirtyRect
+        );
+      }
+      this.diagnostics.recordPointerEvent('pointerup', e, canvasPos, {
+        isDrawing: false,
+        role: 'blur',
+      });
+      this._commitActiveBlur('pointerup');
+      return;
+    }
+
+    if (this._liquifySession && e.pointerId === this._liquifySession.pointerId) {
+      const canvasPos = this.screenToCanvas(e.clientX, e.clientY);
+      this._hoverCanvasPos = canvasPos;
+      const stepRes = this._liquifySession.session.moveTo(canvasPos.x, canvasPos.y);
+      if (stepRes.stepDirtyRect) {
+        this._syncLiveToolCanvasRect(
+          this._liquifySession.session.getWorkingRgba(),
+          stepRes.stepDirtyRect
+        );
+      }
+      this.diagnostics.recordPointerEvent('pointerup', e, canvasPos, {
+        isDrawing: false,
+        role: 'liquify',
+      });
+      this._commitActiveLiquify('pointerup');
+      return;
+    }
+
+    if (
+      this._shapeDraft &&
+      this._shapeDraft.isActive &&
+      this._shapeDraft.shapeType !== SHAPE_TYPES.POLYGON &&
+      e.pointerId === this._shapePointerId
+    ) {
+      const canvasPos = this.screenToCanvas(e.clientX, e.clientY);
+      this._hoverCanvasPos = canvasPos;
+      this.diagnostics.recordPointerEvent('pointerup', e, canvasPos, {
+        isDrawing: false,
+        role: 'shape',
+      });
+      this._commitActiveShapeDrag('pointerup', canvasPos, { constrain: Boolean(e.shiftKey) });
+      return;
+    }
+
     const lift = this._pendingPenLift;
     if (lift && e.pointerId === this._activePointerId) {
       if (e.pointerType !== 'pen' || e.timeStamp - lift.timeStamp > PEN_LIFT_WAIT_MS) {
@@ -2788,6 +4474,44 @@ export class CanvasEngine {
       return;
     }
 
+    if (this._blurSession && e.pointerId === this._blurSession.pointerId) {
+      const canvasPos = this.screenToCanvas(e.clientX, e.clientY);
+      this.diagnostics.recordPointerEvent('pointercancel', e, canvasPos, {
+        isDrawing: false,
+        role: 'blur',
+      });
+      this.cancelActiveBlur();
+      this._trackedPointers.delete(e.pointerId);
+      return;
+    }
+
+    if (this._liquifySession && e.pointerId === this._liquifySession.pointerId) {
+      const canvasPos = this.screenToCanvas(e.clientX, e.clientY);
+      this.diagnostics.recordPointerEvent('pointercancel', e, canvasPos, {
+        isDrawing: false,
+        role: 'liquify',
+      });
+      this.cancelActiveLiquify();
+      this._trackedPointers.delete(e.pointerId);
+      return;
+    }
+
+    if (
+      this._shapeDraft &&
+      this._shapeDraft.isActive &&
+      this._shapeDraft.shapeType !== SHAPE_TYPES.POLYGON &&
+      e.pointerId === this._shapePointerId
+    ) {
+      const canvasPos = this.screenToCanvas(e.clientX, e.clientY);
+      this.diagnostics.recordPointerEvent('pointercancel', e, canvasPos, {
+        isDrawing: false,
+        role: 'shape',
+      });
+      this.cancelActiveShape();
+      this._trackedPointers.delete(e.pointerId);
+      return;
+    }
+
     if (!this._activeStroke || e.pointerId !== this._activePointerId) {
       const tracked = this._trackedPointers.get(e.pointerId);
       if (tracked && !tracked.active) {
@@ -2841,6 +4565,41 @@ export class CanvasEngine {
         role: 'transform',
       });
       this._endTransformDrag('lostpointercapture');
+      return;
+    }
+
+    if (this._blurSession && e.pointerId === this._blurSession.pointerId) {
+      const canvasPos = this.screenToCanvas(e.clientX, e.clientY);
+      this.diagnostics.recordPointerEvent('lostpointercapture', e, canvasPos, {
+        isDrawing: false,
+        role: 'blur',
+      });
+      this._commitActiveBlur('lostpointercapture', { keepForTrailingUp: true });
+      return;
+    }
+
+    if (this._liquifySession && e.pointerId === this._liquifySession.pointerId) {
+      const canvasPos = this.screenToCanvas(e.clientX, e.clientY);
+      this.diagnostics.recordPointerEvent('lostpointercapture', e, canvasPos, {
+        isDrawing: false,
+        role: 'liquify',
+      });
+      this._commitActiveLiquify('lostpointercapture', { keepForTrailingUp: true });
+      return;
+    }
+
+    if (
+      this._shapeDraft &&
+      this._shapeDraft.isActive &&
+      this._shapeDraft.shapeType !== SHAPE_TYPES.POLYGON &&
+      e.pointerId === this._shapePointerId
+    ) {
+      const canvasPos = this.screenToCanvas(e.clientX, e.clientY);
+      this.diagnostics.recordPointerEvent('lostpointercapture', e, canvasPos, {
+        isDrawing: false,
+        role: 'shape',
+      });
+      this._commitActiveShapeDrag('lostpointercapture', null, { keepForTrailingUp: true });
       return;
     }
 
@@ -3138,10 +4897,18 @@ export class CanvasEngine {
 
     const activeLayer = this.layerStore.getActiveLayer();
     const activeTransform = this._transformSession;
+    const activeShapeLayerId = this.hasActiveShapeDraft()
+      ? this._shapeLayerId || (activeLayer ? activeLayer.id : null)
+      : null;
     for (const layer of this.layerStore.getLayers()) {
       if (!layer.visible) continue;
       const isActiveDrawing = Boolean(this._activeStroke && activeLayer && layer.id === activeLayer.id);
       const isActiveTransforming = Boolean(activeTransform && layer.id === activeTransform.layerId);
+      const isActiveBlur = Boolean(this._blurSession && layer.id === this._blurSession.layerId);
+      const isActiveLiquify = Boolean(
+        this._liquifySession && layer.id === this._liquifySession.layerId
+      );
+      const isActiveShaping = Boolean(activeShapeLayerId && layer.id === activeShapeLayerId);
       const hasFreshPreview =
         this.showPreviews &&
         layer.previewVisible &&
@@ -3163,7 +4930,9 @@ export class CanvasEngine {
           dst.width,
           dst.height
         );
-      } else if (hasFreshPreview && !isActiveDrawing) {
+      } else if (isActiveBlur || isActiveLiquify) {
+        ctx.drawImage(this.liveToolCanvas, 0, 0);
+      } else if (hasFreshPreview && !isActiveDrawing && !isActiveShaping) {
         // Display-only preview replaces visual presentation without mutating committed/drawing data.
         ctx.drawImage(layer.previewCanvas, 0, 0);
       } else if (isActiveDrawing && this._activeStroke.tool === TOOLS.BRUSH) {
@@ -3210,6 +4979,14 @@ export class CanvasEngine {
         ctx.imageSmoothingEnabled = false;
         ctx.drawImage(t.liftedOverlay, dst.x, dst.y, dst.width, dst.height);
         ctx.restore();
+      } else if (this._liquifySession && activeLayer.id === this._liquifySession.layerId) {
+        const liveMask = new SemanticMaskBuffer(this.layerStore.width, this.layerStore.height);
+        const workingMask = this._liquifySession.session.getWorkingSemanticMask();
+        if (workingMask) {
+          liveMask.data.set(workingMask);
+          liveMask.renderDiagnosticOverlay(this.semanticOverlayCanvas, 115);
+          ctx.drawImage(this.semanticOverlayCanvas, 0, 0);
+        }
       } else {
         activeLayer.semanticMask.renderDiagnosticOverlay(this.semanticOverlayCanvas, 115);
         ctx.drawImage(this.semanticOverlayCanvas, 0, 0);
@@ -3294,16 +5071,30 @@ export class CanvasEngine {
       }
     }
 
+    // Live Shape draft preview in exact canvas->screen viewport coordinates (#196)
+    if (this.hasActiveShapeDraft()) {
+      this._renderShapePreview(ctx, vp, activeLayer, drawX, drawY, drawW, drawH);
+    }
+
     if (
       this.showCursorPreview &&
       this._hoverCanvasPos &&
       !this._panState &&
       !this._spacePressed &&
-      (this.tool === TOOLS.BRUSH || this.tool === TOOLS.ERASER)
+      (this.tool === TOOLS.BRUSH ||
+        this.tool === TOOLS.ERASER ||
+        this.tool === TOOLS.BLUR ||
+        this.tool === TOOLS.LIQUIFY)
     ) {
       const localX = this._hoverCanvasPos.x * vp.zoom + vp.panX;
       const localY = this._hoverCanvasPos.y * vp.zoom + vp.panY;
-      const radius = Math.max(2, (this.brushSize * vp.zoom) / 2);
+      const cursorDiameter =
+        this.tool === TOOLS.BLUR
+          ? this.blurSize
+          : this.tool === TOOLS.LIQUIFY
+            ? this.liquifySize
+            : this.brushSize;
+      const radius = Math.max(2, (cursorDiameter * vp.zoom) / 2);
 
       ctx.save();
       ctx.beginPath();
@@ -3314,7 +5105,14 @@ export class CanvasEngine {
 
       ctx.beginPath();
       ctx.arc(localX, localY, radius, 0, Math.PI * 2);
-      ctx.strokeStyle = this.tool === TOOLS.ERASER ? '#f87171' : '#ffffff';
+      ctx.strokeStyle =
+        this.tool === TOOLS.ERASER
+          ? '#f87171'
+          : this.tool === TOOLS.BLUR
+            ? '#93c5fd'
+            : this.tool === TOOLS.LIQUIFY
+              ? '#c4b5fd'
+              : '#ffffff';
       ctx.lineWidth = 1;
       ctx.stroke();
       ctx.restore();
@@ -3354,6 +5152,15 @@ export class CanvasEngine {
       pressureAffectsSize: this.pressureAffectsSize,
       fillTolerance: this.fillTolerance,
       fillContiguous: this.fillContiguous,
+      shapeType: this.shapeType,
+      shapePaintMode: this.shapePaintMode,
+      shapeStrokeWidth: this.shapeStrokeWidth,
+      shapeStrokeColor: this.shapeStrokeColor,
+      hasActiveShapeDraft: this.hasActiveShapeDraft(),
+      blurSize: this.blurSize,
+      blurStrength: this.blurStrength,
+      liquifySize: this.liquifySize,
+      liquifyStrength: this.liquifyStrength,
       showPreviews: this.showPreviews,
       showSemanticOverlay: this.showSemanticOverlay,
       documentEpoch: this.layerStore.documentEpoch,
@@ -3369,7 +5176,12 @@ export class CanvasEngine {
       layers: this.layerStore.getLayerSummaries(),
       viewport: { ...this.viewport },
       history: this.history.getState(),
-      isDrawing: Boolean(this._activeStroke),
+      isDrawing: Boolean(
+        this._activeStroke ||
+          this._blurSession ||
+          this._liquifySession ||
+          this.hasActiveShapeDraft()
+      ),
       transform: this.getTransformState(),
       transformHoverHit: this._transformHoverHit,
     };
@@ -3410,6 +5222,7 @@ export class CanvasEngine {
     this.displayCanvas.removeEventListener('pointercancel', this._onPointerCancel);
     this.displayCanvas.removeEventListener('lostpointercapture', this._onLostPointerCapture);
     this.displayCanvas.removeEventListener('pointerleave', this._onPointerLeave);
+    this.displayCanvas.removeEventListener('dblclick', this._onDblClick);
     this.displayCanvas.removeEventListener('wheel', this._onWheel);
     this.displayCanvas.removeEventListener('gesturestart', this._onGesture);
     this.displayCanvas.removeEventListener('gesturechange', this._onGesture);
@@ -3418,6 +5231,7 @@ export class CanvasEngine {
     if (typeof window !== 'undefined') {
       window.removeEventListener('pointerup', this._onPointerUp);
       window.removeEventListener('pointercancel', this._onPointerCancel);
+      window.removeEventListener('keydown', this._onKeyDown);
       window.removeEventListener('blur', this._onWindowBlur);
       window.removeEventListener('resize', this._onWindowResize);
     }
