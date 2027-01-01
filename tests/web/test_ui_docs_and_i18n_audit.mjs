@@ -7,12 +7,17 @@
  *    CSS (`web/styles.css`, `web/src/**\/*.css`), `web/manifest.webmanifest`, and
  *    ALL JS runtime string/template literals across `web/src/**\/*.js`.
  * 2. Zero stale references to removed controls (`#btn-toggle-chrome`,
- *    `#btn-toggle-sidebar`, `#btn-restore-ui`, `Hide All Panels`,
- *    `Toggle Studio Panels`, removed canvas status bar, etc.) across
- *    `web/index.html`, `web/help.html`, `web/styles.css`, and `web/src/`.
+ *    `#btn-toggle-sidebar`, `#btn-restore-ui`, `#btn-clear`, `#btn-lasso-clear`,
+ *    `#btn-lasso-delete`, `Clear Layer`, `Paint & Palette`, `Clear Selection`,
+ *    `All Panels`, `Hide All Panels`, `Toggle Studio Panels`, removed canvas
+ *    status bar, etc.) across `web/index.html`, `web/help.html`,
+ *    `web/styles.css`, and `web/src/`.
  * 3. `web/help.html` accurately documents current `main` UI controls, tools,
- *    Studio tabs, Generation Strength, Interior Translucency, Project Library,
- *    Import/Export Project, Google Sans Flex/Code fonts, and white theme tokens.
+ *    Studio tabs, list `+` add buttons, Layers `≡` drag-reorder handle,
+ *    Eraser selection deletion, Preview Mode (A/B/C), Generation Strength,
+ *    Interior Translucency, Synthesis Mode, Small-Region Detail, Project
+ *    Library, Import/Export Project, Google Sans Flex/Code fonts, and white
+ *    theme tokens.
  * 4. Every relative `<script>`, `<link>`, `<a href>`, and `<img src>` asset and
  *    `#fragment` anchor referenced in `web/index.html` and `web/help.html`
  *    exists on disk (with exact filename case match) and has zero duplicate IDs.
@@ -600,6 +605,12 @@ test('Zero stale references to removed panel-toggle controls, status bar, or obs
     'btn-restore-ui',
     '#btn-lasso-clear',
     'btn-lasso-clear',
+    '#btn-lasso-delete',
+    'btn-lasso-delete',
+    'Clear Selection',
+    'Paint & Palette',
+    'Paint &amp; Palette',
+    'All Panels',
     'Hide All Panels',
     'Toggle Studio Panels',
     'Canvas Focus Mode',
@@ -610,6 +621,7 @@ test('Zero stale references to removed panel-toggle controls, status bar, or obs
     'AI Generate &amp; Server',
     'GPU Server & Generation',
   ];
+  const standaloneBtnClearRe = /(?<![A-Za-z0-9_-])btn-clear(?![A-Za-z0-9_-])/i;
 
   const auditTargets = [
     INDEX_HTML_PATH,
@@ -630,6 +642,9 @@ test('Zero stale references to removed panel-toggle controls, status bar, or obs
           hits.push(`[${term}] ${rel}:${idx + 1}: ${lineText.trim()}`);
         }
       }
+      if (standaloneBtnClearRe.test(lineText)) {
+        hits.push(`[btn-clear] ${rel}:${idx + 1}: ${lineText.trim()}`);
+      }
     });
   }
   assert.deepEqual(
@@ -642,6 +657,9 @@ test('Zero stale references to removed panel-toggle controls, status bar, or obs
   const htmlForbidden = [
     '<kbd>Tab</kbd>',
     'status bar',
+    'Clear Layer',
+    'trash icon',
+    'trash button',
     'Save Project',
     'Load Project',
     'New Canvas',
@@ -670,18 +688,20 @@ test('Zero stale references to removed panel-toggle controls, status bar, or obs
 // 4. web/help.html Accuracy, Font Imports, & Clean White Theme Parity
 // =============================================================================
 
-test('web/help.html documents current main tools, Studio tabs, Generation Strength, Interior Translucency, Project Library, fonts, and white theme', () => {
+test('web/help.html documents current main tools, Studio tabs, list add buttons, layer drag handle, generation modes, Project Library, fonts, and white theme with zero stale control references', () => {
   const indexHtml = readText(INDEX_HTML_PATH);
   const helpHtml = readText(HELP_HTML_PATH);
   const stylesCss = readText(STYLES_CSS_PATH);
+  const visibleHelp = stripHtmlComments(helpHtml);
+  const visibleHelpLower = visibleHelp.toLowerCase();
 
-  // Required current UI topics on main (PRs #110, #112, #116, #117, #118, #122, #125)
+  // Required current UI topics on main (PRs #110–#147)
   const requiredHelpTopics = [
     // Project Library & renamed Import/Export Project (#117)
     'Project Library',
     'Import Project',
     'Export Project',
-    // Current tools
+    // Current tools & selection workflows (#130, #147)
     'Brush',
     'Eraser',
     'Paint Bucket',
@@ -689,26 +709,40 @@ test('web/help.html documents current main tools, Studio tabs, Generation Streng
     'Rectangular Marquee',
     'Move / Transform',
     'Selection Delete',
-    // Studio tabs
+    'click the <strong>Eraser</strong> button',
+    'without dragging to deselect',
+    // Studio tabs (#143)
     '<strong>Palette Tab</strong>',
-    'Layers',
-    'Global Prompt',
-    'Server',
+    'Layers Tab',
+    'Global Prompt Tab',
+    'Server Tab',
     'Save &amp; Export',
-    // Object colors (#133)
+    // Object colors (#133), list '+' add buttons (#145), & layer drag-reorder handle (#141)
     'Object colors',
     '+ Add Color',
-    // Generation & Material features (#74, #77, #79, #108)
+    '<strong>+</strong> button below the material list',
+    '<strong>+</strong> button below the layer list',
+    '<code>≡</code> handle on the left of each layer row',
+    'arrow key',
+    // Generation & Material features (#74, #76, #77, #79, #86, #108 / PRs #122, #136, #140)
     'Preview Mode',
     '5s Interval (A)',
     'Low-Latency SDXL (B)',
     'StreamDiffusion Live (C)',
+    'pen-up',
     'Generation Strength',
     'Interior Translucency',
     'Preserve (Opaque / Input Alpha)',
     'Auto (Lace &amp; Glass by Material)',
     'Lace Mesh (Openwork)',
     'Tinted Glass (Translucent)',
+    'Synthesis Mode',
+    'Standard (Regional)',
+    'Layout-Guided Objects',
+    'Small-Region Detail',
+    'Off',
+    'Auto (Small Masks)',
+    'Force (All Masks)',
     'Material Reference',
     'Style Reference',
   ];
@@ -717,6 +751,46 @@ test('web/help.html documents current main tools, Studio tabs, Generation Streng
     assert.ok(
       helpHtml.includes(topic),
       `web/help.html must document current UI feature/control: "${topic}"`
+    );
+  }
+
+  // Live parity check: every Studio Dock tab title in web/index.html is documented in web/help.html
+  const dockTabTitles = Array.from(
+    indexHtml.matchAll(/class="studio-dock-btn[^"]*"[^>]*data-tooltip-title="([^"]+)"/g),
+    (m) => m[1]
+  );
+  assert.deepEqual(
+    dockTabTitles,
+    ['Palette', 'Layers', 'Server', 'Global Prompt', 'Save & Export'],
+    'Studio Dock tabs in web/index.html must match the 5 current tabs'
+  );
+  for (const tabTitle of dockTabTitles) {
+    const escaped = tabTitle.replace(/&/g, '&amp;');
+    assert.ok(
+      helpHtml.includes(tabTitle) || helpHtml.includes(escaped),
+      `web/help.html must document Studio Dock tab "${tabTitle}"`
+    );
+  }
+
+  // Explicit zero-stale-references check on web/help.html for removed controls
+  const forbiddenHelpRefs = [
+    'Clear Layer',
+    'Paint & Palette',
+    'Paint &amp; Palette',
+    'Clear Selection',
+    'All Panels',
+    'Hide All Panels',
+    'trash icon',
+    'trash button',
+    'btn-clear',
+    'btn-lasso-clear',
+    'btn-lasso-delete',
+  ];
+  for (const stale of forbiddenHelpRefs) {
+    assert.equal(
+      visibleHelpLower.includes(stale.toLowerCase()),
+      false,
+      `web/help.html must not contain stale reference to removed control "${stale}"`
     );
   }
 
