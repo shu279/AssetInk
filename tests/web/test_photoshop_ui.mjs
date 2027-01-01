@@ -578,11 +578,9 @@ async function withMockStudioApp({ width = 1069, height = 744, dpr = 2 } = {}, f
 // 1. Compact SVG Icons & Rich Tooltip Metadata Coverage
 // =============================================================================
 
-test('All primary topbar, tool-rail, studio-dock, and extension icon buttons carry SVG icons and rich tooltip metadata', async () => {
+test('Topbar, tool-rail, studio-dock, and extension buttons with hints carry SVG icons and rich tooltip metadata', async () => {
   await withMockStudioApp({ width: 1440, height: 900 }, async ({ doc }) => {
     const iconButtonIds = [
-      'btn-undo',
-      'btn-redo',
       'btn-transform-cancel',
       'btn-transform-apply',
       'btn-zoom-fit',
@@ -794,18 +792,24 @@ test('The toolbar shows only the current layer name, including after edits and r
 // 2. Undo/Redo controls
 // =============================================================================
 
-test('Undo and Redo show arrows without history counts and stay in sync with edits', async () => {
-  await withMockStudioApp({ width: 1069, height: 744 }, async ({ app, doc }) => {
+test('Undo and Redo show arrows without counts or tooltips and stay in sync with edits', async () => {
+  await withMockStudioApp({ width: 1069, height: 744 }, async ({ app, doc, win }) => {
     const undo = doc.getElementById('btn-undo');
     const redo = doc.getElementById('btn-redo');
     function checkButtons(canUndo, canRedo) {
       assert.equal(undo.disabled, !canUndo);
       assert.equal(redo.disabled, !canRedo);
-      for (const [button, title] of [[undo, 'Undo'], [redo, 'Redo']]) {
+      for (const [button, label] of [[undo, 'Undo (⌘Z)'], [redo, 'Redo (⇧⌘Z)']]) {
         assert.ok(button.querySelector('svg'));
         assert.equal(button.querySelector('.icon-count-badge'), null);
         assert.equal(button.textContent.trim(), '');
-        assert.equal(button.getAttribute('data-tooltip-title'), title);
+        assert.equal(button.getAttribute('aria-label'), label);
+        for (const attr of ['title', 'data-tooltip-title', 'data-tooltip-desc', 'data-tooltip-disabled-desc', 'data-tooltip-shortcut']) {
+          assert.equal(button.getAttribute(attr), null);
+        }
+        button.dispatchEvent({ type: 'pointerover', target: button, bubbles: true });
+        if (!button.disabled) button.focus();
+        assert.equal(app.tooltip.isVisible(), false);
       }
     }
 
@@ -815,9 +819,9 @@ test('Undo and Redo show arrows without history counts and stay in sync with edi
     checkButtons(true, false);
     undo.click();
     checkButtons(true, true);
-    undo.click();
+    win.dispatchKeyDown({ key: 'z', metaKey: true });
     checkButtons(false, true);
-    redo.click();
+    win.dispatchKeyDown({ key: 'Z', metaKey: true, shiftKey: true });
     checkButtons(true, true);
     redo.click();
     checkButtons(true, false);
@@ -864,11 +868,11 @@ test('Hovering and focusing icons displays #ui-tooltip with title, desc, shortcu
     assert.ok(clampedLeft >= 8 && clampedLeft + 220 <= 768 - 8, `Tooltip left (${clampedLeft}) clamped inside 768px viewport`);
     assert.ok(clampedTop >= 8 && clampedTop + 56 <= 600 - 8, `Tooltip top (${clampedTop}) clamped inside 600px viewport`);
 
-    // 3. Hovering a DISABLED icon button (#btn-undo) via pointermove on its parent still explains the icon + disabled reason!
-    const btnUndo = doc.getElementById('btn-undo');
-    assert.equal(btnUndo.disabled, true);
-    btnUndo._rect = { left: 260, top: 6, width: 28, height: 28, right: 288, bottom: 34 };
-    const actionsGroup = btnUndo.parentNode;
+    // 3. Disabled Stop Generation still explains why it is unavailable on parent pointermove.
+    const stop = doc.getElementById('editor-btn-topbar-stop');
+    assert.equal(stop.disabled, true);
+    stop._rect = { left: 260, top: 6, width: 28, height: 28, right: 288, bottom: 34 };
+    const actionsGroup = stop.parentNode;
     actionsGroup.dispatchEvent({
       type: 'pointermove',
       target: actionsGroup,
@@ -877,9 +881,9 @@ test('Hovering and focusing icons displays #ui-tooltip with title, desc, shortcu
       bubbles: true,
     });
     assert.equal(app.tooltip.isVisible(), true);
-    assert.equal(tipTitle.textContent, 'Undo');
-    assert.equal(tipShortcut.textContent, '⌘Z');
-    assert.match(tipDesc.textContent, /No undo history/i);
+    assert.equal(tipTitle.textContent, 'Stop Generation');
+    assert.equal(tipShortcut.classList.contains('is-hidden'), true);
+    assert.match(tipDesc.textContent, /No active generation jobs/i);
 
     // 4. Escape hides tooltip cleanly
     win.dispatchKeyDown({ key: 'Escape' });
