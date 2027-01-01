@@ -91,11 +91,16 @@ from server.inference.regional import composite_regional_rgb
 from server.inference import scene_cohesion as _scene_cohesion_mod
 from server.inference.scene_cohesion import (
     CLIP_MAX_TOKENS,
+    SDXL_ROI_MIN_SIDE,
+    SDXL_ROI_MULTIPLE,
     SceneCohesionPlan,
     SceneLightingProfile,
     SceneObjectInput,
     build_scene_cohesion_plan,
+    composite_roi_patch_into_canvas,
+    downsample_roi_patch_from_sdxl,
     extract_global_reference_cue,
+    upscale_roi_patch_for_sdxl,
 )
 from server.png_codec import RgbaImage
 
@@ -1924,24 +1929,8 @@ def _paste_rgba_crop_with_mask(
     crop_box: tuple[int, int, int, int],
     full_lasso_mask: bytes,
 ) -> RgbaImage:
-    """Paste `crop_out` back into `base` strictly where `full_lasso_mask > 0`."""
-    cx0, cy0, cx1, cy1 = crop_box
-    cw = cx1 - cx0
-    w = base.width
-    out = bytearray(base.pixels)
-    cpx = crop_out.pixels
-    for y in range(cy0, cy1):
-        row = y * w
-        dy = y - cy0
-        crow = dy * cw
-        for x in range(cx0, cx1):
-            idx = row + x
-            if full_lasso_mask[idx] == 0:
-                continue
-            c_off = (crow + (x - cx0)) * 4
-            d_off = idx * 4
-            out[d_off : d_off + 4] = cpx[c_off : c_off + 4]
-    return RgbaImage(width=w, height=base.height, pixels=bytes(out))
+    """Paste `crop_out` back into `base` strictly where `full_lasso_mask > 0` with zero alpha drift."""
+    return composite_roi_patch_into_canvas(base, crop_out, crop_box, full_lasso_mask)
 
 
 # ---------------------------------------------------------------------------
@@ -2149,10 +2138,19 @@ def _run_lasso_context_sweep(
                 crop_masks[oid] = cmask
                 crop_bboxes[oid] = cbox
 
-        res_crop = runner.render_scene(
+        upscaled_roi = upscale_roi_patch_for_sdxl(
             crop_seed,
-            crop_masks,
-            crop_bboxes,
+            crop_masks=crop_masks,
+            crop_bboxes=crop_bboxes,
+            region_mask_weights=crop_lasso,
+            preserve_outside_image=crop_preserve,
+        )
+        roi_plan = upscaled_roi.plan
+
+        res_crop = runner.render_scene(
+            upscaled_roi.image,
+            upscaled_roi.masks,
+            upscaled_roi.bboxes,
             plan_sweep,
             seed=seed,
             steps=sweep_steps,
@@ -2160,11 +2158,14 @@ def _run_lasso_context_sweep(
             guidance_scale=guidance_scale,
             mode="finish",
             global_reference=None,
-            region_mask_weights=crop_lasso,
-            preserve_outside_image=crop_preserve,
+            region_mask_weights=upscaled_roi.region_mask_weights,
+            preserve_outside_image=upscaled_roi.preserve_outside_image,
             lighting_prior_strength=lighting_prior_strength,
         )
-        full_out = _paste_rgba_crop_with_mask(base_scene, res_crop.image, crop_box, lasso_mask)
+        downsampled_crop = downsample_roi_patch_from_sdxl(res_crop.image, roi_plan)
+        full_out = composite_roi_patch_into_canvas(
+            base_scene, downsampled_crop, crop_box, lasso_mask
+        )
         cropped_images[(m_px, s_val)] = full_out
 
         outside_changed = count_changed_outside_mask(base_scene, full_out, lasso_mask)
@@ -2190,6 +2191,10 @@ def _run_lasso_context_sweep(
                 "strength": s_val,
                 "crop_box": list(crop_box),
                 "crop_size": [cw, ch],
+                "upscaled_content_size": [roi_plan.upscaled_w, roi_plan.upscaled_h],
+                "sdxl_input_size": [roi_plan.sdxl_w, roi_plan.sdxl_h],
+                "roi_upscale_factor": round(roi_plan.scale_x, 4),
+                "roi_upscale_plan": roi_plan.to_dict(),
                 "output_png": art["path"],
                 "output_sha256": art["sha256"],
                 "outside_lasso_changed_pixels": outside_changed,
@@ -2268,6 +2273,13 @@ def _run_lasso_context_sweep(
         "contact_sheet_png": sheet_art,
         "all_cropped_outside_lasso_zero": bool(max_outside_changed == 0),
         "max_outside_lasso_changed_pixels": max_outside_changed,
+        "all_cropped_sdxl_friendly": all(
+            c["sdxl_input_size"][0] >= SDXL_ROI_MIN_SIDE
+            and c["sdxl_input_size"][1] >= SDXL_ROI_MIN_SIDE
+            and c["sdxl_input_size"][0] % SDXL_ROI_MULTIPLE == 0
+            and c["sdxl_input_size"][1] % SDXL_ROI_MULTIPLE == 0
+            for c in cropped_conditions
+        ),
         "full_bottle_conditions": full_conditions,
         "cropped_lasso_conditions": cropped_conditions,
     }
@@ -2729,6 +2741,9 @@ def run_scene_lighting_cohesion_comparison(
         invariants["lasso_context_sweep_all_zero_outside"] = sweep_result[
             "all_cropped_outside_lasso_zero"
         ]
+        invariants["lasso_context_sweep_all_sdxl_friendly"] = sweep_result[
+            "all_cropped_sdxl_friendly"
+        ]
 
     execution_mode = "dry_run" if runner.backend_name == "stub" else "gpu_diffusers"
     manifest: dict[str, Any] = {
@@ -2831,21 +2846,23 @@ def run_scene_lighting_cohesion_comparison(
                 "",
                 f"- **Contact Sheet**: `{sweep_result['contact_sheet_png']['path']}` (`sha256={sweep_result['contact_sheet_png']['sha256'][:12]}...`)",
                 f"- **All Cropped Outside-Lasso == 0 px**: `{sweep_result['all_cropped_outside_lasso_zero']}` (`max={sweep_result['max_outside_lasso_changed_pixels']}`)",
+                f"- **All Cropped ROI Upscaled to SDXL-Friendly >= {SDXL_ROI_MIN_SIDE}px (x{SDXL_ROI_MULTIPLE})**: `{sweep_result['all_cropped_sdxl_friendly']}`",
                 "",
-                "| Condition | Axis | Margin (px) | Strength | Outside Diff (px) | Vs Full L1 | Mean Min-Luma Drop | Max Min-Luma Drop | Max Adj Grad |",
-                "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+                "| Condition | Axis | Margin (px) | SDXL Input | Strength | Outside Diff (px) | Vs Full L1 | Mean Min-Luma Drop | Max Min-Luma Drop | Max Adj Grad |",
+                "| --- | --- | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: |",
             ]
         )
         for rec in sweep_result["full_bottle_conditions"]:
             bm = rec["banding_metrics"]
             summary_lines.append(
-                f"| `{rec['condition_id']}` | `full` | `-` | {rec['strength']:.2f} | `0` | `0.000` | "
+                f"| `{rec['condition_id']}` | `full` | `-` | `{fixture.size}x{fixture.size}` | {rec['strength']:.2f} | `0` | `0.000` | "
                 f"{bm['mean_min_luma_drop']:.2f} | {bm['max_min_luma_drop']:.2f} | {bm['max_adjacent_luma_grad']:.2f} |"
             )
         for rec in sweep_result["cropped_lasso_conditions"]:
             bm = rec["banding_metrics"]
+            sdxl_sz = f"{rec['sdxl_input_size'][0]}x{rec['sdxl_input_size'][1]}"
             summary_lines.append(
-                f"| `{rec['condition_id']}` | `{rec['sweep_axis']}` | {rec['context_margin_px']} | {rec['strength']:.2f} | "
+                f"| `{rec['condition_id']}` | `{rec['sweep_axis']}` | {rec['context_margin_px']} | `{sdxl_sz}` | {rec['strength']:.2f} | "
                 f"`{rec['outside_lasso_changed_pixels']}` | {rec['vs_full_bottle_inside_l1']:.3f} | "
                 f"{bm['mean_min_luma_drop']:.2f} | {bm['max_min_luma_drop']:.2f} | {bm['max_adjacent_luma_grad']:.2f} |"
             )

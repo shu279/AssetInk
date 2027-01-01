@@ -25,17 +25,29 @@ Replaces per-material reference images with unified scene conditioning inferred 
    - Guarantees every compiled prompt stays within CLIP's 77-token budget via deterministic
      token estimation and priority-ordered budget fitting.
 
-Zero external dependencies (Python 3.12 stdlib only).
+Zero external dependencies (Python 3.12 stdlib only; optional NumPy & Pillow
+acceleration with strict 0-LSB NumPy/stdlib parity).
 """
 
 from __future__ import annotations
 
+import array
 from dataclasses import dataclass
 import hashlib
 import math
 import re
 import unicodedata
 from typing import Any, Callable, Mapping, Sequence
+
+try:
+    import numpy as _NP  # type: ignore[import-not-found]
+except ImportError:
+    _NP = None
+
+try:
+    from PIL import Image as _PIL_IMAGE  # type: ignore[import-not-found]
+except ImportError:
+    _PIL_IMAGE = None
 
 from server.inference.prompt_i18n import (
     contains_japanese,
@@ -50,6 +62,20 @@ CLIP_MAX_CONTENT_TOKENS = CLIP_MAX_TOKENS - CLIP_SPECIAL_TOKENS
 MAX_GLOBAL_STYLE_REFERENCE_WEIGHT = 0.42
 MAX_GLOBAL_TEXTURE_REFERENCE_WEIGHT = 0.55
 MAX_GLOBAL_PATTERN_REFERENCE_WEIGHT = 0.65
+
+SDXL_ROI_MIN_SIDE = 512
+SDXL_ROI_TARGET_LONG_SIDE = 512
+SDXL_ROI_MAX_LONG_SIDE = 768
+SDXL_ROI_MULTIPLE = 64
+VALID_ROI_RESAMPLE_MODES: tuple[str, ...] = ("auto", "lanczos", "bilinear", "stdlib")
+
+
+def scene_cohesion_backends() -> dict[str, bool]:
+    """Report which optional acceleration backends are available."""
+    return {
+        "numpy": _NP is not None,
+        "pillow": _PIL_IMAGE is not None,
+    }
 
 VALID_LIGHT_DIRECTIONS: tuple[str, ...] = (
     "left",
@@ -1732,6 +1758,262 @@ def parse_scene_lighting_profile(
     )
 
 
+def _apply_directional_lighting_sketch_hint_numpy(
+    rgb_bytes: bytes,
+    width: int,
+    height: int,
+    masks: Mapping[str, bytes],
+    bboxes: Mapping[str, tuple[int, int, int, int]],
+    direction: str,
+    lx: float,
+    ly: float,
+    apply_dir: bool,
+    luma_amp: float,
+    temp_r: float,
+    temp_g: float,
+    temp_b: float,
+) -> bytes:
+    assert _NP is not None
+    total_pixels = width * height
+    src_arr = _NP.frombuffer(rgb_bytes, dtype=_NP.uint8).reshape(height, width, 3)
+    out_arr = src_arr.copy()
+    has_lateral = abs(lx) > 0.25
+
+    for oid, mask in masks.items():
+        if not mask:
+            continue
+        if len(mask) != total_pixels:
+            raise ValueError(
+                f"mask for {oid!r} has length {len(mask)}, expected {total_pixels}"
+            )
+        m2d = _NP.frombuffer(mask, dtype=_NP.uint8).reshape(height, width)
+
+        bbox = bboxes.get(oid)
+        if bbox is not None:
+            bx0 = max(0, int(bbox[0]))
+            by0 = max(0, int(bbox[1]))
+            bx1 = min(width, int(bbox[2]))
+            by1 = min(height, int(bbox[3]))
+        else:
+            ys, xs = _NP.nonzero(m2d)
+            if ys.size == 0:
+                continue
+            bx0 = int(xs.min())
+            bx1 = int(xs.max()) + 1
+            by0 = int(ys.min())
+            by1 = int(ys.max()) + 1
+
+        if bx1 <= bx0 or by1 <= by0:
+            continue
+
+        m_roi = m2d[by0:by1, bx0:bx1]
+        active = m_roi > 0
+        if not _NP.any(active):
+            continue
+
+        bw = float(bx1 - bx0)
+        bh = float(by1 - by0)
+        aspect = bh / bw
+        narrow_blend = min(1.0, max(0.0, (aspect - 1.25) / 0.75))
+        obj_luma_amp = luma_amp * (1.0 - 0.14 * narrow_blend)
+        shadow_lift = 0.11 * narrow_blend
+        bounce_amp = 0.08 * narrow_blend if has_lateral else 0.0
+        luma_floor_ratio = 0.58 + 0.18 * narrow_blend
+
+        nx_row = (((_NP.arange(bx0, bx1, dtype=_NP.float64) - float(bx0)) + 0.5) / bw) * 2.0 - 1.0
+        ny_col = (((_NP.arange(by0, by1, dtype=_NP.float64) - float(by0)) + 0.5) / bh) * 2.0 - 1.0
+        nx = nx_row[None, :]
+        ny = ny_col[:, None]
+
+        if apply_dir:
+            if direction == "back":
+                radial = _NP.hypot(nx, ny)
+                dir_proj = _NP.clip((radial - 0.58) * 1.35 + ny * ly * 0.4, -1.0, 1.0)
+                luma_proj = dir_proj
+            elif direction == "front":
+                radial = _NP.hypot(nx, ny)
+                dir_proj = _NP.clip(0.55 - radial * 0.75, -1.0, 1.0)
+                luma_proj = dir_proj
+            else:
+                raw_proj = _NP.clip(nx * lx + ny * ly, -1.0, 1.0)
+                dir_proj = raw_proj
+                one_minus = 1.0 - raw_proj
+                luma_proj = raw_proj + shadow_lift * (one_minus * one_minus)
+                if bounce_amp > 0.0:
+                    luma_proj = _NP.minimum(1.0, luma_proj + bounce_amp * (1.0 - nx * nx))
+            temp_weight = 0.35 + 0.60 * (0.5 + 0.5 * dir_proj)
+        else:
+            luma_proj = _NP.zeros((by1 - by0, bx1 - bx0), dtype=_NP.float64)
+            temp_weight = _NP.full((by1 - by0, bx1 - bx0), 0.65, dtype=_NP.float64)
+
+        luma_delta = obj_luma_amp * luma_proj
+        dr = luma_delta + temp_r * temp_weight
+        dg = luma_delta + temp_g * temp_weight
+        db = luma_delta + temp_b * temp_weight
+
+        roi_src = src_arr[by0:by1, bx0:bx1, :]
+        sr = roi_src[:, :, 0].astype(_NP.float64)
+        sg = roi_src[:, :, 1].astype(_NP.float64)
+        sb = roi_src[:, :, 2].astype(_NP.float64)
+
+        # Hue-preserving interior luminance floor prevents shadow crush / vertical clefts.
+        src_luma = (0.299 * sr + 0.587 * sg) + 0.114 * sb
+        cand_luma = (0.299 * (sr + dr) + 0.587 * (sg + dg)) + 0.114 * (sb + db)
+        luma_floor = src_luma * luma_floor_ratio
+        lift = luma_floor - cand_luma
+        need_lift = lift > 0.0
+        if _NP.any(need_lift):
+            dr = _NP.where(need_lift, dr + lift, dr)
+            dg = _NP.where(need_lift, dg + lift, dg)
+            db = _NP.where(need_lift, db + lift, db)
+
+        is_full = m_roi == 255
+        if not _NP.all(is_full[active]):
+            scale = m_roi.astype(_NP.float64) / 255.0
+            dr = _NP.where(is_full, dr, dr * scale)
+            dg = _NP.where(is_full, dg, dg * scale)
+            db = _NP.where(is_full, db, db * scale)
+
+        nr = _NP.clip(_NP.rint(sr + dr).astype(_NP.int64), 0, 255).astype(_NP.uint8)
+        ng = _NP.clip(_NP.rint(sg + dg).astype(_NP.int64), 0, 255).astype(_NP.uint8)
+        nb = _NP.clip(_NP.rint(sb + db).astype(_NP.int64), 0, 255).astype(_NP.uint8)
+
+        roi_out = out_arr[by0:by1, bx0:bx1, :]
+        roi_out[:, :, 0] = _NP.where(active, nr, roi_out[:, :, 0])
+        roi_out[:, :, 1] = _NP.where(active, ng, roi_out[:, :, 1])
+        roi_out[:, :, 2] = _NP.where(active, nb, roi_out[:, :, 2])
+
+    return out_arr.tobytes()
+
+
+def _apply_directional_lighting_sketch_hint_stdlib(
+    rgb_bytes: bytes,
+    width: int,
+    height: int,
+    masks: Mapping[str, bytes],
+    bboxes: Mapping[str, tuple[int, int, int, int]],
+    direction: str,
+    lx: float,
+    ly: float,
+    apply_dir: bool,
+    luma_amp: float,
+    temp_r: float,
+    temp_g: float,
+    temp_b: float,
+) -> bytes:
+    total_pixels = width * height
+    out = bytearray(rgb_bytes)
+    has_lateral = abs(lx) > 0.25
+
+    for oid, mask in masks.items():
+        if not mask:
+            continue
+        if len(mask) != total_pixels:
+            raise ValueError(
+                f"mask for {oid!r} has length {len(mask)}, expected {total_pixels}"
+            )
+
+        bbox = bboxes.get(oid)
+        if bbox is not None:
+            bx0 = max(0, int(bbox[0]))
+            by0 = max(0, int(bbox[1]))
+            bx1 = min(width, int(bbox[2]))
+            by1 = min(height, int(bbox[3]))
+        else:
+            bx0, by0, bx1, by1 = width, height, 0, 0
+            for yy in range(height):
+                row_off = yy * width
+                for xx in range(width):
+                    if mask[row_off + xx] > 0:
+                        if xx < bx0:
+                            bx0 = xx
+                        if yy < by0:
+                            by0 = yy
+                        if xx + 1 > bx1:
+                            bx1 = xx + 1
+                        if yy + 1 > by1:
+                            by1 = yy + 1
+
+        if bx1 <= bx0 or by1 <= by0:
+            continue
+
+        bw = float(bx1 - bx0)
+        bh = float(by1 - by0)
+        aspect = bh / bw
+        # Smooth C-infinity cylindrical shading + ambient dome bounce + interior luma floor
+        # for narrow/tall objects (e.g. slender glass bottles) so they avoid a vertical cleft.
+        narrow_blend = min(1.0, max(0.0, (aspect - 1.25) / 0.75))
+        obj_luma_amp = luma_amp * (1.0 - 0.14 * narrow_blend)
+        shadow_lift = 0.11 * narrow_blend
+        bounce_amp = 0.08 * narrow_blend if has_lateral else 0.0
+        luma_floor_ratio = 0.58 + 0.18 * narrow_blend
+
+        for y in range(by0, by1):
+            row_off = y * width
+            ny = (((float(y) - float(by0)) + 0.5) / bh) * 2.0 - 1.0
+            for x in range(bx0, bx1):
+                idx = row_off + x
+                mv = mask[idx]
+                if mv == 0:
+                    continue
+
+                nx = (((float(x) - float(bx0)) + 0.5) / bw) * 2.0 - 1.0
+                if apply_dir:
+                    if direction == "back":
+                        radial = math.hypot(nx, ny)
+                        dir_proj = max(-1.0, min(1.0, (radial - 0.58) * 1.35 + ny * ly * 0.4))
+                        luma_proj = dir_proj
+                    elif direction == "front":
+                        radial = math.hypot(nx, ny)
+                        dir_proj = max(-1.0, min(1.0, 0.55 - radial * 0.75))
+                        luma_proj = dir_proj
+                    else:
+                        raw_proj = max(-1.0, min(1.0, nx * lx + ny * ly))
+                        dir_proj = raw_proj
+                        one_minus = 1.0 - raw_proj
+                        luma_proj = raw_proj + shadow_lift * (one_minus * one_minus)
+                        if bounce_amp > 0.0:
+                            luma_proj = min(1.0, luma_proj + bounce_amp * (1.0 - nx * nx))
+                    temp_weight = 0.35 + 0.60 * (0.5 + 0.5 * dir_proj)
+                else:
+                    luma_proj = 0.0
+                    temp_weight = 0.65
+
+                luma_delta = obj_luma_amp * luma_proj
+                dr = luma_delta + temp_r * temp_weight
+                dg = luma_delta + temp_g * temp_weight
+                db = luma_delta + temp_b * temp_weight
+
+                off3 = idx * 3
+                sr = float(rgb_bytes[off3])
+                sg = float(rgb_bytes[off3 + 1])
+                sb = float(rgb_bytes[off3 + 2])
+
+                src_luma = (0.299 * sr + 0.587 * sg) + 0.114 * sb
+                cand_luma = (0.299 * (sr + dr) + 0.587 * (sg + dg)) + 0.114 * (sb + db)
+                luma_floor = src_luma * luma_floor_ratio
+                lift = luma_floor - cand_luma
+                if lift > 0.0:
+                    dr += lift
+                    dg += lift
+                    db += lift
+
+                if mv != 255:
+                    scale = float(mv) / 255.0
+                    dr *= scale
+                    dg *= scale
+                    db *= scale
+
+                nr = int(round(sr + dr))
+                ng = int(round(sg + dg))
+                nb = int(round(sb + db))
+                out[off3] = 0 if nr < 0 else (255 if nr > 255 else nr)
+                out[off3 + 1] = 0 if ng < 0 else (255 if ng > 255 else ng)
+                out[off3 + 2] = 0 if nb < 0 else (255 if nb > 255 else nb)
+
+    return bytes(out)
+
+
 def apply_directional_lighting_sketch_hint(
     rgb_bytes: bytes,
     width: int,
@@ -1741,6 +2023,7 @@ def apply_directional_lighting_sketch_hint(
     lighting: SceneLightingProfile,
     *,
     strength: float = 0.22,
+    use_numpy: bool = True,
 ) -> bytes:
     """Apply a deterministic directional luminance & color-temperature prior strictly inside object masks.
 
@@ -1748,7 +2031,9 @@ def apply_directional_lighting_sketch_hint(
     ``lighting.direction_explicit`` or ``lighting.temperature_explicit`` is True, breaking
     left/right symmetry on narrow vertical bottles and wide flat wooden shelves while:
     - Leaving every unmasked pixel (``mask[i] == 0``) 100% byte-identical.
-    - Preserving mean painted base hue and ``0.0 px`` geometric centroid drift.
+    - Preserving mean painted base hue, smooth interior luminance floor (preventing dark
+      vertical clefts on narrow bottles), and ``0.0 px`` geometric centroid drift.
+    - Maintaining strict 0-LSB parity between NumPy and pure-stdlib execution paths.
     - Returning ``rgb_bytes`` unchanged when ``light_direction == "ambient"`` and
       ``light_temperature == "neutral"``, or when neither direction nor temperature is
       explicitly requested, or when ``strength <= 0``.
@@ -1796,103 +2081,38 @@ def apply_directional_lighting_sketch_hint(
     else:
         temp_r = temp_g = temp_b = 0.0
 
-    out = bytearray(rgb_bytes)
     direction = lighting.light_direction
-
-    for oid, mask in masks.items():
-        if not mask:
-            continue
-        if len(mask) != total_pixels:
-            raise ValueError(
-                f"mask for {oid!r} has length {len(mask)}, expected {total_pixels}"
-            )
-
-        bbox = bboxes.get(oid)
-        if bbox is not None:
-            bx0 = max(0, int(bbox[0]))
-            by0 = max(0, int(bbox[1]))
-            bx1 = min(width, int(bbox[2]))
-            by1 = min(height, int(bbox[3]))
-        else:
-            bx0, by0, bx1, by1 = width, height, 0, 0
-            for yy in range(height):
-                row_off = yy * width
-                for xx in range(width):
-                    if mask[row_off + xx] > 0:
-                        if xx < bx0:
-                            bx0 = xx
-                        if yy < by0:
-                            by0 = yy
-                        if xx + 1 > bx1:
-                            bx1 = xx + 1
-                        if yy + 1 > by1:
-                            by1 = yy + 1
-
-        if bx1 <= bx0 or by1 <= by0:
-            continue
-
-        bw = float(bx1 - bx0)
-        bh = float(by1 - by0)
-        aspect = bh / bw
-        # Smoothly activate cylindrical shading + soft ambient bounce for narrow/tall
-        # objects (e.g. slender glass bottles) so they avoid a harsh central cleft.
-        narrow_blend = min(1.0, max(0.0, (aspect - 1.25) / 0.75))
-        has_lateral = abs(lx) > 0.25
-        shadow_scale = 1.0 - 0.18 * narrow_blend
-        bounce_amp = 0.14 * narrow_blend if has_lateral else 0.0
-
-        for y in range(by0, by1):
-            row_off = y * width
-            ny = ((y - by0 + 0.5) / bh) * 2.0 - 1.0
-            for x in range(bx0, bx1):
-                idx = row_off + x
-                mv = mask[idx]
-                if mv == 0:
-                    continue
-
-                nx = ((x - bx0 + 0.5) / bw) * 2.0 - 1.0
-                if apply_dir:
-                    if direction == "back":
-                        radial = math.hypot(nx, ny)
-                        dir_proj = max(-1.0, min(1.0, (radial - 0.58) * 1.35 + ny * ly * 0.4))
-                        luma_proj = dir_proj
-                    elif direction == "front":
-                        radial = math.hypot(nx, ny)
-                        dir_proj = max(-1.0, min(1.0, 0.55 - radial * 0.75))
-                        luma_proj = dir_proj
-                    else:
-                        raw_proj = max(-1.0, min(1.0, nx * lx + ny * ly))
-                        # Smooth cosine/soft-S lighting transition instead of a harsh linear ramp.
-                        dir_proj = 0.5 * raw_proj + 0.5 * math.sin(0.5 * math.pi * raw_proj)
-                        luma_proj = dir_proj * shadow_scale if dir_proj < 0.0 else dir_proj
-                        if bounce_amp > 0.0:
-                            luma_proj = min(1.0, luma_proj + bounce_amp * (1.0 - nx * nx))
-                else:
-                    dir_proj = 0.0
-                    luma_proj = 0.0
-
-                luma_delta = luma_amp * luma_proj
-                # Stronger illuminant color on lit side, gentler tint in shadow; mean = 0.65
-                temp_weight = (0.35 + 0.60 * (0.5 + 0.5 * dir_proj)) if apply_dir else 0.65
-                dr = luma_delta + temp_r * temp_weight
-                dg = luma_delta + temp_g * temp_weight
-                db = luma_delta + temp_b * temp_weight
-
-                if mv != 255:
-                    scale = mv / 255.0
-                    dr *= scale
-                    dg *= scale
-                    db *= scale
-
-                off3 = idx * 3
-                nr = int(round(rgb_bytes[off3] + dr))
-                ng = int(round(rgb_bytes[off3 + 1] + dg))
-                nb = int(round(rgb_bytes[off3 + 2] + db))
-                out[off3] = 0 if nr < 0 else (255 if nr > 255 else nr)
-                out[off3 + 1] = 0 if ng < 0 else (255 if ng > 255 else ng)
-                out[off3 + 2] = 0 if nb < 0 else (255 if nb > 255 else nb)
-
-    return bytes(out)
+    if use_numpy and _NP is not None:
+        return _apply_directional_lighting_sketch_hint_numpy(
+            rgb_bytes,
+            width,
+            height,
+            masks,
+            bboxes,
+            direction,
+            lx,
+            ly,
+            apply_dir,
+            luma_amp,
+            temp_r,
+            temp_g,
+            temp_b,
+        )
+    return _apply_directional_lighting_sketch_hint_stdlib(
+        rgb_bytes,
+        width,
+        height,
+        masks,
+        bboxes,
+        direction,
+        lx,
+        ly,
+        apply_dir,
+        luma_amp,
+        temp_r,
+        temp_g,
+        temp_b,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2105,22 +2325,80 @@ def parse_object_category_profile(
 # ---------------------------------------------------------------------------
 
 
+_GLASS_ANTI_CLEFT_NEGATIVE_HINTS: tuple[str, ...] = (
+    "dark vertical crease",
+    "black interior crack",
+)
+
+
+def _is_slender_or_frosted_glass(profile: ObjectCategoryProfile) -> bool:
+    if profile.category != "glass":
+        return False
+    return (
+        "frosted" in profile.overrides
+        or "slender elongated" in profile.shape_cues
+        or "small vial" in profile.shape_cues
+    )
+
+
+def _build_object_lighting_cue_prompt(
+    lighting: SceneLightingProfile,
+    profile: ObjectCategoryProfile,
+) -> str:
+    """Return object-aware lighting cue, softening harsh 'deep shadow' on slender/frosted glass.
+
+    Prevents SDXL at strength >= 0.55 from interpreting 'deep shadow' on narrow translucent
+    bottles as a pitch-black vertical interior cleft while preserving strong directional
+    lit-edge vs shadow-side polarity across every object in the scene.
+    """
+    if (
+        not _is_slender_or_frosted_glass(profile)
+        or not lighting.direction_explicit
+        or lighting.light_direction == "ambient"
+        or (lighting.shadow_explicit and lighting.shadow_depth == "deep")
+    ):
+        return lighting.lighting_cue_prompt
+
+    direction = lighting.light_direction
+    dir_phrase = _LIGHT_DIRECTION_LABELS[direction]
+    if lighting.light_source == "window" and direction in ("left", "right", "top_left", "top_right"):
+        origin_phrase = f"from {direction.replace('_', '-')} window"
+    elif lighting.light_source == "skylight":
+        origin_phrase = "from overhead skylight"
+    else:
+        origin_phrase = dir_phrase
+
+    temp_short = _LIGHT_TEMPERATURE_SHORT[lighting.light_temperature]
+    soft_polarity = _build_directional_polarity_cue(
+        direction,
+        direction_explicit=True,
+        shadow_depth="soft",
+        shadow_explicit=True,
+    )
+    if soft_polarity:
+        return f"{temp_short} light {origin_phrase}, {soft_polarity}"
+    return lighting.lighting_cue_prompt
+
+
 def _build_material_light_response(
     category: str,
     overrides: Sequence[str],
     lighting: SceneLightingProfile,
+    *,
+    shape_cues: Sequence[str] = (),
 ) -> tuple[str, tuple[str, ...]]:
     """Translate the shared `SceneLightingProfile` into material-specific optical response cues.
 
     Guarantees:
     - Every material responds to the EXACT SAME `lighting.light_direction` and
       `lighting.light_temperature`.
-    - `glass` (clear) receives crisp directional specular rim highlights & refractive translucency.
+    - `glass` (clear) receives crisp directional specular rim highlights & smooth translucent body.
     - `glass` + `"frosted"` override replaces sharp gloss with soft diffused frosted scatter.
     - `wood` receives soft diffuse shading along wood grain (no glossy glass glare!).
     - Returns `(response_prompt_clause, extra_negative_hints)`.
     """
     ov = frozenset(overrides)
+    shapes = frozenset(shape_cues)
     temp = _LIGHT_TEMPERATURE_SHORT[lighting.light_temperature]
     lit = lighting.lit_side_label
     shad = lighting.shadow_side_label
@@ -2132,11 +2410,11 @@ def _build_material_light_response(
             if is_dir:
                 return (
                     f"frosted translucent glass, soft diffused {temp} glow on {lit}, satin scatter",
-                    ("clear transparent glass", "sharp glossy reflection"),
+                    ("clear transparent glass", "sharp glossy reflection", *_GLASS_ANTI_CLEFT_NEGATIVE_HINTS),
                 )
             return (
                 f"frosted translucent glass, soft diffused {temp} scatter glow",
-                ("clear transparent glass", "sharp glossy reflection"),
+                ("clear transparent glass", "sharp glossy reflection", *_GLASS_ANTI_CLEFT_NEGATIVE_HINTS),
             )
         if "stained" in ov:
             return (
@@ -2146,18 +2424,24 @@ def _build_material_light_response(
         if "opaque" in ov or "matte" in ov:
             return (
                 f"matte opaque glass, gentle {temp} shading on {lit}",
-                ("clear transparent glass", "mirror gloss"),
+                ("clear transparent glass", "mirror gloss", *_GLASS_ANTI_CLEFT_NEGATIVE_HINTS),
             )
         # Clear refractive glass
         spec_strength = "crisp" if lighting.light_hardness != "soft" else "soft luminous"
+        is_slender = ("slender elongated" in shapes) or ("small vial" in shapes)
         if is_dir:
+            if is_slender:
+                return (
+                    f"clear transparent glass, smooth translucent body, {spec_strength} {temp} specular highlight on {lit}",
+                    ("frosted opaque plastic", *_GLASS_ANTI_CLEFT_NEGATIVE_HINTS),
+                )
             return (
                 f"clear transparent glass, {spec_strength} {temp} specular highlight on {lit}, refractive rim",
-                ("frosted opaque plastic",),
+                ("frosted opaque plastic", *_GLASS_ANTI_CLEFT_NEGATIVE_HINTS),
             )
         return (
             f"clear transparent glass, {spec_strength} {temp} specular highlights",
-            ("frosted opaque plastic",),
+            ("frosted opaque plastic", *_GLASS_ANTI_CLEFT_NEGATIVE_HINTS),
         )
 
     if category == "wood":
@@ -2571,7 +2855,9 @@ def build_scene_cohesion_plan(
             prof.category,
             prof.overrides,
             lighting,
+            shape_cues=prof.shape_cues,
         )
+        obj_lighting_cue = _build_object_lighting_cue_prompt(lighting, prof)
         override_clauses = _build_override_prompt_clauses(prof.overrides)
 
         if prof.base_color_name:
@@ -2587,7 +2873,7 @@ def build_scene_cohesion_plan(
             prioritized.append((1, ov_clause))
 
         # Priority 2: Shared scene lighting & material-specific optical response
-        prioritized.append((2, lighting.lighting_cue_prompt))
+        prioritized.append((2, obj_lighting_cue))
         prioritized.append((2, mat_light_resp))
 
         # Priority 3: Painted base-hue & silhouette/placement preservation anchor
@@ -2661,3 +2947,1031 @@ def build_scene_cohesion_plan(
         global_negative_clip_token_count=global_neg_tokens,
         all_within_clip_budget=all_within_budget,
     )
+
+
+# ---------------------------------------------------------------------------
+# SDXL-friendly cropped lasso ROI upscale / downsample round-trip (Issue #156)
+# ---------------------------------------------------------------------------
+
+_Q16_ONE = 1 << 16
+_Q16_HALF = 1 << 15
+
+
+@dataclass(frozen=True)
+class SdxlRoiUpscalePlan:
+    """Geometry for upscaling a cropped lasso ROI to SDXL-friendly resolution and back."""
+
+    src_w: int
+    src_h: int
+    upscaled_w: int
+    upscaled_h: int
+    sdxl_w: int
+    sdxl_h: int
+    pad_left: int
+    pad_top: int
+    pad_right: int
+    pad_bottom: int
+    scale_x: float
+    scale_y: float
+    upscaled: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "src_w": self.src_w,
+            "src_h": self.src_h,
+            "upscaled_w": self.upscaled_w,
+            "upscaled_h": self.upscaled_h,
+            "sdxl_w": self.sdxl_w,
+            "sdxl_h": self.sdxl_h,
+            "pad_left": self.pad_left,
+            "pad_top": self.pad_top,
+            "pad_right": self.pad_right,
+            "pad_bottom": self.pad_bottom,
+            "scale_x": round(self.scale_x, 4),
+            "scale_y": round(self.scale_y, 4),
+            "upscaled": self.upscaled,
+        }
+
+
+@dataclass(frozen=True)
+class UpscaledRoiPatch:
+    """Upscaled & symmetrically padded cropped ROI ready for SDXL img2img diffusion."""
+
+    plan: SdxlRoiUpscalePlan
+    image: RgbaImage
+    preserve_outside_image: RgbaImage | None
+    region_mask_weights: bytes | None
+    masks: dict[str, bytes]
+    bboxes: dict[str, tuple[int, int, int, int]]
+
+
+def _align_up_multiple(value: int, multiple: int) -> int:
+    return ((value + multiple - 1) // multiple) * multiple
+
+
+def plan_sdxl_roi_upscale(
+    src_w: int,
+    src_h: int,
+    *,
+    min_side: int = SDXL_ROI_MIN_SIDE,
+    target_long_side: int = SDXL_ROI_TARGET_LONG_SIDE,
+    max_long_side: int = SDXL_ROI_MAX_LONG_SIDE,
+    multiple: int = SDXL_ROI_MULTIPLE,
+) -> SdxlRoiUpscalePlan:
+    """Compute SDXL-friendly upscaled ROI & symmetric padding dimensions.
+
+    Guarantees:
+    - Both ``sdxl_w`` and ``sdxl_h`` are ``>= min_side`` (default 512) and exact
+      multiples of ``multiple`` (default 64) so SDXL never suffers sub-512 low-res
+      diffusion collapse on narrow cropped lasso ROIs (e.g. 74x255..170x351).
+    - Aspect ratio of the ROI content is preserved (uniform scale factor across X/Y)
+      and never shrunk below source dimensions (``scale >= 1.0``).
+    - Symmetric transparent padding centers the upscaled ROI cleanly inside
+      ``(sdxl_w, sdxl_h)`` and is stripped losslessly prior to downsampling back.
+    """
+    if src_w <= 0 or src_h <= 0:
+        raise ValueError(f"src_w and src_h must be positive, got {src_w}x{src_h}")
+    if multiple < 8:
+        raise ValueError(f"multiple must be >= 8, got {multiple}")
+    if min_side < multiple:
+        raise ValueError(f"min_side ({min_side}) must be >= multiple ({multiple})")
+    if target_long_side < min_side:
+        raise ValueError(
+            f"target_long_side ({target_long_side}) must be >= min_side ({min_side})"
+        )
+    if max_long_side < target_long_side:
+        raise ValueError(
+            f"max_long_side ({max_long_side}) must be >= target_long_side ({target_long_side})"
+        )
+
+    src_long = max(src_w, src_h)
+    src_short = min(src_w, src_h)
+    if src_long >= target_long_side and src_short >= min_side:
+        scale = 1.0
+    else:
+        scale_long = float(target_long_side) / float(src_long)
+        scale_short = float(min_side) / float(src_short)
+        max_scale = max(1.0, float(max_long_side) / float(src_long))
+        scale = max(1.0, min(max_scale, max(scale_long, scale_short)))
+
+    upscaled_w = max(1, int(round(src_w * scale)))
+    upscaled_h = max(1, int(round(src_h * scale)))
+    if src_long <= max_long_side:
+        upscaled_w = min(upscaled_w, max_long_side)
+        upscaled_h = min(upscaled_h, max_long_side)
+
+    sdxl_w = _align_up_multiple(max(min_side, upscaled_w), multiple)
+    sdxl_h = _align_up_multiple(max(min_side, upscaled_h), multiple)
+
+    pad_w = sdxl_w - upscaled_w
+    pad_h = sdxl_h - upscaled_h
+    pad_left = pad_w // 2
+    pad_right = pad_w - pad_left
+    pad_top = pad_h // 2
+    pad_bottom = pad_h - pad_top
+
+    return SdxlRoiUpscalePlan(
+        src_w=src_w,
+        src_h=src_h,
+        upscaled_w=upscaled_w,
+        upscaled_h=upscaled_h,
+        sdxl_w=sdxl_w,
+        sdxl_h=sdxl_h,
+        pad_left=pad_left,
+        pad_top=pad_top,
+        pad_right=pad_right,
+        pad_bottom=pad_bottom,
+        scale_x=upscaled_w / float(src_w),
+        scale_y=upscaled_h / float(src_h),
+        upscaled=(sdxl_w != src_w or sdxl_h != src_h),
+    )
+
+
+def _build_1d_q16_bilinear_table(
+    src_len: int,
+    dst_len: int,
+) -> list[tuple[int, int, int, int]]:
+    """Precompute exact pixel-center bilinear gather table with Q16 integer weights."""
+    scale = src_len / float(dst_len)
+    last = src_len - 1
+    table: list[tuple[int, int, int, int]] = []
+    for d in range(dst_len):
+        s = (d + 0.5) * scale - 0.5
+        if s <= 0.0:
+            table.append((0, 0, _Q16_ONE, 0))
+        elif s >= last:
+            table.append((last, last, _Q16_ONE, 0))
+        else:
+            i0 = int(math.floor(s))
+            i1 = i0 + 1 if i0 < last else last
+            w1 = int(round((s - i0) * float(_Q16_ONE)))
+            w0 = _Q16_ONE - w1
+            table.append((i0, i1, w0, w1))
+    return table
+
+
+def _build_1d_q16_area_table(
+    src_len: int,
+    dst_len: int,
+) -> list[list[tuple[int, int]]]:
+    """Precompute exact pixel-center area-averaging spans quantized to Q16 integer weights."""
+    scale = src_len / float(dst_len)
+    table: list[list[tuple[int, int]]] = []
+    for d in range(dst_len):
+        s0 = d * scale
+        s1 = (d + 1) * scale
+        i0 = max(0, int(math.floor(s0)))
+        i1 = min(src_len, int(math.ceil(s1)))
+        raw_entries: list[tuple[int, float]] = []
+        total_w = 0.0
+        for i in range(i0, i1):
+            ov = min(float(i + 1), s1) - max(float(i), s0)
+            if ov > 1e-12:
+                raw_entries.append((i, ov))
+                total_w += ov
+        if total_w <= 0.0 or not raw_entries:
+            idx = min(src_len - 1, max(0, int(round((s0 + s1) * 0.5 - 0.5))))
+            table.append([(idx, _Q16_ONE)])
+            continue
+
+        inv = float(_Q16_ONE) / total_w
+        scaled = [ov * inv for _, ov in raw_entries]
+        floors = [int(math.floor(v)) for v in scaled]
+        rem = _Q16_ONE - sum(floors)
+        if rem > 0:
+            order = sorted(
+                range(len(raw_entries)),
+                key=lambda k: (-(scaled[k] - floors[k]), k),
+            )
+            for k in order[:rem]:
+                floors[k] += 1
+        q_entries = [
+            (raw_entries[k][0], floors[k])
+            for k in range(len(raw_entries))
+            if floors[k] > 0
+        ]
+        table.append(q_entries if q_entries else [(raw_entries[0][0], _Q16_ONE)])
+    return table
+
+
+def _resample_int_rows_1d_h_stdlib(
+    rows: list[list[int]],
+    src_w: int,
+    dst_w: int,
+) -> list[list[int]]:
+    if src_w == dst_w:
+        return rows
+    if dst_w > src_w:
+        tbl = _build_1d_q16_bilinear_table(src_w, dst_w)
+        return [
+            [(row[i0] * w0 + row[i1] * w1 + _Q16_HALF) >> 16 for i0, i1, w0, w1 in tbl]
+            for row in rows
+        ]
+    area_tbl = _build_1d_q16_area_table(src_w, dst_w)
+    out_rows: list[list[int]] = []
+    for row in rows:
+        out_r: list[int] = []
+        app = out_r.append
+        for entries in area_tbl:
+            acc = 0
+            for idx, q in entries:
+                acc += row[idx] * q
+            app((acc + _Q16_HALF) >> 16)
+        out_rows.append(out_r)
+    return out_rows
+
+
+def _resample_int_rows_1d_v_stdlib(
+    rows: list[list[int]],
+    width: int,
+    src_h: int,
+    dst_h: int,
+) -> list[list[int]]:
+    if src_h == dst_h:
+        return rows
+    if dst_h > src_h:
+        tbl = _build_1d_q16_bilinear_table(src_h, dst_h)
+        out_rows: list[list[int]] = []
+        for i0, i1, w0, w1 in tbl:
+            if w1 == 0:
+                out_rows.append(rows[i0])
+            elif w0 == 0:
+                out_rows.append(rows[i1])
+            else:
+                r0 = rows[i0]
+                r1 = rows[i1]
+                if r0 == r1:
+                    out_rows.append(r0)
+                else:
+                    out_rows.append(
+                        [(a * w0 + b * w1 + _Q16_HALF) >> 16 for a, b in zip(r0, r1)]
+                    )
+        return out_rows
+    area_tbl = _build_1d_q16_area_table(src_h, dst_h)
+    out_rows = []
+    for entries in area_tbl:
+        if len(entries) == 1:
+            out_rows.append(rows[entries[0][0]])
+            continue
+        acc = [0] * width
+        for idx, q in entries:
+            row = rows[idx]
+            for x in range(width):
+                acc[x] += row[x] * q
+        out_rows.append([(v + _Q16_HALF) >> 16 for v in acc])
+    return out_rows
+
+
+def _resample_int_plane_stdlib(
+    plane: list[int],
+    src_w: int,
+    src_h: int,
+    dst_w: int,
+    dst_h: int,
+) -> list[int]:
+    if src_w == dst_w and src_h == dst_h:
+        return plane
+    rows = [plane[y * src_w : (y + 1) * src_w] for y in range(src_h)]
+    if dst_w * src_h <= src_w * dst_h:
+        rows = _resample_int_rows_1d_h_stdlib(rows, src_w, dst_w)
+        rows = _resample_int_rows_1d_v_stdlib(rows, dst_w, src_h, dst_h)
+    else:
+        rows = _resample_int_rows_1d_v_stdlib(rows, src_w, src_h, dst_h)
+        rows = _resample_int_rows_1d_h_stdlib(rows, src_w, dst_w)
+    out: list[int] = []
+    for row in rows:
+        out.extend(row)
+    return out
+
+
+def _resample_int64_grid_1d_numpy(
+    arr: Any,  # shape (H, W, C) int64
+    axis: int,
+    dst_len: int,
+) -> Any:
+    assert _NP is not None
+    src_len = arr.shape[axis]
+    if src_len == dst_len:
+        return arr
+    if dst_len > src_len:
+        tbl = _build_1d_q16_bilinear_table(src_len, dst_len)
+        i0 = _NP.array([t[0] for t in tbl], dtype=_NP.intp)
+        i1 = _NP.array([t[1] for t in tbl], dtype=_NP.intp)
+        w0 = _NP.array([t[2] for t in tbl], dtype=_NP.int64)
+        w1 = _NP.array([t[3] for t in tbl], dtype=_NP.int64)
+        if axis == 1:
+            return (
+                arr[:, i0, :] * w0[None, :, None]
+                + arr[:, i1, :] * w1[None, :, None]
+                + _Q16_HALF
+            ) >> 16
+        return (
+            arr[i0, :, :] * w0[:, None, None]
+            + arr[i1, :, :] * w1[:, None, None]
+            + _Q16_HALF
+        ) >> 16
+
+    area_tbl = _build_1d_q16_area_table(src_len, dst_len)
+    mat = _NP.zeros((dst_len, src_len), dtype=_NP.int64)
+    for d, entries in enumerate(area_tbl):
+        for s_idx, q in entries:
+            mat[d, s_idx] = q
+    if axis == 1:
+        acc = _NP.matmul(arr.transpose(0, 2, 1), mat.T).transpose(0, 2, 1)
+    else:
+        h_s, w_s, c_s = arr.shape
+        acc = _NP.matmul(mat, arr.reshape(h_s, w_s * c_s)).reshape(dst_len, w_s, c_s)
+    return (acc + _Q16_HALF) >> 16
+
+
+def _resample_int64_grid_numpy(
+    arr: Any,  # shape (H, W, C) int64
+    dst_w: int,
+    dst_h: int,
+) -> Any:
+    src_h, src_w, _ = arr.shape
+    if src_w == dst_w and src_h == dst_h:
+        return arr
+    if dst_w * src_h <= src_w * dst_h:
+        arr = _resample_int64_grid_1d_numpy(arr, axis=1, dst_len=dst_w)
+        arr = _resample_int64_grid_1d_numpy(arr, axis=0, dst_len=dst_h)
+    else:
+        arr = _resample_int64_grid_1d_numpy(arr, axis=0, dst_len=dst_h)
+        arr = _resample_int64_grid_1d_numpy(arr, axis=1, dst_len=dst_w)
+    return arr
+
+
+def _pil_roi_filter(pil_mod: Any, resample: str, *, is_downscale: bool, is_mask: bool) -> Any:
+    resampling = getattr(pil_mod, "Resampling", pil_mod)
+    if is_mask:
+        return getattr(resampling, "BILINEAR")
+    if resample == "lanczos":
+        return getattr(resampling, "LANCZOS")
+    if resample == "bilinear":
+        return getattr(resampling, "BILINEAR")
+    return getattr(resampling, "LANCZOS" if is_downscale else "BICUBIC")
+
+
+def _pil_roi_premul_filter(pil_mod: Any, resample: str, *, is_downscale: bool) -> Any:
+    resampling = getattr(pil_mod, "Resampling", pil_mod)
+    if resample == "lanczos":
+        return getattr(resampling, "LANCZOS")
+    bilinear = getattr(resampling, "BILINEAR")
+    if is_downscale and resample != "bilinear":
+        return getattr(resampling, "HAMMING", bilinear)
+    return bilinear
+
+
+def _resample_mask_plane(
+    mask: bytes,
+    src_w: int,
+    src_h: int,
+    dst_w: int,
+    dst_h: int,
+    *,
+    resample: str = "auto",
+    pil_module: Any | None = None,
+    use_numpy: bool = True,
+) -> bytes:
+    if resample not in VALID_ROI_RESAMPLE_MODES:
+        raise ValueError(
+            f"Unsupported resample mode {resample!r}; expected one of {VALID_ROI_RESAMPLE_MODES}"
+        )
+    if src_w == dst_w and src_h == dst_h:
+        return bytes(mask) if not isinstance(mask, bytes) else mask
+    src_b = bytes(mask) if not isinstance(mask, bytes) else mask
+    if src_b == b"\x00" * (src_w * src_h):
+        return b"\x00" * (dst_w * dst_h)
+    if src_b == b"\xff" * (src_w * src_h):
+        return b"\xff" * (dst_w * dst_h)
+
+    pil_mod = pil_module if pil_module is not None else (_PIL_IMAGE if resample != "stdlib" else None)
+    if resample != "stdlib" and pil_mod is not None:
+        filt = _pil_roi_filter(
+            pil_mod, resample, is_downscale=(dst_w < src_w or dst_h < src_h), is_mask=True
+        )
+        return pil_mod.frombytes("L", (src_w, src_h), src_b).resize((dst_w, dst_h), resample=filt).tobytes()
+
+    if use_numpy and _NP is not None:
+        arr = _NP.frombuffer(src_b, dtype=_NP.uint8).reshape(src_h, src_w, 1).astype(_NP.int64)
+        res = _resample_int64_grid_numpy(arr, dst_w, dst_h)
+        return _NP.clip(res, 0, 255).astype(_NP.uint8).tobytes()
+
+    vals = _resample_int_plane_stdlib(list(src_b), src_w, src_h, dst_w, dst_h)
+    return bytes(0 if v < 0 else (255 if v > 255 else v) for v in vals)
+
+
+def _resample_rgba_patch_pillow(
+    image: RgbaImage,
+    dst_w: int,
+    dst_h: int,
+    *,
+    resample: str,
+    pil_mod: Any,
+    use_numpy: bool,
+) -> RgbaImage:
+    src_w, src_h = image.width, image.height
+    n_src = src_w * src_h
+    n_dst = dst_w * dst_h
+    src_a = image.pixels[3::4]
+
+    if src_a == b"\xff" * n_src:
+        px = image.pixels
+        rgb_in = bytearray(n_src * 3)
+        rgb_in[0::3] = px[0::4]
+        rgb_in[1::3] = px[1::4]
+        rgb_in[2::3] = px[2::4]
+        filt = _pil_roi_filter(
+            pil_mod, resample, is_downscale=(dst_w < src_w or dst_h < src_h), is_mask=False
+        )
+        rgb_out = (
+            pil_mod.frombytes("RGB", (src_w, src_h), bytes(rgb_in))
+            .resize((dst_w, dst_h), resample=filt)
+            .tobytes()
+        )
+        out = bytearray(n_dst * 4)
+        out[0::4] = rgb_out[0::3]
+        out[1::4] = rgb_out[1::3]
+        out[2::4] = rgb_out[2::3]
+        out[3::4] = b"\xff" * n_dst
+        return RgbaImage(width=dst_w, height=dst_h, pixels=bytes(out))
+
+    is_downscale = dst_w <= src_w and dst_h <= src_h
+    filt = _pil_roi_premul_filter(pil_mod, resample, is_downscale=is_downscale)
+
+    def _resize_f32(plane_bytes: bytes) -> bytes:
+        return (
+            pil_mod.frombytes("F", (src_w, src_h), plane_bytes)
+            .resize((dst_w, dst_h), resample=filt)
+            .tobytes()
+        )
+
+    if use_numpy and _NP is not None:
+        arr = _NP.frombuffer(image.pixels, dtype=_NP.uint8).reshape(src_h, src_w, 4)
+        arr_f = arr.astype(_NP.float32)
+        a_norm = arr_f[:, :, 3] * _NP.float32(1.0 / 255.0)
+        r_res = _NP.frombuffer(
+            _resize_f32(_NP.ascontiguousarray(arr_f[:, :, 0] * a_norm).tobytes()),
+            dtype=_NP.float32,
+        ).reshape(dst_h, dst_w)
+        g_res = _NP.frombuffer(
+            _resize_f32(_NP.ascontiguousarray(arr_f[:, :, 1] * a_norm).tobytes()),
+            dtype=_NP.float32,
+        ).reshape(dst_h, dst_w)
+        b_res = _NP.frombuffer(
+            _resize_f32(_NP.ascontiguousarray(arr_f[:, :, 2] * a_norm).tobytes()),
+            dtype=_NP.float32,
+        ).reshape(dst_h, dst_w)
+        a_res = _NP.frombuffer(
+            _resize_f32(_NP.ascontiguousarray(arr_f[:, :, 3]).tobytes()),
+            dtype=_NP.float32,
+        ).reshape(dst_h, dst_w)
+
+        out_a = _NP.clip(_NP.rint(a_res), 0, 255).astype(_NP.uint8)
+        out_arr = _NP.zeros((dst_h, dst_w, 4), dtype=_NP.uint8)
+        out_arr[:, :, 3] = out_a
+        nz = (out_a > 0) & (a_res > 1e-6)
+        if _NP.any(nz):
+            inv_a = 255.0 / a_res[nz].astype(_NP.float64)
+            out_arr[nz, 0] = _NP.clip(_NP.rint(r_res[nz] * inv_a), 0, 255).astype(_NP.uint8)
+            out_arr[nz, 1] = _NP.clip(_NP.rint(g_res[nz] * inv_a), 0, 255).astype(_NP.uint8)
+            out_arr[nz, 2] = _NP.clip(_NP.rint(b_res[nz] * inv_a), 0, 255).astype(_NP.uint8)
+        return RgbaImage(width=dst_w, height=dst_h, pixels=out_arr.tobytes())
+
+    px = image.pixels
+    inv255 = 1.0 / 255.0
+    pm_r = array.array("f", (r * a * inv255 for r, a in zip(px[0::4], src_a)))
+    pm_g = array.array("f", (g * a * inv255 for g, a in zip(px[1::4], src_a)))
+    pm_b = array.array("f", (b * a * inv255 for b, a in zip(px[2::4], src_a)))
+    af = array.array("f", (float(v) for v in src_a))
+
+    r_res = array.array("f")
+    r_res.frombytes(_resize_f32(pm_r.tobytes()))
+    g_res = array.array("f")
+    g_res.frombytes(_resize_f32(pm_g.tobytes()))
+    b_res = array.array("f")
+    b_res.frombytes(_resize_f32(pm_b.tobytes()))
+    a_res = array.array("f")
+    a_res.frombytes(_resize_f32(af.tobytes()))
+
+    out = bytearray(n_dst * 4)
+    for i in range(n_dst):
+        af_v = a_res[i]
+        ai = int(round(af_v))
+        if ai <= 0 or af_v <= 1e-6:
+            continue
+        ai = 255 if ai > 255 else ai
+        inv_a = 255.0 / af_v
+        ri = int(round(r_res[i] * inv_a))
+        gi = int(round(g_res[i] * inv_a))
+        bi = int(round(b_res[i] * inv_a))
+        off4 = i * 4
+        out[off4] = 0 if ri < 0 else (255 if ri > 255 else ri)
+        out[off4 + 1] = 0 if gi < 0 else (255 if gi > 255 else gi)
+        out[off4 + 2] = 0 if bi < 0 else (255 if bi > 255 else bi)
+        out[off4 + 3] = ai
+    return RgbaImage(width=dst_w, height=dst_h, pixels=bytes(out))
+
+
+def _resample_rgba_patch(
+    image: RgbaImage,
+    dst_w: int,
+    dst_h: int,
+    *,
+    resample: str = "auto",
+    pil_module: Any | None = None,
+    use_numpy: bool = True,
+) -> RgbaImage:
+    """Resample straight-alpha `RgbaImage` cleanly with 0-LSB NumPy/stdlib parity."""
+    if resample not in VALID_ROI_RESAMPLE_MODES:
+        raise ValueError(
+            f"Unsupported resample mode {resample!r}; expected one of {VALID_ROI_RESAMPLE_MODES}"
+        )
+    src_w, src_h = image.width, image.height
+    if src_w == dst_w and src_h == dst_h:
+        return image
+
+    n_src = src_w * src_h
+    n_dst = dst_w * dst_h
+    src_a = image.pixels[3::4]
+    if src_a == b"\x00" * n_src:
+        return RgbaImage(width=dst_w, height=dst_h, pixels=bytes(n_dst * 4))
+
+    pil_mod = pil_module if pil_module is not None else (_PIL_IMAGE if resample != "stdlib" else None)
+    if resample != "stdlib" and pil_mod is not None:
+        return _resample_rgba_patch_pillow(
+            image, dst_w, dst_h, resample=resample, pil_mod=pil_mod, use_numpy=use_numpy
+        )
+
+    all_opaque = src_a == b"\xff" * n_src
+    if use_numpy and _NP is not None:
+        arr = _NP.frombuffer(image.pixels, dtype=_NP.uint8).reshape(src_h, src_w, 4).astype(_NP.int64)
+        if all_opaque:
+            res_rgb = _resample_int64_grid_numpy(arr[:, :, :3], dst_w, dst_h)
+            out_arr = _NP.empty((dst_h, dst_w, 4), dtype=_NP.uint8)
+            out_arr[:, :, :3] = _NP.clip(res_rgb, 0, 255).astype(_NP.uint8)
+            out_arr[:, :, 3] = 255
+            return RgbaImage(width=dst_w, height=dst_h, pixels=out_arr.tobytes())
+
+        a_hi = arr[:, :, 3:4] << 8
+        premul = _NP.empty((src_h, src_w, 4), dtype=_NP.int64)
+        premul[:, :, :3] = arr[:, :, :3] * a_hi
+        premul[:, :, 3:4] = a_hi
+        res = _resample_int64_grid_numpy(premul, dst_w, dst_h)
+
+        res_a_hi = res[:, :, 3]
+        a_out = _NP.clip((res_a_hi + 128) >> 8, 0, 255)
+        out_arr = _NP.zeros((dst_h, dst_w, 4), dtype=_NP.uint8)
+        nz = (a_out > 0) & (res_a_hi > 0)
+        out_arr[:, :, 3] = a_out.astype(_NP.uint8)
+        if _NP.any(nz):
+            denom = res_a_hi[nz]
+            half = denom >> 1
+            out_arr[nz, 0] = _NP.clip((res[nz, 0] + half) // denom, 0, 255).astype(_NP.uint8)
+            out_arr[nz, 1] = _NP.clip((res[nz, 1] + half) // denom, 0, 255).astype(_NP.uint8)
+            out_arr[nz, 2] = _NP.clip((res[nz, 2] + half) // denom, 0, 255).astype(_NP.uint8)
+        return RgbaImage(width=dst_w, height=dst_h, pixels=out_arr.tobytes())
+
+    px = image.pixels
+    if all_opaque:
+        r_res = _resample_int_plane_stdlib(list(px[0::4]), src_w, src_h, dst_w, dst_h)
+        g_res = _resample_int_plane_stdlib(list(px[1::4]), src_w, src_h, dst_w, dst_h)
+        b_res = _resample_int_plane_stdlib(list(px[2::4]), src_w, src_h, dst_w, dst_h)
+        out = bytearray(n_dst * 4)
+        out[0::4] = bytes(0 if v < 0 else (255 if v > 255 else v) for v in r_res)
+        out[1::4] = bytes(0 if v < 0 else (255 if v > 255 else v) for v in g_res)
+        out[2::4] = bytes(0 if v < 0 else (255 if v > 255 else v) for v in b_res)
+        out[3::4] = b"\xff" * n_dst
+        return RgbaImage(width=dst_w, height=dst_h, pixels=bytes(out))
+
+    a_hi_src = [a << 8 for a in src_a]
+    pm_r_src = [r * ah for r, ah in zip(px[0::4], a_hi_src)]
+    pm_g_src = [g * ah for g, ah in zip(px[1::4], a_hi_src)]
+    pm_b_src = [b * ah for b, ah in zip(px[2::4], a_hi_src)]
+
+    pm_r_res = _resample_int_plane_stdlib(pm_r_src, src_w, src_h, dst_w, dst_h)
+    pm_g_res = _resample_int_plane_stdlib(pm_g_src, src_w, src_h, dst_w, dst_h)
+    pm_b_res = _resample_int_plane_stdlib(pm_b_src, src_w, src_h, dst_w, dst_h)
+    a_hi_res = _resample_int_plane_stdlib(a_hi_src, src_w, src_h, dst_w, dst_h)
+
+    out = bytearray(n_dst * 4)
+    for i in range(n_dst):
+        denom = a_hi_res[i]
+        if denom <= 0:
+            continue
+        a_out = (denom + 128) >> 8
+        if a_out <= 0:
+            continue
+        if a_out > 255:
+            a_out = 255
+        half = denom >> 1
+        ri = (pm_r_res[i] + half) // denom
+        gi = (pm_g_res[i] + half) // denom
+        bi = (pm_b_res[i] + half) // denom
+        off4 = i * 4
+        out[off4] = 0 if ri < 0 else (255 if ri > 255 else ri)
+        out[off4 + 1] = 0 if gi < 0 else (255 if gi > 255 else gi)
+        out[off4 + 2] = 0 if bi < 0 else (255 if bi > 255 else bi)
+        out[off4 + 3] = a_out
+    return RgbaImage(width=dst_w, height=dst_h, pixels=bytes(out))
+
+
+def _pad_rgba_symmetric(
+    image: RgbaImage,
+    pad_left: int,
+    pad_top: int,
+    sdxl_w: int,
+    sdxl_h: int,
+) -> RgbaImage:
+    if pad_left == 0 and pad_top == 0 and image.width == sdxl_w and image.height == sdxl_h:
+        return image
+    out = bytearray(sdxl_w * sdxl_h * 4)
+    src = image.pixels
+    row_bytes = image.width * 4
+    dst_stride = sdxl_w * 4
+    left_bytes = pad_left * 4
+    for dy in range(image.height):
+        s0 = dy * row_bytes
+        d0 = (pad_top + dy) * dst_stride + left_bytes
+        out[d0 : d0 + row_bytes] = src[s0 : s0 + row_bytes]
+    return RgbaImage(width=sdxl_w, height=sdxl_h, pixels=bytes(out))
+
+
+def _unpad_rgba(
+    image: RgbaImage,
+    pad_left: int,
+    pad_top: int,
+    content_w: int,
+    content_h: int,
+) -> RgbaImage:
+    if (
+        pad_left == 0
+        and pad_top == 0
+        and image.width == content_w
+        and image.height == content_h
+    ):
+        return image
+    out = bytearray(content_w * content_h * 4)
+    src = image.pixels
+    row_bytes = content_w * 4
+    src_stride = image.width * 4
+    left_bytes = pad_left * 4
+    for dy in range(content_h):
+        s0 = (pad_top + dy) * src_stride + left_bytes
+        d0 = dy * row_bytes
+        out[d0 : d0 + row_bytes] = src[s0 : s0 + row_bytes]
+    return RgbaImage(width=content_w, height=content_h, pixels=bytes(out))
+
+
+def _pad_mask_symmetric(
+    mask: bytes,
+    src_w: int,
+    src_h: int,
+    pad_left: int,
+    pad_top: int,
+    sdxl_w: int,
+    sdxl_h: int,
+) -> bytes:
+    if pad_left == 0 and pad_top == 0 and src_w == sdxl_w and src_h == sdxl_h:
+        return bytes(mask) if not isinstance(mask, bytes) else mask
+    out = bytearray(sdxl_w * sdxl_h)
+    for dy in range(src_h):
+        s0 = dy * src_w
+        d0 = (pad_top + dy) * sdxl_w + pad_left
+        out[d0 : d0 + src_w] = mask[s0 : s0 + src_w]
+    return bytes(out)
+
+
+_NONZERO_TO_FF = b"\x00" + b"\xff" * 255
+
+
+def _tight_mask_bbox(
+    mask: bytes,
+    width: int,
+    height: int,
+    *,
+    use_numpy: bool = True,
+) -> tuple[int, int, int, int] | None:
+    if use_numpy and _NP is not None:
+        m2d = _NP.frombuffer(mask, dtype=_NP.uint8).reshape(height, width)
+        ys, xs = _NP.nonzero(m2d)
+        if ys.size == 0:
+            return None
+        return (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+    mask_nz = (bytes(mask) if not isinstance(mask, bytes) else mask).translate(_NONZERO_TO_FF)
+    first_pos = mask_nz.find(255)
+    if first_pos == -1:
+        return None
+    last_pos = mask_nz.rfind(255)
+    y0 = first_pos // width
+    y1 = (last_pos // width) + 1
+    x0 = width
+    x1 = 0
+    for y in range(y0, y1):
+        row_start = y * width
+        row_end = row_start + width
+        fx = mask_nz.find(255, row_start, row_end)
+        if fx == -1:
+            continue
+        lx = mask_nz.rfind(255, row_start, row_end)
+        rx0 = fx - row_start
+        rx1 = (lx - row_start) + 1
+        if rx0 < x0:
+            x0 = rx0
+        if rx1 > x1:
+            x1 = rx1
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return (x0, y0, x1, y1)
+
+
+def upscale_roi_patch_for_sdxl(
+    crop_image: RgbaImage,
+    *,
+    crop_masks: Mapping[str, bytes] | None = None,
+    crop_bboxes: Mapping[str, tuple[int, int, int, int]] | None = None,
+    region_mask_weights: bytes | None = None,
+    preserve_outside_image: RgbaImage | None = None,
+    plan: SdxlRoiUpscalePlan | None = None,
+    min_side: int = SDXL_ROI_MIN_SIDE,
+    target_long_side: int = SDXL_ROI_TARGET_LONG_SIDE,
+    max_long_side: int = SDXL_ROI_MAX_LONG_SIDE,
+    multiple: int = SDXL_ROI_MULTIPLE,
+    resample: str = "auto",
+    pil_module: Any | None = None,
+    use_numpy: bool = True,
+) -> UpscaledRoiPatch:
+    """Upscale a cropped lasso ROI patch (plus masks, bboxes, and preserve image) for SDXL.
+
+    Prevents sub-512 SDXL diffusion collapse on cropped lasso patches while preserving
+    exact aspect ratio, clean straight-alpha boundaries (zero dark halo), and exact
+    alignment for ``downsample_roi_patch_from_sdxl`` + ``composite_roi_patch_into_canvas``.
+    """
+    src_w, src_h = crop_image.width, crop_image.height
+    eff_plan = (
+        plan
+        if plan is not None
+        else plan_sdxl_roi_upscale(
+            src_w,
+            src_h,
+            min_side=min_side,
+            target_long_side=target_long_side,
+            max_long_side=max_long_side,
+            multiple=multiple,
+        )
+    )
+    if eff_plan.src_w != src_w or eff_plan.src_h != src_h:
+        raise ValueError(
+            f"plan source dims {eff_plan.src_w}x{eff_plan.src_h} do not match "
+            f"crop_image {src_w}x{src_h}"
+        )
+    if preserve_outside_image is not None and (
+        preserve_outside_image.width != src_w or preserve_outside_image.height != src_h
+    ):
+        raise ValueError(
+            f"preserve_outside_image {preserve_outside_image.width}x{preserve_outside_image.height} "
+            f"does not match crop_image {src_w}x{src_h}"
+        )
+    if region_mask_weights is not None and len(region_mask_weights) != src_w * src_h:
+        raise ValueError(
+            f"region_mask_weights length {len(region_mask_weights)} does not match {src_w}x{src_h}"
+        )
+
+    up_content = _resample_rgba_patch(
+        crop_image,
+        eff_plan.upscaled_w,
+        eff_plan.upscaled_h,
+        resample=resample,
+        pil_module=pil_module,
+        use_numpy=use_numpy,
+    )
+    up_image = _pad_rgba_symmetric(
+        up_content,
+        eff_plan.pad_left,
+        eff_plan.pad_top,
+        eff_plan.sdxl_w,
+        eff_plan.sdxl_h,
+    )
+
+    up_preserve: RgbaImage | None = None
+    if preserve_outside_image is not None:
+        if preserve_outside_image is crop_image or preserve_outside_image.pixels == crop_image.pixels:
+            up_preserve = up_image
+        else:
+            pres_content = _resample_rgba_patch(
+                preserve_outside_image,
+                eff_plan.upscaled_w,
+                eff_plan.upscaled_h,
+                resample=resample,
+                pil_module=pil_module,
+                use_numpy=use_numpy,
+            )
+            up_preserve = _pad_rgba_symmetric(
+                pres_content,
+                eff_plan.pad_left,
+                eff_plan.pad_top,
+                eff_plan.sdxl_w,
+                eff_plan.sdxl_h,
+            )
+
+    up_region: bytes | None = None
+    if region_mask_weights is not None:
+        reg_content = _resample_mask_plane(
+            region_mask_weights,
+            src_w,
+            src_h,
+            eff_plan.upscaled_w,
+            eff_plan.upscaled_h,
+            resample=resample,
+            pil_module=pil_module,
+            use_numpy=use_numpy,
+        )
+        up_region = _pad_mask_symmetric(
+            reg_content,
+            eff_plan.upscaled_w,
+            eff_plan.upscaled_h,
+            eff_plan.pad_left,
+            eff_plan.pad_top,
+            eff_plan.sdxl_w,
+            eff_plan.sdxl_h,
+        )
+
+    up_masks: dict[str, bytes] = {}
+    up_bboxes: dict[str, tuple[int, int, int, int]] = {}
+    if crop_masks:
+        for oid, cmask in crop_masks.items():
+            if len(cmask) != src_w * src_h:
+                raise ValueError(
+                    f"crop mask {oid!r} length {len(cmask)} does not match {src_w}x{src_h}"
+                )
+            mc = _resample_mask_plane(
+                cmask,
+                src_w,
+                src_h,
+                eff_plan.upscaled_w,
+                eff_plan.upscaled_h,
+                resample=resample,
+                pil_module=pil_module,
+                use_numpy=use_numpy,
+            )
+            mp = _pad_mask_symmetric(
+                mc,
+                eff_plan.upscaled_w,
+                eff_plan.upscaled_h,
+                eff_plan.pad_left,
+                eff_plan.pad_top,
+                eff_plan.sdxl_w,
+                eff_plan.sdxl_h,
+            )
+            up_masks[oid] = mp
+            tight = _tight_mask_bbox(
+                mp, eff_plan.sdxl_w, eff_plan.sdxl_h, use_numpy=use_numpy
+            )
+            if tight is not None:
+                up_bboxes[oid] = tight
+
+    if crop_bboxes:
+        for oid, (bx0, by0, bx1, by1) in crop_bboxes.items():
+            if oid in up_bboxes:
+                continue
+            sx0 = eff_plan.pad_left + int(math.floor(bx0 * eff_plan.scale_x))
+            sy0 = eff_plan.pad_top + int(math.floor(by0 * eff_plan.scale_y))
+            sx1 = eff_plan.pad_left + int(math.ceil(bx1 * eff_plan.scale_x))
+            sy1 = eff_plan.pad_top + int(math.ceil(by1 * eff_plan.scale_y))
+            sx0 = max(eff_plan.pad_left, min(eff_plan.pad_left + eff_plan.upscaled_w, sx0))
+            sy0 = max(eff_plan.pad_top, min(eff_plan.pad_top + eff_plan.upscaled_h, sy0))
+            sx1 = max(sx0, min(eff_plan.pad_left + eff_plan.upscaled_w, sx1))
+            sy1 = max(sy0, min(eff_plan.pad_top + eff_plan.upscaled_h, sy1))
+            if sx1 > sx0 and sy1 > sy0:
+                up_bboxes[oid] = (sx0, sy0, sx1, sy1)
+
+    return UpscaledRoiPatch(
+        plan=eff_plan,
+        image=up_image,
+        preserve_outside_image=up_preserve,
+        region_mask_weights=up_region,
+        masks=up_masks,
+        bboxes=up_bboxes,
+    )
+
+
+def downsample_roi_patch_from_sdxl(
+    sdxl_image: RgbaImage,
+    plan: SdxlRoiUpscalePlan,
+    *,
+    resample: str = "auto",
+    pil_module: Any | None = None,
+    use_numpy: bool = True,
+) -> RgbaImage:
+    """Strip symmetric SDXL padding and downsample cleanly back to exact `(plan.src_w, plan.src_h)`."""
+    if sdxl_image.width != plan.sdxl_w or sdxl_image.height != plan.sdxl_h:
+        raise ValueError(
+            f"sdxl_image {sdxl_image.width}x{sdxl_image.height} does not match "
+            f"plan SDXL dims {plan.sdxl_w}x{plan.sdxl_h}"
+        )
+    content = _unpad_rgba(
+        sdxl_image,
+        plan.pad_left,
+        plan.pad_top,
+        plan.upscaled_w,
+        plan.upscaled_h,
+    )
+    return _resample_rgba_patch(
+        content,
+        plan.src_w,
+        plan.src_h,
+        resample=resample,
+        pil_module=pil_module,
+        use_numpy=use_numpy,
+    )
+
+
+def composite_roi_patch_into_canvas(
+    base_canvas: RgbaImage,
+    roi_image: RgbaImage,
+    crop_box: tuple[int, int, int, int],
+    full_lasso_mask: bytes,
+    *,
+    use_numpy: bool = True,
+) -> RgbaImage:
+    """Composite a downsampled ROI back into `base_canvas` strictly inside `full_lasso_mask > 0`.
+
+    Guarantees:
+    - Strictly 0 changed pixels where ``full_lasso_mask == 0`` (byte-identical to ``base_canvas``).
+    - Zero straight-alpha drift (``out.alpha == base_canvas.alpha`` at every pixel).
+    - Zero transparent-background leakage (canonical ``(0, 0, 0, 0)`` wherever ``base_canvas.A == 0``).
+    - Exact 0-LSB parity between NumPy and pure-stdlib execution paths.
+    """
+    cx0, cy0, cx1, cy1 = crop_box
+    w, h = base_canvas.width, base_canvas.height
+    if not (0 <= cx0 < cx1 <= w and 0 <= cy0 < cy1 <= h):
+        raise ValueError(f"Invalid crop_box {crop_box} for canvas {w}x{h}")
+    cw, ch = cx1 - cx0, cy1 - cy0
+    if roi_image.width != cw or roi_image.height != ch:
+        raise ValueError(
+            f"roi_image {roi_image.width}x{roi_image.height} does not match crop_box size {cw}x{ch}"
+        )
+    if len(full_lasso_mask) != w * h:
+        raise ValueError(
+            f"full_lasso_mask length {len(full_lasso_mask)} does not match canvas {w}x{h}"
+        )
+
+    if use_numpy and _NP is not None:
+        base_arr = _NP.frombuffer(base_canvas.pixels, dtype=_NP.uint8).reshape(h, w, 4)
+        out_arr = base_arr.copy()
+        roi_arr = _NP.frombuffer(roi_image.pixels, dtype=_NP.uint8).reshape(ch, cw, 4)
+        lasso_roi = _NP.frombuffer(full_lasso_mask, dtype=_NP.uint8).reshape(h, w)[cy0:cy1, cx0:cx1]
+
+        sub_base = base_arr[cy0:cy1, cx0:cx1, :]
+        sub_out = out_arr[cy0:cy1, cx0:cx1, :]
+        base_a = sub_base[:, :, 3]
+        in_lasso = lasso_roi > 0
+        active = in_lasso & (base_a > 0)
+        if _NP.any(active):
+            mv = lasso_roi.astype(_NP.uint16)[:, :, None]
+            inv = _NP.uint16(255) - mv
+            blended_rgb = (
+                (
+                    sub_base[:, :, :3].astype(_NP.uint16) * inv
+                    + roi_arr[:, :, :3].astype(_NP.uint16) * mv
+                    + _NP.uint16(127)
+                )
+                // _NP.uint16(255)
+            ).astype(_NP.uint8)
+            sub_out[:, :, :3] = _NP.where(active[:, :, None], blended_rgb, sub_out[:, :, :3])
+        clear_transparent = in_lasso & (base_a == 0)
+        if _NP.any(clear_transparent):
+            sub_out[clear_transparent] = 0
+        return RgbaImage(width=w, height=h, pixels=out_arr.tobytes())
+
+    out = bytearray(base_canvas.pixels)
+    bpx = base_canvas.pixels
+    rpx = roi_image.pixels
+    for y in range(cy0, cy1):
+        row = y * w
+        rrow = (y - cy0) * cw
+        for x in range(cx0, cx1):
+            idx = row + x
+            mv = full_lasso_mask[idx]
+            if mv == 0:
+                continue
+            d_off = idx * 4
+            ba = bpx[d_off + 3]
+            if ba == 0:
+                out[d_off] = 0
+                out[d_off + 1] = 0
+                out[d_off + 2] = 0
+                out[d_off + 3] = 0
+                continue
+            r_off = (rrow + (x - cx0)) * 4
+            if mv == 255:
+                out[d_off] = rpx[r_off]
+                out[d_off + 1] = rpx[r_off + 1]
+                out[d_off + 2] = rpx[r_off + 2]
+            else:
+                inv = 255 - mv
+                out[d_off] = (bpx[d_off] * inv + rpx[r_off] * mv + 127) // 255
+                out[d_off + 1] = (bpx[d_off + 1] * inv + rpx[r_off + 1] * mv + 127) // 255
+                out[d_off + 2] = (bpx[d_off + 2] * inv + rpx[r_off + 2] * mv + 127) // 255
+            out[d_off + 3] = ba
+    return RgbaImage(width=w, height=h, pixels=bytes(out))

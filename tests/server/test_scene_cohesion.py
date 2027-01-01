@@ -6,20 +6,28 @@ import json
 from typing import Any
 import unittest
 
+from server.inference import scene_cohesion as scene_cohesion_mod
 from server.inference.scene_cohesion import (
     CLIP_MAX_TOKENS,
     MAX_GLOBAL_STYLE_REFERENCE_WEIGHT,
+    SDXL_ROI_MIN_SIDE,
+    SDXL_ROI_MULTIPLE,
     GlobalReferenceCue,
     SceneObjectInput,
     apply_directional_lighting_sketch_hint,
     build_scene_cohesion_plan,
+    composite_roi_patch_into_canvas,
     describe_rgb_color_name,
+    downsample_roi_patch_from_sdxl,
     estimate_clip_token_count,
     extract_global_reference_cue,
     fit_prompt_to_clip_budget,
     parse_object_category_profile,
     parse_scene_lighting_profile,
+    plan_sdxl_roi_upscale,
     recommended_global_reference_weight,
+    scene_cohesion_backends,
+    upscale_roi_patch_for_sdxl,
 )
 from server.png_codec import RgbaImage
 from server.protocol import MaterialSpec, ReferenceImageSpec
@@ -572,12 +580,20 @@ class TestContrastiveDirectionalLightingCues(unittest.TestCase):
             c_obj = cool_plan.objects[oid]
 
             # Positive directional light/shadow polarity
+            # Slender translucent glass softens "deep shadow" -> "soft shadow" to prevent dark clefts.
             w_pos = w_obj.compiled_prompt.lower()
             c_pos = c_obj.compiled_prompt.lower()
+            expected_shadow = "soft shadow" if oid == "bottle_tall" else "deep shadow"
             self.assertIn("bright lit left edge", w_pos)
-            self.assertIn("deep shadow on right side", w_pos)
+            self.assertIn(f"{expected_shadow} on right side", w_pos)
             self.assertIn("bright lit right edge", c_pos)
-            self.assertIn("deep shadow on left side", c_pos)
+            self.assertIn(f"{expected_shadow} on left side", c_pos)
+            if oid == "bottle_tall":
+                self.assertNotIn("deep shadow", w_pos)
+                self.assertNotIn("deep shadow", c_pos)
+                self.assertIn("smooth translucent body", w_pos)
+                self.assertIn("dark vertical crease", w_obj.compiled_negative_prompt.lower())
+                self.assertIn("black interior crack", w_obj.compiled_negative_prompt.lower())
 
             # Negative prompts actively suppress opposite direction AND opposite temperature
             w_neg = w_obj.compiled_negative_prompt.lower()
@@ -626,19 +642,41 @@ class TestContrastiveDirectionalLightingCues(unittest.TestCase):
         for oid in ("bottle_round", "bottle_tall", "wood_shelf"):
             tl_obj = tl_plan.objects[oid]
             tr_obj = tr_plan.objects[oid]
+            expected_shadow = "soft shadow" if oid == "bottle_tall" else "deep shadow"
             self.assertIn("bright lit top-left edge", tl_obj.compiled_prompt.lower())
-            self.assertIn("deep shadow on bottom-right side", tl_obj.compiled_prompt.lower())
+            self.assertIn(f"{expected_shadow} on bottom-right side", tl_obj.compiled_prompt.lower())
             self.assertIn("light from right", tl_obj.compiled_negative_prompt.lower())
             self.assertIn("cold blue light", tl_obj.compiled_negative_prompt.lower())
             self.assertLessEqual(tl_obj.clip_token_count, CLIP_MAX_TOKENS)
             self.assertLessEqual(tl_obj.negative_clip_token_count, CLIP_MAX_TOKENS)
 
             self.assertIn("bright lit top-right edge", tr_obj.compiled_prompt.lower())
-            self.assertIn("deep shadow on bottom-left side", tr_obj.compiled_prompt.lower())
+            self.assertIn(f"{expected_shadow} on bottom-left side", tr_obj.compiled_prompt.lower())
             self.assertIn("light from left", tr_obj.compiled_negative_prompt.lower())
             self.assertIn("warm amber glow", tr_obj.compiled_negative_prompt.lower())
             self.assertLessEqual(tr_obj.clip_token_count, CLIP_MAX_TOKENS)
             self.assertLessEqual(tr_obj.negative_clip_token_count, CLIP_MAX_TOKENS)
+
+    def test_slender_and_frosted_glass_avoid_deep_shadow_cleft_unless_explicit(self) -> None:
+        frosted_plan = build_scene_cohesion_plan(
+            "夕暮れの薬屋。左の窓から暖かい光が差し込む。手描き風のゲーム背景",
+            self._apothecary_objects(b2_prompt="すりガラス"),
+        )
+        b2 = frosted_plan.objects["bottle_tall"]
+        self.assertIn("bright lit left edge", b2.compiled_prompt.lower())
+        self.assertIn("soft shadow on right side", b2.compiled_prompt.lower())
+        self.assertNotIn("deep shadow", b2.compiled_prompt.lower())
+        self.assertIn("dark vertical crease", b2.compiled_negative_prompt.lower())
+        self.assertIn("black interior crack", b2.compiled_negative_prompt.lower())
+        self.assertTrue(frosted_plan.all_within_clip_budget)
+
+        # Explicit user request for deep shadows is still honored cleanly
+        explicit_deep = build_scene_cohesion_plan(
+            "左の窓から暖かい光、濃い影",
+            self._apothecary_objects(),
+        )
+        self.assertIn("deep shadow on right side", explicit_deep.objects["bottle_tall"].compiled_prompt.lower())
+        self.assertTrue(explicit_deep.all_within_clip_budget)
 
     def test_ambient_neutral_and_soft_explicit_shadow_behave_cleanly(self) -> None:
         ambient_plan = build_scene_cohesion_plan("", self._apothecary_objects())
@@ -1016,6 +1054,300 @@ class TestDirectionalLightingSketchHint(unittest.TestCase):
                 off3 = idx * 3
                 self.assertEqual(out_wl[off3 : off3 + 3], rgb[off3 : off3 + 3])
                 self.assertEqual(out_cr[off3 : off3 + 3], rgb[off3 : off3 + 3])
+
+    def test_narrow_bottle_interior_luma_floor_at_high_strength_and_smooth_center(self) -> None:
+        # Wave 5 tall narrow violet bottle aspect ratio (~74x255) tested even at aggressive strength=0.55/0.65
+        w, h = 96, 160
+        bx0, by0, bx1, by1 = 30, 10, 66, 134  # 36x124 (aspect 3.44:1)
+        base_color = (126, 107, 196)
+        base_luma = 0.299 * base_color[0] + 0.587 * base_color[1] + 0.114 * base_color[2]
+
+        rgb = bytearray([255] * (w * h * 3))
+        mask = bytearray(w * h)
+        for y in range(by0, by1):
+            for x in range(bx0, bx1):
+                idx = y * w + x
+                mask[idx] = 255
+                rgb[idx * 3 : idx * 3 + 3] = bytes(base_color)
+        raw_rgb = bytes(rgb)
+        masks = {"bottle_tall": bytes(mask)}
+        bboxes = {"bottle_tall": (bx0, by0, bx1, by1)}
+        warm_left = parse_scene_lighting_profile(
+            "夕暮れの薬屋。左の窓から暖かい光が差し込む。手描き風のゲーム背景"
+        )
+        cool_right = parse_scene_lighting_profile("右から冷たい光が差し込む")
+
+        for s_val in (0.22, 0.55, 0.65):
+            for prof in (warm_left, cool_right):
+                out = apply_directional_lighting_sketch_hint(
+                    raw_rgb, w, h, masks, bboxes, prof, strength=s_val
+                )
+                mid_y = (by0 + by1) // 2
+                row_lumas = [
+                    0.299 * out[(mid_y * w + x) * 3]
+                    + 0.587 * out[(mid_y * w + x) * 3 + 1]
+                    + 0.114 * out[(mid_y * w + x) * 3 + 2]
+                    for x in range(bx0, bx1)
+                ]
+                # Smooth interior luminance floor prevents shadow crush / dark vertical cleft
+                self.assertGreaterEqual(
+                    min(row_lumas),
+                    base_luma * 0.73,
+                    f"Interior luma crashed at strength={s_val}, dir={prof.light_direction}",
+                )
+                # No steep vertical cliff at center (adjacent center step stays gentle)
+                mid_i = len(row_lumas) // 2
+                center_step = abs(row_lumas[mid_i] - row_lumas[mid_i - 1])
+                avg_step = abs(row_lumas[0] - row_lumas[-1]) / float(len(row_lumas) - 1)
+                self.assertLessEqual(center_step, max(4.5, avg_step * 1.45))
+
+
+class TestSdxlRoiUpscaleRoundTripAndParity(unittest.TestCase):
+    """Tests for SDXL-friendly cropped lasso ROI upscaling, downsampling, 0-px leak, and NumPy/stdlib parity."""
+
+    def test_plan_sdxl_roi_upscale_dimensions_alignment_and_aspect_ratio(self) -> None:
+        cases = (
+            (74, 255),   # Wave 5 crop_m0
+            (106, 287),  # Wave 5 crop_m16
+            (138, 319),  # Wave 5 crop_m32
+            (170, 351),  # Wave 5 crop_m48
+            (160, 160),  # square small crop
+            (320, 100),  # wide horizontal crop
+            (512, 512),  # already SDXL native
+            (600, 640),  # large non-64-aligned crop
+        )
+        for sw, sh in cases:
+            with self.subTest(size=f"{sw}x{sh}"):
+                plan = plan_sdxl_roi_upscale(sw, sh)
+                self.assertGreaterEqual(plan.sdxl_w, SDXL_ROI_MIN_SIDE)
+                self.assertGreaterEqual(plan.sdxl_h, SDXL_ROI_MIN_SIDE)
+                self.assertEqual(plan.sdxl_w % SDXL_ROI_MULTIPLE, 0)
+                self.assertEqual(plan.sdxl_h % SDXL_ROI_MULTIPLE, 0)
+                self.assertGreaterEqual(plan.upscaled_w, sw)
+                self.assertGreaterEqual(plan.upscaled_h, sh)
+                self.assertEqual(plan.pad_left + plan.upscaled_w + plan.pad_right, plan.sdxl_w)
+                self.assertEqual(plan.pad_top + plan.upscaled_h + plan.pad_bottom, plan.sdxl_h)
+                src_aspect = sw / float(sh)
+                up_aspect = plan.upscaled_w / float(plan.upscaled_h)
+                self.assertLess(abs(up_aspect - src_aspect) / src_aspect, 0.02)
+                # Telemetry dict is JSON-serializable
+                encoded = json.dumps(plan.to_dict())
+                self.assertIn("sdxl_w", encoded)
+
+        # Already 512x512 needs zero upscale or padding
+        exact_512 = plan_sdxl_roi_upscale(512, 512)
+        self.assertFalse(exact_512.upscaled)
+        self.assertEqual((exact_512.sdxl_w, exact_512.sdxl_h), (512, 512))
+
+        with self.assertRaises(ValueError):
+            plan_sdxl_roi_upscale(0, 100)
+        with self.assertRaises(ValueError):
+            plan_sdxl_roi_upscale(100, 100, multiple=4)
+
+    def test_upscale_downsample_round_trip_dimensions_halo_free_and_zero_outside_lasso_leak(
+        self,
+    ) -> None:
+        cw, ch = 96, 128
+        fg_rgb = (196, 148, 224)
+        base_px = bytearray(cw * ch * 4)
+        bottle_mask = bytearray(cw * ch)
+        lasso_mask = bytearray(cw * ch)
+
+        # Paint a narrow bottle with opaque interior, low-alpha 1..32 rim, and garbage transparent RGB
+        for y in range(ch):
+            for x in range(cw):
+                idx = y * cw + x
+                o4 = idx * 4
+                if 40 <= x < 64 and 18 <= y < 106:
+                    bottle_mask[idx] = 255
+                    if x in (40, 63) or y in (18, 105):
+                        alpha = 1 + ((x * 7 + y * 13) % 32)  # low-alpha 1..32 rim
+                    elif x in (41, 62):
+                        alpha = 160
+                    else:
+                        alpha = 255
+                    base_px[o4 : o4 + 4] = bytes((*fg_rgb, alpha))
+                elif 8 <= x < 28 and 60 <= y < 96:
+                    # Sibling object strictly outside lasso (must stay 100% byte-identical!)
+                    base_px[o4 : o4 + 4] = bytes((63, 169, 166, 255))
+                elif (x + y) % 5 == 0:
+                    # Canonical transparent background outside lasso, plus non-canonical inside lasso
+                    if 36 <= x < 68 and 14 <= y < 110:
+                        base_px[o4 : o4 + 4] = bytes((255, 0, 255, 0))
+
+                if 36 <= x < 68 and 14 <= y < 110:
+                    lasso_mask[idx] = 255 if (38 <= x < 66 and 16 <= y < 108) else 128
+
+        base_canvas = RgbaImage(width=cw, height=ch, pixels=bytes(base_px))
+        crop_box = (32, 10, 72, 114)  # 40x104 odd/narrow ROI (<512)
+        cx0, cy0, cx1, cy1 = crop_box
+        rw, rh = cx1 - cx0, cy1 - cy0
+
+        crop_px = bytearray(rw * rh * 4)
+        crop_bmask = bytearray(rw * rh)
+        crop_lmask = bytearray(rw * rh)
+        for dy in range(rh):
+            for dx in range(rw):
+                s_idx = (cy0 + dy) * cw + (cx0 + dx)
+                d_idx = dy * rw + dx
+                crop_px[d_idx * 4 : d_idx * 4 + 4] = base_canvas.pixels[s_idx * 4 : s_idx * 4 + 4]
+                crop_bmask[d_idx] = bottle_mask[s_idx]
+                crop_lmask[d_idx] = lasso_mask[s_idx]
+
+        crop_img = RgbaImage(width=rw, height=rh, pixels=bytes(crop_px))
+        up = upscale_roi_patch_for_sdxl(
+            crop_img,
+            crop_masks={"bottle_tall": bytes(crop_bmask)},
+            region_mask_weights=bytes(crop_lmask),
+            preserve_outside_image=crop_img,
+            min_side=512,
+            target_long_side=512,
+            max_long_side=768,
+            multiple=64,
+        )
+
+        # Upscaled patch is strictly SDXL-friendly (>= 512, multiple of 64)
+        self.assertGreaterEqual(up.image.width, 512)
+        self.assertGreaterEqual(up.image.height, 512)
+        self.assertEqual(up.image.width % 64, 0)
+        self.assertEqual(up.image.height % 64, 0)
+        self.assertEqual((up.plan.sdxl_w, up.plan.sdxl_h), (up.image.width, up.image.height))
+        assert up.region_mask_weights is not None
+        self.assertEqual(len(up.region_mask_weights), up.image.width * up.image.height)
+        self.assertIn("bottle_tall", up.bboxes)
+
+        # Zero dark halo on upscaled low-alpha edges & zero garbage transparent RGB leak
+        up_px = up.image.pixels
+        for i in range(0, len(up_px), 4):
+            r, g, b, a = up_px[i], up_px[i + 1], up_px[i + 2], up_px[i + 3]
+            if a == 0:
+                self.assertEqual((r, g, b), (0, 0, 0))
+            else:
+                self.assertLessEqual(abs(r - fg_rgb[0]), 2)
+                self.assertLessEqual(abs(g - fg_rgb[1]), 2)
+                self.assertLessEqual(abs(b - fg_rgb[2]), 2)
+
+        # Simulate diffusion recoloring inside bottle at SDXL resolution (+20 R, -10 B)
+        diff_px = bytearray(up_px)
+        for i in range(0, len(diff_px), 4):
+            if diff_px[i + 3] > 0:
+                diff_px[i] = min(255, diff_px[i] + 20)
+                diff_px[i + 2] = max(0, diff_px[i + 2] - 10)
+        diff_img = RgbaImage(width=up.image.width, height=up.image.height, pixels=bytes(diff_px))
+
+        down = downsample_roi_patch_from_sdxl(diff_img, up.plan)
+        self.assertEqual((down.width, down.height), (rw, rh))
+
+        composited = composite_roi_patch_into_canvas(
+            base_canvas, down, crop_box, bytes(lasso_mask)
+        )
+        self.assertEqual((composited.width, composited.height), (cw, ch))
+
+        # Strictly 0-px outside-lasso leakage, 0 alpha drift, canonical (0,0,0,0) on inside transparent
+        cpx = composited.pixels
+        bpx = base_canvas.pixels
+        inside_changed = 0
+        for idx in range(cw * ch):
+            o4 = idx * 4
+            self.assertEqual(cpx[o4 + 3], bpx[o4 + 3], f"Alpha drift at px {idx}")
+            if lasso_mask[idx] == 0:
+                self.assertEqual(cpx[o4 : o4 + 4], bpx[o4 : o4 + 4], f"Outside-lasso leak at px {idx}")
+            elif bpx[o4 + 3] == 0:
+                self.assertEqual(cpx[o4 : o4 + 4], b"\x00\x00\x00\x00")
+            elif bottle_mask[idx] > 0 and lasso_mask[idx] == 255:
+                if cpx[o4 : o4 + 3] != bpx[o4 : o4 + 3]:
+                    inside_changed += 1
+        self.assertGreater(inside_changed, 1000)
+
+    def test_numpy_and_stdlib_0_lsb_parity(self) -> None:
+        # Always verify pure-stdlib determinism & explicit resample modes; when NumPy is installed,
+        # assert strict 0-LSB byte-for-byte parity between NumPy and stdlib paths across all helpers.
+        w, h = 48, 84
+        rgb = bytearray(w * h * 3)
+        mask = bytearray(w * h)
+        rgba = bytearray(w * h * 4)
+        lasso = bytearray(w * h)
+        for y in range(h):
+            for x in range(w):
+                idx = y * w + x
+                rgb[idx * 3 : idx * 3 + 3] = bytes(((x * 5 + 40) % 256, (y * 3 + 70) % 256, 180))
+                if 14 <= x < 34 and 8 <= y < 76:
+                    mask[idx] = 255 if (16 <= x < 32) else 128
+                    alpha = 255 if (16 <= x < 32) else (1 + ((x + y) % 31))
+                    rgba[idx * 4 : idx * 4 + 4] = bytes((126, 107, 196, alpha))
+                if 10 <= x < 38 and 4 <= y < 80:
+                    lasso[idx] = 255 if (12 <= x < 36) else 128
+
+        raw_rgb = bytes(rgb)
+        masks = {"bottle_tall": bytes(mask)}
+        bboxes = {"bottle_tall": (14, 8, 34, 76)}
+        canvas = RgbaImage(width=w, height=h, pixels=bytes(rgba))
+        crop_box = (8, 4, 40, 80)  # 32x76
+        crop_px = bytearray(32 * 76 * 4)
+        for dy in range(76):
+            for dx in range(32):
+                s_off = ((4 + dy) * w + (8 + dx)) * 4
+                d_off = (dy * 32 + dx) * 4
+                crop_px[d_off : d_off + 4] = rgba[s_off : s_off + 4]
+        crop_img = RgbaImage(width=32, height=76, pixels=bytes(crop_px))
+
+        profiles = (
+            parse_scene_lighting_profile("夕暮れの薬屋。左の窓から暖かい光が差し込む"),
+            parse_scene_lighting_profile("右から冷たい光が差し込む"),
+            parse_scene_lighting_profile("Top-left golden sunlight"),
+            parse_scene_lighting_profile("Dramatic rim light from behind, warm candlelight"),
+            parse_scene_lighting_profile("Soft diffused ambient light from the front"),
+        )
+        backends = scene_cohesion_backends()
+        for prof in profiles:
+            for s_val in (0.22, 0.55):
+                std_out = apply_directional_lighting_sketch_hint(
+                    raw_rgb, w, h, masks, bboxes, prof, strength=s_val, use_numpy=False
+                )
+                act_out = apply_directional_lighting_sketch_hint(
+                    raw_rgb, w, h, masks, bboxes, prof, strength=s_val, use_numpy=True
+                )
+                self.assertEqual(act_out, std_out, f"0-LSB parity mismatch for {prof.light_direction} s={s_val}")
+
+        # ROI upscale -> downsample -> composite 0-LSB parity (resample="stdlib" exercises Q16 NumPy vs stdlib)
+        up_std = upscale_roi_patch_for_sdxl(
+            crop_img,
+            min_side=64,
+            target_long_side=128,
+            max_long_side=192,
+            multiple=64,
+            resample="stdlib",
+            use_numpy=False,
+        )
+        up_np = upscale_roi_patch_for_sdxl(
+            crop_img,
+            min_side=64,
+            target_long_side=128,
+            max_long_side=192,
+            multiple=64,
+            resample="stdlib",
+            use_numpy=True,
+        )
+        self.assertEqual(up_np.plan, up_std.plan)
+        self.assertEqual(up_np.image.pixels, up_std.image.pixels)
+
+        down_std = downsample_roi_patch_from_sdxl(up_std.image, up_std.plan, resample="stdlib", use_numpy=False)
+        down_np = downsample_roi_patch_from_sdxl(up_np.image, up_np.plan, resample="stdlib", use_numpy=True)
+        self.assertEqual(down_np.pixels, down_std.pixels)
+
+        comp_std = composite_roi_patch_into_canvas(canvas, down_std, crop_box, bytes(lasso), use_numpy=False)
+        comp_np = composite_roi_patch_into_canvas(canvas, down_np, crop_box, bytes(lasso), use_numpy=True)
+        self.assertEqual(comp_np.pixels, comp_std.pixels)
+
+        # Verify Pillow lanczos/bilinear modes cleanly when Pillow is installed
+        if backends["pillow"]:
+            for mode in ("auto", "lanczos", "bilinear"):
+                up_p = upscale_roi_patch_for_sdxl(
+                    crop_img, min_side=64, target_long_side=128, max_long_side=192, multiple=64, resample=mode
+                )
+                down_p = downsample_roi_patch_from_sdxl(up_p.image, up_p.plan, resample=mode)
+                self.assertEqual((down_p.width, down_p.height), (32, 76))
+                self.assertIsNotNone(scene_cohesion_mod._PIL_IMAGE)
 
 
 class TestRecommendedGlobalReferenceWeight(unittest.TestCase):

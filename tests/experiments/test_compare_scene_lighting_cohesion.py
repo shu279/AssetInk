@@ -11,14 +11,17 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from typing import Sequence
+from typing import Any, Sequence
 import zlib
 
 from experiments.compare_scene_lighting_cohesion import (
     DEFAULT_LASSO_SWEEP_MARGINS_PX,
     DEFAULT_LASSO_SWEEP_STRENGTHS,
+    StubSceneCohesionBackend,
     measure_bottle_banding_metrics,
+    run_scene_lighting_cohesion_comparison,
 )
+from server.inference.scene_cohesion import SDXL_ROI_MIN_SIDE, SDXL_ROI_MULTIPLE
 from server.png_codec import RgbaImage
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -158,8 +161,10 @@ class TestLassoContextSweepCli(unittest.TestCase):
             self.assertEqual(sweep["strengths"], list(DEFAULT_LASSO_SWEEP_STRENGTHS))
             self.assertTrue(sweep["all_cropped_outside_lasso_zero"])
             self.assertEqual(sweep["max_outside_lasso_changed_pixels"], 0)
+            self.assertTrue(sweep["all_cropped_sdxl_friendly"])
             self.assertEqual(manifest["invariants"]["lasso_context_sweep_max_outside_changed_pixels"], 0)
             self.assertTrue(manifest["invariants"]["lasso_context_sweep_all_zero_outside"])
+            self.assertTrue(manifest["invariants"]["lasso_context_sweep_all_sdxl_friendly"])
 
             # Verify full-bottle + OFAT cropped conditions
             self.assertEqual(len(sweep["full_bottle_conditions"]), len(DEFAULT_LASSO_SWEEP_STRENGTHS))
@@ -173,10 +178,23 @@ class TestLassoContextSweepCli(unittest.TestCase):
                 )
                 self.assertEqual(cond["transparent_bg_changed_pixels"], 0)
                 self.assertEqual(cond["alpha_mismatched_pixels"], 0)
+                sdxl_w, sdxl_h = cond["sdxl_input_size"]
+                self.assertGreaterEqual(sdxl_w, SDXL_ROI_MIN_SIDE)
+                self.assertGreaterEqual(sdxl_h, SDXL_ROI_MIN_SIDE)
+                self.assertEqual(sdxl_w % SDXL_ROI_MULTIPLE, 0)
+                self.assertEqual(sdxl_h % SDXL_ROI_MULTIPLE, 0)
+                cw, ch = cond["crop_size"]
+                up_w, up_h = cond["upscaled_content_size"]
+                self.assertGreaterEqual(up_w, cw)
+                self.assertGreaterEqual(up_h, ch)
+                self.assertLess(abs((up_w / float(up_h)) - (cw / float(ch))) / (cw / float(ch)), 0.05)
+                self.assertGreaterEqual(cond["roi_upscale_factor"], 1.0)
+                self.assertIn("roi_upscale_plan", cond)
                 bm = cond["banding_metrics"]
                 self.assertGreater(bm["scanline_count"], 0)
                 self.assertIn("mean_min_luma_drop", bm)
                 self.assertIn("max_adjacent_luma_grad", bm)
+                self.assertGreater(bm["min_interior_luma"], 50.0)
 
             # Verify contact sheet PNG & SHA-256
             sheet_art = manifest["artifacts"]["lasso_context_sweep_sheet_png"]
@@ -240,6 +258,70 @@ class TestLassoContextSweepCli(unittest.TestCase):
             self.assertNotIn("lasso_context_sweep", manifest)
             self.assertNotIn("lasso_context_sweep_sheet_png", manifest["artifacts"])
             self.assertFalse((out_dir / "lasso_context_sweep_sheet.png").exists())
+
+    def test_lasso_context_sweep_passes_sdxl_friendly_upscaled_rois_and_roundtrips_cleanly(
+        self,
+    ) -> None:
+        """Directly verify the backend receives SDXL-friendly >=512 (x64) upscaled cropped ROIs."""
+
+        class _SpyBackend(StubSceneCohesionBackend):
+            def __init__(self) -> None:
+                super().__init__()
+                self.seen_cropped_calls: list[dict[str, Any]] = []
+
+            def render_scene(
+                self,
+                base_image: RgbaImage,
+                masks: dict[str, bytes],
+                bboxes: dict[str, tuple[int, int, int, int]],
+                plan: Any,
+                **kwargs: Any,
+            ) -> Any:
+                rm = kwargs.get("region_mask_weights")
+                if rm is not None and (base_image.width != 128 or base_image.height != 128):
+                    self.seen_cropped_calls.append(
+                        {
+                            "size": (base_image.width, base_image.height),
+                            "region_mask_len": len(rm),
+                            "mask_keys": sorted(masks.keys()),
+                        }
+                    )
+                return super().render_scene(base_image, masks, bboxes, plan, **kwargs)
+
+        spy = _SpyBackend()
+        with tempfile.TemporaryDirectory(prefix="assetink_i156_sweep_spy_") as td:
+            out_dir = Path(td) / "run"
+            manifest = run_scene_lighting_cohesion_comparison(
+                backend="stub",
+                device="cpu",
+                size=128,
+                seed=42,
+                steps=4,
+                mode="finish",
+                lasso_context_sweep=True,
+                output_dir=out_dir,
+                backend_instance=spy,
+            )
+
+        # All 6 OFAT cropped lasso conditions were upscaled to SDXL-friendly >=512 & %64 == 0
+        self.assertEqual(len(spy.seen_cropped_calls), 6)
+        for call in spy.seen_cropped_calls:
+            w, h = call["size"]
+            self.assertGreaterEqual(w, SDXL_ROI_MIN_SIDE)
+            self.assertGreaterEqual(h, SDXL_ROI_MIN_SIDE)
+            self.assertEqual(w % SDXL_ROI_MULTIPLE, 0)
+            self.assertEqual(h % SDXL_ROI_MULTIPLE, 0)
+            self.assertEqual(call["region_mask_len"], w * h)
+
+        sweep = manifest["lasso_context_sweep"]
+        self.assertTrue(sweep["all_cropped_sdxl_friendly"])
+        self.assertTrue(sweep["all_cropped_outside_lasso_zero"])
+        self.assertEqual(sweep["max_outside_lasso_changed_pixels"], 0)
+        for cond in sweep["cropped_lasso_conditions"]:
+            self.assertEqual(cond["outside_lasso_changed_pixels"], 0)
+            self.assertEqual(cond["alpha_mismatched_pixels"], 0)
+            self.assertEqual(cond["transparent_bg_changed_pixels"], 0)
+            self.assertGreater(cond["banding_metrics"]["min_interior_luma"], 50.0)
 
 
 if __name__ == "__main__":
