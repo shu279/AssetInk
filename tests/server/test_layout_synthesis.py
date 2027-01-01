@@ -60,18 +60,24 @@ from experiments.compare_layout_synthesis import (
 from server.inference import layout_synthesis as ls_mod
 from server.inference.base import GpuPolicyError, JobCancelledError, compose_output_rgba, composite_rgba_over_rgb
 from server.inference.layout_synthesis import (
+    DEFAULT_LAYOUT_IP_ADAPTER_SCALE,
+    DEFAULT_SDXL_MIN_SYNTHESIS_SIZE,
+    DEFAULT_SDXL_SIZE_MULTIPLE,
     CoarseColorGuidanceConfig,
     ConflictResolutionPolicy,
     DiffusersLayoutObjectSynthesizer,
     ObjectSynthesisResult,
     StubLayoutObjectSynthesizer,
+    apply_hue_preserving_chroma_guard,
     blend_coarse_color_guidance,
     blend_latent_coarse_guidance,
     build_object_synthesis_plan,
     build_object_synthesis_plan_from_request,
     compose_object_synthesis_results,
     compute_coarse_guidance_weight,
+    compute_effective_layout_reference_weight,
     compute_object_layout_fingerprints,
+    compute_sdxl_synthesis_size,
     diff_dirty_object_ids,
     diff_object_layout_changes,
     extract_object_foreground_rgba,
@@ -1583,6 +1589,689 @@ class TestCompareLayoutSynthesisCli(unittest.TestCase):
                     manifest["artifacts"]["sha256"][fname],
                     hashlib.sha256((out_dir / fname).read_bytes()).hexdigest(),
                 )
+
+
+class TestIssue86A100VisualFailureFixes(unittest.TestCase):
+    """Targeted regression tests for the 3 real A100 visual failure modes in Issue #86."""
+
+    def test_matting_removes_shaded_offwhite_and_tinted_backdrops_without_square_cutout_or_dark_halo(self) -> None:
+        w, h = 160, 160
+        # 1) MOVE PINK: smooth top-to-bottom shaded studio gradient (238 -> 182) + subtle noise + pink bottle & cork
+        img_pk, mask_pk = render_rough_circle_blob(w, h, 96.0, 68.0, 20.0, PINK_RGB)
+        mat_pk = make_material_spec("mat_pink", "薬瓶", JP_POTION_PROMPT, PINK_HEX, mask_pk, w, h)
+        layout_pk = extract_object_layouts(img_pk, (mat_pk,))[0]
+        gw, gh = layout_pk.generation_width, layout_pk.generation_height
+        gx0, gy0, _, _ = layout_pk.generation_box
+        cx = layout_pk.centroid[0] - gx0
+        cy = layout_pk.centroid[1] - gy0
+
+        shaded_buf = bytearray(gw * gh * 3)
+        for y in range(gh):
+            t_y = y / float(max(1, gh - 1))
+            for x in range(gw):
+                t_x = x / float(max(1, gw - 1))
+                # Shaded studio backdrop gradient + faint vignette + 2-level studio grain
+                grain = ((x * 7 + y * 13) % 5) - 2
+                bg_r = int(round(238 - 54 * t_y - 10 * t_x)) + grain
+                bg_g = int(round(232 - 52 * t_y - 10 * t_x)) + grain
+                bg_b = int(round(236 - 50 * t_y - 8 * t_x)) + grain
+                dx = (x + 0.5) - cx
+                dy = (y + 0.5) - cy
+                o3 = (y * gw + x) * 3
+                # Protruding cork stopper outside rough circle
+                if cy - 30.0 <= y + 0.5 <= cy - 20.0 and abs(dx) <= 5.5:
+                    shaded_buf[o3 : o3 + 3] = bytes((176, 128, 84))
+                else:
+                    d = math.hypot(dx, dy)
+                    sdf = d - 19.0
+                    if sdf <= -0.5:
+                        # Bright pink glass body + pure white interior specular highlight
+                        if math.hypot(dx + 6.0, dy + 6.0) <= 3.0:
+                            shaded_buf[o3 : o3 + 3] = bytes((254, 253, 255))
+                        else:
+                            shaded_buf[o3 : o3 + 3] = bytes(PINK_RGB)
+                    elif sdf < 1.5:
+                        af = max(0.0, min(1.0, (1.5 - sdf) / 2.0))
+                        shaded_buf[o3] = int(round(PINK_RGB[0] * af + bg_r * (1.0 - af)))
+                        shaded_buf[o3 + 1] = int(round(PINK_RGB[1] * af + bg_g * (1.0 - af)))
+                        shaded_buf[o3 + 2] = int(round(PINK_RGB[2] * af + bg_b * (1.0 - af)))
+                    else:
+                        shaded_buf[o3] = max(0, min(255, bg_r))
+                        shaded_buf[o3 + 1] = max(0, min(255, bg_g))
+                        shaded_buf[o3 + 2] = max(0, min(255, bg_b))
+
+        ext_pk, prot_pk, holes_pk = extract_object_foreground_rgba(layout_pk, bytes(shaded_buf))
+        self.assertEqual(count_invalid_transparent_pixels(ext_pk), 0)
+        # All 4 outer corners MUST be cleanly transparent (zero rectangular square cutout!)
+        for cx_c, cy_c in ((0, 0), (gw - 1, 0), (0, gh - 1), (gw - 1, gh - 1)):
+            self.assertEqual(ext_pk.get_pixel(cx_c, cy_c), (0, 0, 0, 0))
+        # Foreground occupies the bottle (~15-30% of padded crop), NOT a >70% square block
+        fg_cnt = sum(1 for a in ext_pk.pixels[3::4] if a > 0)
+        self.assertLess(fg_cnt / float(gw * gh), 0.45)
+        self.assertGreater(prot_pk, 30, "Protruding cork on shaded backdrop must be preserved")
+        self.assertEqual(holes_pk, 0, "Interior specular highlight must not cause Swiss-cheese holes")
+        # Bottle center & specular highlight stay opaque 255
+        self.assertEqual(ext_pk.get_pixel(int(cx), int(cy))[3], 255)
+        self.assertEqual(ext_pk.get_pixel(int(cx - 6), int(cy - 6))[3], 255)
+        # Semi-transparent rim pixels must NOT exhibit dark halo (straight RGB luminance stays well above dark gray)
+        semi_lums: list[int] = []
+        px_pk = ext_pk.pixels
+        for o4 in range(0, len(px_pk), 4):
+            av = px_pk[o4 + 3]
+            if 10 <= av <= 245:
+                semi_lums.append((77 * px_pk[o4] + 150 * px_pk[o4 + 1] + 29 * px_pk[o4 + 2]) >> 8)
+        self.assertGreater(len(semi_lums), 10)
+        self.assertGreater(min(semi_lums), 90, f"Dark halo detected on semi-alpha rim: min lum={min(semi_lums)}")
+
+        # 2) REDREF BLUE: warm rose-gray studio backdrop > 135 Euclidean RGB from pure white (previously solid square!)
+        img_bl, mask_bl = render_rough_circle_blob(w, h, 56.0, 96.0, 20.0, LIGHT_BLUE_RGB)
+        mat_bl = make_material_spec("mat_blue", "薬瓶", JP_POTION_PROMPT, LIGHT_BLUE_HEX, mask_bl, w, h)
+        layout_bl = extract_object_layouts(img_bl, (mat_bl,))[0]
+        bw, bh = layout_bl.generation_width, layout_bl.generation_height
+        bgx0, bgy0, _, _ = layout_bl.generation_box
+        bcx, bcy = layout_bl.centroid[0] - bgx0, layout_bl.centroid[1] - bgy0
+        drifted_bg = (198, 168, 172)  # distance ~138 from (255, 255, 255)!
+        drifted_buf = bytearray(bytes(drifted_bg) * (bw * bh))
+        for y in range(bh):
+            for x in range(bw):
+                if math.hypot((x + 0.5) - bcx, (y + 0.5) - bcy) <= 19.0:
+                    o3 = (y * bw + x) * 3
+                    drifted_buf[o3 : o3 + 3] = bytes(LIGHT_BLUE_RGB)
+        ext_bl, _, _ = extract_object_foreground_rgba(layout_bl, bytes(drifted_buf))
+        self.assertEqual(ext_bl.get_pixel(0, 0), (0, 0, 0, 0))
+        self.assertEqual(ext_bl.get_pixel(bw - 1, bh - 1), (0, 0, 0, 0))
+        self.assertEqual(ext_bl.get_pixel(int(bcx), int(bcy))[3], 255)
+        self.assertLess(sum(1 for a in ext_bl.pixels[3::4] if a > 0) / float(bw * bh), 0.40)
+
+        # 3) MUG HOLE: shaded studio backdrop + hollow handle opening (straddling rough circle edge!)
+        img_mg, mask_mg = render_rough_circle_blob(w, h, 64.0, 88.0, 20.0, LIGHT_BLUE_RGB)
+        mat_mg = make_material_spec("mat_mug", "マグカップ", JP_MUG_PROMPT, LIGHT_BLUE_HEX, mask_mg, w, h)
+        layout_mg = extract_object_layouts(img_mg, (mat_mg,))[0]
+        mw, mh = layout_mg.generation_width, layout_mg.generation_height
+        mgx0, mgy0, _, _ = layout_mg.generation_box
+        mcx, mcy = layout_mg.centroid[0] - mgx0, layout_mg.centroid[1] - mgy0
+        mug_buf = bytearray(mw * mh * 3)
+        for y in range(mh):
+            ty = y / float(max(1, mh - 1))
+            bg_v = int(round(224 - 22 * ty))
+            for x in range(mw):
+                o3 = (y * mw + x) * 3
+                dx = (x + 0.5) - mcx
+                dy = (y + 0.5) - mcy
+                # Mug cylinder body + protruding right handle enclosing a shaded studio opening
+                in_body = abs(dx) <= 15.0 and abs(dy) <= 18.0
+                h_d = math.hypot((x + 0.5) - (mcx + 19.0), dy)
+                in_handle = (x + 0.5) >= (mcx + 13.0) and (6.5 <= h_d <= 12.0)
+                if in_body or in_handle:
+                    mug_buf[o3 : o3 + 3] = bytes(LIGHT_BLUE_RGB)
+                else:
+                    mug_buf[o3 : o3 + 3] = bytes((bg_v, bg_v, min(255, bg_v + 4)))
+
+        ext_mg, _, holes_mg = extract_object_foreground_rgba(layout_mg, bytes(mug_buf))
+        self.assertEqual(ext_mg.get_pixel(0, 0), (0, 0, 0, 0))
+        self.assertEqual(ext_mg.get_pixel(mw - 1, mh - 1), (0, 0, 0, 0))
+        self.assertGreaterEqual(holes_mg, 25, "Enclosed handle opening on shaded studio backdrop must be carved")
+        self.assertEqual(ext_mg.get_pixel(int(round(mcx + 20.0)), int(round(mcy))), (0, 0, 0, 0))
+        self.assertEqual(ext_mg.get_pixel(int(round(mcx)), int(round(mcy)))[3], 255)
+        self.assertEqual(ext_mg.get_pixel(int(round(mcx + 28.0)), int(round(mcy)))[3], 255)
+        self.assertEqual(count_invalid_transparent_pixels(ext_mg), 0)
+
+        # 4) NumPy <-> pure-stdlib 0-LSB parity check on shaded backdrop + mug hole
+        if ls_mod._NP is not None:
+            saved_np = ls_mod._NP
+            try:
+                ls_mod._NP = None
+                ext_pk_std, prot_pk_std, holes_pk_std = extract_object_foreground_rgba(layout_pk, bytes(shaded_buf))
+                ext_mg_std, _, holes_mg_std = extract_object_foreground_rgba(layout_mg, bytes(mug_buf))
+            finally:
+                ls_mod._NP = saved_np
+            self.assertEqual(ext_pk.pixels, ext_pk_std.pixels)
+            self.assertEqual((prot_pk, holes_pk), (prot_pk_std, holes_pk_std))
+            self.assertEqual(ext_mg.pixels, ext_mg_std.pixels)
+            self.assertEqual(holes_mg, holes_mg_std)
+
+    def test_single_object_framing_and_anti_tiling_negative_prompts(self) -> None:
+        w, h = 128, 128
+        img, mask = render_rough_circle_blob(w, h, 64.0, 64.0, 20.0, LIGHT_BLUE_RGB)
+        mat = make_material_spec("mat_mug", "マグカップ", JP_MUG_PROMPT, LIGHT_BLUE_HEX, mask, w, h)
+        red_ref = build_red_conflict_reference_image(64)
+
+        _, _, _, _, pos_light, neg_light = resolve_object_prompt(
+            mat,
+            backdrop_rgb=DEFAULT_LIGHT_BACKDROP_RGB,
+            dominant_rgb=LIGHT_BLUE_RGB,
+            has_reference_image=True,
+            has_reference_color_conflict=True,
+            reference_dominant_rgb=(225, 42, 42),
+        )
+        self.assertIn(
+            "single isolated centered object on a clean uniform studio background",
+            pos_light.lower(),
+        )
+        self.assertIn("transfer surface texture and pattern only", pos_light.lower())
+        for anti_tiling_term in (
+            "grid",
+            "collage",
+            "multiple objects",
+            "sprite sheet",
+            "repeated pattern",
+            "tiled",
+            "split panel",
+            "contact sheet",
+            "multiple views",
+        ):
+            self.assertIn(anti_tiling_term, neg_light.lower())
+        self.assertIn("red color cast", neg_light.lower())
+        # Verify positive prompt stays comfortably within CLIP's 77-token budget
+        approx_tokens = len([tok for tok in pos_light.replace(",", " , ").split() if tok])
+        self.assertLessEqual(approx_tokens, 75, f"Positive prompt too long for CLIP 77-token limit: {approx_tokens}")
+
+        # Dark slate backdrop for bright white subjects preserves framing cue + dark backdrop anchor
+        _, _, _, _, pos_dark, _ = resolve_object_prompt(
+            mat,
+            backdrop_rgb=DEFAULT_DARK_BACKDROP_RGB,
+            dominant_rgb=(250, 250, 250),
+        )
+        self.assertIn(
+            "single isolated centered object on a clean uniform studio background",
+            pos_dark.lower(),
+        )
+        self.assertIn("dark slate", pos_dark.lower())
+
+        # Verify plan items propagate the calibrated reference weight & framing prompts
+        plan = build_object_synthesis_plan(img, (mat,), per_material_references={"mat_mug": red_ref})
+        item = plan.items[0]
+        self.assertIn("single isolated centered object on a clean uniform studio background", item.positive_prompt.lower())
+        self.assertIn("contact sheet", item.negative_prompt.lower())
+        self.assertIn("red color cast", item.negative_prompt.lower())
+
+    def test_compute_sdxl_synthesis_size_and_diffusers_preview_accel_lcm_lora_taesdxl(self) -> None:
+        # 1) Default SDXL synthesis size floor (>= 768, multiple of 64) prevents 512x512 tiling collapse
+        self.assertEqual(DEFAULT_SDXL_MIN_SYNTHESIS_SIZE, 768)
+        self.assertEqual(DEFAULT_SDXL_SIZE_MULTIPLE, 64)
+        for cw, ch in ((64, 64), (110, 120), (256, 256), (512, 512), (200, 150), (100, 160), (1500, 1000)):
+            ww, wh = compute_sdxl_synthesis_size(cw, ch)
+            self.assertEqual(ww % 64, 0, f"width {ww} not multiple of 64 for {cw}x{ch}")
+            self.assertEqual(wh % 64, 0, f"height {wh} not multiple of 64 for {cw}x{ch}")
+            self.assertGreaterEqual(max(ww, wh), 768)
+            self.assertLessEqual(max(ww, wh), 1024)
+        # Near-square crops stay >= 768 on BOTH axes
+        self.assertEqual(compute_sdxl_synthesis_size(512, 512), (768, 768))
+        self.assertEqual(compute_sdxl_synthesis_size(110, 120), (768, 832))
+        # Configurable for small unit-test stubs
+        self.assertEqual(compute_sdxl_synthesis_size(60, 60, min_size=128, max_size=256, multiple=64), (128, 128))
+        with self.assertRaises(ValueError):
+            compute_sdxl_synthesis_size(0, 64)
+        with self.assertRaises(ValueError):
+            compute_sdxl_synthesis_size(64, 64, multiple=10)
+
+        # 2) Full mocked Diffusers pipeline verifying >= 768x768, LCM-LoRA + LCMScheduler + TAESDXL preview accel,
+        #    and zero-reload switch back to finish mode (full AutoencoderKL + disabled LoRA + finish scheduler)
+        class _FakeTensor:
+            def __init__(self, val: float, shape: tuple[int, ...] = (1,), dtype: str = "bf16") -> None:
+                self.val = float(val)
+                self.shape = shape
+                self.dtype = dtype
+                self.device = "cuda"
+                self.ndim = len(shape)
+
+            def reshape(self, *s: int) -> "_FakeTensor":
+                return _FakeTensor(self.val, s, self.dtype)
+
+            def permute(self, *dims: int) -> "_FakeTensor":
+                return self
+
+            def to(self, *, device: str = "cuda", dtype: str = "bf16") -> "_FakeTensor":
+                return _FakeTensor(self.val, self.shape, dtype)
+
+            def __mul__(self, other: Any) -> "_FakeTensor":
+                ov = other.val if isinstance(other, _FakeTensor) else float(other)
+                return _FakeTensor(self.val * ov, self.shape, self.dtype)
+
+            def __rmul__(self, other: Any) -> "_FakeTensor":
+                return self.__mul__(other)
+
+            def __add__(self, other: Any) -> "_FakeTensor":
+                ov = other.val if isinstance(other, _FakeTensor) else float(other)
+                return _FakeTensor(self.val + ov, self.shape, self.dtype)
+
+            def __rsub__(self, other: Any) -> "_FakeTensor":
+                ov = other.val if isinstance(other, _FakeTensor) else float(other)
+                return _FakeTensor(ov - self.val, self.shape, self.dtype)
+
+        class _FakePilImg:
+            def __init__(self, mode: str, size: tuple[int, int], data: bytes) -> None:
+                self.mode = mode
+                self.size = size
+                self._data = data
+
+            def resize(self, new_size: tuple[int, int], resample: Any = None) -> "_FakePilImg":
+                ch = 3 if self.mode == "RGB" else 1
+                return _FakePilImg(self.mode, new_size, bytes([180]) * (new_size[0] * new_size[1] * ch))
+
+            def convert(self, mode: str) -> "_FakePilImg":
+                return self
+
+            def tobytes(self) -> bytes:
+                return self._data
+
+        accel_trace: dict[str, Any] = {
+            "lora_loads": 0,
+            "tiny_vae_loads": 0,
+            "lora_enabled": False,
+            "calls": [],
+            "ip_scales": [],
+        }
+
+        class _FullVae:
+            dtype = "bf16"
+            config = types.SimpleNamespace(scaling_factor=0.13025)
+
+            def encode(self, t: Any) -> Any:
+                return types.SimpleNamespace(
+                    latent_dist=types.SimpleNamespace(mean=_FakeTensor(4.0, (1, 4, 16, 16), "bf16"))
+                )
+
+        class _TinyVae:
+            dtype = "bf16"
+            config = types.SimpleNamespace(scaling_factor=1.0)
+
+            def to(self, device: Any = None, dtype: Any = None) -> "_TinyVae":
+                return self
+
+            def eval(self) -> "_TinyVae":
+                return self
+
+            def encode(self, t: Any) -> Any:
+                # AutoencoderTiny returns `.latents` (NOT `.latent_dist`!)
+                return types.SimpleNamespace(latents=_FakeTensor(2.0, (1, 4, 16, 16), "bf16"))
+
+        class _Sched:
+            def __init__(self, name: str) -> None:
+                self.name = name
+                self.config = {"base": name}
+                self.timesteps = [900, 600, 300]
+
+            def add_noise(self, lat: Any, eps: Any, ts: Any) -> Any:
+                return lat + eps
+
+        class _FullFakePipe:
+            def __init__(self) -> None:
+                self._interrupt = False
+                self.vae: Any = _FullVae()
+                self.unet = types.SimpleNamespace(dtype="bf16")
+                self.scheduler: Any = _Sched("euler")
+
+            def to(self, device: Any = None, dtype: Any = None) -> "_FullFakePipe":
+                return self
+
+            def load_lora_weights(self, repo: str, **kw: Any) -> None:
+                accel_trace["lora_loads"] += 1
+                accel_trace["lora_repo"] = repo
+
+            def enable_lora(self) -> None:
+                accel_trace["lora_enabled"] = True
+
+            def disable_lora(self) -> None:
+                accel_trace["lora_enabled"] = False
+
+            def set_adapters(self, names: list[str], adapter_weights: list[float] | None = None) -> None:
+                accel_trace["active_adapters"] = (names, adapter_weights)
+
+            def load_ip_adapter(self, *a: Any, **kw: Any) -> None:
+                pass
+
+            def set_ip_adapter_scale(self, scale: Any) -> None:
+                accel_trace["ip_scales"].append(scale)
+
+            def unload_ip_adapter(self) -> None:
+                pass
+
+            def __call__(self, **kw: Any) -> Any:
+                accel_trace["calls"].append(
+                    {
+                        "width": kw["width"],
+                        "height": kw["height"],
+                        "steps": kw["num_inference_steps"],
+                        "cfg": kw["guidance_scale"],
+                        "scheduler": self.scheduler.name,
+                        "vae_type": type(self.vae).__name__,
+                        "lora_enabled": accel_trace["lora_enabled"],
+                    }
+                )
+                w_p, h_p = kw["width"], kw["height"]
+                return types.SimpleNamespace(
+                    images=[_FakePilImg("RGB", (w_p, h_p), bytes([200]) * (w_p * h_p * 3))]
+                )
+
+        class _NoGrad:
+            def __enter__(self) -> None:
+                return None
+
+            def __exit__(self, *a: Any) -> None:
+                return None
+
+        fake_torch = types.SimpleNamespace(
+            bfloat16="bf16",
+            float16="fp16",
+            float32="fp32",
+            no_grad=lambda: _NoGrad(),
+            tensor=lambda data, device="cuda", dtype="bf16": _FakeTensor(1.0, (len(data),), dtype),
+            randn=lambda shape, generator=None, device="cuda", dtype="bf16": _FakeTensor(0.5, shape, dtype),
+            Generator=lambda device="cuda": types.SimpleNamespace(manual_seed=lambda s: s),
+            cuda=types.SimpleNamespace(
+                is_available=lambda: True,
+                get_device_name=lambda idx: "NVIDIA A100-SXM4-40GB",
+                reset_peak_memory_stats=lambda idx: None,
+                Event=lambda enable_timing=True: types.SimpleNamespace(
+                    record=lambda: None,
+                    elapsed_time=lambda other: 18.5,
+                ),
+                synchronize=lambda idx: None,
+                max_memory_allocated=lambda idx: 10 * 1024 * 1024 * 1024,
+                max_memory_reserved=lambda idx: 11 * 1024 * 1024 * 1024,
+            ),
+        )
+        fake_pipe = _FullFakePipe()
+
+        def _load_tiny(repo: str, **kw: Any) -> _TinyVae:
+            accel_trace["tiny_vae_loads"] += 1
+            accel_trace["tiny_vae_repo"] = repo
+            return _TinyVae()
+
+        fake_diffusers = types.SimpleNamespace(
+            StableDiffusionXLPipeline=types.SimpleNamespace(from_pretrained=lambda *a, **kw: fake_pipe),
+            LCMScheduler=types.SimpleNamespace(from_config=lambda cfg: _Sched("lcm")),
+            AutoencoderTiny=types.SimpleNamespace(from_pretrained=_load_tiny),
+        )
+        fake_pil = types.SimpleNamespace(
+            BILINEAR=2,
+            LANCZOS=1,
+            frombytes=lambda mode, size, data: _FakePilImg(mode, size, data),
+        )
+
+        w, h = 96, 96
+        img, mask = render_rough_circle_blob(w, h, 48.0, 56.0, 14.0, LIGHT_BLUE_RGB)
+        mat = make_material_spec("mat_p", "薬瓶", JP_POTION_PROMPT, LIGHT_BLUE_HEX, mask, w, h)
+        # Non-conflicting light-blue textured reference (tests exact calibrated 0.38 scale)
+        same_hue_tex = RgbaImage(
+            32,
+            32,
+            bytes(
+                c
+                for y in range(32)
+                for x in range(32)
+                for c in (
+                    (118, 210, 248, 255) if (x // 4) % 2 == 0 else (98, 196, 236, 255)
+                )
+            ),
+        )
+        ref_tex = ReferenceImageSpec(image=same_hue_tex, mode="texture", weight=0.70)
+
+        synth = DiffusersLayoutObjectSynthesizer(
+            device="cuda",
+            torch_module=fake_torch,
+            diffusers_module=fake_diffusers,
+            pil_image_module=fake_pil,
+        )
+        load_info = synth.load()
+        self.assertTrue(load_info["lcm_lora_loaded"])
+        self.assertTrue(load_info["tiny_vae_loaded"])
+        self.assertEqual(load_info["min_synthesis_size"], 768)
+        self.assertEqual(accel_trace["lora_loads"], 1)
+        self.assertEqual(accel_trace["tiny_vae_loads"], 1)
+
+        # Preview pass -> LCM-LoRA + LCMScheduler + TAESDXL + >= 768 multiple-of-64 synthesis size!
+        plan_prev = build_object_synthesis_plan(img, (mat,), per_material_references={"mat_p": ref_tex}, mode="preview")
+        res_prev = synth.synthesize_object(plan_prev.items[0], plan=plan_prev, seed=42)
+        c_prev = accel_trace["calls"][-1]
+        self.assertGreaterEqual(c_prev["width"], 768)
+        self.assertGreaterEqual(c_prev["height"], 768)
+        self.assertEqual(c_prev["width"] % 64, 0)
+        self.assertEqual(c_prev["height"] % 64, 0)
+        self.assertEqual(c_prev["scheduler"], "lcm")
+        self.assertEqual(c_prev["vae_type"], "_TinyVae")
+        self.assertTrue(c_prev["lora_enabled"])
+        self.assertEqual(c_prev["cfg"], 1.5)
+        self.assertEqual(c_prev["steps"], 6)
+        self.assertTrue(res_prev.metadata["lcm_lora_active"])
+        self.assertTrue(res_prev.metadata["tiny_vae_active"])
+        self.assertEqual(res_prev.metadata["active_vae"], "tiny")
+        # Texture mode uses InstantStyle block-targeted scale dict calibrated to ~0.38
+        self.assertEqual(
+            accel_trace["ip_scales"][-1],
+            {"up": {"block_0": [0.0, DEFAULT_LAYOUT_IP_ADAPTER_SCALE, 0.0]}},
+        )
+
+        # Finish pass on SAME synthesizer -> restores full VAE + Euler + disabled LoRA with ZERO reload!
+        plan_fin = build_object_synthesis_plan(img, (mat,), mode="finish")
+        res_fin = synth.synthesize_object(plan_fin.items[0], plan=plan_fin, seed=42)
+        c_fin = accel_trace["calls"][-1]
+        self.assertEqual(c_fin["scheduler"], "euler")
+        self.assertEqual(c_fin["vae_type"], "_FullVae")
+        self.assertFalse(c_fin["lora_enabled"])
+        self.assertEqual(c_fin["cfg"], 7.0)
+        self.assertEqual(c_fin["steps"], 28)
+        self.assertFalse(res_fin.metadata["lcm_lora_active"])
+        self.assertFalse(res_fin.metadata["tiny_vae_active"])
+        self.assertEqual(res_fin.metadata["active_vae"], "full")
+        self.assertEqual(accel_trace["lora_loads"], 1)
+        self.assertEqual(accel_trace["tiny_vae_loads"], 1)
+
+        # Configurable small stub synthesis size works cleanly
+        synth_small = DiffusersLayoutObjectSynthesizer(
+            device="cuda",
+            min_synthesis_size=128,
+            max_synthesis_size=256,
+            size_multiple=64,
+            use_preview_lcm_lora=False,
+            use_preview_tiny_vae=False,
+            torch_module=fake_torch,
+            diffusers_module=fake_diffusers,
+            pil_image_module=fake_pil,
+        )
+        synth_small.load()
+        res_small = synth_small.synthesize_object(plan_prev.items[0], plan=plan_prev, seed=42, steps=3)
+        self.assertEqual(res_small.metadata["work_resolution"], [128, 128])
+        self.assertFalse(res_small.metadata["lcm_lora_active"])
+        self.assertFalse(res_small.metadata["tiny_vae_active"])
+
+        # Graceful fallback when offline cache lacks LCM-LoRA or TAESDXL weights
+        class _OfflinePipe(_FullFakePipe):
+            def load_lora_weights(self, repo: str, **kw: Any) -> None:
+                raise OSError("LCM-LoRA not cached offline")
+
+        def _fail_tiny(repo: str, **kw: Any) -> Any:
+            raise OSError("TAESDXL not cached offline")
+
+        offline_diffusers = types.SimpleNamespace(
+            StableDiffusionXLPipeline=types.SimpleNamespace(from_pretrained=lambda *a, **kw: _OfflinePipe()),
+            LCMScheduler=fake_diffusers.LCMScheduler,
+            AutoencoderTiny=types.SimpleNamespace(from_pretrained=_fail_tiny),
+        )
+        synth_offline = DiffusersLayoutObjectSynthesizer(
+            device="cuda",
+            min_synthesis_size=128,
+            max_synthesis_size=256,
+            size_multiple=64,
+            local_files_only=True,
+            torch_module=fake_torch,
+            diffusers_module=offline_diffusers,
+            pil_image_module=fake_pil,
+        )
+        off_info = synth_offline.load()
+        self.assertFalse(off_info["lcm_lora_loaded"])
+        self.assertFalse(off_info["tiny_vae_loaded"])
+        res_off = synth_offline.synthesize_object(plan_prev.items[0], plan=plan_prev, seed=42)
+        self.assertFalse(res_off.metadata["lcm_lora_active"])
+        self.assertFalse(res_off.metadata["tiny_vae_active"])
+        self.assertEqual(res_off.metadata["active_vae"], "full")
+
+    def test_reference_scale_calibration_and_hue_preserving_chroma_guard(self) -> None:
+        # 1) Lowered layout IP-Adapter scale (~0.38 for texture/pattern transfer vs old ~0.60)
+        pol_default = ConflictResolutionPolicy()
+        w_normal = compute_effective_layout_reference_weight(0.70, has_color_conflict=False, policy=pol_default)
+        w_conflict = compute_effective_layout_reference_weight(0.75, has_color_conflict=True, policy=pol_default)
+        self.assertAlmostEqual(w_normal, DEFAULT_LAYOUT_IP_ADAPTER_SCALE, places=4)
+        self.assertLessEqual(w_conflict, DEFAULT_LAYOUT_IP_ADAPTER_SCALE)
+        self.assertGreaterEqual(w_conflict, 0.25)
+        self.assertEqual(compute_effective_layout_reference_weight(0.0, has_color_conflict=True, policy=pol_default), 0.0)
+        pol_ref_over = ConflictResolutionPolicy(base_color_priority="reference_over_painted")
+        self.assertAlmostEqual(
+            compute_effective_layout_reference_weight(0.75, has_color_conflict=True, policy=pol_ref_over),
+            0.75,
+            places=4,
+        )
+
+        # 2) Seed-101 crimson hijack rescue via gentle hue-preserving post-transfer chroma guard
+        w, h = 160, 160
+        img_l, mask_l = render_rough_circle_blob(w, h, 48.0, 96.0, 20.0, LIGHT_BLUE_RGB)
+        img_r, mask_r = render_rough_circle_blob(w, h, 118.0, 96.0, 18.0, PINK_RGB)
+        canvas = merge_rgba_layers(w, h, (img_l, img_r))
+        mat_bottle = make_material_spec("mat_potion", "薬瓶", JP_POTION_PROMPT, LIGHT_BLUE_HEX, mask_l, w, h)
+        mat_sib = make_material_spec("mat_sib", "水晶", JP_CRYSTAL_PROMPT, PINK_HEX, mask_r, w, h)
+        red_ref = build_red_conflict_reference_image(64)
+
+        plan = build_object_synthesis_plan(
+            canvas,
+            (mat_bottle, mat_sib),
+            per_material_references={"mat_potion": red_ref},
+            dirty_material_ids=("mat_potion",),
+            mode="finish",
+        )
+        item_b = plan.get_item("mat_potion")
+        assert item_b is not None
+        self.assertTrue(item_b.has_reference_color_conflict)
+        self.assertLessEqual(item_b.effective_reference_weight, DEFAULT_LAYOUT_IP_ADAPTER_SCALE)
+
+        # Build a realistic crimson-hijacked glass bottle with textured stripes + white glint + brown wooden cork
+        lay = item_b.layout
+        gw, gh = lay.generation_width, lay.generation_height
+        gx0, gy0, _, _ = lay.generation_box
+        cx, cy = lay.centroid[0] - gx0, lay.centroid[1] - gy0
+        hijacked_rgb = bytearray(bytes(lay.backdrop_rgb) * (gw * gh))
+        for y in range(gh):
+            for x in range(gw):
+                dx = (x + 0.5) - cx
+                dy = (y + 0.5) - cy
+                o3 = (y * gw + x) * 3
+                # Protruding warm brown wooden cork well outside painted blob
+                if cy - 31.0 <= y + 0.5 <= cy - 22.0 and abs(dx) <= 5.0:
+                    hijacked_rgb[o3 : o3 + 3] = bytes((178, 132, 88))
+                elif math.hypot(dx, dy) <= 19.0:
+                    if math.hypot(dx + 6.0, dy + 6.0) <= 2.5:
+                        # Pure white specular highlight
+                        hijacked_rgb[o3 : o3 + 3] = bytes((254, 253, 255))
+                    elif (x // 3) % 2 == 0:
+                        # Bright crimson vertical texture stripe (higher luminance)
+                        hijacked_rgb[o3 : o3 + 3] = bytes((235, 118, 130))
+                    else:
+                        # Dark crimson vertical texture stripe (lower luminance)
+                        hijacked_rgb[o3 : o3 + 3] = bytes((155, 36, 48))
+
+        lasso = build_rect_region_mask(w, h, 0, 0, 92, h)
+        res_hijack = ObjectSynthesisResult(
+            material_id="mat_potion",
+            generated_rgb=bytes(hijacked_rgb),
+            backdrop_rgb=lay.backdrop_rgb,
+        )
+        composed_guarded = compose_object_synthesis_results(
+            canvas,
+            plan,
+            {"mat_potion": res_hijack},
+            confirmed_image=canvas,
+            region_mask_weights=lasso,
+        )
+
+        # Bottle body shifted from crimson back to light-blue (B > R, closer to painted blue than red ref!)
+        stats_guarded = measure_foreground_stats(composed_guarded.image, region_box=lay.bbox)
+        dom_g = stats_guarded["dominant_rgb"]
+        self.assertGreater(dom_g[2], dom_g[0] + 25, f"Expected blue dominant RGB after guard, got {dom_g}")
+        d_to_blue = math.sqrt(sum((a - b) ** 2 for a, b in zip(dom_g, LIGHT_BLUE_RGB)))
+        d_to_red = math.sqrt(sum((a - b) ** 2 for a, b in zip(dom_g, (225, 42, 42))))
+        self.assertLess(d_to_blue, d_to_red)
+
+        # Texture luminance contrast across bright/dark stripes preserved cleanly!
+        ext_raw, _, _ = extract_object_foreground_rgba(lay, bytes(hijacked_rgb))
+        ext_g = composed_guarded.extracted_objects["mat_potion"]
+
+        def _stripe_luma_gap(rgba: RgbaImage) -> float:
+            hi_l, lo_l = [], []
+            for y in range(int(cy - 6), int(cy + 6)):
+                for x in range(int(cx - 6), int(cx + 6)):
+                    r, g, b, a = rgba.get_pixel(x, y)
+                    if a == 255:
+                        lum = (77 * r + 150 * g + 29 * b) >> 8
+                        if (x // 3) % 2 == 0:
+                            hi_l.append(lum)
+                        else:
+                            lo_l.append(lum)
+            return (sum(hi_l) / len(hi_l)) - (sum(lo_l) / len(lo_l))
+
+        gap_before = _stripe_luma_gap(ext_raw)
+        gap_after = _stripe_luma_gap(ext_g)
+        self.assertGreater(gap_before, 55.0)
+        self.assertAlmostEqual(gap_after, gap_before, delta=4.0)
+
+        # Pure white specular highlight & protruding wooden brown cork preserved!
+        hl_px = ext_g.get_pixel(int(round(cx - 6)), int(round(cy - 6)))
+        self.assertGreaterEqual(min(hl_px[:3]), 245)
+        cork_px = ext_g.get_pixel(int(round(cx)), int(round(cy - 27)))
+        self.assertEqual(cork_px[3], 255)
+        self.assertGreater(cork_px[0], cork_px[2] + 40, f"Wooden cork must remain warm brown, got {cork_px}")
+
+        # Strict 0px outside-lasso & protected-sibling invariance + canonical transparent RGB
+        self.assertEqual(count_changed_outside_mask(canvas, composed_guarded.image, lasso), 0)
+        self.assertEqual(count_invalid_transparent_pixels(composed_guarded.image), 0)
+        _, sib_changed = compute_mean_l1_rgba(canvas, composed_guarded.image, mask=mask_r)
+        self.assertEqual(sib_changed, 0)
+
+        # Opt-out toggle disables guard cleanly
+        pol_off = ConflictResolutionPolicy(enable_post_transfer_chroma_guard=False)
+        ext_off = apply_hue_preserving_chroma_guard(
+            ext_raw,
+            LIGHT_BLUE_RGB,
+            (225, 42, 42),
+            seed_alpha=lay.crop_seed_rgba.pixels[3::4],
+            coarse_alpha_mask=lay.coarse_alpha_mask,
+            policy=pol_off,
+        )
+        self.assertEqual(ext_off.pixels, ext_raw.pixels)
+
+        # No-op when synthesized object is ALREADY light-blue!
+        blue_crop_px = bytearray(gw * gh * 4)
+        for y in range(gh):
+            for x in range(gw):
+                if math.hypot((x + 0.5) - cx, (y + 0.5) - cy) <= 18.0:
+                    o4 = (y * gw + x) * 4
+                    blue_crop_px[o4 : o4 + 4] = bytes((*LIGHT_BLUE_RGB, 255))
+        already_blue = RgbaImage(gw, gh, bytes(blue_crop_px))
+        already_out = apply_hue_preserving_chroma_guard(
+            already_blue,
+            LIGHT_BLUE_RGB,
+            (225, 42, 42),
+            seed_alpha=lay.crop_seed_rgba.pixels[3::4],
+            coarse_alpha_mask=lay.coarse_alpha_mask,
+            policy=pol_default,
+        )
+        self.assertEqual(already_out.pixels, already_blue.pixels)
+
+        # NumPy <-> stdlib 0-LSB parity for chroma guard
+        if ls_mod._NP is not None:
+            saved_np = ls_mod._NP
+            try:
+                ls_mod._NP = None
+                ext_g_std = apply_hue_preserving_chroma_guard(
+                    ext_raw,
+                    LIGHT_BLUE_RGB,
+                    (225, 42, 42),
+                    seed_alpha=lay.crop_seed_rgba.pixels[3::4],
+                    coarse_alpha_mask=lay.coarse_alpha_mask,
+                    policy=pol_default,
+                )
+            finally:
+                ls_mod._NP = saved_np
+            self.assertEqual(ext_g.pixels, ext_g_std.pixels)
 
 
 if __name__ == "__main__":
