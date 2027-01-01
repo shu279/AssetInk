@@ -8,16 +8,22 @@
  *    ALL JS runtime string/template literals across `web/src/**\/*.js`.
  * 2. Zero stale references to removed controls (`#btn-toggle-chrome`,
  *    `#btn-toggle-sidebar`, `#btn-restore-ui`, `#btn-clear`, `#btn-lasso-clear`,
- *    `#btn-lasso-delete`, `Clear Layer`, `Paint & Palette`, `Clear Selection`,
- *    `All Panels`, `Hide All Panels`, `Toggle Studio Panels`, removed canvas
- *    status bar, etc.) across `web/index.html`, `web/help.html`,
- *    `web/styles.css`, and `web/src/`.
+ *    `#btn-lasso-delete`, `#btn-zoom-in`, `#btn-zoom-out`, `#editor-btn-ref-choose`,
+ *    `Material Reference`, `+ Add Color`, `Choose Image`, `Clear Layer`,
+ *    `Paint & Palette`, `Clear Selection`, `All Panels`, `Hide All Panels`,
+ *    `Toggle Studio Panels`, removed canvas status bar, etc.) across
+ *    `web/index.html`, `web/help.html`, `web/styles.css`, and `web/src/`.
  * 3. `web/help.html` accurately documents current `main` UI controls, tools,
- *    Studio tabs, list `+` add buttons, Layers `≡` drag-reorder handle,
- *    Eraser selection deletion, Preview Mode (A/B/C), Generation Strength,
- *    Interior Translucency, Synthesis Mode, Small-Region Detail, Project
- *    Library, Import/Export Project, Google Sans Flex/Code fonts, and white
- *    theme tokens.
+ *    Studio tabs, list `+` add buttons, trailing `+` swatch add button (#154),
+ *    unified Style Reference `+` slot / thumbnail / `×` button (#155),
+ *    scene lighting & cohesion via Global Prompt + safe legacy reload (#156),
+ *    transform rotation above frame (#153), wheel/pinch/shortcut zoom without
+ *    magnifiers (#161), Brush & Fill + Diagnostics inside Palette (#162/#165),
+ *    Undo/Redo tooltip removal (#168), double-tap project rename (#172),
+ *    Layers `≡` drag-reorder handle, Eraser selection deletion, Preview Mode
+ *    (A/B/C), Generation Strength, Interior Translucency, Synthesis Mode,
+ *    Small-Region Detail, Project Library, Import/Export Project, Google Sans
+ *    Flex/Code fonts, and white theme tokens.
  * 4. Every relative `<script>`, `<link>`, `<a href>`, and `<img src>` asset and
  *    `#fragment` anchor referenced in `web/index.html` and `web/help.html`
  *    exists on disk (with exact filename case match) and has zero duplicate IDs.
@@ -607,6 +613,15 @@ test('Zero stale references to removed panel-toggle controls, status bar, or obs
     'btn-lasso-clear',
     '#btn-lasso-delete',
     'btn-lasso-delete',
+    'btn-zoom-in',
+    'btn-zoom-out',
+    'editor-btn-ref-choose',
+    'btn-ref-choose',
+    'btn-material-ref',
+    'input-material-ref',
+    'material-ref-dropzone',
+    '+ Add Color',
+    'Choose Image',
     'Clear Selection',
     'Paint & Palette',
     'Paint &amp; Palette',
@@ -657,7 +672,16 @@ test('Zero stale references to removed panel-toggle controls, status bar, or obs
   const htmlForbidden = [
     '<kbd>Tab</kbd>',
     'status bar',
+    'Material Reference',
+    'per-material reference',
+    '+ Add Color',
+    'Choose Image',
     'Clear Layer',
+    'Paint & Palette',
+    'Paint &amp; Palette',
+    'Clear Selection',
+    'All Panels',
+    'Hide All Panels',
     'trash icon',
     'trash button',
     'Save Project',
@@ -682,49 +706,79 @@ test('Zero stale references to removed panel-toggle controls, status bar, or obs
     [],
     `Stale UI copy found in HTML files:\n${htmlHits.join('\n')}`
   );
+
+  // Palette UI module must also contain zero removed Material Reference UI phrasing (#156)
+  const palettePanelCode = readText(path.join(WEB_SRC_DIR, 'canvas', 'palettePanel.js'));
+  assert.equal(
+    /material reference/i.test(palettePanelCode),
+    false,
+    'web/src/canvas/palettePanel.js must not contain removed Material Reference UI copy'
+  );
 });
 
 // =============================================================================
 // 4. web/help.html Accuracy, Font Imports, & Clean White Theme Parity
 // =============================================================================
 
-test('web/help.html documents current main tools, Studio tabs, list add buttons, layer drag handle, generation modes, Project Library, fonts, and white theme with zero stale control references', () => {
+test('web/help.html documents current main tools, Studio tabs, #153-#172 UI updates, generation modes, Project Library, fonts, and white theme with zero stale control references', () => {
   const indexHtml = readText(INDEX_HTML_PATH);
   const helpHtml = readText(HELP_HTML_PATH);
   const stylesCss = readText(STYLES_CSS_PATH);
+  const palettePanelJs = readText(path.join(WEB_SRC_DIR, 'canvas', 'palettePanel.js'));
+  const connectionPanelJs = readText(path.join(WEB_SRC_DIR, 'editor', 'connectionPanel.js'));
+  const projectMenuViewJs = readText(path.join(WEB_SRC_DIR, 'ui', 'projectMenuView.js'));
   const visibleHelp = stripHtmlComments(helpHtml);
   const visibleHelpLower = visibleHelp.toLowerCase();
 
-  // Required current UI topics on main (PRs #110–#147)
+  // Required current UI topics on main (PRs #110–#180, incl. #153, #154, #155, #156, #161, #162, #165, #168, #172)
   const requiredHelpTopics = [
-    // Project Library & renamed Import/Export Project (#117)
+    // Project Library, renamed Import/Export Project (#117), & double-tap rename (#172)
     'Project Library',
     'Import Project',
     'Export Project',
-    // Current tools & selection workflows (#130, #147)
+    'Double-tap a project name to rename',
+    // Current tools & selection workflows (#130, #147, #153, #161, #162, #165)
     'Brush',
     'Eraser',
     'Paint Bucket',
     'Freehand Lasso',
     'Rectangular Marquee',
     'Move / Transform',
+    'above the transform frame',
+    '15°',
+    'trackpad pinch',
+    'Fit to Screen',
     'Selection Delete',
     'click the <strong>Eraser</strong> button',
     'without dragging to deselect',
+    'Brush controls are grouped inside <strong>Palette</strong>',
+    '<strong>Diagnostics</strong>',
+    'at the bottom of <strong>Brush &amp; Fill</strong>',
     // Studio tabs (#143)
     '<strong>Palette Tab</strong>',
     'Layers Tab',
     'Global Prompt Tab',
     'Server Tab',
     'Save &amp; Export',
-    // Object colors (#133), list '+' add buttons (#145), & layer drag-reorder handle (#141)
-    'Object colors',
-    '+ Add Color',
+    // Trailing '+' color swatch add (#154), list '+' add buttons (#145), & layer drag-reorder handle (#141)
+    'Object Colors',
+    'single light-gray <strong>+</strong> (<strong>Add Color</strong>) button',
+    'unregistered color in one click',
+    'open the color picker',
+    'right-click a swatch to remove it',
     '<strong>+</strong> button below the material list',
     '<strong>+</strong> button below the layer list',
     '<code>≡</code> handle on the left of each layer row',
     'arrow key',
-    // Generation & Material features (#74, #76, #77, #79, #86, #108 / PRs #122, #136, #140)
+    // Unified Global Prompt Style Reference frame (#155) & scene cohesion / legacy reload (#156)
+    'Style Reference',
+    'one unified frame',
+    'empty <strong>+</strong> slot',
+    'thumbnail to replace',
+    'top-right <strong>×</strong> button',
+    'scene lighting, style, and cohesive texture',
+    'legacy <code>.assetink.json</code> files still open safely',
+    // Generation features (#74, #76, #77, #79, #86, #108 / PRs #122, #136, #140)
     'Preview Mode',
     '5s Interval (A)',
     'Low-Latency SDXL (B)',
@@ -743,8 +797,6 @@ test('web/help.html documents current main tools, Studio tabs, list add buttons,
     'Off',
     'Auto (Small Masks)',
     'Force (All Masks)',
-    'Material Reference',
-    'Style Reference',
   ];
 
   for (const topic of requiredHelpTopics) {
@@ -754,7 +806,8 @@ test('web/help.html documents current main tools, Studio tabs, list add buttons,
     );
   }
 
-  // Live parity check: every Studio Dock tab title in web/index.html is documented in web/help.html
+  // Live parity checks with current web/index.html & UI modules (#153–#172)
+  // Studio Dock tabs
   const dockTabTitles = Array.from(
     indexHtml.matchAll(/class="studio-dock-btn[^"]*"[^>]*data-tooltip-title="([^"]+)"/g),
     (m) => m[1]
@@ -772,8 +825,83 @@ test('web/help.html documents current main tools, Studio tabs, list add buttons,
     );
   }
 
+  // #153: Move / Transform tooltip mentions rotating above the box and 15° Shift snap
+  assert.match(
+    indexHtml,
+    /id="tool-move"[^>]*data-tooltip-desc="[^"]*above the box to rotate[^"]*15°/i,
+    'web/index.html #tool-move must advertise above-box rotation and 15° Shift snap (#153)'
+  );
+
+  // #154: Object Palette swatch strip ends with single trailing '+' Add Color button
+  assert.match(
+    palettePanelJs,
+    /addSwatchBtn\.id\s*=\s*'btn-add-material-color'/,
+    'palettePanel.js must wire #btn-add-material-color (#154)'
+  );
+  assert.match(
+    palettePanelJs,
+    /addSwatchBtn\.className\s*=\s*'material-swatch-add-btn'/,
+    'palettePanel.js must style #btn-add-material-color as .material-swatch-add-btn (#154)'
+  );
+  assert.match(
+    palettePanelJs,
+    /addSwatchBtn\.textContent\s*=\s*'\+'/,
+    'palettePanel.js #btn-add-material-color must display "+" (#154)'
+  );
+  assert.match(
+    palettePanelJs,
+    /title:\s*'Add Color'/,
+    'palettePanel.js #btn-add-material-color tooltip must be "Add Color" (#154)'
+  );
+
+  // #155: Global Prompt Style Reference uses unified '+' slot, thumbnail stage, and top-right '×' button
+  for (const id of ['editor-ref-dropzone', 'editor-ref-empty', 'editor-ref-thumb-stage', 'editor-btn-ref-clear']) {
+    assert.ok(
+      connectionPanelJs.includes(`'${id}'`),
+      `connectionPanel.js must define unified Style Reference element #${id} (#155)`
+    );
+  }
+  assert.match(
+    connectionPanelJs,
+    /id:\s*'editor-btn-ref-clear'[\s\S]*?text:\s*'×'/,
+    'connectionPanel.js #editor-btn-ref-clear must render top-right "×" button (#155)'
+  );
+
+  // #161: Topbar keeps 100% reset and Fit to Screen without zoom-in/zoom-out magnifier buttons
+  assert.match(indexHtml, /id="btn-zoom-reset"/, 'web/index.html must keep #btn-zoom-reset (#161)');
+  assert.match(indexHtml, /id="btn-zoom-fit"/, 'web/index.html must keep #btn-zoom-fit (#161)');
+  assert.equal(/id="btn-zoom-(?:in|out)"/.test(indexHtml), false, 'web/index.html must omit #btn-zoom-in/#btn-zoom-out (#161)');
+
+  // #162 & #165: Brush & Fill and Diagnostics button live inside #inspector-sidebar (Palette), not .topbar
+  const topbarSection = indexHtml.match(/<header class="topbar"[\s\S]*?<\/header>/)?.[0] || '';
+  const sidebarSection = indexHtml.match(/<aside id="inspector-sidebar"[\s\S]*?<\/aside>/)?.[0] || '';
+  assert.match(sidebarSection, /id="brush-panel"/, '#brush-panel must be grouped inside Palette sidebar (#162)');
+  assert.match(
+    sidebarSection,
+    /<button id="btn-toggle-diagnostics"[^>]*>Diagnostics<\/button>/,
+    'Diagnostics button must live inside Palette Brush & Fill panel (#165)'
+  );
+  assert.equal(topbarSection.includes('btn-toggle-diagnostics'), false, '.topbar must not contain #btn-toggle-diagnostics (#165)');
+  assert.match(topbarSection, /id="topbar-transform-actions"/, '.topbar must keep #topbar-transform-actions (#162)');
+
+  // #168: Undo and Redo buttons keep aria-label without hover tooltip attributes
+  const undoBtnTag = indexHtml.match(/<button id="btn-undo"[^>]*>/)?.[0] || '';
+  const redoBtnTag = indexHtml.match(/<button id="btn-redo"[^>]*>/)?.[0] || '';
+  assert.match(undoBtnTag, /aria-label="Undo \(⌘Z\)"/, '#btn-undo must keep accessible aria-label (#168)');
+  assert.match(redoBtnTag, /aria-label="Redo \(⇧⌘Z\)"/, '#btn-redo must keep accessible aria-label (#168)');
+  assert.equal(undoBtnTag.includes('data-tooltip-'), false, '#btn-undo must not show hover tooltip (#168)');
+  assert.equal(redoBtnTag.includes('data-tooltip-'), false, '#btn-redo must not show hover tooltip (#168)');
+
+  // #172: Main Menu supports double-tap / double-click inline project rename
+  assert.match(projectMenuViewJs, /addEventListener\('dblclick',\s*\(\)\s*=>\s*startRename/, 'projectMenuView.js must support double-click project rename (#172)');
+  assert.match(projectMenuViewJs, /const doubleTap\s*=/, 'projectMenuView.js must support touch double-tap project rename (#172)');
+
   // Explicit zero-stale-references check on web/help.html for removed controls
   const forbiddenHelpRefs = [
+    'Material Reference',
+    'per-material reference',
+    '+ Add Color',
+    'Choose Image',
     'Clear Layer',
     'Paint & Palette',
     'Paint &amp; Palette',
@@ -785,6 +913,9 @@ test('web/help.html documents current main tools, Studio tabs, list add buttons,
     'btn-clear',
     'btn-lasso-clear',
     'btn-lasso-delete',
+    'btn-zoom-in',
+    'btn-zoom-out',
+    'editor-btn-ref-choose',
   ];
   for (const stale of forbiddenHelpRefs) {
     assert.equal(
