@@ -43,6 +43,10 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 
 from server.inference.base import (
+    _EQ255_TO_FF,
+    _NONZERO_TO_FF,
+    _SEMI_LUT,
+    _ZERO_TO_FF,
     EngineLoadError,
     EngineRuntimeError,
     GpuOutOfMemoryError,
@@ -282,31 +286,63 @@ class ScheduledJobHandle:
 def _intersect_mask_bytes(mask_a: bytes, mask_b: bytes | None) -> bytes:
     if mask_b is None:
         return mask_a
-    n = len(mask_a)
-    out = bytearray(n)
-    for i in range(n):
-        a = mask_a[i]
-        b = mask_b[i]
-        if a == 0 or b == 0:
-            continue
-        out[i] = a if b == 255 else (b if a == 255 else (a * b + 127) // 255)
+    ma = bytes(mask_a) if not isinstance(mask_a, bytes) else mask_a
+    mb = bytes(mask_b) if not isinstance(mask_b, bytes) else mask_b
+    n = len(ma)
+    if mb.count(255) == n:
+        return ma
+    if ma.count(255) == n:
+        return mb
+    if ma.count(0) == n or mb.count(0) == n:
+        return b"\x00" * n
+
+    keep_a_i = int.from_bytes(mb.translate(_EQ255_TO_FF), "little")
+    keep_b_i = int.from_bytes(ma.translate(_EQ255_TO_FF), "little")
+    out = bytearray(
+        ((int.from_bytes(ma, "little") & keep_a_i) | (int.from_bytes(mb, "little") & keep_b_i)).to_bytes(
+            n, "little"
+        )
+    )
+    both_semi = (
+        int.from_bytes(ma.translate(_SEMI_LUT), "little")
+        & int.from_bytes(mb.translate(_SEMI_LUT), "little")
+    ).to_bytes(n, "little")
+    semi_count = both_semi.count(1)
+    if semi_count > 0:
+        if semi_count <= n // 4:
+            pos = both_semi.find(1, 0)
+            while pos != -1:
+                out[pos] = (ma[pos] * mb[pos] + 127) // 255
+                pos = both_semi.find(1, pos + 1)
+        else:
+            for pos in range(n):
+                if both_semi[pos]:
+                    out[pos] = (ma[pos] * mb[pos] + 127) // 255
     return bytes(out)
 
 
 def _union_mask_bytes(masks: Sequence[bytes], length: int) -> bytes:
     out = bytearray(length)
     for m in masks:
-        for i in range(length):
-            if m[i] > out[i]:
-                out[i] = m[i]
+        mb = bytes(m) if not isinstance(m, bytes) else m
+        if mb.count(0) == length:
+            continue
+        nz = mb.translate(_NONZERO_TO_FF)
+        pos = nz.find(255, 0)
+        while pos != -1:
+            if mb[pos] > out[pos]:
+                out[pos] = mb[pos]
+            pos = nz.find(255, pos + 1)
     return bytes(out)
 
 
 def _masks_overlap(mask_a: bytes, mask_b: bytes) -> bool:
-    for a, b in zip(mask_a, mask_b):
-        if a > 0 and b > 0:
-            return True
-    return False
+    ma = bytes(mask_a) if not isinstance(mask_a, bytes) else mask_a
+    mb = bytes(mask_b) if not isinstance(mask_b, bytes) else mask_b
+    return (
+        int.from_bytes(ma.translate(_NONZERO_TO_FF), "little")
+        & int.from_bytes(mb.translate(_NONZERO_TO_FF), "little")
+    ) != 0
 
 
 def partition_independent_objects(
@@ -327,7 +363,7 @@ def partition_independent_objects(
         if dirty_set is not None and mat.id not in dirty_set:
             continue
         eff_mask = _intersect_mask_bytes(mat.mask_weights, req.region_mask_weights)
-        px_count = sum(1 for v in eff_mask if v > 0)
+        px_count = len(eff_mask) - eff_mask.count(0)
         if px_count > 0:
             active_items.append((mat, eff_mask, px_count))
 
@@ -403,41 +439,88 @@ def composite_sharded_rgba_outputs(
     - Canonical `(0, 0, 0, 0)` for fully transparent pixels (`A == 0`).
     """
     n_px = original.width * original.height
-    out = bytearray(original.pixels)
+    orig_px = original.pixels
+    out_r = bytearray(orig_px[0::4])
+    out_g = bytearray(orig_px[1::4])
+    out_b = bytearray(orig_px[2::4])
+    out_a = bytearray(orig_px[3::4])
 
     for shard_img, raw_mask in shard_outputs:
         if shard_img.width != original.width or shard_img.height != original.height:
             raise ValueError("Shard output dimensions must match original canvas")
         eff_mask = _intersect_mask_bytes(raw_mask, region_mask_weights)
+        if eff_mask.count(0) == n_px:
+            continue
         sp = shard_img.pixels
-        for i in range(n_px):
-            w_val = eff_mask[i]
-            if w_val == 0:
-                continue
-            o4 = i * 4
-            if w_val == 255:
-                sa = sp[o4 + 3]
-                if sa == 0:
-                    out[o4] = 0
-                    out[o4 + 1] = 0
-                    out[o4 + 2] = 0
-                    out[o4 + 3] = 0
-                else:
-                    out[o4] = sp[o4]
-                    out[o4 + 1] = sp[o4 + 1]
-                    out[o4 + 2] = sp[o4 + 2]
-                    out[o4 + 3] = sa
-            else:
-                inv = 255 - w_val
-                na = (out[o4 + 3] * inv + sp[o4 + 3] * w_val + 127) // 255
-                if na == 0:
-                    out[o4 : o4 + 4] = b"\x00\x00\x00\x00"
-                else:
-                    out[o4] = (out[o4] * inv + sp[o4] * w_val + 127) // 255
-                    out[o4 + 1] = (out[o4 + 1] * inv + sp[o4 + 1] * w_val + 127) // 255
-                    out[o4 + 2] = (out[o4 + 2] * inv + sp[o4 + 2] * w_val + 127) // 255
-                    out[o4 + 3] = na
+        sr, sg, sb, sa = sp[0::4], sp[1::4], sp[2::4], sp[3::4]
 
+        eq255_i = int.from_bytes(eff_mask.translate(_EQ255_TO_FF), "little")
+        all_ones_i = (1 << (n_px * 8)) - 1
+        keep_not255_i = all_ones_i ^ eq255_i
+        take_full_i = eq255_i & int.from_bytes(sa.translate(_NONZERO_TO_FF), "little")
+        out_r = bytearray(
+            ((int.from_bytes(out_r, "little") & keep_not255_i) | (int.from_bytes(sr, "little") & take_full_i)).to_bytes(
+                n_px, "little"
+            )
+        )
+        out_g = bytearray(
+            ((int.from_bytes(out_g, "little") & keep_not255_i) | (int.from_bytes(sg, "little") & take_full_i)).to_bytes(
+                n_px, "little"
+            )
+        )
+        out_b = bytearray(
+            ((int.from_bytes(out_b, "little") & keep_not255_i) | (int.from_bytes(sb, "little") & take_full_i)).to_bytes(
+                n_px, "little"
+            )
+        )
+        out_a = bytearray(
+            ((int.from_bytes(out_a, "little") & keep_not255_i) | (int.from_bytes(sa, "little") & take_full_i)).to_bytes(
+                n_px, "little"
+            )
+        )
+
+        semi = eff_mask.translate(_SEMI_LUT)
+        semi_count = semi.count(1)
+        if semi_count > 0:
+            if semi_count <= n_px // 4:
+                pos = semi.find(1, 0)
+                while pos != -1:
+                    w_val = eff_mask[pos]
+                    inv = 255 - w_val
+                    na = (out_a[pos] * inv + sa[pos] * w_val + 127) // 255
+                    if na == 0:
+                        out_r[pos] = 0
+                        out_g[pos] = 0
+                        out_b[pos] = 0
+                        out_a[pos] = 0
+                    else:
+                        out_r[pos] = (out_r[pos] * inv + sr[pos] * w_val + 127) // 255
+                        out_g[pos] = (out_g[pos] * inv + sg[pos] * w_val + 127) // 255
+                        out_b[pos] = (out_b[pos] * inv + sb[pos] * w_val + 127) // 255
+                        out_a[pos] = na
+                    pos = semi.find(1, pos + 1)
+            else:
+                for pos in range(n_px):
+                    if semi[pos]:
+                        w_val = eff_mask[pos]
+                        inv = 255 - w_val
+                        na = (out_a[pos] * inv + sa[pos] * w_val + 127) // 255
+                        if na == 0:
+                            out_r[pos] = 0
+                            out_g[pos] = 0
+                            out_b[pos] = 0
+                            out_a[pos] = 0
+                        else:
+                            out_r[pos] = (out_r[pos] * inv + sr[pos] * w_val + 127) // 255
+                            out_g[pos] = (out_g[pos] * inv + sg[pos] * w_val + 127) // 255
+                            out_b[pos] = (out_b[pos] * inv + sb[pos] * w_val + 127) // 255
+                            out_a[pos] = na
+
+    out = bytearray(n_px * 4)
+    out[0::4] = out_r
+    out[1::4] = out_g
+    out[2::4] = out_b
+    out[3::4] = out_a
     return RgbaImage(width=original.width, height=original.height, pixels=bytes(out))
 
 
@@ -497,6 +580,8 @@ class DualGpuInferenceScheduler:
         self._shard_parents: dict[str, list[_InternalJob]] = {}
         self._trace_records: list[GpuExecutionTraceRecord] = []
         self._failover_events: list[dict[str, Any]] = []
+        self._published_health_snapshot: dict[str, Any] = {}
+        self._publish_health_snapshot_locked()
 
     def __enter__(self) -> DualGpuInferenceScheduler:
         self.start(load_sync=True)
@@ -510,18 +595,47 @@ class DualGpuInferenceScheduler:
 
     @property
     def active_project_id(self) -> str:
-        with self._lock:
-            return self._active_project_id
+        return self._active_project_id
 
     @property
     def active_session_id(self) -> str:
-        with self._lock:
-            return self._active_session_id
+        return self._active_session_id
 
     @property
     def project_generation(self) -> int:
-        with self._lock:
-            return self._project_generation
+        return self._project_generation
+
+    def _publish_health_snapshot_locked(self) -> None:
+        gpus: dict[str, dict[str, Any]] = {}
+        healthy_count = 0
+        for gid, slot in self._slots.items():
+            if slot.healthy:
+                healthy_count += 1
+            gpus[gid] = {
+                "healthy": slot.healthy,
+                "preferred_roles": list(slot.preferred_roles),
+                "queue_depth": len(slot.queue),
+                "active_request_id": slot.active_job.request_id if slot.active_job else None,
+                "completed_count": slot.completed_count,
+                "failure_count": slot.failure_count,
+                "last_error": slot.last_error,
+                "peak_vram_allocated_mb": slot.peak_vram_allocated_mb,
+                "peak_vram_reserved_mb": slot.peak_vram_reserved_mb,
+                "device_name": slot.metadata.gpu_device_name if slot.metadata else None,
+                "real_gpu_verified": slot.metadata.real_gpu_verified if slot.metadata else False,
+            }
+        total_gpus = len(self._slots)
+        self._published_health_snapshot = {
+            "started": self._started,
+            "active_project_id": self._active_project_id,
+            "active_session_id": self._active_session_id,
+            "project_generation": self._project_generation,
+            "healthy_gpu_count": healthy_count,
+            "total_gpu_count": total_gpus,
+            "degraded_single_gpu_mode": total_gpus > 1 and healthy_count == 1,
+            "gpus": gpus,
+            "failover_events": list(self._failover_events),
+        }
 
     def start(self, *, load_sync: bool = True) -> dict[str, dict[str, Any]]:
         """Load resident models on all configured GPUs and start per-GPU worker threads."""
@@ -539,6 +653,7 @@ class DualGpuInferenceScheduler:
                     slot.metadata = meta
                     slot.healthy = True
                     slot.last_error = None
+                    self._publish_health_snapshot_locked()
                 load_report[gpu_id] = {
                     "healthy": True,
                     "model_id": meta.model_id,
@@ -561,6 +676,7 @@ class DualGpuInferenceScheduler:
                             "reason": str(exc),
                         }
                     )
+                    self._publish_health_snapshot_locked()
                 load_report[gpu_id] = {
                     "healthy": False,
                     "error": str(exc),
@@ -582,6 +698,7 @@ class DualGpuInferenceScheduler:
                 slot.worker_thread = worker
                 worker.start()
             self._started = True
+            self._publish_health_snapshot_locked()
 
         _ = load_sync
         return load_report
@@ -604,6 +721,7 @@ class DualGpuInferenceScheduler:
                     slot.active_job.cancel_event.set()
                 if slot.worker_thread is not None:
                     workers.append(slot.worker_thread)
+            self._publish_health_snapshot_locked()
             self._cond.notify_all()
 
         for worker in workers:
@@ -614,6 +732,7 @@ class DualGpuInferenceScheduler:
             self._started = False
             for slot in self._slots.values():
                 slot.worker_thread = None
+            self._publish_health_snapshot_locked()
 
     def mark_gpu_unhealthy(self, gpu_id: str, *, reason: str = "gpu_stopped") -> dict[str, Any]:
         """Mark a GPU unhealthy and reroute its queued work to the surviving GPU."""
@@ -653,6 +772,7 @@ class DualGpuInferenceScheduler:
                     )
             if slot.active_job is not None:
                 slot.active_job.cancel_event.set()
+            self._publish_health_snapshot_locked()
             self._cond.notify_all()
             return {
                 "gpu_id": gpu_id,
@@ -672,6 +792,7 @@ class DualGpuInferenceScheduler:
             slot.healthy = True
             slot.last_error = None
             slot.failed_at_ms = None
+            self._publish_health_snapshot_locked()
             self._cond.notify_all()
             return {"gpu_id": gpu_id, "healthy": True}
 
@@ -711,6 +832,7 @@ class DualGpuInferenceScheduler:
                     slot.active_job.cancel_event.set()
                     cancelled_ids.append(slot.active_job.request_id)
 
+            self._publish_health_snapshot_locked()
             self._cond.notify_all()
 
         # Reset engine conditioning caches outside worker condition wait
@@ -786,6 +908,7 @@ class DualGpuInferenceScheduler:
                 status="cancelled",
                 stale_reason="cancelled_by_request",
             )
+            self._publish_health_snapshot_locked()
             return True
         # Running job: cancel_event is set; worker will catch JobCancelledError
         return True
@@ -801,6 +924,18 @@ class DualGpuInferenceScheduler:
         expected_project_generation: int | None = None,
     ) -> ScheduledJobHandle:
         """Submit a request asynchronously and return a `ScheduledJobHandle`."""
+        want_sharding = (
+            dispatch_mode == "per_object_sharding"
+            or self._config.enable_per_object_sharding
+        )
+        pre_s0_mats: tuple[MaterialSpec, ...] = ()
+        pre_s1_mats: tuple[MaterialSpec, ...] = ()
+        pre_sharding_fb: str | None = None
+        if want_sharding:
+            pre_s0_mats, pre_s1_mats, pre_sharding_fb = partition_independent_objects(
+                req, dirty_object_ids=dirty_object_ids
+            )
+
         with self._cond:
             if not self._started:
                 raise RuntimeError("DualGpuInferenceScheduler must be started before submit()")
@@ -883,34 +1018,28 @@ class DualGpuInferenceScheduler:
                     fence.latest_submitted_seq = submit_seq
 
             # Optional per-object sharding across both healthy GPUs
-            want_sharding = (
-                dispatch_mode == "per_object_sharding"
-                or self._config.enable_per_object_sharding
-            )
             sharding_fallback_reason: str | None = None
             if want_sharding:
                 gpu0 = self._slots.get("gpu0")
                 gpu1 = self._slots.get("gpu1")
                 if gpu0 is None or gpu1 is None or not (gpu0.healthy and gpu1.healthy):
                     sharding_fallback_reason = "requires_two_healthy_gpus"
+                elif pre_sharding_fb is not None:
+                    sharding_fallback_reason = pre_sharding_fb
                 else:
-                    s0_mats, s1_mats, fb = partition_independent_objects(
-                        req, dirty_object_ids=dirty_object_ids
+                    handle = self._submit_sharded_locked(
+                        req=req,
+                        role=role,
+                        project_id=eff_project,
+                        session_id=eff_session,
+                        project_generation=gen,
+                        submit_seq=submit_seq,
+                        submitted_at_s=t_submit,
+                        shard0_materials=pre_s0_mats,
+                        shard1_materials=pre_s1_mats,
                     )
-                    if fb is not None:
-                        sharding_fallback_reason = fb
-                    else:
-                        return self._submit_sharded_locked(
-                            req=req,
-                            role=role,
-                            project_id=eff_project,
-                            session_id=eff_session,
-                            project_generation=gen,
-                            submit_seq=submit_seq,
-                            submitted_at_s=t_submit,
-                            shard0_materials=s0_mats,
-                            shard1_materials=s1_mats,
-                        )
+                    self._publish_health_snapshot_locked()
+                    return handle
 
             preferred_gpu = self._preferred_gpu_for_role(role)
             target_gpu, rerouted = self._select_healthy_gpu_locked(preferred_gpu)
@@ -954,6 +1083,7 @@ class DualGpuInferenceScheduler:
             )
             self._jobs[req.request_id] = job
             self._slots[target_gpu].queue.append(job)
+            self._publish_health_snapshot_locked()
             self._cond.notify_all()
 
             def _get() -> ScheduledJobResult:
@@ -1454,10 +1584,12 @@ class DualGpuInferenceScheduler:
                                 else "cancelled_before_start"
                             ),
                         )
+                    self._publish_health_snapshot_locked()
                     continue
                 job.state = "running"
                 job.started_at_s = time.perf_counter()
                 slot.active_job = job
+                self._publish_health_snapshot_locked()
 
             started_ms = self._now_ms()
             queue_wait_ms = round((job.started_at_s - job.submitted_at_s) * 1000.0, 3)
@@ -1508,6 +1640,7 @@ class DualGpuInferenceScheduler:
                             job.assigned_gpu_id = survivor.gpu_id
                             job.failover_rerouted = True
                             survivor.queue.append(job)
+                            self._publish_health_snapshot_locked()
                             self._cond.notify_all()
                             continue
 
@@ -1553,6 +1686,7 @@ class DualGpuInferenceScheduler:
                         original_gpu_id=job.original_gpu_id,
                         trace_records=(trace,),
                     )
+                    self._publish_health_snapshot_locked()
                     job.done_event.set()
                     continue
 
@@ -1612,6 +1746,7 @@ class DualGpuInferenceScheduler:
                         job.assigned_gpu_id = survivor.gpu_id
                         job.failover_rerouted = True
                         survivor.queue.append(job)
+                        self._publish_health_snapshot_locked()
                         self._cond.notify_all()
                         continue
 
@@ -1647,6 +1782,7 @@ class DualGpuInferenceScheduler:
                         original_gpu_id=job.original_gpu_id,
                         trace_records=(trace,),
                     )
+                    self._publish_health_snapshot_locked()
                     job.done_event.set()
                     continue
 
@@ -1707,6 +1843,7 @@ class DualGpuInferenceScheduler:
                     original_gpu_id=job.original_gpu_id,
                     trace_records=(trace,),
                 )
+                self._publish_health_snapshot_locked()
                 job.done_event.set()
 
     # -----------------------------------------------------------------------
@@ -1743,34 +1880,12 @@ class DualGpuInferenceScheduler:
             }
 
     def health_snapshot(self) -> dict[str, Any]:
-        with self._lock:
-            gpus: dict[str, dict[str, Any]] = {}
-            for gid, slot in self._slots.items():
-                gpus[gid] = {
-                    "healthy": slot.healthy,
-                    "preferred_roles": list(slot.preferred_roles),
-                    "queue_depth": len(slot.queue),
-                    "active_request_id": slot.active_job.request_id if slot.active_job else None,
-                    "completed_count": slot.completed_count,
-                    "failure_count": slot.failure_count,
-                    "last_error": slot.last_error,
-                    "peak_vram_allocated_mb": slot.peak_vram_allocated_mb,
-                    "peak_vram_reserved_mb": slot.peak_vram_reserved_mb,
-                    "device_name": slot.metadata.gpu_device_name if slot.metadata else None,
-                    "real_gpu_verified": slot.metadata.real_gpu_verified if slot.metadata else False,
-                }
-            healthy_gpus = [gid for gid, s in self._slots.items() if s.healthy]
-            return {
-                "started": self._started,
-                "active_project_id": self._active_project_id,
-                "active_session_id": self._active_session_id,
-                "project_generation": self._project_generation,
-                "healthy_gpu_count": len(healthy_gpus),
-                "total_gpu_count": len(self._slots),
-                "degraded_single_gpu_mode": len(self._slots) > 1 and len(healthy_gpus) == 1,
-                "gpus": gpus,
-                "failover_events": list(self._failover_events),
-            }
+        snap = self._published_health_snapshot
+        return {
+            **snap,
+            "gpus": {gid: dict(g) for gid, g in snap["gpus"].items()},
+            "failover_events": list(snap["failover_events"]),
+        }
 
     def get_execution_trace(self) -> list[GpuExecutionTraceRecord]:
         with self._lock:

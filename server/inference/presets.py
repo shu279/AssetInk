@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-import copy
 import json
+import os
+import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Mapping
 
 from server.protocol import (
     VALID_CROP_DETAIL_MODES,
@@ -17,6 +19,26 @@ from server.protocol import (
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_PRESETS_PATH = REPO_ROOT / "experiments" / "presets" / "mvp_inference_presets.json"
+
+_PRESETS_CACHE_LOCK = threading.Lock()
+_PRESETS_CACHE: dict[tuple[str, int, int, bool, str | None], LoadedPresets] = {}
+_MAX_PRESETS_CACHE_ENTRIES = 64
+
+
+def clear_presets_cache() -> None:
+    """Clear the in-memory `load_inference_presets` cache."""
+    with _PRESETS_CACHE_LOCK:
+        _PRESETS_CACHE.clear()
+
+
+def _freeze_limits(limits: Mapping[str, Any]) -> Mapping[str, Mapping[str, float | int]]:
+    return MappingProxyType(
+        {str(k): MappingProxyType(dict(v)) for k, v in limits.items()}
+    )
+
+
+def _thaw_limits(limits: Mapping[str, Mapping[str, float | int]]) -> dict[str, dict[str, float | int]]:
+    return {k: dict(v) for k, v in limits.items()}
 
 
 @dataclass(frozen=True)
@@ -32,7 +54,7 @@ class ModePreset:
     default_strength: float
     default_guidance_scale: float
     default_seed: int
-    recommended_limits: dict[str, dict[str, float | int]]
+    recommended_limits: Mapping[str, Mapping[str, float | int]]
     supports_negative_prompt: bool
     supports_reference_image: bool
     supports_region_mask: bool
@@ -64,7 +86,7 @@ class LoadedPresets:
     switch_mechanism: str
     reloads_base_weights: bool
     reloads_lora_weights: bool
-    unsupported_combinations: tuple[dict[str, str], ...]
+    unsupported_combinations: tuple[Mapping[str, str], ...]
 
 
 def load_inference_presets(
@@ -73,10 +95,27 @@ def load_inference_presets(
     preview_no_cfg: bool = False,
     reference_image_mode: str | None = None,
 ) -> LoadedPresets:
-    """Load Issue #8 MVP presets JSON with optional runtime overrides."""
+    """Load Issue #8 MVP presets JSON with optional runtime overrides (cached by file mtime/size)."""
     path = Path(presets_path) if presets_path is not None else DEFAULT_PRESETS_PATH
-    if not path.is_file():
+    try:
+        st = os.stat(path)
+    except OSError as exc:
+        raise FileNotFoundError(f"Inference presets file not found: {path}") from exc
+    if not os.path.isfile(path):
         raise FileNotFoundError(f"Inference presets file not found: {path}")
+
+    cache_key = (
+        os.path.abspath(os.fspath(path)),
+        st.st_mtime_ns,
+        st.st_size,
+        bool(preview_no_cfg),
+        reference_image_mode,
+    )
+    with _PRESETS_CACHE_LOCK:
+        cached = _PRESETS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
     raw = json.loads(path.read_text(encoding="utf-8"))
 
     base = raw.get("base_model", {})
@@ -99,7 +138,7 @@ def load_inference_presets(
     ref_enabled = resolved_ref_method != "disabled"
 
     # Preview defaults: optionally switch to fastest CFG-off variant (guidance_scale=1.0)
-    prev_defaults = copy.deepcopy(prev_raw.get("defaults", {}))
+    prev_defaults = dict(prev_raw.get("defaults", {}))
     prev_supports_neg = bool(prev_raw.get("supports_negative_prompt", True))
     if preview_no_cfg:
         alt = prev_raw.get("alternative_no_cfg_fastest", {})
@@ -123,7 +162,7 @@ def load_inference_presets(
         default_strength=float(prev_defaults.get("strength", 0.72)),
         default_guidance_scale=float(prev_defaults.get("guidance_scale", 1.5)),
         default_seed=int(prev_defaults.get("seed", 42)),
-        recommended_limits=copy.deepcopy(prev_raw.get("limits", {})),
+        recommended_limits=_freeze_limits(prev_raw.get("limits", {})),
         supports_negative_prompt=prev_supports_neg,
         supports_reference_image=bool(prev_raw.get("supports_reference_image", True)) and ref_enabled,
         supports_region_mask=bool(prev_raw.get("supports_region_mask", True)),
@@ -145,7 +184,7 @@ def load_inference_presets(
         default_strength=float(fin_defaults.get("strength", 0.74)),
         default_guidance_scale=float(fin_defaults.get("guidance_scale", 7.5)),
         default_seed=int(fin_defaults.get("seed", 42)),
-        recommended_limits=copy.deepcopy(fin_raw.get("limits", {})),
+        recommended_limits=_freeze_limits(fin_raw.get("limits", {})),
         supports_negative_prompt=bool(fin_raw.get("supports_negative_prompt", True))
         and float(fin_defaults.get("guidance_scale", 7.5)) > 1.0,
         supports_reference_image=bool(fin_raw.get("supports_reference_image", True)) and ref_enabled,
@@ -163,7 +202,7 @@ def load_inference_presets(
         instantstyle_mode=str(ref_primary.get("instantstyle_mode", "style_only")),
     )
 
-    return LoadedPresets(
+    loaded = LoadedPresets(
         preset_id=str(raw.get("preset_id", "assetink-mvp-sdxl-preview-finish-v1")),
         verification_status=str(
             raw.get("verification_status", "provisional_cpu_dry_run_pending_a100_h100")
@@ -180,8 +219,16 @@ def load_inference_presets(
         ),
         reloads_base_weights=bool(switch_raw.get("reloads_base_weights", False)),
         reloads_lora_weights=bool(switch_raw.get("reloads_lora_weights", False)),
-        unsupported_combinations=tuple(raw.get("unsupported_combinations", [])),
+        unsupported_combinations=tuple(
+            MappingProxyType(dict(item)) for item in raw.get("unsupported_combinations", [])
+        ),
     )
+
+    with _PRESETS_CACHE_LOCK:
+        if len(_PRESETS_CACHE) >= _MAX_PRESETS_CACHE_ENTRIES:
+            _PRESETS_CACHE.clear()
+        _PRESETS_CACHE[cache_key] = loaded
+    return loaded
 
 
 def build_capabilities_from_presets(
@@ -239,7 +286,7 @@ def build_capabilities_from_presets(
             "guidance_scale": mp.default_guidance_scale,
             "seed": mp.default_seed,
         }
-        mode_entry["recommended_limits"] = copy.deepcopy(mp.recommended_limits)
+        mode_entry["recommended_limits"] = _thaw_limits(mp.recommended_limits)
 
     if enable_stream_preview and "stream_preview" in caps["modes"]:
         sp_entry = caps["modes"]["stream_preview"]
@@ -256,9 +303,9 @@ def build_capabilities_from_presets(
         sp_entry["accepts_stream_tags"] = True
         sp_entry["similarity_skip_enabled"] = False
         sp_entry["fallback_mode"] = "preview"
-        sp_entry["defaults"] = copy.deepcopy(caps["modes"]["preview"]["defaults"])
-        sp_entry["limits"] = copy.deepcopy(caps["modes"]["preview"]["limits"])
-        sp_entry["recommended_limits"] = copy.deepcopy(presets.preview.recommended_limits)
+        sp_entry["defaults"] = dict(caps["modes"]["preview"]["defaults"])
+        sp_entry["limits"] = _thaw_limits(caps["modes"]["preview"]["limits"])
+        sp_entry["recommended_limits"] = _thaw_limits(presets.preview.recommended_limits)
 
     caps["reference_image"]["supported"] = ref_supported
     caps["reference_image"]["per_material_supported"] = ref_supported

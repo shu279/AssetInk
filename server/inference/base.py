@@ -250,14 +250,14 @@ def _composite_rgba_over_rgb_stdlib(
     b = src[2::4]
     a = src[3::4]
 
-    if a == b"\xff" * n:
+    if a.count(255) == n:
         out = bytearray(n * 3)
         out[0::3] = r
         out[1::3] = g
         out[2::3] = b
         return bytes(out)
 
-    if a == b"\x00" * n:
+    if a.count(0) == n:
         return bytes((bg_r, bg_g, bg_b)) * n
 
     keep_i = int.from_bytes(a.translate(_NONZERO_TO_FF), "little")

@@ -15,6 +15,10 @@ except ImportError:
     _NP = None
 
 from server.inference.base import (
+    _EQ255_TO_FF,
+    _NONZERO_TO_FF,
+    _SEMI_LUT,
+    _ZERO_TO_FF,
     VALID_CROP_DETAIL_MODES,
     VALID_INTERIOR_ALPHA_MODES,
     VALID_SYNTHESIS_MODES,
@@ -99,21 +103,23 @@ def _overlay_masked_rgb_exact(
     mask_weights: bytes,
 ) -> bytes:
     """Composite `overlay_rgb` onto `base_rgb` strictly inside `mask_weights > 0` with 0px bleed."""
-    if not any(mask_weights):
+    mw = bytes(mask_weights) if not isinstance(mask_weights, bytes) else mask_weights
+    n = len(mw)
+    if mw.count(0) == n:
         return base_rgb
+    if mw.count(255) == n:
+        return overlay_rgb
     if _NP is not None:
-        mw = _NP.frombuffer(mask_weights, dtype=_NP.uint8).reshape(-1, 1)
-        nz = mw[:, 0] > 0
-        if not bool(nz.any()):
-            return base_rgb
+        mw_arr = _NP.frombuffer(mw, dtype=_NP.uint8).reshape(-1, 1)
+        nz = mw_arr[:, 0] > 0
         out_arr = _NP.frombuffer(base_rgb, dtype=_NP.uint8).reshape(-1, 3).copy()
         ov_arr = _NP.frombuffer(overlay_rgb, dtype=_NP.uint8).reshape(-1, 3)
-        full = mw[:, 0] == 255
+        full = mw_arr[:, 0] == 255
         if bool(full.any()):
             out_arr[full] = ov_arr[full]
         soft = nz & (~full)
         if bool(soft.any()):
-            sw = mw[soft].astype(_NP.uint16)
+            sw = mw_arr[soft].astype(_NP.uint16)
             inv = _NP.uint16(255) - sw
             out_arr[soft] = (
                 (
@@ -125,20 +131,52 @@ def _overlay_masked_rgb_exact(
             ).astype(_NP.uint8)
         return out_arr.tobytes()
 
-    out = bytearray(base_rgb)
-    for px_idx, mw in enumerate(mask_weights):
-        if mw == 0:
-            continue
-        off = px_idx * 3
-        if mw == 255:
-            out[off] = overlay_rgb[off]
-            out[off + 1] = overlay_rgb[off + 1]
-            out[off + 2] = overlay_rgb[off + 2]
+    keep_base_i = int.from_bytes(mw.translate(_ZERO_TO_FF), "little")
+    take_ov_i = int.from_bytes(mw.translate(_EQ255_TO_FF), "little")
+    b_r, b_g, b_b = base_rgb[0::3], base_rgb[1::3], base_rgb[2::3]
+    o_r, o_g, o_b = overlay_rgb[0::3], overlay_rgb[1::3], overlay_rgb[2::3]
+
+    out_r = bytearray(
+        ((int.from_bytes(b_r, "little") & keep_base_i) | (int.from_bytes(o_r, "little") & take_ov_i)).to_bytes(
+            n, "little"
+        )
+    )
+    out_g = bytearray(
+        ((int.from_bytes(b_g, "little") & keep_base_i) | (int.from_bytes(o_g, "little") & take_ov_i)).to_bytes(
+            n, "little"
+        )
+    )
+    out_b = bytearray(
+        ((int.from_bytes(b_b, "little") & keep_base_i) | (int.from_bytes(o_b, "little") & take_ov_i)).to_bytes(
+            n, "little"
+        )
+    )
+
+    semi = mw.translate(_SEMI_LUT)
+    semi_count = semi.count(1)
+    if semi_count > 0:
+        if semi_count <= n // 4:
+            pos = semi.find(1, 0)
+            while pos != -1:
+                w = mw[pos]
+                inv = 255 - w
+                out_r[pos] = (b_r[pos] * inv + o_r[pos] * w + 127) // 255
+                out_g[pos] = (b_g[pos] * inv + o_g[pos] * w + 127) // 255
+                out_b[pos] = (b_b[pos] * inv + o_b[pos] * w + 127) // 255
+                pos = semi.find(1, pos + 1)
         else:
-            inv = 255 - mw
-            out[off] = (base_rgb[off] * inv + overlay_rgb[off] * mw + 127) // 255
-            out[off + 1] = (base_rgb[off + 1] * inv + overlay_rgb[off + 1] * mw + 127) // 255
-            out[off + 2] = (base_rgb[off + 2] * inv + overlay_rgb[off + 2] * mw + 127) // 255
+            for pos in range(n):
+                if semi[pos]:
+                    w = mw[pos]
+                    inv = 255 - w
+                    out_r[pos] = (b_r[pos] * inv + o_r[pos] * w + 127) // 255
+                    out_g[pos] = (b_g[pos] * inv + o_g[pos] * w + 127) // 255
+                    out_b[pos] = (b_b[pos] * inv + o_b[pos] * w + 127) // 255
+
+    out = bytearray(n * 3)
+    out[0::3] = out_r
+    out[1::3] = out_g
+    out[2::3] = out_b
     return bytes(out)
 
 
@@ -158,6 +196,10 @@ def _resolve_material_interior_modes(
     return {m.id: effective_mode for m in materials}
 
 
+def _near_channel_lut(target: int, tol: int = 4) -> bytes:
+    return bytes(255 if abs(v - target) <= tol else 0 for v in range(256))
+
+
 def _prepare_stub_lace_backdrop_rgb(
     original: RgbaImage,
     stylized_rgb: bytes,
@@ -175,35 +217,56 @@ def _prepare_stub_lace_backdrop_rgb(
     src = original.pixels
     br, bg, bb = backdrop_rgb
 
-    opaque_block = bytearray(total)
-    for m in materials:
-        if material_modes.get(m.id) == "preserve":
-            mw = m.mask_weights
-            for i in range(total):
-                if mw[i] > opaque_block[i]:
-                    opaque_block[i] = mw[i]
+    preserve_masks = [
+        m.mask_weights for m in materials if material_modes.get(m.id) == "preserve"
+    ]
+    opaque_block: bytes | bytearray | None = None
+    if len(preserve_masks) == 1:
+        opaque_block = preserve_masks[0]
+    elif len(preserve_masks) > 1:
+        if _NP is not None:
+            blk = _NP.frombuffer(preserve_masks[0], dtype=_NP.uint8).copy()
+            for pm in preserve_masks[1:]:
+                _NP.maximum(blk, _NP.frombuffer(pm, dtype=_NP.uint8), out=blk)
+            opaque_block = blk.tobytes()
+        else:
+            blk_ba = bytearray(preserve_masks[0])
+            for pm in preserve_masks[1:]:
+                pm_b = bytes(pm) if not isinstance(pm, bytes) else pm
+                if pm_b.count(0) == total:
+                    continue
+                nz_bytes = pm_b.translate(_NONZERO_TO_FF)
+                pos = nz_bytes.find(255, 0)
+                while pos != -1:
+                    if pm_b[pos] > blk_ba[pos]:
+                        blk_ba[pos] = pm_b[pos]
+                    pos = nz_bytes.find(255, pos + 1)
+            opaque_block = blk_ba
+
+    near_bg_i = (
+        int.from_bytes(src[3::4].translate(_NONZERO_TO_FF), "little")
+        & int.from_bytes(src[0::4].translate(_near_channel_lut(br, 4)), "little")
+        & int.from_bytes(src[1::4].translate(_near_channel_lut(bg, 4)), "little")
+        & int.from_bytes(src[2::4].translate(_near_channel_lut(bb, 4)), "little")
+    )
 
     out = bytearray(stylized_rgb)
     for mat in lace_materials:
-        mw = mat.mask_weights
+        mw = bytes(mat.mask_weights) if not isinstance(mat.mask_weights, bytes) else mat.mask_weights
         backdrop_hits = 0
-        for i in range(total):
-            w = mw[i]
-            if w == 0 or opaque_block[i] >= w:
-                continue
-            off4 = i * 4
-            if src[off4 + 3] == 0:
-                continue
-            if (
-                abs(src[off4] - br) <= 4
-                and abs(src[off4 + 1] - bg) <= 4
-                and abs(src[off4 + 2] - bb) <= 4
-            ):
-                off3 = i * 3
-                out[off3] = br
-                out[off3 + 1] = bg
-                out[off3 + 2] = bb
-                backdrop_hits += 1
+        if near_bg_i:
+            hits_i = near_bg_i & int.from_bytes(mw.translate(_NONZERO_TO_FF), "little")
+            if hits_i:
+                hits_bytes = hits_i.to_bytes(total, "little")
+                pos = hits_bytes.find(255, 0)
+                while pos != -1:
+                    if opaque_block is None or opaque_block[pos] < mw[pos]:
+                        off3 = pos * 3
+                        out[off3] = br
+                        out[off3 + 1] = bg
+                        out[off3 + 2] = bb
+                        backdrop_hits += 1
+                    pos = hits_bytes.find(255, pos + 1)
 
         # If a genuinely lace-classified material has a flat solid sketch (zero backdrop openings),
         # synthesize deterministic 4x4 openwork cells strictly inside its interior so CPU stub
@@ -215,29 +278,25 @@ def _prepare_stub_lace_backdrop_rgb(
             )
             == "lace_mesh"
         ):
-            for y in range(2, height - 2):
-                ly = y % 12
-                if not (4 <= ly <= 7):
-                    continue
-                row = y * width
-                for x in range(2, width - 2):
-                    lx = x % 12
-                    if not (4 <= lx <= 7):
-                        continue
-                    idx = row + x
-                    if (
-                        mw[idx] == 255
-                        and opaque_block[idx] == 0
-                        and src[idx * 4 + 3] == 255
-                        and mw[idx - 1] == 255
-                        and mw[idx + 1] == 255
-                        and mw[idx - width] == 255
-                        and mw[idx + width] == 255
-                    ):
-                        off3 = idx * 3
-                        out[off3] = br
-                        out[off3 + 1] = bg
-                        out[off3 + 2] = bb
+            for base_y in range(4, height - 2, 12):
+                for y in range(base_y, min(height - 2, base_y + 4)):
+                    row = y * width
+                    for base_x in range(4, width - 2, 12):
+                        for x in range(base_x, min(width - 2, base_x + 4)):
+                            idx = row + x
+                            if (
+                                mw[idx] == 255
+                                and (opaque_block is None or opaque_block[idx] == 0)
+                                and src[idx * 4 + 3] == 255
+                                and mw[idx - 1] == 255
+                                and mw[idx + 1] == 255
+                                and mw[idx - width] == 255
+                                and mw[idx + width] == 255
+                            ):
+                                off3 = idx * 3
+                                out[off3] = br
+                                out[off3 + 1] = bg
+                                out[off3 + 2] = bb
 
     return bytes(out)
 
@@ -631,60 +690,60 @@ def _apply_scene_cohesion_directional_shading(
     out = bytearray(rgb_bytes)
     veil = 0.16 * s
     inv_veil = 1.0 - veil
+    nx_vals = [(x - cx) / hx for x in range(x0, x1)]
+    kind = (
+        1
+        if is_clear_glass
+        else (2 if is_frosted_glass else (3 if is_wood else (4 if is_metal else 0)))
+    )
+    amb_rs, amb_gs, amb_bs = amb_r * s, amb_g * s, amb_b * s
+    luma_k = (22.0 if kind in (1,) else (13.0 if kind == 2 else (15.0 if kind == 3 else (24.0 if kind == 4 else 16.0)))) * s
+    spec_k = (34.0 if kind == 1 else 30.0) * s
+    tint_scale = 1.0 if kind in (1, 4) else (0.75 if kind in (2, 3) else 0.80)
+
     for y in range(y0, y1):
         ny = (y - cy) / hy
         row_off = y * width
-        for x in range(x0, x1):
-            px_idx = row_off + x
-            mw = mask_weights[px_idx]
+        row_mw = mask_weights[row_off + x0 : row_off + x1]
+        if not any(row_mw):
+            continue
+        for dx, mw in enumerate(row_mw):
             if mw == 0:
                 continue
-            nx = (x - cx) / hx
-            dot = nx * lx + ny * ly
+            x = x0 + dx
+            dot = nx_vals[dx] * lx + ny * ly
             if dot < -1.0:
                 dot = -1.0
             elif dot > 1.0:
                 dot = 1.0
             lit_w = (0.5 + 0.5 * dot) * s
-            off3 = px_idx * 3
+            off3 = (row_off + x) * 3
             r0 = float(rgb_bytes[off3])
             g0 = float(rgb_bytes[off3 + 1])
             b0 = float(rgb_bytes[off3 + 2])
 
-            if is_clear_glass:
-                luma_shift = dot * (22.0 * s)
+            tint_w = lit_w * tint_scale
+            luma_shift = dot * luma_k
+            if kind == 1 or kind == 4:
                 spec_d = (dot - 0.35) / 0.65 if dot > 0.35 else 0.0
-                base_add = luma_shift + (spec_d * spec_d) * (34.0 * s)
-                target_r = r0 + base_add + tr * lit_w + amb_r * s
-                target_g = g0 + base_add + tg * lit_w + amb_g * s
-                target_b = b0 + base_add + tb * lit_w + amb_b * s
-            elif is_frosted_glass:
-                luma_shift = dot * (13.0 * s)
-                tint_w = lit_w * 0.75
-                target_r = r0 * inv_veil + 218.0 * veil + luma_shift + tr * tint_w + amb_r * s
-                target_g = g0 * inv_veil + 220.0 * veil + luma_shift + tg * tint_w + amb_g * s
-                target_b = b0 * inv_veil + 222.0 * veil + luma_shift + tb * tint_w + amb_b * s
-            elif is_wood:
-                luma_shift = dot * (15.0 * s)
+                base_add = luma_shift + (spec_d * spec_d) * spec_k
+                target_r = r0 + base_add + tr * tint_w + amb_rs
+                target_g = g0 + base_add + tg * tint_w + amb_gs
+                target_b = b0 + base_add + tb * tint_w + amb_bs
+            elif kind == 2:
+                target_r = r0 * inv_veil + 218.0 * veil + luma_shift + tr * tint_w + amb_rs
+                target_g = g0 * inv_veil + 220.0 * veil + luma_shift + tg * tint_w + amb_gs
+                target_b = b0 * inv_veil + 222.0 * veil + luma_shift + tb * tint_w + amb_bs
+            elif kind == 3:
                 grain = math.sin(y * 0.75 + x * 0.12) * (5.0 * s)
-                tint_w = lit_w * 0.75
                 base_add = luma_shift + grain
-                target_r = r0 + base_add + tr * tint_w + amb_r * s
-                target_g = g0 + base_add + tg * tint_w + amb_g * s
-                target_b = b0 + base_add + tb * tint_w + amb_b * s
-            elif is_metal:
-                luma_shift = dot * (24.0 * s)
-                spec_d = (dot - 0.35) / 0.65 if dot > 0.35 else 0.0
-                base_add = luma_shift + (spec_d * spec_d) * (30.0 * s)
-                target_r = r0 + base_add + tr * lit_w + amb_r * s
-                target_g = g0 + base_add + tg * lit_w + amb_g * s
-                target_b = b0 + base_add + tb * lit_w + amb_b * s
+                target_r = r0 + base_add + tr * tint_w + amb_rs
+                target_g = g0 + base_add + tg * tint_w + amb_gs
+                target_b = b0 + base_add + tb * tint_w + amb_bs
             else:
-                luma_shift = dot * (16.0 * s)
-                tint_w = lit_w * 0.80
-                target_r = r0 + luma_shift + tr * tint_w + amb_r * s
-                target_g = g0 + luma_shift + tg * tint_w + amb_g * s
-                target_b = b0 + luma_shift + tb * tint_w + amb_b * s
+                target_r = r0 + luma_shift + tr * tint_w + amb_rs
+                target_g = g0 + luma_shift + tg * tint_w + amb_gs
+                target_b = b0 + luma_shift + tb * tint_w + amb_bs
 
             w_norm = mw / 255.0
             inv_w = 1.0 - w_norm
