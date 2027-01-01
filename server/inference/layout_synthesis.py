@@ -69,9 +69,14 @@ from server.inference.base import (
     GpuPolicyError,
     JobCancelledError,
     check_allowed_gpu_name,
+    compose_output_rgba,
     composite_rgba_over_rgb,
     crop_rgb,
     pad_rgb_to_multiple,
+)
+from server.inference.preview_accel import (
+    DEFAULT_TAESDXL_REPO,
+    TinyVaePreviewManager,
 )
 from server.inference.prompt_i18n import (
     TranslatedPrompt,
@@ -86,7 +91,6 @@ from server.inference.silhouette import (
     DEFAULT_DARK_BACKDROP_RGB,
     DEFAULT_LIGHT_BACKDROP_RGB,
     build_silhouette_refinement_prompts,
-    extract_refined_foreground_alpha,
     select_studio_backdrop_rgb,
 )
 from server.png_codec import RgbaImage
@@ -100,10 +104,35 @@ DEFAULT_MAX_PADDING_PX = 160
 DEFAULT_COARSE_GRID_SIZE = 4
 COLOR_CONFLICT_RGB_THRESHOLD = 72.0
 
+# Issue #86 A100 fixes: SDXL 1.0 anti-tiling synthesis resolution floor (>= 768, multiple of 64),
+# preview LCM-LoRA acceleration default, and calibrated layout IP-Adapter scale (~0.38).
+DEFAULT_SDXL_MIN_SYNTHESIS_SIZE = 768
+DEFAULT_SDXL_MAX_SYNTHESIS_SIZE = 1024
+DEFAULT_SDXL_SIZE_MULTIPLE = 64
+DEFAULT_LCM_LORA_REPO = "latent-consistency/lcm-lora-sdxl"
+DEFAULT_LAYOUT_IP_ADAPTER_SCALE = 0.38
+DEFAULT_LAYOUT_CONFLICT_IP_ADAPTER_MAX_SCALE = 0.38
+
+_SINGLE_OBJECT_FRAMING_CUE = "single isolated centered object on a clean uniform studio background"
+
+_ANTI_TILING_NEGATIVE_TERMS: tuple[str, ...] = (
+    "grid",
+    "collage",
+    "multiple objects",
+    "sprite sheet",
+    "repeated pattern",
+    "tiled",
+    "split panel",
+    "contact sheet",
+    "multiple views",
+)
+
 _NONZERO_TO_FF = b"\x00" + b"\xff" * 255
+_NONZERO_TO_01 = b"\x00" + b"\x01" * 255
 _ZERO_TO_FF = b"\xff" + b"\x00" * 255
 _EQ255_TO_FF = b"\x00" * 255 + b"\xff"
 _SEMI_1_TO_254 = b"\x00" + b"\xff" * 254 + b"\x00"
+_U8_TO_NORM_F32: tuple[float, ...] = tuple(v / 127.5 - 1.0 for v in range(256))
 
 # Precomputed fixed-point super-Gaussian ellipse alpha LUT for d2 in [0.00, 3.00]
 # Guarantees bit-for-bit NumPy <-> stdlib parity with zero floating-point drift.
@@ -174,10 +203,10 @@ _OBJECT_SHAPE_LEXICON: tuple[tuple[str, str], ...] = (
 )
 
 _OBJECT_ISOLATION_NEGATIVE_TERMS = (
+    *_ANTI_TILING_NEGATIVE_TERMS,
     "background scenery",
     "neighboring objects",
     "extra objects",
-    "multiple objects",
     "reference photo background",
     "drop shadow",
     "cast shadow",
@@ -276,6 +305,8 @@ class ConflictResolutionPolicy:
     reference_color_suppression: float = 0.82
     import_reference_background: bool = False
     import_reference_neighbors: bool = False
+    enable_post_transfer_chroma_guard: bool = True
+    max_chroma_guard_strength: float = 0.72
 
     def __post_init__(self) -> None:
         if self.base_color_priority not in ("painted_over_reference", "reference_over_painted", "balanced"):
@@ -285,6 +316,10 @@ class ConflictResolutionPolicy:
         if not (0.0 <= self.reference_color_suppression <= 1.0):
             raise ValueError(
                 f"reference_color_suppression must be in [0.0, 1.0], got {self.reference_color_suppression}"
+            )
+        if not (0.0 <= self.max_chroma_guard_strength <= 1.0):
+            raise ValueError(
+                f"max_chroma_guard_strength must be in [0.0, 1.0], got {self.max_chroma_guard_strength}"
             )
 
     def to_dict(self) -> dict[str, Any]:
@@ -296,6 +331,8 @@ class ConflictResolutionPolicy:
             "reference_color_suppression": round(self.reference_color_suppression, 4),
             "import_reference_background": self.import_reference_background,
             "import_reference_neighbors": self.import_reference_neighbors,
+            "enable_post_transfer_chroma_guard": self.enable_post_transfer_chroma_guard,
+            "max_chroma_guard_strength": round(self.max_chroma_guard_strength, 4),
         }
 
 
@@ -1622,6 +1659,61 @@ def _enrich_object_shape_japanese(
     )
 
 
+def _describe_rgb_base_hue_word(rgb: tuple[int, int, int]) -> str | None:
+    """Return a concise single-word chromatic hue name for negative color-cast suppression."""
+    r, g, b = rgb
+    c_max = max(r, g, b)
+    c_min = min(r, g, b)
+    delta = c_max - c_min
+    if delta <= 32:
+        return None
+    if c_max == r:
+        hue = (60.0 * ((g - b) / float(delta))) % 360.0
+    elif c_max == g:
+        hue = 60.0 * (((b - r) / float(delta)) + 2.0)
+    else:
+        hue = 60.0 * (((r - g) / float(delta)) + 4.0)
+    if hue < 18.0 or hue >= 342.0:
+        return "red"
+    if hue < 45.0:
+        return "orange"
+    if hue < 72.0:
+        return "yellow"
+    if hue < 165.0:
+        return "green"
+    if hue < 252.0:
+        return "blue"
+    if hue < 298.0:
+        return "purple"
+    return "pink"
+
+
+def compute_effective_layout_reference_weight(
+    raw_weight: float,
+    *,
+    has_color_conflict: bool,
+    policy: ConflictResolutionPolicy | None = None,
+) -> float:
+    """Calibrate per-object IP-Adapter scale for texture/pattern transfer without hue hijack.
+
+    When user-painted base color has priority over the reference image, lowers the default
+    layout IP-Adapter scale from ~0.60 down to ~0.38 (and gently lower under strong color
+    divergence) so surface texture/ornament transfers without overriding painted hue.
+    """
+    w = max(0.0, min(1.0, float(raw_weight)))
+    if w <= 0.0:
+        return 0.0
+    pol = policy or ConflictResolutionPolicy()
+    if pol.base_color_priority != "painted_over_reference":
+        return round(w, 4)
+    if has_color_conflict:
+        suppression = 1.0 - 0.22 * pol.reference_color_suppression
+        scaled = w * (DEFAULT_LAYOUT_IP_ADAPTER_SCALE / 0.75) * suppression
+        return round(max(0.18, min(DEFAULT_LAYOUT_CONFLICT_IP_ADAPTER_MAX_SCALE, scaled)), 4)
+    scaled = w * (DEFAULT_LAYOUT_IP_ADAPTER_SCALE / 0.70)
+    return round(max(0.15, min(0.45, scaled)), 4)
+
+
 def resolve_object_prompt(
     mat: MaterialSpec,
     *,
@@ -1631,6 +1723,7 @@ def resolve_object_prompt(
     dominant_rgb: tuple[int, int, int] | None = None,
     has_reference_image: bool = False,
     has_reference_color_conflict: bool = False,
+    reference_dominant_rgb: tuple[int, int, int] | None = None,
     policy: ConflictResolutionPolicy | None = None,
 ) -> tuple[str, str, TranslatedPrompt, tuple[str, ...], str, str]:
     """Resolve effective positive/negative English SDXL prompts for one object.
@@ -1639,8 +1732,10 @@ def resolve_object_prompt(
     - Uses `mat.prompt` when non-empty, falling back to `mat.name` when blank.
     - Passes through `server.inference.prompt_i18n.translate_material_prompt` + shape enrichment,
       preserving Japanese negation `negative_hints` and merging them into the negative prompt.
-    - Reinforces user's painted base color when `base_color_priority == "painted_over_reference"`.
-    - Adds studio isolation positive/negative cues so single-object crops stay clean on backdrop.
+    - Reinforces user's painted base hue while instructing texture/surface-pattern-only transfer
+      when a reference image is attached.
+    - Enforces clean single-object centered framing and anti-tiling negative cues so SDXL crops
+      never collapse into multi-object grids or contact sheets.
     """
     pol = policy or ConflictResolutionPolicy()
     raw_prompt_field = (mat.prompt or "").strip()
@@ -1666,12 +1761,25 @@ def resolve_object_prompt(
     if dominant_rgb is not None and pol.base_color_priority == "painted_over_reference":
         color_phrase = _describe_rgb_color_name(dominant_rgb)
         if has_reference_color_conflict:
-            pos_parts.append(f"dominant {color_phrase} base color")
+            pos_parts.append(
+                f"dominant {color_phrase} base color, preserve painted {color_phrase} hue, "
+                "transfer surface texture and pattern only"
+            )
+        elif has_reference_image:
+            pos_parts.append(
+                f"keep painted {color_phrase} base hue with transferred surface texture and pattern"
+            )
         elif color_phrase not in enriched_tr.english.lower():
             pos_parts.append(f"{color_phrase} color palette")
 
     if pol.allow_lighting_color_variation:
         pos_parts.append("natural dimensional highlights and soft shadows")
+
+    # Clean single-object framing prevents SDXL multi-object grid / collage collapse
+    bg_lum = (77 * backdrop_rgb[0] + 150 * backdrop_rgb[1] + 29 * backdrop_rgb[2]) >> 8
+    pos_parts.append(_SINGLE_OBJECT_FRAMING_CUE)
+    if bg_lum < 128:
+        pos_parts.append("solid dark slate backdrop")
 
     raw_neg = (negative_prompt or "").strip()
     base_neg = (
@@ -1695,6 +1803,16 @@ def resolve_object_prompt(
     if has_reference_image and not pol.import_reference_background:
         if "complex background" not in neg_lower:
             extra_neg.append("complex background")
+    if (
+        has_reference_color_conflict
+        and pol.base_color_priority == "painted_over_reference"
+        and reference_dominant_rgb is not None
+    ):
+        ref_hue = _describe_rgb_base_hue_word(reference_dominant_rgb)
+        if ref_hue is not None and re.search(rf"\b{re.escape(ref_hue)}\b", pos.lower()) is None:
+            cast_term = f"{ref_hue} color cast"
+            if cast_term not in neg_lower:
+                extra_neg.append(cast_term)
     if extra_neg:
         neg = merge_negative_prompts(neg, extra_neg)
 
@@ -1870,10 +1988,11 @@ def build_object_synthesis_plan(
         )
         has_conflict = ref_dom_rgb is not None and ref_dist >= COLOR_CONFLICT_RGB_THRESHOLD
         if ref_spec is not None:
-            eff_ref_w = ref_spec.weight
-            if has_conflict and pol.base_color_priority == "painted_over_reference":
-                # Keep full texture/ornament transfer while moderating raw color hijack
-                eff_ref_w = max(0.25, min(1.0, ref_spec.weight * (1.0 - 0.25 * pol.reference_color_suppression)))
+            eff_ref_w = compute_effective_layout_reference_weight(
+                ref_spec.weight,
+                has_color_conflict=has_conflict,
+                policy=pol,
+            )
         else:
             eff_ref_w = 0.0
 
@@ -1885,6 +2004,7 @@ def build_object_synthesis_plan(
             dominant_rgb=layout.dominant_rgb,
             has_reference_image=ref_spec is not None,
             has_reference_color_conflict=has_conflict,
+            reference_dominant_rgb=ref_dom_rgb,
             policy=pol,
         )
 
@@ -1983,248 +2103,1004 @@ def _median_int(vals: list[int]) -> int:
     return (vals[m - 1] + vals[m]) >> 1
 
 
-def _estimate_crop_background_rgb(
+@dataclass(frozen=True)
+class _CropBackdropModel:
+    """Perimeter-sampled studio backdrop model capturing color, local variance, and edge profiles."""
+
+    bg_rgb: tuple[int, int, int]
+    bg_spread: float
+    bg_local_var: float
+    bg_chroma_spread: float
+    backdrop_peak_strength: float
+    top_profile: tuple[tuple[int, int, int], ...]
+    bottom_profile: tuple[tuple[int, int, int], ...]
+    left_profile: tuple[tuple[int, int, int], ...]
+    right_profile: tuple[tuple[int, int, int], ...]
+    is_uniform: bool
+
+
+def _bitmask_borders_local(width: int, height: int) -> tuple[int, int, int]:
+    n = width * height
+    all_mask = int.from_bytes(b"\xff" * n, "little")
+    if width <= 1:
+        return all_mask, 0, 0
+    not_left = int.from_bytes((b"\x00" + b"\xff" * (width - 1)) * height, "little")
+    not_right = int.from_bytes((b"\xff" * (width - 1) + b"\x00") * height, "little")
+    return all_mask, not_left, not_right
+
+
+def _dilate_box_ff_local(mask_ff: bytes, width: int, height: int, radius: int) -> bytes:
+    """Fast Chebyshev square dilation of a `0x00`/`0xFF` byte mask with NumPy/stdlib parity."""
+    if radius <= 0 or width <= 0 or height <= 0 or b"\xff" not in mask_ff:
+        return mask_ff
+    if _NP is not None:
+        arr = _NP.frombuffer(mask_ff, dtype=_NP.uint8).reshape(height, width) > 0
+        r = min(radius, max(width, height))
+        csum_h = _NP.empty((height, width + 1), dtype=_NP.int32)
+        csum_h[:, 0] = 0
+        _NP.cumsum(arr, axis=1, dtype=_NP.int32, out=csum_h[:, 1:])
+        xs = _NP.arange(width, dtype=_NP.int32)
+        horiz = (csum_h[:, _NP.minimum(width, xs + r + 1)] - csum_h[:, _NP.maximum(0, xs - r)]) > 0
+        csum_v = _NP.empty((height + 1, width), dtype=_NP.int32)
+        csum_v[0, :] = 0
+        _NP.cumsum(horiz, axis=0, dtype=_NP.int32, out=csum_v[1:, :])
+        ys = _NP.arange(height, dtype=_NP.int32)
+        vert = (csum_v[_NP.minimum(height, ys + r + 1), :] - csum_v[_NP.maximum(0, ys - r), :]) > 0
+        return _NP.where(vert, _NP.uint8(255), _NP.uint8(0)).tobytes()
+
+    n = width * height
+    all_mask = int.from_bytes(b"\xff" * n, "little")
+    m = int.from_bytes(mask_ff, "little")
+    row_bits = width * 8
+    rem = min(radius, width - 1)
+    step = 1
+    while rem > 0:
+        d = step if step <= rem else rem
+        rem -= d
+        nl = int.from_bytes((b"\x00" * d + b"\xff" * (width - d)) * height, "little")
+        nr = int.from_bytes((b"\xff" * (width - d) + b"\x00" * d) * height, "little")
+        shift = d * 8
+        m = m | ((m & nr) << shift) | ((m & nl) >> shift)
+        step <<= 1
+    rem = min(radius, height - 1)
+    step = 1
+    while rem > 0:
+        d = step if step <= rem else rem
+        rem -= d
+        shift = d * row_bits
+        m = m | ((m << shift) & all_mask) | (m >> shift)
+        step <<= 1
+    return m.to_bytes(n, "little")
+
+
+def _dilate4_ff_local(mask_ff: bytes, width: int, height: int) -> bytes:
+    """Single-step 4-connected dilation of a `0x00`/`0xFF` byte mask."""
+    if _NP is not None:
+        arr = _NP.frombuffer(mask_ff, dtype=_NP.uint8).reshape(height, width) > 0
+        out = arr.copy()
+        if width > 1:
+            out[:, 1:] |= arr[:, :-1]
+            out[:, :-1] |= arr[:, 1:]
+        if height > 1:
+            out[1:, :] |= arr[:-1, :]
+            out[:-1, :] |= arr[1:, :]
+        return _NP.where(out, _NP.uint8(255), _NP.uint8(0)).tobytes()
+    n = width * height
+    all_mask, not_l, not_r = _bitmask_borders_local(width, height)
+    m = int.from_bytes(mask_ff, "little")
+    row_bits = width * 8
+    out = m | ((m & not_r) << 8) | ((m & not_l) >> 8) | ((m << row_bits) & all_mask) | (m >> row_bits)
+    return out.to_bytes(n, "little")
+
+
+def _erode8_ff_local(mask_ff: bytes, width: int, height: int, radius: int = 2) -> bytes:
+    """Chebyshev 8-connected box erosion of a `0x00`/`0xFF` byte mask."""
+    if radius <= 0 or width <= 0 or height <= 0 or b"\xff" not in mask_ff:
+        return mask_ff
+    if _NP is not None:
+        arr = _NP.frombuffer(mask_ff, dtype=_NP.uint8).reshape(height, width) > 0
+        r = min(radius, max(width, height))
+        inv = ~arr
+        csum_h = _NP.empty((height, width + 1), dtype=_NP.int32)
+        csum_h[:, 0] = 0
+        _NP.cumsum(inv, axis=1, dtype=_NP.int32, out=csum_h[:, 1:])
+        xs = _NP.arange(width, dtype=_NP.int32)
+        horiz_zero = (csum_h[:, _NP.minimum(width, xs + r + 1)] - csum_h[:, _NP.maximum(0, xs - r)]) > 0
+        csum_v = _NP.empty((height + 1, width), dtype=_NP.int32)
+        csum_v[0, :] = 0
+        _NP.cumsum(horiz_zero, axis=0, dtype=_NP.int32, out=csum_v[1:, :])
+        ys = _NP.arange(height, dtype=_NP.int32)
+        vert_zero = (csum_v[_NP.minimum(height, ys + r + 1), :] - csum_v[_NP.maximum(0, ys - r), :]) > 0
+        return _NP.where(~vert_zero, _NP.uint8(255), _NP.uint8(0)).tobytes()
+    n = width * height
+    all_m = int.from_bytes(b"\xff" * n, "little")
+    inv_ff = (all_m ^ int.from_bytes(mask_ff, "little")).to_bytes(n, "little")
+    dil_inv = _dilate_box_ff_local(inv_ff, width, height, radius)
+    return (all_m ^ int.from_bytes(dil_inv, "little")).to_bytes(n, "little")
+
+
+def _propagate_rgb_outward_local(
+    r_bytes: bytes,
+    g_bytes: bytes,
+    b_bytes: bytes,
+    valid_ff: bytes,
+    width: int,
+    height: int,
+    steps: int,
+) -> tuple[bytes, bytes, bytes, bytes]:
+    """Propagate valid foreground RGB outward by `steps` iterations with exact NumPy/stdlib parity."""
+    n = width * height
+    if steps <= 0 or n == 0 or b"\xff" not in valid_ff:
+        return r_bytes, g_bytes, b_bytes, valid_ff
+    if _NP is not None:
+        r = _NP.frombuffer(r_bytes, dtype=_NP.uint8).reshape(height, width).copy()
+        g = _NP.frombuffer(g_bytes, dtype=_NP.uint8).reshape(height, width).copy()
+        b = _NP.frombuffer(b_bytes, dtype=_NP.uint8).reshape(height, width).copy()
+        valid = _NP.frombuffer(valid_ff, dtype=_NP.uint8).reshape(height, width) > 0
+        for _ in range(steps):
+            if bool(valid.all()):
+                break
+            prev_cnt = int(_NP.count_nonzero(valid))
+            if width > 1:
+                cur_h = valid.copy()
+                take_l = (~valid[:, 1:]) & cur_h[:, :-1]
+                if bool(take_l.any()):
+                    r[:, 1:][take_l] = r[:, :-1][take_l]
+                    g[:, 1:][take_l] = g[:, :-1][take_l]
+                    b[:, 1:][take_l] = b[:, :-1][take_l]
+                    valid[:, 1:] |= take_l
+                take_r = (~valid[:, :-1]) & cur_h[:, 1:]
+                if bool(take_r.any()):
+                    r[:, :-1][take_r] = r[:, 1:][take_r]
+                    g[:, :-1][take_r] = g[:, 1:][take_r]
+                    b[:, :-1][take_r] = b[:, 1:][take_r]
+                    valid[:, :-1] |= take_r
+            if height > 1:
+                cur_v = valid.copy()
+                take_u = (~valid[1:, :]) & cur_v[:-1, :]
+                if bool(take_u.any()):
+                    r[1:, :][take_u] = r[:-1, :][take_u]
+                    g[1:, :][take_u] = g[:-1, :][take_u]
+                    b[1:, :][take_u] = b[:-1, :][take_u]
+                    valid[1:, :] |= take_u
+                take_d = (~valid[:-1, :]) & cur_v[1:, :]
+                if bool(take_d.any()):
+                    r[:-1, :][take_d] = r[1:, :][take_d]
+                    g[:-1, :][take_d] = g[1:, :][take_d]
+                    b[:-1, :][take_d] = b[1:, :][take_d]
+                    valid[:-1, :] |= take_d
+            if int(_NP.count_nonzero(valid)) == prev_cnt:
+                break
+        return (
+            r.tobytes(),
+            g.tobytes(),
+            b.tobytes(),
+            _NP.where(valid, _NP.uint8(255), _NP.uint8(0)).tobytes(),
+        )
+
+    all_m, not_l, not_r = _bitmask_borders_local(width, height)
+    row_bits = width * 8
+    vi = int.from_bytes(valid_ff, "little")
+    ri = int.from_bytes(r_bytes, "little") & vi
+    gi = int.from_bytes(g_bytes, "little") & vi
+    bi = int.from_bytes(b_bytes, "little") & vi
+    for _ in range(steps):
+        if vi == all_m:
+            break
+        start_v = vi
+        f_r = ((start_v & not_r) << 8) & (all_m ^ vi)
+        if f_r:
+            ri |= ((ri & not_r) << 8) & f_r
+            gi |= ((gi & not_r) << 8) & f_r
+            bi |= ((bi & not_r) << 8) & f_r
+            vi |= f_r
+        f_l = ((start_v & not_l) >> 8) & (all_m ^ vi)
+        if f_l:
+            ri |= ((ri & not_l) >> 8) & f_l
+            gi |= ((gi & not_l) >> 8) & f_l
+            bi |= ((bi & not_l) >> 8) & f_l
+            vi |= f_l
+        mid_v = vi
+        f_d = ((mid_v << row_bits) & all_m) & (all_m ^ vi)
+        if f_d:
+            ri |= ((ri << row_bits) & all_m) & f_d
+            gi |= ((gi << row_bits) & all_m) & f_d
+            bi |= ((bi << row_bits) & all_m) & f_d
+            vi |= f_d
+        f_u = (mid_v >> row_bits) & (all_m ^ vi)
+        if f_u:
+            ri |= (ri >> row_bits) & f_u
+            gi |= (gi >> row_bits) & f_u
+            bi |= (bi >> row_bits) & f_u
+            vi |= f_u
+        if vi == start_v:
+            break
+    return (
+        ri.to_bytes(n, "little"),
+        gi.to_bytes(n, "little"),
+        bi.to_bytes(n, "little"),
+        vi.to_bytes(n, "little"),
+    )
+
+
+def _scanline_flood_fill_01(
+    cand_01: bytes,
+    width: int,
+    height: int,
+    seeds: list[tuple[int, int]],
+    *,
+    connectivity: int = 4,
+) -> bytes:
+    """Fast C-level scanline flood fill over a `0x00`/`0x01` grid."""
+    if not seeds or width <= 0 or height <= 0:
+        return b"\x00" * (width * height)
+    rows = [cand_01[y * width : (y + 1) * width] for y in range(height)]
+    vis = [bytearray(width) for _ in range(height)]
+    stack: list[tuple[int, int, int]] = []
+    for sy, sx in seeds:
+        if 0 <= sy < height and 0 <= sx < width:
+            rc = rows[sy]
+            rv = vis[sy]
+            if rc[sx] and not rv[sx]:
+                lx = rc.rfind(0, 0, sx) + 1
+                rx = rc.find(0, sx)
+                rx = width - 1 if rx == -1 else rx - 1
+                rv[lx : rx + 1] = b"\x01" * (rx - lx + 1)
+                stack.append((sy, lx, rx))
+    is_8 = connectivity == 8
+    while stack:
+        y, x0, x1 = stack.pop()
+        scan_start = (x0 - 1 if x0 > 0 else 0) if is_8 else x0
+        scan_end = (x1 + 2 if x1 + 1 < width else width) if is_8 else (x1 + 1)
+        for ny in (y - 1, y + 1):
+            if 0 <= ny < height:
+                rc = rows[ny]
+                rv = vis[ny]
+                x = scan_start
+                while x < scan_end:
+                    nx = rc.find(1, x, scan_end)
+                    if nx == -1:
+                        break
+                    if rv[nx]:
+                        nxt = rv.find(0, nx, scan_end)
+                        if nxt == -1:
+                            break
+                        x = nxt
+                        continue
+                    lx = rc.rfind(0, 0, nx) + 1
+                    rx = rc.find(0, nx)
+                    rx = width - 1 if rx == -1 else rx - 1
+                    rv[lx : rx + 1] = b"\x01" * (rx - lx + 1)
+                    stack.append((ny, lx, rx))
+                    x = rx + 1
+    return b"".join(vis)
+
+
+def _fill_and_smooth_1d_profile(
+    raw: list[tuple[int, int, int] | None],
+    fallback: tuple[int, int, int],
+    smooth_radius: int,
+) -> tuple[tuple[int, int, int], ...]:
+    """Interpolate outlier gaps in a 1D perimeter profile and apply deterministic box smoothing."""
+    n = len(raw)
+    if n == 0:
+        return ()
+    valid_idxs = [i for i, v in enumerate(raw) if v is not None]
+    if not valid_idxs:
+        return (fallback,) * n
+
+    filled: list[tuple[int, int, int]] = [fallback] * n
+    first_i = valid_idxs[0]
+    first_v = raw[first_i]
+    assert first_v is not None
+    for i in range(first_i + 1):
+        filled[i] = first_v
+    for k in range(len(valid_idxs) - 1):
+        i0 = valid_idxs[k]
+        i1 = valid_idxs[k + 1]
+        v0 = raw[i0]
+        v1 = raw[i1]
+        assert v0 is not None and v1 is not None
+        filled[i0] = v0
+        span = i1 - i0
+        if span > 1:
+            half = span >> 1
+            for i in range(i0 + 1, i1):
+                t = i - i0
+                it = span - t
+                filled[i] = (
+                    (v0[0] * it + v1[0] * t + half) // span,
+                    (v0[1] * it + v1[1] * t + half) // span,
+                    (v0[2] * it + v1[2] * t + half) // span,
+                )
+    last_i = valid_idxs[-1]
+    last_v = raw[last_i]
+    assert last_v is not None
+    for i in range(last_i, n):
+        filled[i] = last_v
+
+    if smooth_radius <= 0 or n <= 2 or all(v == filled[0] for v in filled):
+        return tuple(filled)
+
+    r = min(smooth_radius, n - 1)
+    out: list[tuple[int, int, int]] = []
+    for i in range(n):
+        lo = 0 if i - r < 0 else i - r
+        hi = n - 1 if i + r >= n else i + r
+        cnt = hi - lo + 1
+        sr = sg = sb = 0
+        for j in range(lo, hi + 1):
+            c = filled[j]
+            sr += c[0]
+            sg += c[1]
+            sb += c[2]
+        half = cnt >> 1
+        out.append(((sr + half) // cnt, (sg + half) // cnt, (sb + half) // cnt))
+    return tuple(out)
+
+
+def _model_crop_border_backdrop(
     generated_rgb: bytes,
     width: int,
     height: int,
+    seed_alpha: bytes,
     backdrop_rgb: tuple[int, int, int],
-) -> tuple[tuple[int, int, int], float]:
-    """Robustly estimate rendered studio background RGB and noise floor from outer 2px border."""
-    br, bg, bb = backdrop_rgb
-    rs: list[int] = []
-    gs: list[int] = []
-    bs: list[int] = []
-    band = min(2, min(width, height))
-    max_sq = 85 * 85
+) -> _CropBackdropModel:
+    """Model actual rendered studio backdrop color, local variance, and smooth edge profiles.
 
-    def _add(p: int) -> None:
+    Unlike fixed-threshold white-only estimation, clusters perimeter border pixels across all
+    4 edges so shaded gray, off-white, cream, or slightly tinted SDXL studio backdrops are
+    modeled accurately without producing solid square cutouts.
+    """
+    band = max(1, min(3, min(width, height) // 16))
+
+    # Collect unique perimeter pixels from outer `band` on all 4 edges
+    non_seed_samples: list[tuple[int, int, int]] = []
+    all_samples: list[tuple[int, int, int]] = []
+
+    def _visit(p: int) -> None:
         o = p * 3
-        r, g, b = generated_rgb[o], generated_rgb[o + 1], generated_rgb[o + 2]
-        if (r - br) ** 2 + (g - bg) ** 2 + (b - bb) ** 2 <= max_sq:
-            rs.append(r)
-            gs.append(g)
-            bs.append(b)
+        rgb = (generated_rgb[o], generated_rgb[o + 1], generated_rgb[o + 2])
+        all_samples.append(rgb)
+        if seed_alpha[p] == 0:
+            non_seed_samples.append(rgb)
 
     for y in range(band):
         ro = y * width
         for x in range(width):
-            _add(ro + x)
+            _visit(ro + x)
     for y in range(max(band, height - band), height):
         ro = y * width
         for x in range(width):
-            _add(ro + x)
+            _visit(ro + x)
     for y in range(band, max(band, height - band)):
         ro = y * width
         for x in range(band):
-            _add(ro + x)
+            _visit(ro + x)
         for x in range(max(band, width - band), width):
-            _add(ro + x)
+            _visit(ro + x)
 
-    if len(rs) < 4:
-        return backdrop_rgb, 0.0
-    est = (_median_int(rs), _median_int(gs), _median_int(bs))
-    er, eg, eb = est
-    c_bg = max(er, eg, eb) - min(er, eg, eb)
-    dists = sorted(_perceptual_distance(r, g, b, er, eg, eb, c_bg) for r, g, b in zip(rs, gs, bs))
-    p80 = dists[min(len(dists) - 1, int(len(dists) * 0.80))]
-    return est, float(p80)
+    samples = non_seed_samples if len(non_seed_samples) >= max(8, (width + height) // 2) else all_samples
+    if len(samples) < 4:
+        return _CropBackdropModel(
+            bg_rgb=backdrop_rgb,
+            bg_spread=0.0,
+            bg_local_var=0.0,
+            bg_chroma_spread=0.0,
+            backdrop_peak_strength=0.0,
+            top_profile=(backdrop_rgb,) * width,
+            bottom_profile=(backdrop_rgb,) * width,
+            left_profile=(backdrop_rgb,) * height,
+            right_profile=(backdrop_rgb,) * height,
+            is_uniform=True,
+        )
 
+    # Fast exact-uniform shortcut (100% synthetic/flat backdrop)
+    first_s = samples[0]
+    if all(s == first_s for s in samples):
+        return _CropBackdropModel(
+            bg_rgb=first_s,
+            bg_spread=0.0,
+            bg_local_var=0.0,
+            bg_chroma_spread=0.0,
+            backdrop_peak_strength=1.0,
+            top_profile=(first_s,) * width,
+            bottom_profile=(first_s,) * width,
+            left_profile=(first_s,) * height,
+            right_profile=(first_s,) * height,
+            is_uniform=True,
+        )
 
-def _carve_interior_background_holes(
-    extracted: RgbaImage,
-    generated_rgb: bytes,
-    seed_alpha: bytes,
-    backdrop_rgb: tuple[int, int, int],
-    *,
-    min_hole_area: int = 9,
-) -> tuple[RgbaImage, int]:
-    """Carve enclosed backdrop-matching interior holes (e.g. mug handle loops) outside rough core.
+    # Dominant 4-bit/channel quantized border cluster with 3x3x3 neighborhood aggregation
+    bins: dict[tuple[int, int, int], list[int]] = {}
+    for r, g, b in samples:
+        key = (r >> 4, g >> 4, b >> 4)
+        ent = bins.get(key)
+        if ent is None:
+            bins[key] = [1, r, g, b]
+        else:
+            ent[0] += 1
+            ent[1] += r
+            ent[2] += g
+            ent[3] += b
 
-    Distinguishes true interior handle/ring holes from bright white glass highlights:
-    - Pixels inside the user's painted body (`seed_alpha > 0`) are NEVER carved ->
-      0 Swiss-cheese holes on bright specular highlights or white glass glints!
-    - Enclosed 4-connected regions outside the painted body (`seed_alpha == 0`) that
-      tightly match the rendered studio background and exceed `min_hole_area` are
-      carved to canonical `(0, 0, 0, 0)` with clean color-decontaminated anti-aliased rims.
-    """
-    w, h = extracted.width, extracted.height
-    n = w * h
-    if n == 0:
-        return extracted, 0
+    br, bg, bb = backdrop_rgb
+    best_key: tuple[int, int, int] = next(iter(bins.keys()))
+    best_score: tuple[int, int, int] = (-1, 0, 0)
+    best_center: tuple[int, int, int] = backdrop_rgb
 
-    bg_rgb, bg_noise = _estimate_crop_background_rgb(generated_rgb, w, h, backdrop_rgb)
-    er, eg, eb = bg_rgb
+    for key in sorted(bins.keys()):
+        qr, qg, qb = key
+        cnt = sr = sg = sb = 0
+        for dr in (-1, 0, 1):
+            nr = qr + dr
+            if not (0 <= nr <= 15):
+                continue
+            for dg in (-1, 0, 1):
+                ng = qg + dg
+                if not (0 <= ng <= 15):
+                    continue
+                for db in (-1, 0, 1):
+                    nb = qb + db
+                    if not (0 <= nb <= 15):
+                        continue
+                    ent = bins.get((nr, ng, nb))
+                    if ent is not None:
+                        cnt += ent[0]
+                        sr += ent[1]
+                        sg += ent[2]
+                        sb += ent[3]
+        half = cnt >> 1
+        cr = (sr + half) // cnt
+        cg = (sg + half) // cnt
+        cb = (sb + half) // cnt
+        chroma_c = max(cr, cg, cb) - min(cr, cg, cb)
+        dist_intended = (cr - br) ** 2 + (cg - bg) ** 2 + (cb - bb) ** 2
+        # Maximize border pixel count; break ties toward lower chroma & closer to intended backdrop
+        score = (cnt, -chroma_c, -dist_intended)
+        if score > best_score:
+            best_score = score
+            best_key = key
+            best_center = (cr, cg, cb)
+
+    c0_r, c0_g, c0_b = best_center
+    c0_chroma = max(c0_r, c0_g, c0_b) - min(c0_r, c0_g, c0_b)
+    inliers = [
+        rgb
+        for rgb in samples
+        if _perceptual_distance(rgb[0], rgb[1], rgb[2], c0_r, c0_g, c0_b, c0_chroma) <= 58.0
+    ]
+    if len(inliers) < 4:
+        inliers = list(samples)
+    peak_strength = len(inliers) / float(max(1, len(samples)))
+
+    in_rs = [c[0] for c in inliers]
+    in_gs = [c[1] for c in inliers]
+    in_bs = [c[2] for c in inliers]
+    est_rgb = (_median_int(in_rs), _median_int(in_gs), _median_int(in_bs))
+    er, eg, eb = est_rgb
     chroma_bg = max(er, eg, eb) - min(er, eg, eb)
-    hole_thresh = max(12.0, min(26.0, 12.0 + 2.0 * bg_noise))
 
-    ext_px = extracted.pixels
-    ext_a = ext_px[3::4]
+    dists = sorted(_perceptual_distance(r, g, b, er, eg, eb, chroma_bg) for r, g, b in inliers)
+    bg_spread = float(dists[min(len(dists) - 1, int(len(dists) * 0.80))])
 
-    # Identify candidate pixels: currently opaque/semi-opaque, outside original painted body, close to bg
+    chroma_devs = sorted(abs((max(r, g, b) - min(r, g, b)) - chroma_bg) for r, g, b in inliers)
+    bg_chroma_spread = float(chroma_devs[min(len(chroma_devs) - 1, int(len(chroma_devs) * 0.80))])
+
+    # Measure local adjacent-pixel step variance along the 4 outer perimeter rings
+    adj_diffs: list[float] = []
+    inlier_edge_thresh = max(58.0, bg_spread * 2.2 + 20.0)
+
+    def _collect_edge_steps(coords: list[int]) -> None:
+        prev: tuple[int, int, int] | None = None
+        for p in coords:
+            if seed_alpha[p] > 0:
+                prev = None
+                continue
+            o = p * 3
+            cur = (generated_rgb[o], generated_rgb[o + 1], generated_rgb[o + 2])
+            if _perceptual_distance(cur[0], cur[1], cur[2], er, eg, eb, chroma_bg) <= inlier_edge_thresh:
+                if prev is not None:
+                    pc = max(prev[0], prev[1], prev[2]) - min(prev[0], prev[1], prev[2])
+                    adj_diffs.append(_perceptual_distance(cur[0], cur[1], cur[2], prev[0], prev[1], prev[2], pc))
+                prev = cur
+            else:
+                prev = None
+
+    _collect_edge_steps([x for x in range(width)])
+    _collect_edge_steps([(height - 1) * width + x for x in range(width)])
+    _collect_edge_steps([y * width for y in range(height)])
+    _collect_edge_steps([y * width + (width - 1) for y in range(height)])
+    if len(adj_diffs) >= 2:
+        adj_diffs.sort()
+        bg_local_var = float(adj_diffs[min(len(adj_diffs) - 1, int(len(adj_diffs) * 0.80))])
+    else:
+        bg_local_var = 0.0
+
+    # Build smoothed 1D profiles along all 4 edges for smooth studio gradient modeling (Coons patch)
+    profile_thresh = max(65.0, bg_spread * 2.4 + 22.0)
+
+    def _row_profile(y_start: int, y_end: int) -> list[tuple[int, int, int] | None]:
+        prof: list[tuple[int, int, int] | None] = []
+        for x in range(width):
+            sr = sg = sb = cnt = 0
+            for y in range(y_start, y_end):
+                p = y * width + x
+                if seed_alpha[p] > 0:
+                    continue
+                o = p * 3
+                r, g, b = generated_rgb[o], generated_rgb[o + 1], generated_rgb[o + 2]
+                if _perceptual_distance(r, g, b, er, eg, eb, chroma_bg) <= profile_thresh:
+                    sr += r
+                    sg += g
+                    sb += b
+                    cnt += 1
+            if cnt > 0:
+                h_c = cnt >> 1
+                prof.append(((sr + h_c) // cnt, (sg + h_c) // cnt, (sb + h_c) // cnt))
+            else:
+                prof.append(None)
+        return prof
+
+    def _col_profile(x_start: int, x_end: int) -> list[tuple[int, int, int] | None]:
+        prof: list[tuple[int, int, int] | None] = []
+        for y in range(height):
+            ro = y * width
+            sr = sg = sb = cnt = 0
+            for x in range(x_start, x_end):
+                p = ro + x
+                if seed_alpha[p] > 0:
+                    continue
+                o = p * 3
+                r, g, b = generated_rgb[o], generated_rgb[o + 1], generated_rgb[o + 2]
+                if _perceptual_distance(r, g, b, er, eg, eb, chroma_bg) <= profile_thresh:
+                    sr += r
+                    sg += g
+                    sb += b
+                    cnt += 1
+            if cnt > 0:
+                h_c = cnt >> 1
+                prof.append(((sr + h_c) // cnt, (sg + h_c) // cnt, (sb + h_c) // cnt))
+            else:
+                prof.append(None)
+        return prof
+
+    rx_s = max(2, min(8, width // 12))
+    ry_s = max(2, min(8, height // 12))
+    top_p = list(_fill_and_smooth_1d_profile(_row_profile(0, band), est_rgb, rx_s))
+    bot_p = list(_fill_and_smooth_1d_profile(_row_profile(max(0, height - band), height), est_rgb, rx_s))
+    left_p = list(_fill_and_smooth_1d_profile(_col_profile(0, band), est_rgb, ry_s))
+    right_p = list(_fill_and_smooth_1d_profile(_col_profile(max(0, width - band), width), est_rgb, ry_s))
+
+    # Harmonize 4 corner anchors so the Coons patch is strictly continuous at every corner
+    tl = tuple((top_p[0][c] + left_p[0][c] + 1) >> 1 for c in range(3))
+    tr = tuple((top_p[-1][c] + right_p[0][c] + 1) >> 1 for c in range(3))
+    bl = tuple((bot_p[0][c] + left_p[-1][c] + 1) >> 1 for c in range(3))
+    br_c = tuple((bot_p[-1][c] + right_p[-1][c] + 1) >> 1 for c in range(3))
+    top_p[0] = left_p[0] = (tl[0], tl[1], tl[2])
+    top_p[-1] = right_p[0] = (tr[0], tr[1], tr[2])
+    bot_p[0] = left_p[-1] = (bl[0], bl[1], bl[2])
+    bot_p[-1] = right_p[-1] = (br_c[0], br_c[1], br_c[2])
+
+    is_uniform = (
+        all(v == est_rgb for v in top_p)
+        and all(v == est_rgb for v in bot_p)
+        and all(v == est_rgb for v in left_p)
+        and all(v == est_rgb for v in right_p)
+    )
+    return _CropBackdropModel(
+        bg_rgb=est_rgb,
+        bg_spread=bg_spread,
+        bg_local_var=bg_local_var,
+        bg_chroma_spread=bg_chroma_spread,
+        backdrop_peak_strength=peak_strength,
+        top_profile=tuple(top_p),
+        bottom_profile=tuple(bot_p),
+        left_profile=tuple(left_p),
+        right_profile=tuple(right_p),
+        is_uniform=is_uniform,
+    )
+
+
+def _evaluate_bg_field_rgb(model: _CropBackdropModel, width: int, height: int) -> bytes:
+    """Evaluate exact fixed-point Coons-patch studio backdrop RGB field (0-LSB NumPy/stdlib parity)."""
+    if model.is_uniform:
+        return bytes(model.bg_rgb) * (width * height)
+
+    denom_x = max(1, width - 1)
+    denom_y = max(1, height - 1)
+    hx = denom_x >> 1
+    hy = denom_y >> 1
+    u_q = [(x * 256 + hx) // denom_x if width > 1 else 0 for x in range(width)]
+    v_q = [(y * 256 + hy) // denom_y if height > 1 else 0 for y in range(height)]
+    tl = model.top_profile[0]
+    tr = model.top_profile[-1]
+    bl = model.bottom_profile[0]
+    br = model.bottom_profile[-1]
+
     if _NP is not None:
-        ea_arr = _NP.frombuffer(ext_a, dtype=_NP.uint8)
-        sa_arr = _NP.frombuffer(seed_alpha, dtype=_NP.uint8)
-        eligible = (ea_arr > 0) & (sa_arr == 0)
-        if not bool(eligible.any()):
-            return extracted, 0
-        rgb_arr = _NP.frombuffer(generated_rgb, dtype=_NP.uint8).reshape(n, 3).astype(_NP.float64)
-        dr = rgb_arr[:, 0] - float(er)
-        dg = rgb_arr[:, 1] - float(eg)
-        db = rgb_arr[:, 2] - float(eb)
-        r_bar = 0.5 * (rgb_arr[:, 0] + float(er))
+        uq = _NP.array(u_q, dtype=_NP.int32)[None, :, None]
+        vq = _NP.array(v_q, dtype=_NP.int32)[:, None, None]
+        iu = 256 - uq
+        iv = 256 - vq
+        top_np = _NP.array(model.top_profile, dtype=_NP.int32)[None, :, :]
+        bot_np = _NP.array(model.bottom_profile, dtype=_NP.int32)[None, :, :]
+        left_np = _NP.array(model.left_profile, dtype=_NP.int32)[:, None, :]
+        right_np = _NP.array(model.right_profile, dtype=_NP.int32)[:, None, :]
+        tl_np = _NP.array(tl, dtype=_NP.int32).reshape(1, 1, 3)
+        tr_np = _NP.array(tr, dtype=_NP.int32).reshape(1, 1, 3)
+        bl_np = _NP.array(bl, dtype=_NP.int32).reshape(1, 1, 3)
+        br_np = _NP.array(br, dtype=_NP.int32).reshape(1, 1, 3)
+        edge_sum = (top_np * iv + bot_np * vq + left_np * iu + right_np * uq) << 8
+        corner_sum = tl_np * iu * iv + tr_np * uq * iv + bl_np * iu * vq + br_np * uq * vq
+        vals = _NP.clip((edge_sum - corner_sum + 32768) >> 16, 0, 255).astype(_NP.uint8)
+        return vals.tobytes()
+
+    out = bytearray(width * height * 3)
+    top_p = model.top_profile
+    bot_p = model.bottom_profile
+    left_p = model.left_profile
+    right_p = model.right_profile
+    for y in range(height):
+        vy = v_q[y]
+        ivy = 256 - vy
+        lp = left_p[y]
+        rp = right_p[y]
+        row_o = y * width * 3
+        for x in range(width):
+            ux = u_q[x]
+            iux = 256 - ux
+            tp = top_p[x]
+            bp = bot_p[x]
+            o = row_o + x * 3
+            w00 = iux * ivy
+            w10 = ux * ivy
+            w01 = iux * vy
+            w11 = ux * vy
+            for c in range(3):
+                e_s = (tp[c] * ivy + bp[c] * vy + lp[c] * iux + rp[c] * ux) << 8
+                c_s = tl[c] * w00 + tr[c] * w10 + bl[c] * w01 + br[c] * w11
+                v = (e_s - c_s + 32768) >> 16
+                out[o + c] = 0 if v < 0 else (255 if v > 255 else v)
+    return bytes(out)
+
+
+def _compute_field_bg_candidates_01(
+    generated_rgb: bytes,
+    bg_field_rgb: bytes,
+    width: int,
+    height: int,
+    model: _CropBackdropModel,
+) -> bytes:
+    """Classify per-pixel background candidates against local `bg_field_rgb` + smoothness guard.
+
+    Combines a strict local-backdrop match with a relaxed gradient-continuity match (requiring
+    low chroma excess and locally smooth cardinal neighbors so smooth studio shading/vignettes
+    flood cleanly while sharp object boundaries remain intact). Bit-for-bit NumPy/stdlib parity.
+    """
+    n = width * height
+    strict_thresh = max(12.0, min(38.0, 12.0 + 1.8 * model.bg_spread + 1.6 * model.bg_local_var))
+    relax_thresh = max(strict_thresh + 10.0, min(60.0, strict_thresh * 1.55 + 6.0))
+    step_thresh_int = max(8, min(24, int(round(8.0 + 2.5 * model.bg_local_var))))
+    max_chroma_excess = max(18.0, min(42.0, 18.0 + 1.5 * model.bg_chroma_spread))
+
+    if _NP is not None:
+        gen_u8 = _NP.frombuffer(generated_rgb, dtype=_NP.uint8).reshape(height, width, 3)
+        bg_u8 = _NP.frombuffer(bg_field_rgb, dtype=_NP.uint8).reshape(height, width, 3)
+        gen_f = gen_u8.astype(_NP.float64)
+        bg_f = bg_u8.astype(_NP.float64)
+        dr = gen_f[:, :, 0] - bg_f[:, :, 0]
+        dg = gen_f[:, :, 1] - bg_f[:, :, 1]
+        db = gen_f[:, :, 2] - bg_f[:, :, 2]
+        r_bar = 0.5 * (gen_f[:, :, 0] + bg_f[:, :, 0])
         w_r = 2.0 + r_bar / 256.0
         w_b = 2.0 + (255.0 - r_bar) / 256.0
         rgb_d = _NP.sqrt((w_r * dr * dr + 4.0 * dg * dg + w_b * db * db) / 3.0)
-        c_hi = _NP.maximum(_NP.maximum(rgb_arr[:, 0], rgb_arr[:, 1]), rgb_arr[:, 2])
-        c_lo = _NP.minimum(_NP.minimum(rgb_arr[:, 0], rgb_arr[:, 1]), rgb_arr[:, 2])
-        c_bonus = _NP.maximum(0.0, (c_hi - c_lo) - float(chroma_bg)) * 0.35
-        cand_mask = eligible & ((rgb_d + c_bonus) <= hole_thresh)
-        if int(_NP.count_nonzero(cand_mask)) < min_hole_area:
-            return extracted, 0
-        cand_bytes = _NP.where(cand_mask, _NP.uint8(1), _NP.uint8(0)).tobytes()
-    else:
-        elig_i = int.from_bytes(ext_a.translate(_NONZERO_TO_FF), "little") & int.from_bytes(
-            seed_alpha.translate(_ZERO_TO_FF), "little"
+
+        c_hi = _NP.maximum(_NP.maximum(gen_u8[:, :, 0], gen_u8[:, :, 1]), gen_u8[:, :, 2]).astype(_NP.int32)
+        c_lo = _NP.minimum(_NP.minimum(gen_u8[:, :, 0], gen_u8[:, :, 1]), gen_u8[:, :, 2]).astype(_NP.int32)
+        b_hi = _NP.maximum(_NP.maximum(bg_u8[:, :, 0], bg_u8[:, :, 1]), bg_u8[:, :, 2]).astype(_NP.int32)
+        b_lo = _NP.minimum(_NP.minimum(bg_u8[:, :, 0], bg_u8[:, :, 1]), bg_u8[:, :, 2]).astype(_NP.int32)
+        chroma_excess = (c_hi - c_lo) - (b_hi - b_lo)
+        chroma_bonus = _NP.where(chroma_excess > 0, chroma_excess.astype(_NP.float64) * 0.35, 0.0)
+        d_field = rgb_d + chroma_bonus
+
+        strict_m = d_field <= strict_thresh
+        relax_cand = (~strict_m) & (d_field <= relax_thresh) & (chroma_excess.astype(_NP.float64) <= max_chroma_excess)
+        if bool(relax_cand.any()):
+            gen_i = gen_u8.astype(_NP.int16)
+            smooth_cnt = _NP.zeros((height, width), dtype=_NP.uint8)
+            if width > 1:
+                dx_ok = _NP.max(_NP.abs(gen_i[:, 1:, :] - gen_i[:, :-1, :]), axis=2) <= step_thresh_int
+                smooth_cnt[:, 1:] += dx_ok.astype(_NP.uint8)
+                smooth_cnt[:, :-1] += dx_ok.astype(_NP.uint8)
+            if height > 1:
+                dy_ok = _NP.max(_NP.abs(gen_i[1:, :, :] - gen_i[:-1, :, :]), axis=2) <= step_thresh_int
+                smooth_cnt[1:, :] += dy_ok.astype(_NP.uint8)
+                smooth_cnt[:-1, :] += dy_ok.astype(_NP.uint8)
+            cand = strict_m | (relax_cand & (smooth_cnt >= 2))
+        else:
+            cand = strict_m
+        return _NP.where(cand, _NP.uint8(1), _NP.uint8(0)).tobytes()
+
+    # Pure-Python stdlib path (exact bit-for-bit parity with NumPy path)
+    out = bytearray(n)
+    relax_list: list[int] = []
+    if model.is_uniform:
+        er, eg, eb = model.bg_rgb
+        chroma_bg = max(er, eg, eb) - min(er, eg, eb)
+        near_ch = min(255, int(math.ceil(relax_thresh * 1.25)) + 1)
+        sure_ch = max(0, int(math.floor(strict_thresh / 2.45)))
+        gen_r = generated_rgb[0::3]
+        gen_g = generated_rgb[1::3]
+        gen_b = generated_rgb[2::3]
+
+        def _lut(center: int, thresh: int) -> bytes:
+            return bytes(255 if abs(v - center) <= thresh else 0 for v in range(256))
+
+        near_i = (
+            int.from_bytes(gen_r.translate(_lut(er, near_ch)), "little")
+            & int.from_bytes(gen_g.translate(_lut(eg, near_ch)), "little")
+            & int.from_bytes(gen_b.translate(_lut(eb, near_ch)), "little")
         )
-        if elig_i == 0:
-            return extracted, 0
-        elig_b = elig_i.to_bytes(n, "little")
+        sure_i = (
+            int.from_bytes(gen_r.translate(_lut(er, sure_ch)), "little")
+            & int.from_bytes(gen_g.translate(_lut(eg, sure_ch)), "little")
+            & int.from_bytes(gen_b.translate(_lut(eb, sure_ch)), "little")
+        )
+        out[:] = sure_i.to_bytes(n, "little").translate(_NONZERO_TO_01)
+        ambig_i = near_i ^ sure_i
+        if ambig_i:
+            ambig_b = ambig_i.to_bytes(n, "little")
+            pos = ambig_b.find(255, 0)
+            while pos != -1:
+                rv, gv, bv = gen_r[pos], gen_g[pos], gen_b[pos]
+                d = _perceptual_distance(rv, gv, bv, er, eg, eb, chroma_bg)
+                if d <= strict_thresh:
+                    out[pos] = 1
+                elif d <= relax_thresh:
+                    c_hi = rv if rv >= gv else gv
+                    if bv > c_hi:
+                        c_hi = bv
+                    c_lo = rv if rv <= gv else gv
+                    if bv < c_lo:
+                        c_lo = bv
+                    if float((c_hi - c_lo) - chroma_bg) <= max_chroma_excess:
+                        relax_list.append(pos)
+                pos = ambig_b.find(255, pos + 1)
+    else:
+        for pos in range(n):
+            o = pos * 3
+            rv, gv, bv = generated_rgb[o], generated_rgb[o + 1], generated_rgb[o + 2]
+            br_v, bg_v, bb_v = bg_field_rgb[o], bg_field_rgb[o + 1], bg_field_rgb[o + 2]
+            b_hi = br_v if br_v >= bg_v else bg_v
+            if bb_v > b_hi:
+                b_hi = bb_v
+            b_lo = br_v if br_v <= bg_v else bg_v
+            if bb_v < b_lo:
+                b_lo = bb_v
+            c_bg = b_hi - b_lo
+            d = _perceptual_distance(rv, gv, bv, br_v, bg_v, bb_v, c_bg)
+            if d <= strict_thresh:
+                out[pos] = 1
+            elif d <= relax_thresh:
+                c_hi = rv if rv >= gv else gv
+                if bv > c_hi:
+                    c_hi = bv
+                c_lo = rv if rv <= gv else gv
+                if bv < c_lo:
+                    c_lo = bv
+                if float((c_hi - c_lo) - c_bg) <= max_chroma_excess:
+                    relax_list.append(pos)
+
+    for pos in relax_list:
+        y = pos // width
+        x = pos - y * width
+        o = pos * 3
+        rv, gv, bv = generated_rgb[o], generated_rgb[o + 1], generated_rgb[o + 2]
+        smooth_cnt = 0
+        if x > 0:
+            no = o - 3
+            if (
+                abs(rv - generated_rgb[no]) <= step_thresh_int
+                and abs(gv - generated_rgb[no + 1]) <= step_thresh_int
+                and abs(bv - generated_rgb[no + 2]) <= step_thresh_int
+            ):
+                smooth_cnt += 1
+        if x + 1 < width:
+            no = o + 3
+            if (
+                abs(rv - generated_rgb[no]) <= step_thresh_int
+                and abs(gv - generated_rgb[no + 1]) <= step_thresh_int
+                and abs(bv - generated_rgb[no + 2]) <= step_thresh_int
+            ):
+                smooth_cnt += 1
+        if y > 0:
+            no = o - width * 3
+            if (
+                abs(rv - generated_rgb[no]) <= step_thresh_int
+                and abs(gv - generated_rgb[no + 1]) <= step_thresh_int
+                and abs(bv - generated_rgb[no + 2]) <= step_thresh_int
+            ):
+                smooth_cnt += 1
+        if y + 1 < height:
+            no = o + width * 3
+            if (
+                abs(rv - generated_rgb[no]) <= step_thresh_int
+                and abs(gv - generated_rgb[no + 1]) <= step_thresh_int
+                and abs(bv - generated_rgb[no + 2]) <= step_thresh_int
+            ):
+                smooth_cnt += 1
+        if smooth_cnt >= 2:
+            out[pos] = 1
+
+    return bytes(out)
+
+
+def _carve_interior_openings(
+    fg_kept_01: bytes,
+    generated_rgb: bytes,
+    bg_field_rgb: bytes,
+    seed_alpha: bytes,
+    width: int,
+    height: int,
+    model: _CropBackdropModel,
+    *,
+    min_hole_area: int = 9,
+) -> tuple[bytes, int]:
+    """Carve enclosed backdrop-matching interior openings (e.g. mug handle loops).
+
+    Distinguishes genuine hollow interior openings from bright white glass highlights:
+    - Enclosed 4-connected backdrop-matching regions outside the painted body (`seed_alpha == 0`)
+      with area >= `min_hole_area` are carved cleanly.
+    - When a strong perimeter backdrop peak is detected (`backdrop_peak_strength >= 0.55`),
+      enclosed openings straddling the rough blob edge (>= 50% outside `seed_alpha`) or
+      larger uniform backdrop pockets on non-specular-white backdrops (`lum <= 242`) are
+      also carved, while interior bright specular highlights inside glass stay 100% opaque.
+    """
+    n = width * height
+    if n == 0:
+        return fg_kept_01, 0
+
+    hole_thresh = max(14.0, min(38.0, 14.0 + 1.8 * model.bg_spread + 1.5 * model.bg_local_var))
+    max_hole_chroma = max(20.0, min(42.0, 20.0 + 1.5 * model.bg_chroma_spread))
+    er, eg, eb = model.bg_rgb
+    bg_lum = (77 * er + 150 * eg + 29 * eb) >> 8
+
+    if _NP is not None:
+        fg_arr = _NP.frombuffer(fg_kept_01, dtype=_NP.uint8) > 0
+        if not bool(fg_arr.any()):
+            return fg_kept_01, 0
+        gen_u8 = _NP.frombuffer(generated_rgb, dtype=_NP.uint8).reshape(n, 3)
+        bg_u8 = _NP.frombuffer(bg_field_rgb, dtype=_NP.uint8).reshape(n, 3)
+        gen_f = gen_u8.astype(_NP.float64)
+        bg_f = bg_u8.astype(_NP.float64)
+        dr = gen_f[:, 0] - bg_f[:, 0]
+        dg = gen_f[:, 1] - bg_f[:, 1]
+        db = gen_f[:, 2] - bg_f[:, 2]
+        r_bar = 0.5 * (gen_f[:, 0] + bg_f[:, 0])
+        w_r = 2.0 + r_bar / 256.0
+        w_b = 2.0 + (255.0 - r_bar) / 256.0
+        rgb_d = _NP.sqrt((w_r * dr * dr + 4.0 * dg * dg + w_b * db * db) / 3.0)
+        c_hi = _NP.maximum(_NP.maximum(gen_u8[:, 0], gen_u8[:, 1]), gen_u8[:, 2]).astype(_NP.int32)
+        c_lo = _NP.minimum(_NP.minimum(gen_u8[:, 0], gen_u8[:, 1]), gen_u8[:, 2]).astype(_NP.int32)
+        b_hi = _NP.maximum(_NP.maximum(bg_u8[:, 0], bg_u8[:, 1]), bg_u8[:, 2]).astype(_NP.int32)
+        b_lo = _NP.minimum(_NP.minimum(bg_u8[:, 0], bg_u8[:, 1]), bg_u8[:, 2]).astype(_NP.int32)
+        chroma_excess = (c_hi - c_lo) - (b_hi - b_lo)
+        chroma_bonus = _NP.where(chroma_excess > 0, chroma_excess.astype(_NP.float64) * 0.35, 0.0)
+        d_field = rgb_d + chroma_bonus
+        cand_m = fg_arr & (d_field <= hole_thresh) & (chroma_excess.astype(_NP.float64) <= max_hole_chroma)
+        if int(_NP.count_nonzero(cand_m)) < min_hole_area:
+            return fg_kept_01, 0
+        cand_01 = _NP.where(cand_m, _NP.uint8(1), _NP.uint8(0)).tobytes()
+    else:
         cand_buf = bytearray(n)
         cand_cnt = 0
-        p = elig_b.find(255, 0)
+        p = fg_kept_01.find(1, 0)
         while p != -1:
             o = p * 3
-            if (
-                _perceptual_distance(
-                    generated_rgb[o], generated_rgb[o + 1], generated_rgb[o + 2], er, eg, eb, chroma_bg
-                )
-                <= hole_thresh
-            ):
-                cand_buf[p] = 1
-                cand_cnt += 1
-            p = elig_b.find(255, p + 1)
+            rv, gv, bv = generated_rgb[o], generated_rgb[o + 1], generated_rgb[o + 2]
+            br_v, bg_v, bb_v = bg_field_rgb[o], bg_field_rgb[o + 1], bg_field_rgb[o + 2]
+            b_hi = br_v if br_v >= bg_v else bg_v
+            if bb_v > b_hi:
+                b_hi = bb_v
+            b_lo = br_v if br_v <= bg_v else bg_v
+            if bb_v < b_lo:
+                b_lo = bb_v
+            c_bg = b_hi - b_lo
+            d = _perceptual_distance(rv, gv, bv, br_v, bg_v, bb_v, c_bg)
+            if d <= hole_thresh:
+                c_hi = rv if rv >= gv else gv
+                if bv > c_hi:
+                    c_hi = bv
+                c_lo = rv if rv <= gv else gv
+                if bv < c_lo:
+                    c_lo = bv
+                if float((c_hi - c_lo) - c_bg) <= max_hole_chroma:
+                    cand_buf[p] = 1
+                    cand_cnt += 1
+            p = fg_kept_01.find(1, p + 1)
         if cand_cnt < min_hole_area:
-            return extracted, 0
-        cand_bytes = bytes(cand_buf)
+            return fg_kept_01, 0
+        cand_01 = bytes(cand_buf)
 
-    # 4-connected component labeling on candidate interior holes (strictly interior, area >= min_hole_area)
     visited = bytearray(n)
-    carved_mask = bytearray(n)
+    out_fg = bytearray(fg_kept_01)
     carved_count = 0
+    strong_peak = model.backdrop_peak_strength >= 0.55
+    tight_interior_thresh = max(10.0, 1.15 * model.bg_spread + 4.0)
+    min_interior_area = max(min_hole_area * 3, 36)
 
-    pos = cand_bytes.find(1, 0)
+    pos = cand_01.find(1, 0)
     while pos != -1:
         if not visited[pos]:
             comp: list[int] = []
             touches_border = False
+            outside_seed = 0
             stack = [pos]
             visited[pos] = 1
             while stack:
                 cur = stack.pop()
                 comp.append(cur)
-                cy = cur // w
-                cx = cur - cy * w
-                if cx == 0 or cy == 0 or cx == w - 1 or cy == h - 1:
+                if seed_alpha[cur] == 0:
+                    outside_seed += 1
+                cy = cur // width
+                cx = cur - cy * width
+                if cx == 0 or cy == 0 or cx == width - 1 or cy == height - 1:
                     touches_border = True
                 if cx > 0:
                     nb = cur - 1
-                    if cand_bytes[nb] and not visited[nb]:
+                    if cand_01[nb] and not visited[nb]:
                         visited[nb] = 1
                         stack.append(nb)
-                if cx + 1 < w:
+                if cx + 1 < width:
                     nb = cur + 1
-                    if cand_bytes[nb] and not visited[nb]:
+                    if cand_01[nb] and not visited[nb]:
                         visited[nb] = 1
                         stack.append(nb)
                 if cy > 0:
-                    nb = cur - w
-                    if cand_bytes[nb] and not visited[nb]:
+                    nb = cur - width
+                    if cand_01[nb] and not visited[nb]:
                         visited[nb] = 1
                         stack.append(nb)
-                if cy + 1 < h:
-                    nb = cur + w
-                    if cand_bytes[nb] and not visited[nb]:
+                if cy + 1 < height:
+                    nb = cur + width
+                    if cand_01[nb] and not visited[nb]:
                         visited[nb] = 1
                         stack.append(nb)
 
-            if (not touches_border) and len(comp) >= min_hole_area:
+            comp_len = len(comp)
+            should_carve = False
+            if (not touches_border) and comp_len >= min_hole_area:
+                if outside_seed == comp_len:
+                    should_carve = True
+                elif strong_peak and (outside_seed * 2 >= comp_len):
+                    should_carve = True
+                elif strong_peak and bg_lum <= 242 and comp_len >= min_interior_area:
+                    dist_sum = 0.0
+                    for idx_p in comp:
+                        o = idx_p * 3
+                        br_v, bg_v, bb_v = bg_field_rgb[o], bg_field_rgb[o + 1], bg_field_rgb[o + 2]
+                        c_bg = max(br_v, bg_v, bb_v) - min(br_v, bg_v, bb_v)
+                        dist_sum += _perceptual_distance(
+                            generated_rgb[o],
+                            generated_rgb[o + 1],
+                            generated_rgb[o + 2],
+                            br_v,
+                            bg_v,
+                            bb_v,
+                            c_bg,
+                        )
+                    if (dist_sum / float(comp_len)) <= tight_interior_thresh:
+                        should_carve = True
+
+            if should_carve:
                 for idx_p in comp:
-                    carved_mask[idx_p] = 255
-                carved_count += len(comp)
-        pos = cand_bytes.find(1, pos + 1)
+                    out_fg[idx_p] = 0
+                carved_count += comp_len
+        pos = cand_01.find(1, pos + 1)
 
-    if carved_count == 0:
-        return extracted, 0
-
-    out = bytearray(ext_px)
-    # Zero out confirmed interior hole pixels
-    for idx_p in range(n):
-        if carved_mask[idx_p]:
-            o4 = idx_p * 4
-            out[o4] = 0
-            out[o4 + 1] = 0
-            out[o4 + 2] = 0
-            out[o4 + 3] = 0
-
-    # Decontaminate 1px inner rim directly adjacent to carved hole (outside original seed core)
-    _N8 = ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1))
-    rim_pixels: set[int] = set()
-    p_c = carved_mask.find(255, 0)
-    while p_c != -1:
-        cy = p_c // w
-        cx = p_c - cy * w
-        for dx, dy in _N8:
-            nx, ny = cx + dx, cy + dy
-            if 0 <= nx < w and 0 <= ny < h:
-                ni = ny * w + nx
-                if not carved_mask[ni] and seed_alpha[ni] == 0 and out[ni * 4 + 3] > 0:
-                    rim_pixels.add(ni)
-        p_c = carved_mask.find(255, p_c + 1)
-
-    for rp in rim_pixels:
-        ry = rp // w
-        rx = rp - ry * w
-        o3 = rp * 3
-        pr, pg, pb = generated_rgb[o3], generated_rgb[o3 + 1], generated_rgb[o3 + 2]
-        ux, uy, uz = float(pr - er), float(pg - eg), float(pb - eb)
-        u_sq = ux * ux + uy * uy + uz * uz
-
-        # Find strongest non-rim foreground neighbor for color-line projection
-        best_fg: tuple[int, int, int] | None = None
-        best_v_sq = u_sq
-        for dx, dy in _N8:
-            nx, ny = rx + dx, ry + dy
-            if 0 <= nx < w and 0 <= ny < h:
-                ni = ny * w + nx
-                if ni not in rim_pixels and not carved_mask[ni] and out[ni * 4 + 3] >= 240:
-                    no3 = ni * 3
-                    fr, fg_c, fb = generated_rgb[no3], generated_rgb[no3 + 1], generated_rgb[no3 + 2]
-                    vx, vy, vz = float(fr - er), float(fg_c - eg), float(fb - eb)
-                    v_sq = vx * vx + vy * vy + vz * vz
-                    if v_sq > best_v_sq:
-                        best_v_sq = v_sq
-                        best_fg = (fr, fg_c, fb)
-
-        if best_fg is not None and best_v_sq >= 64.0:
-            fr, fg_c, fb = best_fg
-            vx, vy, vz = float(fr - er), float(fg_c - eg), float(fb - eb)
-            a_proj = max(0.0, min(1.0, (ux * vx + uy * vy + uz * vz) / best_v_sq))
-            o4 = rp * 4
-            if a_proj < 0.05:
-                out[o4 : o4 + 4] = b"\x00\x00\x00\x00"
-                carved_count += 1
-            elif a_proj < 0.98:
-                inv_a = 1.0 - a_proj
-                denom = max(a_proj, 0.05)
-                ur = max(0.0, min(255.0, (pr - inv_a * er) / denom))
-                ug = max(0.0, min(255.0, (pg - inv_a * eg) / denom))
-                ub = max(0.0, min(255.0, (pb - inv_a * eb) / denom))
-                out[o4] = int(round(ur))
-                out[o4 + 1] = int(round(ug))
-                out[o4 + 2] = int(round(ub))
-                out[o4 + 3] = max(1, min(254, int(round(a_proj * 255.0))))
-
-    return RgbaImage(width=w, height=h, pixels=bytes(out)), carved_count
+    return bytes(out_fg), carved_count
 
 
 def extract_object_foreground_rgba(
@@ -2234,46 +3110,697 @@ def extract_object_foreground_rgba(
     backdrop_rgb: tuple[int, int, int] | None = None,
     min_hole_area: int = 9,
 ) -> tuple[RgbaImage, int, int]:
-    """Extract straight-alpha foreground crop preserving protruding parts AND interior handle holes.
+    """Extract straight-alpha foreground crop via robust border-seed flood-fill matting.
+
+    Models perimeter border backdrop color, local variance, and smooth studio lighting
+    gradients (Coons patch), floods background cleanly from all 4 edges (preventing
+    rectangular square cutouts on shaded/tinted SDXL renders), preserves protruding parts
+    (cork/neck/handle), carves enclosed backdrop-matching interior openings (e.g. mug
+    handle loops) without causing Swiss-cheese holes on interior white glass highlights,
+    and applies anti-dark-halo color decontamination + edge-aware alpha feathering.
 
     Returns `(extracted_rgba, protruding_pixel_count, carved_hole_pixel_count)`.
     """
     gw, gh = layout.generation_width, layout.generation_height
+    n = gw * gh
+    if len(generated_rgb) != n * 3:
+        raise ValueError(f"generated_rgb length {len(generated_rgb)} != {n * 3}")
+
     bg = backdrop_rgb if backdrop_rgb is not None else layout.backdrop_rgb
     seed_crop = layout.crop_seed_rgba
     seed_alpha = seed_crop.pixels[3::4]
 
-    # Full generation-box margin lets protruding bottle necks, corks, and handles stay connected
-    extracted = extract_refined_foreground_alpha(
-        seed_crop,
-        generated_rgb,
-        bg,
-        region_mask_weights=None,
-        margin_px=max(gw, gh),
-    )
+    if n == 0:
+        return RgbaImage(width=gw, height=gh, pixels=b""), 0, 0
 
-    extracted, carved_holes = _carve_interior_background_holes(
-        extracted,
+    seed_fg_count = n - seed_alpha.count(0)
+    if seed_fg_count == 0:
+        return RgbaImage(width=gw, height=gh, pixels=b"\x00" * (n * 4)), 0, 0
+
+    # Tiny or full-bleed crops (>85% rough seed coverage) preserve original straight alpha cleanly
+    if gw <= 2 or gh <= 2 or (seed_fg_count / float(n)) > 0.85:
+        out_fb = compose_output_rgba(seed_crop, generated_rgb)
+        return out_fb, 0, 0
+
+    # 1. Sample perimeter border pixels to model backdrop color + local variance + smooth edge field
+    model = _model_crop_border_backdrop(generated_rgb, gw, gh, seed_alpha, bg)
+    bg_field_rgb = _evaluate_bg_field_rgb(model, gw, gh)
+
+    # 2. Classify background candidates and flood-fill cleanly from all 4 edges
+    bg_cand_01 = _compute_field_bg_candidates_01(generated_rgb, bg_field_rgb, gw, gh, model)
+    bg_seeds: list[tuple[int, int]] = []
+    top_row = bg_cand_01[:gw]
+    x = top_row.find(1, 0)
+    while x != -1:
+        bg_seeds.append((0, x))
+        nx = top_row.find(0, x)
+        if nx == -1:
+            break
+        x = top_row.find(1, nx)
+    if gh > 1:
+        bot_off = (gh - 1) * gw
+        bot_row = bg_cand_01[bot_off : bot_off + gw]
+        x = bot_row.find(1, 0)
+        while x != -1:
+            bg_seeds.append((gh - 1, x))
+            nx = bot_row.find(0, x)
+            if nx == -1:
+                break
+            x = bot_row.find(1, nx)
+    for y in range(1, gh - 1):
+        ro = y * gw
+        if bg_cand_01[ro]:
+            bg_seeds.append((y, 0))
+        if gw > 1 and bg_cand_01[ro + gw - 1]:
+            bg_seeds.append((y, gw - 1))
+
+    bg_reached_01 = _scanline_flood_fill_01(bg_cand_01, gw, gh, bg_seeds, connectivity=4)
+
+    # 3. Keep 8-connected foreground components overlapping the rough object core (removes stray corner specks)
+    seed_fg_ff = seed_alpha.translate(_NONZERO_TO_FF)
+    core_r = max(2, min(8, min(gw, gh) // 16))
+    core_ff = _dilate_box_ff_local(seed_fg_ff, gw, gh, core_r)
+
+    if _NP is not None:
+        bg_r_arr = _NP.frombuffer(bg_reached_01, dtype=_NP.uint8)
+        fg_raw_01 = _NP.where(bg_r_arr == 0, _NP.uint8(1), _NP.uint8(0)).tobytes()
+        core_arr = _NP.frombuffer(core_ff, dtype=_NP.uint8) > 0
+        seed_2d = ((bg_r_arr == 0) & core_arr).reshape(gh, gw)
+        run_starts = seed_2d.copy()
+        if gw > 1:
+            run_starts[:, 1:] &= ~seed_2d[:, :-1]
+        sy_arr, sx_arr = _NP.nonzero(run_starts)
+        fg_seeds: list[tuple[int, int]] = list(zip(sy_arr.tolist(), sx_arr.tolist()))
+    else:
+        all_m = int.from_bytes(b"\xff" * n, "little")
+        fg_raw_i = all_m ^ int.from_bytes(bg_reached_01.translate(_NONZERO_TO_FF), "little")
+        fg_raw_01 = fg_raw_i.to_bytes(n, "little").translate(_NONZERO_TO_01)
+        seed_i = fg_raw_i & int.from_bytes(core_ff, "little")
+        fg_seeds = []
+        if seed_i:
+            seed_b = seed_i.to_bytes(n, "little")
+            p = seed_b.find(255, 0)
+            while p != -1:
+                sy = p // gw
+                sx = p - sy * gw
+                fg_seeds.append((sy, sx))
+                row_end = (sy + 1) * gw
+                nxt_z = seed_b.find(0, p + 1, row_end)
+                p = seed_b.find(255, row_end) if nxt_z == -1 else seed_b.find(255, nxt_z + 1)
+
+    if fg_seeds:
+        fg_kept_01 = _scanline_flood_fill_01(fg_raw_01, gw, gh, fg_seeds, connectivity=8)
+    else:
+        # Fallback if SDXL slightly shifted a small centered object outside core_ff: keep primary centered component
+        gx0, gy0, _, _ = layout.generation_box
+        cx_l = layout.centroid[0] - gx0
+        cy_l = layout.centroid[1] - gy0
+        vis_f = bytearray(n)
+        best_comp: list[int] = []
+        best_rank = -1.0
+        diag = float(max(gw, gh))
+        p = fg_raw_01.find(1, 0)
+        while p != -1:
+            if not vis_f[p]:
+                comp: list[int] = []
+                stack = [p]
+                vis_f[p] = 1
+                sx_c = sy_c = 0
+                while stack:
+                    cur = stack.pop()
+                    comp.append(cur)
+                    cy_p = cur // gw
+                    cx_p = cur - cy_p * gw
+                    sx_c += cx_p
+                    sy_c += cy_p
+                    for dx in (-1, 0, 1):
+                        nx = cx_p + dx
+                        if not (0 <= nx < gw):
+                            continue
+                        for dy in (-1, 0, 1):
+                            if dx == 0 and dy == 0:
+                                continue
+                            ny = cy_p + dy
+                            if 0 <= ny < gh:
+                                nb = ny * gw + nx
+                                if fg_raw_01[nb] and not vis_f[nb]:
+                                    vis_f[nb] = 1
+                                    stack.append(nb)
+                c_len = len(comp)
+                d_c = math.hypot((sx_c / float(c_len)) - cx_l, (sy_c / float(c_len)) - cy_l)
+                rank = c_len / (1.0 + d_c / max(1.0, diag))
+                if rank > best_rank:
+                    best_rank = rank
+                    best_comp = comp
+            p = fg_raw_01.find(1, p + 1)
+        if best_comp:
+            kept_buf = bytearray(n)
+            for idx_p in best_comp:
+                kept_buf[idx_p] = 1
+            fg_kept_01 = bytes(kept_buf)
+        else:
+            fg_kept_01 = b"\x00" * n
+
+    # 4. Carve enclosed backdrop-matching interior openings (e.g. mug handle holes) without Swiss-cheese
+    fg_final_01, carved_holes = _carve_interior_openings(
+        fg_kept_01,
         generated_rgb,
+        bg_field_rgb,
         seed_alpha,
-        bg,
+        gw,
+        gh,
+        model,
         min_hole_area=min_hole_area,
     )
+    fg_final_ff = fg_final_01.translate(_NONZERO_TO_FF)
 
-    # Count foreground pixels that cleanly grew OUTSIDE the original rough painted blob
+    # 5. Partition into solid interior foreground (>= 2 px inside) and smooth anti-aliased edge band
+    solid_fg_ff = _erode8_ff_local(fg_final_ff, gw, gh, radius=2)
+    fg_dil1_ff = _dilate4_ff_local(fg_final_ff, gw, gh)
+
     if _NP is not None:
-        ea = _NP.frombuffer(extracted.pixels, dtype=_NP.uint8).reshape(gh, gw, 4)[:, :, 3]
-        sa = _NP.frombuffer(seed_alpha, dtype=_NP.uint8).reshape(gh, gw)
-        protruding_count = int(_NP.count_nonzero((ea > 0) & (sa == 0)))
+        solid_arr = _NP.frombuffer(solid_fg_ff, dtype=_NP.uint8) > 0
+        dil1_arr = _NP.frombuffer(fg_dil1_ff, dtype=_NP.uint8) > 0
+        edge_band_ff = _NP.where(dil1_arr & (~solid_arr), _NP.uint8(255), _NP.uint8(0)).tobytes()
+        gen_arr = _NP.frombuffer(generated_rgb, dtype=_NP.uint8).reshape(n, 3)
+        ref_r = bytearray(_NP.where(solid_arr, gen_arr[:, 0], _NP.uint8(0)).tobytes())
+        ref_g = bytearray(_NP.where(solid_arr, gen_arr[:, 1], _NP.uint8(0)).tobytes())
+        ref_b = bytearray(_NP.where(solid_arr, gen_arr[:, 2], _NP.uint8(0)).tobytes())
+        ref_a = bytearray(_NP.where(solid_arr, _NP.uint8(255), _NP.uint8(0)).tobytes())
     else:
-        ext_a = extracted.pixels[3::4]
-        n = gw * gh
-        prot_i = int.from_bytes(ext_a.translate(_NONZERO_TO_FF), "little") & int.from_bytes(
-            seed_alpha.translate(_ZERO_TO_FF), "little"
-        )
+        all_m = int.from_bytes(b"\xff" * n, "little")
+        solid_i = int.from_bytes(solid_fg_ff, "little")
+        edge_band_ff = (int.from_bytes(fg_dil1_ff, "little") & (all_m ^ solid_i)).to_bytes(n, "little")
+        ref_r = bytearray((int.from_bytes(generated_rgb[0::3], "little") & solid_i).to_bytes(n, "little"))
+        ref_g = bytearray((int.from_bytes(generated_rgb[1::3], "little") & solid_i).to_bytes(n, "little"))
+        ref_b = bytearray((int.from_bytes(generated_rgb[2::3], "little") & solid_i).to_bytes(n, "little"))
+        ref_a = bytearray(solid_fg_ff)
+
+    # 6. Anti-dark-halo color-line projection & background decontamination on the boundary band
+    gen_r = generated_rgb[0::3]
+    gen_g = generated_rgb[1::3]
+    gen_b = generated_rgb[2::3]
+    nf_r, nf_g, nf_b, nf_valid = _propagate_rgb_outward_local(
+        gen_r, gen_g, gen_b, solid_fg_ff, gw, gh, steps=4
+    )
+
+    bg_low = max(12.0, min(38.0, 12.0 + 1.8 * model.bg_spread + 1.6 * model.bg_local_var))
+    bg_high = max(bg_low + 18.0, min(68.0, bg_low + 24.0 + 1.5 * model.bg_spread))
+    noise_floor = max(4.0, 1.5 * model.bg_local_var)
+    _N8 = ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1))
+    sqrt_fn = math.sqrt
+
+    edge_positions: list[int] = []
+    pos = edge_band_ff.find(255, 0)
+    while pos != -1:
+        edge_positions.append(pos)
+        ry = pos // gw
+        rx = pos - ry * gw
+        in_fg = fg_final_ff[pos] != 0
+        pr, pg, pb = gen_r[pos], gen_g[pos], gen_b[pos]
+        o3 = pos * 3
+        er, eg, eb = bg_field_rgb[o3], bg_field_rgb[o3 + 1], bg_field_rgb[o3 + 2]
+
+        # Fast path: inner boundary pixel identical to unmixed solid_fg stays crisp opaque
+        if in_fg and nf_valid[pos] and pr == nf_r[pos] and pg == nf_g[pos] and pb == nf_b[pos]:
+            ref_r[pos], ref_g[pos], ref_b[pos], ref_a[pos] = pr, pg, pb, 255
+            pos = edge_band_ff.find(255, pos + 1)
+            continue
+
+        ux = float(pr - er)
+        uy = float(pg - eg)
+        uz = float(pb - eb)
+        u_sq = ux * ux + uy * uy + uz * uz
+
+        r_bar = 0.5 * (pr + er)
+        w_r = 2.0 + r_bar / 256.0
+        w_b = 2.0 + (255.0 - r_bar) / 256.0
+        p_dist = sqrt_fn((w_r * ux * ux + 4.0 * uy * uy + w_b * uz * uz) / 3.0)
+        c_hi = pr if pr >= pg else pg
+        if pb > c_hi:
+            c_hi = pb
+        c_lo = pr if pr <= pg else pg
+        if pb < c_lo:
+            c_lo = pb
+        b_hi = er if er >= eg else eg
+        if eb > b_hi:
+            b_hi = eb
+        b_lo = er if er <= eg else eg
+        if eb < b_lo:
+            b_lo = eb
+        c_diff = (c_hi - c_lo) - (b_hi - b_lo)
+        if c_diff > 0:
+            p_dist += 0.35 * c_diff
+
+        if (not in_fg) and p_dist <= noise_floor:
+            pos = edge_band_ff.find(255, pos + 1)
+            continue
+
+        best_fg: tuple[int, int, int] | None = None
+        best_v_sq = 0.0
+        best_perp_sq = 1e18
+
+        if nf_valid[pos]:
+            fr, fg_c, fb = nf_r[pos], nf_g[pos], nf_b[pos]
+            vx = float(fr - er)
+            vy = float(fg_c - eg)
+            vz = float(fb - eb)
+            v_sq = vx * vx + vy * vy + vz * vz
+            best_fg = (fr, fg_c, fb)
+            best_v_sq = v_sq
+            if v_sq >= 1.0:
+                t = (ux * vx + uy * vy + uz * vz) / v_sq
+                t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+                dx_r = ux - t * vx
+                dy_r = uy - t * vy
+                dz_r = uz - t * vz
+                best_perp_sq = dx_r * dx_r + dy_r * dy_r + dz_r * dz_r
+            else:
+                best_perp_sq = u_sq
+
+        if best_fg is None or best_perp_sq > 900.0:
+            for dx, dy in _N8:
+                nx = rx + dx
+                ny = ry + dy
+                if 0 <= nx < gw and 0 <= ny < gh:
+                    ni = ny * gw + nx
+                    if fg_final_ff[ni]:
+                        fr, fg_c, fb = gen_r[ni], gen_g[ni], gen_b[ni]
+                        vx = float(fr - er)
+                        vy = float(fg_c - eg)
+                        vz = float(fb - eb)
+                        v_sq = vx * vx + vy * vy + vz * vz
+                        if v_sq > u_sq:
+                            t = (ux * vx + uy * vy + uz * vz) / v_sq
+                            t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+                            dx_r = ux - t * vx
+                            dy_r = uy - t * vy
+                            dz_r = uz - t * vz
+                            perp_sq = dx_r * dx_r + dy_r * dy_r + dz_r * dz_r
+                            if perp_sq < best_perp_sq:
+                                best_perp_sq = perp_sq
+                                best_v_sq = v_sq
+                                best_fg = (fr, fg_c, fb)
+
+        if best_fg is None:
+            if in_fg:
+                if p_dist >= bg_high:
+                    ref_r[pos], ref_g[pos], ref_b[pos], ref_a[pos] = pr, pg, pb, 255
+                elif p_dist > bg_low:
+                    a_lin = (p_dist - bg_low) / (bg_high - bg_low)
+                    av = max(1, min(255, int(round(a_lin * 255.0))))
+                    inv_a = 1.0 - a_lin
+                    denom = max(a_lin, 0.15)
+                    cr = int(round((pr - inv_a * er) / denom))
+                    cg = int(round((pg - inv_a * eg) / denom))
+                    cb = int(round((pb - inv_a * eb) / denom))
+                    ref_r[pos] = 0 if cr < 0 else (255 if cr > 255 else cr)
+                    ref_g[pos] = 0 if cg < 0 else (255 if cg > 255 else cg)
+                    ref_b[pos] = 0 if cb < 0 else (255 if cb > 255 else cb)
+                    ref_a[pos] = av
+            pos = edge_band_ff.find(255, pos + 1)
+            continue
+
+        fr, fg_c, fb = best_fg
+        if in_fg and (
+            u_sq >= best_v_sq * 0.985
+            or (best_perp_sq > 52.0 * 52.0 and p_dist > bg_high)
+        ):
+            ref_r[pos], ref_g[pos], ref_b[pos], ref_a[pos] = pr, pg, pb, 255
+            pos = edge_band_ff.find(255, pos + 1)
+            continue
+
+        if best_v_sq >= 64.0:
+            vx = float(fr - er)
+            vy = float(fg_c - eg)
+            vz = float(fb - eb)
+            a_proj = (ux * vx + uy * vy + uz * vz) / best_v_sq
+            a_proj = 0.0 if a_proj < 0.0 else (1.0 if a_proj > 1.0 else a_proj)
+            if (not in_fg) and (a_proj < 0.04 or best_perp_sq > 30.0 * 30.0):
+                pos = edge_band_ff.find(255, pos + 1)
+                continue
+            if a_proj < 0.04:
+                pos = edge_band_ff.find(255, pos + 1)
+                continue
+            if a_proj >= 0.992:
+                ref_r[pos], ref_g[pos], ref_b[pos], ref_a[pos] = pr, pg, pb, 255
+            else:
+                av = max(1, min(254, int(round(a_proj * 255.0))))
+                inv_a = 1.0 - a_proj
+                denom = max(a_proj, 0.04)
+                ur = (pr - inv_a * er) / denom
+                ug = (pg - inv_a * eg) / denom
+                ub = (pb - inv_a * eb) / denom
+                ur = 0.0 if ur < 0.0 else (255.0 if ur > 255.0 else ur)
+                ug = 0.0 if ug < 0.0 else (255.0 if ug > 255.0 else ug)
+                ub = 0.0 if ub < 0.0 else (255.0 if ub > 255.0 else ub)
+                # Pull low-alpha rim colors smoothly toward unmixed foreground F to eliminate fringe
+                if a_proj < 0.35:
+                    pull = (0.35 - a_proj) / 0.35
+                    keep = 1.0 - pull
+                    ur = keep * ur + pull * fr
+                    ug = keep * ug + pull * fg_c
+                    ub = keep * ub + pull * fb
+                # Anti-dark-halo / anti-ringing guard: prevent luminance undershoot or overshoot
+                lum_u = (77.0 * ur + 150.0 * ug + 29.0 * ub) / 256.0
+                lum_f = (77.0 * fr + 150.0 * fg_c + 29.0 * fb) / 256.0
+                lum_b = (77.0 * er + 150.0 * eg + 29.0 * eb) / 256.0
+                lo_lum = lum_f if lum_f <= lum_b else lum_b
+                hi_lum = lum_f if lum_f >= lum_b else lum_b
+                if lum_u < lo_lum - 18.0 or lum_u > hi_lum + 18.0:
+                    ur = 0.25 * ur + 0.75 * fr
+                    ug = 0.25 * ug + 0.75 * fg_c
+                    ub = 0.25 * ub + 0.75 * fb
+                ref_r[pos] = max(0, min(255, int(round(ur))))
+                ref_g[pos] = max(0, min(255, int(round(ug))))
+                ref_b[pos] = max(0, min(255, int(round(ub))))
+                ref_a[pos] = av
+        else:
+            if p_dist > bg_low:
+                a_lin = min(1.0, (p_dist - bg_low) / max(1.0, bg_high - bg_low))
+                av = max(1, min(255, int(round(a_lin * 255.0))))
+                if av >= 250:
+                    ref_r[pos], ref_g[pos], ref_b[pos], ref_a[pos] = pr, pg, pb, 255
+                else:
+                    ref_r[pos], ref_g[pos], ref_b[pos], ref_a[pos] = fr, fg_c, fb, av
+
+        pos = edge_band_ff.find(255, pos + 1)
+
+    # 7. Smooth 1-pass edge-aware bilateral alpha feathering strictly on boundary rim pixels
+    #    (never modifies `solid_fg == 255` and never wakes up `(0,0,0,0)` pixels -> 0 dark halo!)
+    if edge_positions:
+        orig_a = bytes(ref_a)
+        for p in edge_positions:
+            ca = orig_a[p]
+            if ca == 0:
+                continue
+            y = p // gw
+            x = p - y * gw
+            pr, pg, pb = gen_r[p], gen_g[p], gen_b[p]
+            has_sub = False
+            w_sum = 32
+            a_sum = ca * 32
+            for nx, ny in ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)):
+                if 0 <= nx < gw and 0 <= ny < gh:
+                    ni = ny * gw + nx
+                    na = orig_a[ni]
+                    if na < 255:
+                        has_sub = True
+                    dr = abs(pr - gen_r[ni])
+                    dg = abs(pg - gen_g[ni])
+                    db = abs(pb - gen_b[ni])
+                    md = dr if dr >= dg else dg
+                    if db > md:
+                        md = db
+                    wn = 16 // (1 + (md // 24))
+                    if wn > 0:
+                        w_sum += wn
+                        a_sum += na * wn
+            if not has_sub:
+                continue
+            fa = (a_sum + (w_sum >> 1)) // w_sum
+            if fa < 4:
+                ref_r[p] = ref_g[p] = ref_b[p] = ref_a[p] = 0
+            else:
+                ref_a[p] = 255 if fa > 255 else fa
+
+    # 8. Assemble canonical straight-alpha RGBA (strictly (0,0,0,0) wherever alpha == 0)
+    if _NP is not None:
+        out_arr = _NP.empty((n, 4), dtype=_NP.uint8)
+        a_np = _NP.frombuffer(ref_a, dtype=_NP.uint8)
+        nz = a_np > 0
+        out_arr[:, 0] = _NP.where(nz, _NP.frombuffer(ref_r, dtype=_NP.uint8), _NP.uint8(0))
+        out_arr[:, 1] = _NP.where(nz, _NP.frombuffer(ref_g, dtype=_NP.uint8), _NP.uint8(0))
+        out_arr[:, 2] = _NP.where(nz, _NP.frombuffer(ref_b, dtype=_NP.uint8), _NP.uint8(0))
+        out_arr[:, 3] = a_np
+        extracted = RgbaImage(width=gw, height=gh, pixels=out_arr.tobytes())
+        sa_np = _NP.frombuffer(seed_alpha, dtype=_NP.uint8)
+        protruding_count = int(_NP.count_nonzero(nz & (sa_np == 0)))
+    else:
+        a_bytes = bytes(ref_a)
+        keep_nz = int.from_bytes(a_bytes.translate(_NONZERO_TO_FF), "little")
+        out_px = bytearray(n * 4)
+        out_px[0::4] = (int.from_bytes(ref_r, "little") & keep_nz).to_bytes(n, "little")
+        out_px[1::4] = (int.from_bytes(ref_g, "little") & keep_nz).to_bytes(n, "little")
+        out_px[2::4] = (int.from_bytes(ref_b, "little") & keep_nz).to_bytes(n, "little")
+        out_px[3::4] = a_bytes
+        extracted = RgbaImage(width=gw, height=gh, pixels=bytes(out_px))
+        prot_i = keep_nz & int.from_bytes(seed_alpha.translate(_ZERO_TO_FF), "little")
         protruding_count = prot_i.to_bytes(n, "little").count(255) if prot_i else 0
 
     return extracted, protruding_count, carved_holes
+
+
+def apply_hue_preserving_chroma_guard(
+    extracted: RgbaImage,
+    painted_base_rgb: tuple[int, int, int],
+    reference_dominant_rgb: tuple[int, int, int],
+    *,
+    seed_alpha: bytes | None = None,
+    coarse_alpha_mask: bytes | None = None,
+    policy: ConflictResolutionPolicy | None = None,
+) -> RgbaImage:
+    """Gentle luminance-preserving post-transfer chroma guard for conflicting-color references.
+
+    When user-painted base color strongly diverges from `reference_dominant_rgb` AND the
+    synthesized core color actually drifted toward the reference hue (e.g. crimson red-ref
+    turning a light-blue bottle red), strips the unwanted reference-aligned chroma cast and
+    gently pulls midtone chroma back toward `painted_base_rgb` while preserving:
+    - 100% of luminance Y (keeps high-frequency texture, engraving, stripes & 3D shading intact)
+    - Crisp white specular highlights (`Y >= 244`) & deep shadows (`Y <= 16`)
+    - Non-body protruding parts outside `coarse_alpha_mask` / `seed_alpha` (e.g. wooden cork)
+    - Canonical `(0, 0, 0, 0)` on transparent pixels & bit-for-bit NumPy/stdlib parity.
+    """
+    pol = policy or ConflictResolutionPolicy()
+    if (
+        not pol.enable_post_transfer_chroma_guard
+        or pol.base_color_priority != "painted_over_reference"
+        or pol.max_chroma_guard_strength <= 0.0
+    ):
+        return extracted
+
+    w, h = extracted.width, extracted.height
+    n = w * h
+    if n == 0:
+        return extracted
+
+    if _rgb_euclidean_distance(painted_base_rgb, reference_dominant_rgb) < COLOR_CONFLICT_RGB_THRESHOLD:
+        return extracted
+
+    pr, pg, pb = painted_base_rgb
+    rr, rg, rb = reference_dominant_rgb
+    # Only guard when both painted base and reference carry meaningful chromatic hue
+    if (max(pr, pg, pb) - min(pr, pg, pb)) < 24 or (max(rr, rg, rb) - min(rr, rg, rb)) < 24:
+        return extracted
+
+    y_p = (77 * pr + 150 * pg + 29 * pb) >> 8
+    tp_r, tp_g, tp_b = pr - y_p, pg - y_p, pb - y_p
+    p_norm = math.sqrt(float(tp_r * tp_r + tp_g * tp_g + tp_b * tp_b))
+
+    y_ref = (77 * rr + 150 * rg + 29 * rb) >> 8
+    tr_r, tr_g, tr_b = rr - y_ref, rg - y_ref, rb - y_ref
+    r_norm_sq = tr_r * tr_r + tr_g * tr_g + tr_b * tr_b
+    r_norm = math.sqrt(float(r_norm_sq))
+    if p_norm < 12.0 or r_norm < 12.0:
+        return extracted
+
+    # Measure synthesized object's actual core dominant RGB (inside painted body)
+    if _NP is not None:
+        arr = _NP.frombuffer(extracted.pixels, dtype=_NP.uint8).reshape(n, 4)
+        a_arr = arr[:, 3]
+        core_m = a_arr >= 128
+        if seed_alpha is not None:
+            sa_arr = _NP.frombuffer(seed_alpha, dtype=_NP.uint8)
+            core_seed = core_m & (sa_arr > 0)
+            if bool(core_seed.any()):
+                core_m = core_seed
+        cnt = int(_NP.count_nonzero(core_m))
+        if cnt == 0:
+            return extracted
+        sub_c = arr[core_m]
+        sr = int(sub_c[:, 0].astype(_NP.int64).sum())
+        sg = int(sub_c[:, 1].astype(_NP.int64).sum())
+        sb = int(sub_c[:, 2].astype(_NP.int64).sum())
+    else:
+        src_px = extracted.pixels
+        sr = sg = sb = cnt = 0
+        use_seed = seed_alpha is not None
+        for idx_p in range(n):
+            o4 = idx_p * 4
+            if src_px[o4 + 3] >= 128 and ((not use_seed) or seed_alpha[idx_p] > 0):  # type: ignore[index]
+                sr += src_px[o4]
+                sg += src_px[o4 + 1]
+                sb += src_px[o4 + 2]
+                cnt += 1
+        if cnt == 0 and use_seed:
+            for idx_p in range(n):
+                o4 = idx_p * 4
+                if src_px[o4 + 3] >= 128:
+                    sr += src_px[o4]
+                    sg += src_px[o4 + 1]
+                    sb += src_px[o4 + 2]
+                    cnt += 1
+        if cnt == 0:
+            return extracted
+
+    half_c = cnt >> 1
+    mr = (sr + half_c) // cnt
+    mg = (sg + half_c) // cnt
+    mb = (sb + half_c) // cnt
+
+    y_m = (77 * mr + 150 * mg + 29 * mb) >> 8
+    mc_r, mc_g, mc_b = mr - y_m, mg - y_m, mb - y_m
+    m_norm = math.sqrt(float(mc_r * mc_r + mc_g * mc_g + mc_b * mc_b))
+
+    cos_paint = (
+        float(mc_r * tp_r + mc_g * tp_g + mc_b * tp_b) / (m_norm * p_norm)
+        if m_norm >= 4.0
+        else 0.0
+    )
+    cos_ref = (
+        float(mc_r * tr_r + mc_g * tr_g + mc_b * tr_b) / (m_norm * r_norm)
+        if m_norm >= 4.0
+        else 0.0
+    )
+    d_paint = _rgb_euclidean_distance((mr, mg, mb), painted_base_rgb)
+    d_ref = _rgb_euclidean_distance((mr, mg, mb), reference_dominant_rgb)
+
+    # No-op when synthesized object already matches the user's painted hue cleanly!
+    if cos_paint >= 0.70 and d_paint < d_ref * 0.75:
+        return extracted
+
+    drift = max(0.0, min(1.0, (0.75 - cos_paint) / 1.40))
+    ref_pull = max(0.0, min(1.0, (cos_ref + 0.10) / 0.90))
+    base_strength = min(
+        pol.max_chroma_guard_strength,
+        (0.30 + 0.45 * drift + 0.12 * ref_pull) * pol.reference_color_suppression,
+    )
+    s_paint_q = max(0, min(256, int(round(base_strength * 256.0))))
+    s_ref_q = max(0, min(256, int(round(min(0.90, base_strength * 1.25) * 256.0))))
+    if s_paint_q == 0 and s_ref_q == 0:
+        return extracted
+
+    if _NP is not None:
+        arr = _NP.frombuffer(extracted.pixels, dtype=_NP.uint8).reshape(n, 4).copy()
+        a_arr = arr[:, 3]
+        nz = a_arr > 0
+        if not bool(nz.any()):
+            return extracted
+
+        if coarse_alpha_mask is not None and seed_alpha is not None:
+            env = _NP.maximum(
+                _NP.frombuffer(coarse_alpha_mask, dtype=_NP.uint8),
+                _NP.where(_NP.frombuffer(seed_alpha, dtype=_NP.uint8) > 0, _NP.uint8(255), _NP.uint8(0)),
+            )
+        elif coarse_alpha_mask is not None:
+            env = _NP.frombuffer(coarse_alpha_mask, dtype=_NP.uint8)
+        elif seed_alpha is not None:
+            env = _NP.where(_NP.frombuffer(seed_alpha, dtype=_NP.uint8) > 0, _NP.uint8(255), _NP.uint8(0))
+        else:
+            env = _NP.full(n, 255, dtype=_NP.uint8)
+
+        active = nz & (env > 0)
+        if not bool(active.any()):
+            return extracted
+
+        sub = arr[active].astype(_NP.int64)
+        env_s = env[active].astype(_NP.int64)
+        r_v = sub[:, 0]
+        g_v = sub[:, 1]
+        b_v = sub[:, 2]
+        yv = (77 * r_v + 150 * g_v + 29 * b_v) >> 8
+
+        lum_w = _NP.zeros_like(yv)
+        mid = (yv >= 56) & (yv <= 204)
+        low_ramp = (yv > 16) & (yv < 56)
+        hi_ramp = (yv > 204) & (yv < 244)
+        lum_w[mid] = 256
+        lum_w[low_ramp] = ((yv[low_ramp] - 16) * 256) // 40
+        lum_w[hi_ramp] = ((244 - yv[hi_ramp]) * 256) // 40
+
+        eff_q = (lum_w * env_s + 127) // 255
+        cr = r_v - yv
+        cg = g_v - yv
+        cb = b_v - yv
+
+        if r_norm_sq >= 64 and s_ref_q > 0:
+            dot_ref = cr * tr_r + cg * tr_g + cb * tr_b
+            pos_ref = dot_ref > 0
+            if bool(pos_ref.any()):
+                eff_ref_q = (s_ref_q * eff_q + 128) >> 8
+                denom = r_norm_sq * 256
+                cr = _NP.where(pos_ref, cr - ((dot_ref * tr_r * eff_ref_q) // denom), cr)
+                cg = _NP.where(pos_ref, cg - ((dot_ref * tr_g * eff_ref_q) // denom), cg)
+                cb = _NP.where(pos_ref, cb - ((dot_ref * tr_b * eff_ref_q) // denom), cb)
+
+        eff_p_q = (s_paint_q * eff_q + 128) >> 8
+        inv_p_q = 256 - eff_p_q
+        nr = _NP.clip(yv + ((cr * inv_p_q + tp_r * eff_p_q + 128) >> 8), 0, 255).astype(_NP.uint8)
+        ng = _NP.clip(yv + ((cg * inv_p_q + tp_g * eff_p_q + 128) >> 8), 0, 255).astype(_NP.uint8)
+        nb = _NP.clip(yv + ((cb * inv_p_q + tp_b * eff_p_q + 128) >> 8), 0, 255).astype(_NP.uint8)
+
+        arr[active, 0] = nr
+        arr[active, 1] = ng
+        arr[active, 2] = nb
+        return RgbaImage(width=w, height=h, pixels=arr.tobytes())
+
+    # Pure-Python stdlib path (exact bit-for-bit int64 arithmetic parity with NumPy path)
+    out = bytearray(extracted.pixels)
+    has_ca = coarse_alpha_mask is not None
+    has_sa = seed_alpha is not None
+    denom = r_norm_sq * 256
+
+    for idx_p in range(n):
+        o4 = idx_p * 4
+        if out[o4 + 3] == 0:
+            continue
+        if has_ca and has_sa:
+            sa_v = 255 if seed_alpha[idx_p] > 0 else 0  # type: ignore[index]
+            ca_v = coarse_alpha_mask[idx_p]  # type: ignore[index]
+            env_v = ca_v if ca_v >= sa_v else sa_v
+        elif has_ca:
+            env_v = coarse_alpha_mask[idx_p]  # type: ignore[index]
+        elif has_sa:
+            env_v = 255 if seed_alpha[idx_p] > 0 else 0  # type: ignore[index]
+        else:
+            env_v = 255
+        if env_v == 0:
+            continue
+
+        rv, gv, bv = out[o4], out[o4 + 1], out[o4 + 2]
+        yv = (77 * rv + 150 * gv + 29 * bv) >> 8
+        if yv <= 16 or yv >= 244:
+            continue
+        if yv < 56:
+            lum_w = ((yv - 16) * 256) // 40
+        elif yv <= 204:
+            lum_w = 256
+        else:
+            lum_w = ((244 - yv) * 256) // 40
+
+        eff_q = (lum_w * env_v + 127) // 255
+        cr = rv - yv
+        cg = gv - yv
+        cb = bv - yv
+
+        if r_norm_sq >= 64 and s_ref_q > 0:
+            dot_ref = cr * tr_r + cg * tr_g + cb * tr_b
+            if dot_ref > 0:
+                eff_ref_q = (s_ref_q * eff_q + 128) >> 8
+                cr = cr - ((dot_ref * tr_r * eff_ref_q) // denom)
+                cg = cg - ((dot_ref * tr_g * eff_ref_q) // denom)
+                cb = cb - ((dot_ref * tr_b * eff_ref_q) // denom)
+
+        eff_p_q = (s_paint_q * eff_q + 128) >> 8
+        inv_p_q = 256 - eff_p_q
+        nr = yv + ((cr * inv_p_q + tp_r * eff_p_q + 128) >> 8)
+        ng = yv + ((cg * inv_p_q + tp_g * eff_p_q + 128) >> 8)
+        nb = yv + ((cb * inv_p_q + tp_b * eff_p_q + 128) >> 8)
+        out[o4] = 0 if nr < 0 else (255 if nr > 255 else nr)
+        out[o4 + 1] = 0 if ng < 0 else (255 if ng > 255 else ng)
+        out[o4 + 2] = 0 if nb < 0 else (255 if nb > 255 else nb)
+
+    return RgbaImage(width=w, height=h, pixels=bytes(out))
 
 
 def _source_over_pixel(
@@ -2530,6 +4057,20 @@ def compose_object_synthesis_results(
                 res.generated_rgb,
                 backdrop_rgb=res.backdrop_rgb or item.layout.backdrop_rgb,
             )
+            if (
+                item.has_reference_color_conflict
+                and item.reference_dominant_rgb is not None
+                and plan.conflict_policy.base_color_priority == "painted_over_reference"
+                and plan.conflict_policy.enable_post_transfer_chroma_guard
+            ):
+                ext = apply_hue_preserving_chroma_guard(
+                    ext,
+                    item.layout.dominant_rgb,
+                    item.reference_dominant_rgb,
+                    seed_alpha=item.layout.crop_seed_rgba.pixels[3::4],
+                    coarse_alpha_mask=item.layout.coarse_alpha_mask,
+                    policy=plan.conflict_policy,
+                )
             extracted_objects[mid] = ext
             protruding_counts[mid] = prot
             hole_counts[mid] = holes
@@ -3038,13 +4579,66 @@ class StubLayoutObjectSynthesizer:
         )
 
 
+def compute_sdxl_synthesis_size(
+    crop_width: int,
+    crop_height: int,
+    *,
+    min_size: int = DEFAULT_SDXL_MIN_SYNTHESIS_SIZE,
+    max_size: int = DEFAULT_SDXL_MAX_SYNTHESIS_SIZE,
+    multiple: int = DEFAULT_SDXL_SIZE_MULTIPLE,
+) -> tuple[int, int]:
+    """Compute SDXL-safe crop synthesis dimensions preventing 512x512 multi-object tiling collapse.
+
+    Preserves crop aspect ratio while enforcing a clean minimum synthesis size (`>= 768`,
+    multiple of `64` by default) clamped to `[min_size, max_size]`. Configurable down to
+    smaller multiples for lightweight unit-test stubs.
+    """
+    if crop_width < 1 or crop_height < 1:
+        raise ValueError(f"crop dimensions must be >= 1, got {crop_width}x{crop_height}")
+    if multiple < 8 or multiple % 8 != 0:
+        raise ValueError(f"size_multiple must be a positive multiple of 8, got {multiple}")
+    if min_size < multiple:
+        raise ValueError(f"min_synthesis_size ({min_size}) must be >= size_multiple ({multiple})")
+    if max_size < min_size:
+        raise ValueError(f"max_synthesis_size ({max_size}) must be >= min_synthesis_size ({min_size})")
+
+    min_aligned = ((min_size + multiple - 1) // multiple) * multiple
+    max_aligned = max(min_aligned, (max_size // multiple) * multiple)
+    short_s = float(min(crop_width, crop_height))
+    long_s = float(max(crop_width, crop_height))
+
+    if long_s > max_aligned:
+        scale = max_aligned / long_s
+    elif short_s < min_aligned:
+        scale = min(min_aligned / short_s, max_aligned / long_s)
+    else:
+        scale = 1.0
+
+    work_w = max(multiple, min(max_aligned, int(round((crop_width * scale) / float(multiple))) * multiple))
+    work_h = max(multiple, min(max_aligned, int(round((crop_height * scale) / float(multiple))) * multiple))
+
+    if max(work_w, work_h) < min_aligned:
+        if crop_width >= crop_height:
+            work_w = min_aligned
+        if crop_height >= crop_width:
+            work_h = min_aligned
+    if min(work_w, work_h) < min_aligned and (long_s / short_s) <= (max_aligned / float(min_aligned)) + 1e-6:
+        if work_w < min_aligned:
+            work_w = min_aligned
+        if work_h < min_aligned:
+            work_h = min_aligned
+    return work_w, work_h
+
+
 class DiffusersLayoutObjectSynthesizer:
     """Resident SDXL txt2img + early-step coarse-color latent guidance synthesizer for A100/H100.
 
     Strictly enforces NVIDIA A100/H100 via `check_allowed_gpu_name`, loads SDXL lazily on
-    `load()`, supports isolated per-material IP-Adapter reference conditioning inside
-    `try/finally` with `unload_ip_adapter()`, and injects coarse layout/color latents
-    strictly during early steps (`step_ratio <= guidance_end_ratio`).
+    `load()`, enforces SDXL-safe synthesis resolution (`>= 768`, multiple of 64 by default)
+    to prevent 512x512 multi-object tiling collapse, wires zero-reload LCM-LoRA + TAESDXL
+    preview acceleration cleanly when available, supports isolated per-material IP-Adapter
+    reference conditioning inside `try/finally` with `unload_ip_adapter()`, and injects coarse
+    layout/color latents strictly during early steps (`step_ratio <= guidance_end_ratio`).
     """
 
     def __init__(
@@ -3054,6 +4648,15 @@ class DiffusersLayoutObjectSynthesizer:
         dtype: str = "bf16",
         device: str = "cuda",
         local_files_only: bool = False,
+        min_synthesis_size: int = DEFAULT_SDXL_MIN_SYNTHESIS_SIZE,
+        max_synthesis_size: int = DEFAULT_SDXL_MAX_SYNTHESIS_SIZE,
+        size_multiple: int = DEFAULT_SDXL_SIZE_MULTIPLE,
+        use_preview_lcm_lora: bool = True,
+        lcm_lora_repo: str = DEFAULT_LCM_LORA_REPO,
+        lcm_lora_adapter_name: str = "lcm",
+        lcm_lora_scale: float = 1.0,
+        use_preview_tiny_vae: bool = True,
+        preview_tiny_vae_repo: str = DEFAULT_TAESDXL_REPO,
         torch_module: Any | None = None,
         diffusers_module: Any | None = None,
         pil_image_module: Any | None = None,
@@ -3064,10 +4667,27 @@ class DiffusersLayoutObjectSynthesizer:
             )
         if dtype not in ("bf16", "fp16", "fp32"):
             raise ValueError(f"Unsupported dtype '{dtype}' (expected one of bf16, fp16, fp32)")
+        # Validate synthesis size bounds up front
+        compute_sdxl_synthesis_size(
+            64,
+            64,
+            min_size=min_synthesis_size,
+            max_size=max_synthesis_size,
+            multiple=size_multiple,
+        )
         self._model_id = model_id
         self._dtype = dtype
         self._device = device
         self._local_files_only = local_files_only
+        self._min_synthesis_size = int(min_synthesis_size)
+        self._max_synthesis_size = int(max_synthesis_size)
+        self._size_multiple = int(size_multiple)
+        self._use_preview_lcm_lora = bool(use_preview_lcm_lora)
+        self._lcm_lora_repo = str(lcm_lora_repo)
+        self._lcm_lora_adapter_name = str(lcm_lora_adapter_name)
+        self._lcm_lora_scale = float(lcm_lora_scale)
+        self._use_preview_tiny_vae = bool(use_preview_tiny_vae)
+        self._preview_tiny_vae_repo = str(preview_tiny_vae_repo)
         self._torch = torch_module
         self._diffusers = diffusers_module
         self._pil_image = pil_image_module
@@ -3075,10 +4695,25 @@ class DiffusersLayoutObjectSynthesizer:
         self._torch_dtype: Any | None = None
         self._gpu_name: str = ""
         self._gpu_policy_matched: str = ""
+        self._finish_scheduler: Any | None = None
+        self._preview_scheduler: Any | None = None
+        self._lcm_lora_loaded: bool = False
+        self._lora_load_count: int = 0
+        self._tiny_vae_mgr: TinyVaePreviewManager | None = None
+        self._tiny_vae_loaded: bool = False
+        self._active_vae: str = "full"
 
     @property
     def gpu_device_name(self) -> str:
         return self._gpu_name
+
+    @property
+    def lcm_lora_loaded(self) -> bool:
+        return self._lcm_lora_loaded
+
+    @property
+    def tiny_vae_loaded(self) -> bool:
+        return self._tiny_vae_loaded
 
     def load(self) -> dict[str, Any]:
         if self._torch is None:
@@ -3109,13 +4744,114 @@ class DiffusersLayoutObjectSynthesizer:
             use_safetensors=True,
             local_files_only=self._local_files_only,
         ).to(device=self._device, dtype=torch_dtype)
+
+        self._finish_scheduler = getattr(self._pipe, "scheduler", None)
+        self._preview_scheduler = None
+        self._lcm_lora_loaded = False
+        self._lora_load_count = 0
+
+        # Load LCM-LoRA once onto the resident UNet for zero-reload preview acceleration when available
+        if (
+            self._use_preview_lcm_lora
+            and self._lcm_lora_repo
+            and hasattr(self._pipe, "load_lora_weights")
+        ):
+            try:
+                lora_kwargs: dict[str, Any] = {
+                    "adapter_name": self._lcm_lora_adapter_name,
+                    "local_files_only": self._local_files_only,
+                }
+                if self._local_files_only:
+                    lora_kwargs["weight_name"] = "pytorch_lora_weights.safetensors"
+                self._pipe.load_lora_weights(self._lcm_lora_repo, **lora_kwargs)
+                if hasattr(self._pipe, "disable_lora"):
+                    self._pipe.disable_lora()
+                if (
+                    self._finish_scheduler is not None
+                    and hasattr(self._finish_scheduler, "config")
+                    and hasattr(self._diffusers, "LCMScheduler")
+                ):
+                    self._preview_scheduler = self._diffusers.LCMScheduler.from_config(
+                        self._finish_scheduler.config
+                    )
+                self._lcm_lora_loaded = True
+                self._lora_load_count = 1
+            except Exception:
+                # Gracefully fall back to standard scheduler if offline cache lacks LCM-LoRA
+                self._lcm_lora_loaded = False
+                self._preview_scheduler = None
+
+        # Load TAESDXL tiny VAE once for zero-reload preview acceleration when available
+        self._tiny_vae_mgr = None
+        self._tiny_vae_loaded = False
+        self._active_vae = "full"
+        if (
+            self._use_preview_tiny_vae
+            and self._preview_tiny_vae_repo
+            and hasattr(self._diffusers, "AutoencoderTiny")
+            and hasattr(self._pipe, "vae")
+        ):
+            try:
+                mgr = TinyVaePreviewManager(
+                    taesdxl_repo=self._preview_tiny_vae_repo,
+                    local_files_only=self._local_files_only,
+                    torch_module=self._torch,
+                    diffusers_module=self._diffusers,
+                )
+                mgr.load_tiny_vae(self._pipe, device=self._device, torch_dtype=torch_dtype)
+                self._tiny_vae_mgr = mgr
+                self._tiny_vae_loaded = True
+            except Exception:
+                self._tiny_vae_mgr = None
+                self._tiny_vae_loaded = False
+
         return {
             "gpu_device_name": self._gpu_name,
             "gpu_policy_matched": self._gpu_policy_matched,
             "model_id": self._model_id,
             "dtype": self._dtype,
             "real_gpu_verified": True,
+            "lcm_lora_loaded": self._lcm_lora_loaded,
+            "tiny_vae_loaded": self._tiny_vae_loaded,
+            "min_synthesis_size": self._min_synthesis_size,
+            "max_synthesis_size": self._max_synthesis_size,
+            "size_multiple": self._size_multiple,
         }
+
+    def _configure_mode(self, mode: str) -> tuple[bool, bool]:
+        """Toggle LCM-LoRA + LCMScheduler + TAESDXL cleanly between `preview` and `finish`."""
+        assert self._pipe is not None
+        lcm_active = False
+        tiny_vae_active = False
+        if mode == "preview":
+            if self._lcm_lora_loaded:
+                if hasattr(self._pipe, "enable_lora"):
+                    self._pipe.enable_lora()
+                if hasattr(self._pipe, "set_adapters"):
+                    self._pipe.set_adapters(
+                        [self._lcm_lora_adapter_name],
+                        adapter_weights=[self._lcm_lora_scale],
+                    )
+                if self._preview_scheduler is not None:
+                    self._pipe.scheduler = self._preview_scheduler
+                lcm_active = True
+            if self._tiny_vae_loaded and self._tiny_vae_mgr is not None:
+                self._tiny_vae_mgr.use_preview_vae(
+                    self._pipe,
+                    device=self._device,
+                    torch_dtype=self._torch_dtype,
+                )
+                self._active_vae = "tiny"
+                tiny_vae_active = True
+        else:
+            if self._lcm_lora_loaded and hasattr(self._pipe, "disable_lora"):
+                self._pipe.disable_lora()
+            if self._finish_scheduler is not None:
+                self._pipe.scheduler = self._finish_scheduler
+            if self._tiny_vae_loaded and self._tiny_vae_mgr is not None:
+                self._tiny_vae_mgr.use_finish_vae(self._pipe)
+                self._active_vae = "full"
+        return lcm_active, tiny_vae_active
 
     def synthesize_object(
         self,
@@ -3131,12 +4867,17 @@ class DiffusersLayoutObjectSynthesizer:
             raise RuntimeError("DiffusersLayoutObjectSynthesizer.load() must be called first")
         assert self._torch is not None and self._pil_image is not None
 
+        lcm_active, tiny_vae_active = self._configure_mode(plan.mode)
+
         gw, gh = item.layout.generation_width, item.layout.generation_height
-        # Work at SDXL-friendly resolution (multiple of 8, long side clamped to [512, 1024])
-        long_side = float(max(gw, gh))
-        scale = 512.0 / long_side if long_side < 512.0 else (1024.0 / long_side if long_side > 1024.0 else 1.0)
-        work_w = max(64, min(1024, ((int(round(gw * scale)) + 7) // 8) * 8))
-        work_h = max(64, min(1024, ((int(round(gh * scale)) + 7) // 8) * 8))
+        # Enforce SDXL-safe synthesis size (>= 768, multiple of 64 by default) to prevent multi-object tiling
+        work_w, work_h = compute_sdxl_synthesis_size(
+            gw,
+            gh,
+            min_size=self._min_synthesis_size,
+            max_size=self._max_synthesis_size,
+            multiple=self._size_multiple,
+        )
 
         guide_pil = self._pil_image.frombytes("RGB", (gw, gh), item.layout.coarse_guide_rgb).resize(
             (work_w, work_h), self._pil_image.BILINEAR
@@ -3145,14 +4886,28 @@ class DiffusersLayoutObjectSynthesizer:
             (work_w // 8, work_h // 8), self._pil_image.BILINEAR
         )
 
-        # Encode smoothed coarse guide to SDXL latent space once (cast to UNet dtype if VAE is upcast)
+        # Encode smoothed coarse guide to SDXL latent space once (supports both AutoencoderKL & AutoencoderTiny)
         torch = self._torch
-        arr_g = [v / 127.5 - 1.0 for v in guide_pil.tobytes()]
-        g_tensor = torch.tensor(arr_g, device=self._device, dtype=self._pipe.vae.dtype).reshape(
+        guide_bytes = guide_pil.tobytes()
+        if _NP is not None:
+            arr_g: Any = _NP.frombuffer(guide_bytes, dtype=_NP.uint8).astype(_NP.float32) * (1.0 / 127.5) - 1.0
+        else:
+            arr_g = list(map(_U8_TO_NORM_F32.__getitem__, guide_bytes))
+        vae_dtype = getattr(self._pipe.vae, "dtype", None) or self._torch_dtype
+        g_tensor = torch.tensor(arr_g, device=self._device, dtype=vae_dtype).reshape(
             1, work_h, work_w, 3
         ).permute(0, 3, 1, 2)
         with torch.no_grad():
-            guide_lat = self._pipe.vae.encode(g_tensor).latent_dist.mean * self._pipe.vae.config.scaling_factor
+            enc = self._pipe.vae.encode(g_tensor)
+            vae_cfg = getattr(self._pipe.vae, "config", None)
+            if hasattr(enc, "latent_dist"):
+                scaling = getattr(vae_cfg, "scaling_factor", 0.13025)
+                guide_lat = enc.latent_dist.mean * scaling
+            elif hasattr(enc, "latents"):
+                scaling = getattr(vae_cfg, "scaling_factor", 1.0)
+                guide_lat = enc.latents * scaling
+            else:
+                raise RuntimeError("VAE encode output provides neither latent_dist nor latents")
         unet_dtype = getattr(getattr(self._pipe, "unet", None), "dtype", guide_lat.dtype)
         if hasattr(guide_lat, "to"):
             guide_lat = guide_lat.to(device=self._device, dtype=unet_dtype)
@@ -3162,8 +4917,12 @@ class DiffusersLayoutObjectSynthesizer:
             1, 1, work_h // 8, work_w // 8
         )
 
-        num_steps = steps if steps is not None else (8 if plan.mode == "preview" else 28)
-        cfg_scale = guidance_scale if guidance_scale is not None else (2.0 if plan.mode == "preview" else 7.0)
+        if plan.mode == "preview":
+            num_steps = steps if steps is not None else (6 if lcm_active else 8)
+            cfg_scale = guidance_scale if guidance_scale is not None else (1.5 if lcm_active else 2.0)
+        else:
+            num_steps = steps if steps is not None else 28
+            cfg_scale = guidance_scale if guidance_scale is not None else 7.0
         generator = torch.Generator(device=self._device).manual_seed(int(seed))
         noise_gen = torch.Generator(device=self._device).manual_seed(int(seed) + 9973)
 
@@ -3239,7 +4998,7 @@ class DiffusersLayoutObjectSynthesizer:
                     ip_loaded = True
                     # Move & cast newly loaded IP-Adapter encoder/projection modules to active device/dtype (A100 bf16)
                     self._pipe = self._pipe.to(device=self._device, dtype=self._torch_dtype)
-                    if item.reference_image.mode == "style":
+                    if item.reference_image.mode in ("style", "texture", "pattern"):
                         ip_scale: Any = {
                             "up": {"block_0": [0.0, float(item.effective_reference_weight), 0.0]}
                         }
@@ -3280,6 +5039,9 @@ class DiffusersLayoutObjectSynthesizer:
                 "peak_vram_allocated_mb": peak_alloc_mb,
                 "peak_vram_reserved_mb": peak_res_mb,
                 "work_resolution": [work_w, work_h],
+                "lcm_lora_active": lcm_active,
+                "tiny_vae_active": tiny_vae_active,
+                "active_vae": self._active_vae,
             },
         )
 
