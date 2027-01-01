@@ -1181,7 +1181,9 @@ export function createPalettePanel(
       showFeedback(`Maximum of ${res.maxMaterials} materials reached.`, true);
     } else if (res.ok) {
       showFeedback('');
-      listScroll.scrollTop = listScroll.scrollHeight;
+      // Reveal the new row without pulling the trailing add button back into view.
+      listScroll.scrollTop = Math.max(0, listEl.clientHeight - listScroll.clientHeight);
+      if (doc.activeElement === addBtn) rows[rows.length - 1].name.focus({ preventScroll: true });
     }
   });
 

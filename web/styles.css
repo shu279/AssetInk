@@ -1872,8 +1872,10 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
 }
 
 .material-list-scroll {
-  max-height: 182px;
+  /* Three 34px rows and two 4px gaps. The add button scrolls with the rows. */
+  flex: 0 0 110px;
   overflow-y: auto;
+  overscroll-behavior-y: contain;
 }
 
 .material-list-scroll .list-add-btn {
