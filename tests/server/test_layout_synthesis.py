@@ -2931,6 +2931,477 @@ class TestIssue86A100VisualFailureFixes(unittest.TestCase):
             self.assertEqual(ext_p.pixels, ext_p_std.pixels)
             self.assertEqual(holes_p, holes_p_std)
 
+    def test_saturated_cyan_and_pink_outer_aura_stripped_while_stoppers_and_rims_stay_intact(self) -> None:
+        # Wave 6 regression (Issue #86): saturated blue/cyan and pink/magenta outer glow halos
+        # plus trapped inner white backlight rings outside crisp bottle silhouettes MUST peel to
+        # alpha == 0 while strictly protecting wooden corks (including bright tan highlights),
+        # thin decorative rims, and same-hue protruding glass stoppers.
+        w, h = 160, 160
+        bg_rgb = (248, 248, 250)
+
+        # 1) Wave 5 blue bottle: saturated cyan outer aura (C=80..96) + trapped near-white
+        #    inner backlight (d <= 30) + crisp dark glass rim + warm wooden cork with bright highlight
+        img_b, mask_b = render_rough_circle_blob(w, h, 80.0, 96.0, 20.0, LIGHT_BLUE_RGB)
+        mat_b = make_material_spec("mat_sat_cyan", "薬瓶", JP_POTION_PROMPT, LIGHT_BLUE_HEX, mask_b, w, h)
+        lay_b = extract_object_layouts(img_b, (mat_b,))[0]
+        bw, bh = lay_b.generation_width, lay_b.generation_height
+        bgx0, bgy0, _, _ = lay_b.generation_box
+        bcx, bcy = lay_b.centroid[0] - bgx0, lay_b.centroid[1] - bgy0
+
+        buf_b = bytearray(bytes(bg_rgb) * (bw * bh))
+        for y in range(bh):
+            for x in range(bw):
+                dx, dy = (x + 0.5) - bcx, (y + 0.5) - bcy
+                d = math.hypot(dx, dy)
+                o3 = (y * bw + x) * 3
+                if abs(dx) <= 5.5 and -34.0 <= dy <= -24.0:
+                    # Wooden cork stopper with bright tan top highlight (R > B, opposite blue hue)
+                    buf_b[o3 : o3 + 3] = bytes((251, 239, 201) if dy <= -31.0 else (126, 86, 62))
+                elif abs(dx) <= 6.5 and -24.0 < dy <= -22.0:
+                    # Thin 2-px decorative collar rim around bottle lip
+                    buf_b[o3 : o3 + 3] = bytes((188, 162, 112))
+                elif abs(dx) <= 4.5 and -22.0 < dy <= -16.0:
+                    buf_b[o3 : o3 + 3] = bytes((26, 58, 92) if abs(dx) >= 3.2 else (105, 218, 254))
+                elif d <= 16.0:
+                    buf_b[o3 : o3 + 3] = bytes((104, 219, 255))  # saturated blue bottle interior (C=151)
+                elif d <= 18.0:
+                    buf_b[o3 : o3 + 3] = bytes((20, 56, 92))  # crisp dark glass silhouette wall
+                elif d <= 34.0 and dy > -32.0:
+                    # Inner trapped white backlight (d=18..23) -> outer saturated cyan aura (d=23..34, C=85..95)
+                    t = (d - 18.0) / 16.0
+                    buf_b[o3] = int(round(248 - 94 * t))
+                    buf_b[o3 + 1] = int(round(253 - 22 * t))
+                    buf_b[o3 + 2] = int(round(255 - 8 * t))
+
+        ext_b, prot_b, holes_b = extract_object_foreground_rgba(lay_b, bytes(buf_b), backdrop_rgb=bg_rgb)
+        self.assertEqual(holes_b, 0)
+        self.assertGreater(prot_b, 40)
+        self.assertEqual(count_invalid_transparent_pixels(ext_b), 0)
+        # Outer saturated cyan aura AND trapped inner white backlight are cleanly stripped
+        for sx, sy in (
+            (int(round(bcx + 29.0)), int(round(bcy))),
+            (int(round(bcx - 29.0)), int(round(bcy))),
+            (int(round(bcx + 20.0)), int(round(bcy))),
+            (int(round(bcx - 16.0)), int(round(bcy - 20.0))),
+            (int(round(bcx + 16.0)), int(round(bcy - 20.0))),
+        ):
+            self.assertEqual(ext_b.get_pixel(sx, sy), (0, 0, 0, 0), f"Cyan aura/backlight survived at ({sx},{sy})")
+        # Wooden cork (including bright top highlight), thin decorative collar, dark glass rim, and interior stay intact
+        self.assertEqual(ext_b.get_pixel(int(round(bcx)), int(round(bcy - 32.0)))[3], 255)
+        self.assertEqual(ext_b.get_pixel(int(round(bcx)), int(round(bcy - 28.0)))[3], 255)
+        self.assertEqual(ext_b.get_pixel(int(round(bcx)), int(round(bcy - 23.0)))[3], 255)
+        self.assertGreaterEqual(ext_b.get_pixel(int(round(bcx + 5.0)), int(round(bcy - 23.0)))[3], 150)
+        self.assertGreaterEqual(ext_b.get_pixel(int(round(bcx + 17.0)), int(round(bcy)))[3], 240)
+        self.assertEqual(ext_b.get_pixel(int(round(bcx)), int(round(bcy)))[3], 255)
+
+        # 2) Wave 5 `MOVE PINK` bottle: saturated pink/magenta outer aura (C=76..118, L=148..200)
+        #    plus a detached outer halo crumb that MUST be pruned after aura peeling
+        img_p, mask_p = render_rough_circle_blob(w, h, 108.0, 66.0, 18.0, PINK_RGB)
+        mat_p = make_material_spec("mat_sat_pink", "薬瓶", JP_POTION_PROMPT, PINK_HEX, mask_p, w, h)
+        lay_p = extract_object_layouts(img_p, (mat_p,))[0]
+        pw, ph = lay_p.generation_width, lay_p.generation_height
+        pgx0, pgy0, _, _ = lay_p.generation_box
+        pcx, pcy = lay_p.centroid[0] - pgx0, lay_p.centroid[1] - pgy0
+
+        buf_p = bytearray(bytes(bg_rgb) * (pw * ph))
+        for y in range(ph):
+            for x in range(pw):
+                dx, dy = (x + 0.5) - pcx, (y + 0.5) - pcy
+                d = math.hypot(dx, dy)
+                o3 = (y * pw + x) * 3
+                if abs(dx) <= 4.5 and -29.0 <= dy <= -21.0:
+                    buf_p[o3 : o3 + 3] = bytes((132, 84, 58))  # wooden cork
+                elif abs(dx) <= 4.0 and -21.0 < dy <= -15.0:
+                    buf_p[o3 : o3 + 3] = bytes((76, 18, 58) if abs(dx) >= 2.8 else (235, 60, 206))
+                elif d <= 14.5:
+                    buf_p[o3 : o3 + 3] = bytes((235, 58, 206))  # saturated pink bottle body (C=177)
+                elif d <= 16.5:
+                    buf_p[o3 : o3 + 3] = bytes((72, 16, 54))  # crisp dark magenta rim
+                elif d <= 30.5 and dy > -26.0:
+                    t = (d - 16.5) / 14.0
+                    buf_p[o3] = int(round(247 - 26 * t))
+                    buf_p[o3 + 1] = int(round(172 - 68 * t))
+                    buf_p[o3 + 2] = int(round(234 - 52 * t))
+                elif 30.5 < d <= 31.6 and abs(dy) <= 4.0 and dx > 0.0:
+                    # Detached saturated outer halo speck that becomes orphaned once inner aura peels
+                    buf_p[o3 : o3 + 3] = bytes((228, 70, 198))
+
+        ext_p, _, holes_p = extract_object_foreground_rgba(lay_p, bytes(buf_p), backdrop_rgb=bg_rgb)
+        self.assertEqual(holes_p, 0)
+        self.assertEqual(count_invalid_transparent_pixels(ext_p), 0)
+        for sx, sy in (
+            (int(round(pcx + 24.0)), int(round(pcy))),
+            (int(round(pcx - 24.0)), int(round(pcy))),
+            (int(round(pcx + 31.0)), int(round(pcy))),
+            (int(round(pcx + 14.0)), int(round(pcy - 18.0))),
+        ):
+            self.assertEqual(ext_p.get_pixel(sx, sy), (0, 0, 0, 0), f"Pink aura/crumb survived at ({sx},{sy})")
+        self.assertEqual(ext_p.get_pixel(int(round(pcx)), int(round(pcy - 25.0)))[3], 255)
+        self.assertEqual(ext_p.get_pixel(int(round(pcx)), int(round(pcy)))[3], 255)
+
+        # 3) Same-hue protruding pale glass stopper (10x10) on top of dark bottle neck MUST stay intact
+        #    even while a wide clinging saturated cyan aura around the bottle body is peeled!
+        buf_s = bytearray(bytes(bg_rgb) * (bw * bh))
+        for y in range(bh):
+            for x in range(bw):
+                dx, dy = (x + 0.5) - bcx, (y + 0.5) - bcy
+                d = math.hypot(dx, dy)
+                o3 = (y * bw + x) * 3
+                if abs(dx) <= 5.0 and -36.0 <= dy <= -26.0:
+                    buf_s[o3 : o3 + 3] = bytes((180, 224, 246))  # same-hue pale blue glass stopper!
+                elif abs(dx) <= 5.0 and -26.0 < dy <= -18.0:
+                    buf_s[o3 : o3 + 3] = bytes((25, 65, 105))  # crisp dark neck
+                elif d <= 16.0:
+                    buf_s[o3 : o3 + 3] = bytes((95, 212, 252))
+                elif d <= 18.0:
+                    buf_s[o3 : o3 + 3] = bytes((22, 58, 96))
+                elif d <= 34.0 and dy > -22.0:
+                    t = (d - 18.0) / 16.0
+                    buf_s[o3] = int(round(245 - 88 * t))
+                    buf_s[o3 + 1] = int(round(252 - 20 * t))
+                    buf_s[o3 + 2] = int(round(255 - 5 * t))
+
+        ext_s, _, holes_s = extract_object_foreground_rgba(lay_b, bytes(buf_s), backdrop_rgb=bg_rgb)
+        self.assertEqual(holes_s, 0)
+        self.assertEqual(ext_s.get_pixel(int(round(bcx)), int(round(bcy - 31.0)))[3], 255)
+        self.assertEqual(ext_s.get_pixel(int(round(bcx + 26.0)), int(round(bcy))), (0, 0, 0, 0))
+        self.assertEqual(ext_s.get_pixel(int(round(bcx + 19.5)), int(round(bcy))), (0, 0, 0, 0))
+
+        if ls_mod._NP is not None:
+            saved_np = ls_mod._NP
+            try:
+                ls_mod._NP = None
+                ext_b_std, prot_b_std, holes_b_std = extract_object_foreground_rgba(lay_b, bytes(buf_b), backdrop_rgb=bg_rgb)
+                ext_p_std, _, holes_p_std = extract_object_foreground_rgba(lay_p, bytes(buf_p), backdrop_rgb=bg_rgb)
+                ext_s_std, _, holes_s_std = extract_object_foreground_rgba(lay_b, bytes(buf_s), backdrop_rgb=bg_rgb)
+            finally:
+                ls_mod._NP = saved_np
+            self.assertEqual(ext_b.pixels, ext_b_std.pixels)
+            self.assertEqual((prot_b, holes_b), (prot_b_std, holes_b_std))
+            self.assertEqual(ext_p.pixels, ext_p_std.pixels)
+            self.assertEqual(holes_p, holes_p_std)
+            self.assertEqual(ext_s.pixels, ext_s_std.pixels)
+            self.assertEqual(holes_s, holes_s_std)
+
+    def test_outline_free_crystal_facets_and_painted_layout_core_zero_nibble(self) -> None:
+        # Wave 6 regression (Issue #86): outline-free hexagonal crystal facets (including protruding
+        # top apex & lower shaded base extending outside `seed_alpha`) and smooth outline-free pastel
+        # objects MUST suffer ZERO nibble from chroma-aware outer aura peeling.
+        w, h = 160, 160
+        bg_rgb = (248, 248, 250)
+
+        # 1) Outline-free sky-blue hexagonal prism crystal matching Wave 5 `out_finish_seed42_crystal.png`
+        img_c, mask_c = render_rough_circle_blob(w, h, 80.0, 92.0, 20.0, LIGHT_BLUE_RGB)
+        mat_c = make_material_spec("mat_crys_prot", "水晶", JP_CRYSTAL_PROMPT, LIGHT_BLUE_HEX, mask_c, w, h)
+        lay_c = extract_object_layouts(img_c, (mat_c,))[0]
+        cw, ch = lay_c.generation_width, lay_c.generation_height
+        cgx0, cgy0, _, _ = lay_c.generation_box
+        ccx, ccy = lay_c.centroid[0] - cgx0, lay_c.centroid[1] - cgy0
+
+        buf_c = bytearray(bytes(bg_rgb) * (cw * ch))
+        for y in range(ch):
+            for x in range(cw):
+                dx, dy = (x + 0.5) - ccx, (y + 0.5) - ccy
+                o3 = (y * cw + x) * 3
+                in_shaft = abs(dx) <= 13.0 and -18.0 <= dy <= 28.0
+                in_apex = (-34.0 <= dy < -18.0) and abs(dx) <= (13.0 * (dy + 34.0) / 16.0)
+                if in_shaft or in_apex:
+                    # Smooth vertical luminance/chroma gradient with NO dark outline!
+                    t_y = max(0.0, min(1.0, (dy + 34.0) / 62.0))
+                    # Left/right crystal facet bevel shading
+                    facet = 10 if dx > 4.0 else (-6 if dx < -4.0 else 0)
+                    rv = max(0, min(255, int(round(92 + 64 * t_y + facet))))
+                    gv = max(0, min(255, int(round(176 + 44 * t_y + facet // 2))))
+                    bv = 254
+                    buf_c[o3 : o3 + 3] = bytes((rv, gv, bv))
+
+        ext_c, prot_c, holes_c = extract_object_foreground_rgba(lay_c, bytes(buf_c), backdrop_rgb=bg_rgb)
+        self.assertEqual(holes_c, 0)
+        self.assertGreater(prot_c, 150)
+        self.assertEqual(count_invalid_transparent_pixels(ext_c), 0)
+        # Protruding crystal apex, left/right flat facets, core, and protruding lower base ALL stay opaque!
+        for sx, sy in (
+            (int(round(ccx)), int(round(ccy - 28.0))),  # protruding apex
+            (int(round(ccx - 10.0)), int(round(ccy - 6.0))),  # left facet
+            (int(round(ccx + 10.0)), int(round(ccy - 6.0))),  # right facet
+            (int(round(ccx)), int(round(ccy))),  # center
+            (int(round(ccx)), int(round(ccy + 24.0))),  # protruding lower base (C ~= 98)
+            (int(round(ccx + 10.0)), int(round(ccy + 24.0))),
+        ):
+            self.assertEqual(ext_c.get_pixel(sx, sy)[3], 255, f"Crystal pixel nibbled at ({sx},{sy})")
+
+        # 2) Outline-free smooth pastel sphere right over painted layout core (`seed_alpha > 0`)
+        pastel_rgb = (156, 212, 246)
+        img_s, mask_s = render_rough_circle_blob(w, h, 80.0, 88.0, 22.0, pastel_rgb)
+        mat_s = make_material_spec("mat_pastel", "ガラス玉", "pastel glass sphere", "#9CD4F6", mask_s, w, h)
+        lay_s = extract_object_layouts(img_s, (mat_s,))[0]
+        sw, sh = lay_s.generation_width, lay_s.generation_height
+        sgx0, sgy0, _, _ = lay_s.generation_box
+        scx, scy = lay_s.centroid[0] - sgx0, lay_s.centroid[1] - sgy0
+
+        buf_s = bytearray(bytes(bg_rgb) * (sw * sh))
+        for y in range(sh):
+            for x in range(sw):
+                dx, dy = (x + 0.5) - scx, (y + 0.5) - scy
+                d = math.hypot(dx, dy)
+                if d <= 22.0:
+                    t = d / 22.0
+                    o3 = (y * sw + x) * 3
+                    buf_s[o3] = int(round(135 + 48 * t))
+                    buf_s[o3 + 1] = int(round(205 + 24 * t))
+                    buf_s[o3 + 2] = 248
+
+        ext_s, _, holes_s = extract_object_foreground_rgba(lay_s, bytes(buf_s), backdrop_rgb=bg_rgb)
+        self.assertEqual(holes_s, 0)
+        for rad in (0.0, 12.0, 19.0):
+            self.assertEqual(ext_s.get_pixel(int(round(scx + rad)), int(round(scy)))[3], 255)
+            self.assertEqual(ext_s.get_pixel(int(round(scx - rad)), int(round(scy)))[3], 255)
+
+        if ls_mod._NP is not None:
+            saved_np = ls_mod._NP
+            try:
+                ls_mod._NP = None
+                ext_c_std, prot_c_std, holes_c_std = extract_object_foreground_rgba(lay_c, bytes(buf_c), backdrop_rgb=bg_rgb)
+                ext_s_std, _, holes_s_std = extract_object_foreground_rgba(lay_s, bytes(buf_s), backdrop_rgb=bg_rgb)
+            finally:
+                ls_mod._NP = saved_np
+            self.assertEqual(ext_c.pixels, ext_c_std.pixels)
+            self.assertEqual((prot_c, holes_c), (prot_c_std, holes_c_std))
+            self.assertEqual(ext_s.pixels, ext_s_std.pixels)
+            self.assertEqual(holes_s, holes_s_std)
+
+    def test_hard_tinted_deep_ao_and_low_contrast_mug_handles_carve_with_zero_false_holes(self) -> None:
+        # Wave 6 regression (Issue #86): strengthens mug handle cavity extraction across real Wave 5
+        # failure modes (`preview seed=42` blue-tinted bounce light, `preview/finish seed=202` deep AO
+        # / tinted pockets inside `seed_alpha > 0`, lower-contrast pockets, and dark-slate AO pockets)
+        # while NEVER carving false holes into solid shaded mug bodies, wood knots, metal, or crystals.
+        w, h = 160, 160
+        bg_light = (248, 248, 250)
+        bg_dark = (38, 44, 56)
+
+        img_m, mask_m = render_rough_circle_blob(w, h, 80.0, 88.0, 28.0, LIGHT_BLUE_RGB)
+        mat_m = make_material_spec("mat_mug_w6", "マグカップ", JP_MUG_PROMPT, LIGHT_BLUE_HEX, mask_m, w, h)
+        lay_m = extract_object_layouts(img_m, (mat_m,))[0]
+        mw, mh = lay_m.generation_width, lay_m.generation_height
+        mx0, my0, _, _ = lay_m.generation_box
+        mcx, mcy = lay_m.centroid[0] - mx0, lay_m.centroid[1] - my0
+
+        positive_handle_cases = [
+            ("preview42_blue_bounce_protruding", bg_light, 26.0, (148, 186, 212), (76, 150, 180), (50, 118, 156)),
+            ("seed202_blue_bounce_inside_seed", bg_light, 14.0, (168, 198, 220), (76, 150, 180), (50, 118, 156)),
+            ("seed202_deep_neutral_ao_inside_seed", bg_light, 14.0, (158, 162, 168), (85, 165, 205), (55, 115, 155)),
+            ("lower_contrast_pale_handle", bg_light, 26.0, (186, 210, 226), (112, 182, 218), (92, 156, 195)),
+            ("dark_slate_ao_lifted_pocket", bg_dark, 14.0, (68, 76, 92), (242, 240, 236), (222, 218, 214)),
+        ]
+        for label, cur_bg, h_cx, cav_rgb, body_rgb, handle_rgb in positive_handle_cases:
+            buf_m = bytearray(bytes(cur_bg) * (mw * mh))
+            for y in range(mh):
+                for x in range(mw):
+                    dx, dy = (x + 0.5) - mcx, (y + 0.5) - mcy
+                    o3 = (y * mw + x) * 3
+                    in_body = (-20.0 <= dx <= (h_cx - 6.0)) and (abs(dy) <= 18.0)
+                    hd = math.hypot(dx - h_cx, dy)
+                    in_handle = (dx >= h_cx - 7.0) and (6.0 <= hd <= 12.0)
+                    in_cav = (dx > h_cx - 6.0) and (hd < 6.0)
+                    if in_body:
+                        buf_m[o3 : o3 + 3] = bytes(body_rgb)
+                    elif in_handle:
+                        buf_m[o3 : o3 + 3] = bytes(handle_rgb)
+                    elif in_cav:
+                        buf_m[o3 : o3 + 3] = bytes(cav_rgb)
+
+            ext_m, _, holes_m = extract_object_foreground_rgba(lay_m, bytes(buf_m), backdrop_rgb=cur_bg)
+            self.assertGreaterEqual(holes_m, 80, f"{label}: handle pocket failed to carve (holes={holes_m})")
+            self.assertEqual(ext_m.get_pixel(int(round(mcx + h_cx)), int(round(mcy))), (0, 0, 0, 0), label)
+            self.assertEqual(ext_m.get_pixel(int(round(mcx - 4.0)), int(round(mcy)))[3], 255, label)
+            self.assertEqual(ext_m.get_pixel(int(round(mcx + h_cx + 9.0)), int(round(mcy)))[3], 255, label)
+            self.assertEqual(count_invalid_transparent_pixels(ext_m), 0, label)
+
+            if ls_mod._NP is not None:
+                saved_np = ls_mod._NP
+                try:
+                    ls_mod._NP = None
+                    ext_std, _, holes_std = extract_object_foreground_rgba(lay_m, bytes(buf_m), backdrop_rgb=cur_bg)
+                finally:
+                    ls_mod._NP = saved_np
+                self.assertEqual(ext_m.pixels, ext_std.pixels, label)
+                self.assertEqual(holes_m, holes_std, label)
+
+        # Negative false-hole guards (MUST stay strictly 0 carved holes even with allow_interior_holes=True!)
+        # 1) Curved-shading solid blue ceramic mug body (reproduces Wave 5 `finish seed=42` left bright wall)
+        buf_shade = bytearray(bytes(bg_light) * (mw * mh))
+        for y in range(mh):
+            for x in range(mw):
+                dx, dy = (x + 0.5) - mcx, (y + 0.5) - mcy
+                if -18.0 <= dx <= 16.0 and abs(dy) <= 18.0:
+                    t = (dx + 18.0) / 34.0
+                    o3 = (y * mw + x) * 3
+                    buf_shade[o3] = int(round(186 - 68 * t))
+                    buf_shade[o3 + 1] = int(round(220 - 54 * t))
+                    buf_shade[o3 + 2] = int(round(252 - 44 * t))
+        ext_shade, _, holes_shade = extract_object_foreground_rgba(
+            lay_m, bytes(buf_shade), backdrop_rgb=bg_light, allow_interior_holes=True
+        )
+        self.assertEqual(holes_shade, 0, "Curved-shading solid mug body must NEVER carve false holes")
+        self.assertEqual(ext_shade.get_pixel(int(round(mcx - 14.0)), int(round(mcy)))[3], 255)
+
+        # 2) Solid wood with smooth pale beige wood knot
+        wood_rgb = (145, 95, 55)
+        img_w, mask_w = render_rough_circle_blob(w, h, 80.0, 88.0, 26.0, wood_rgb)
+        mat_w = make_material_spec("mat_wood_w6", "木製カップ", "wooden mug", "#915F37", mask_w, w, h)
+        lay_w = extract_object_layouts(img_w, (mat_w,))[0]
+        ww, wh = lay_w.generation_width, lay_w.generation_height
+        wx0, wy0, _, _ = lay_w.generation_box
+        wcx, wcy = lay_w.centroid[0] - wx0, lay_w.centroid[1] - wy0
+        buf_w = bytearray(bytes(bg_light) * (ww * wh))
+        for y in range(wh):
+            for x in range(ww):
+                dx, dy = (x + 0.5) - wcx, (y + 0.5) - wcy
+                if abs(dx) <= 22.0 and abs(dy) <= 22.0:
+                    o3 = (y * ww + x) * 3
+                    if math.hypot(dx - 2.0, dy) <= 5.5:
+                        buf_w[o3 : o3 + 3] = bytes((205, 175, 138))
+                    else:
+                        buf_w[o3 : o3 + 3] = bytes(wood_rgb)
+        ext_w, _, holes_w = extract_object_foreground_rgba(
+            lay_w, bytes(buf_w), backdrop_rgb=bg_light, allow_interior_holes=True
+        )
+        self.assertEqual(holes_w, 0, "Wood knot must NEVER carve into a false hole")
+        self.assertEqual(ext_w.get_pixel(int(round(wcx + 2.0)), int(round(wcy)))[3], 255)
+
+        # 3) Brushed metal cup with glossy vertical specular band
+        metal_rgb = (118, 124, 134)
+        img_mt, mask_mt = render_rough_circle_blob(w, h, 80.0, 88.0, 24.0, metal_rgb)
+        mat_mt = make_material_spec("mat_metal_w6", "金属カップ", "brushed metal cup", "#767C86", mask_mt, w, h)
+        lay_mt = extract_object_layouts(img_mt, (mat_mt,))[0]
+        mtw, mth = lay_mt.generation_width, lay_mt.generation_height
+        mtx0, mty0, _, _ = lay_mt.generation_box
+        mtcx, mtcy = lay_mt.centroid[0] - mtx0, lay_mt.centroid[1] - mty0
+        buf_mt = bytearray(bytes(bg_light) * (mtw * mth))
+        for y in range(mth):
+            for x in range(mtw):
+                dx, dy = (x + 0.5) - mtcx, (y + 0.5) - mtcy
+                if abs(dx) <= 20.0 and abs(dy) <= 20.0:
+                    spec = max(0.0, 1.0 - abs(dx + 5.0) / 7.0)
+                    v = max(0, min(255, int(round(115 + 120 * (spec ** 2) + ((y * 7) % 11) - 5))))
+                    o3 = (y * mtw + x) * 3
+                    buf_mt[o3 : o3 + 3] = bytes((v, min(255, v + 2), min(255, v + 6)))
+        ext_mt, _, holes_mt = extract_object_foreground_rgba(
+            lay_mt, bytes(buf_mt), backdrop_rgb=bg_light, allow_interior_holes=True
+        )
+        self.assertEqual(holes_mt, 0, "Brushed metal specular reflection must NEVER carve into a false hole")
+
+        # 4) Faceted crystal with bright center facet (both default gate and explicit allow_interior_holes=True)
+        img_cr, mask_cr = render_rough_circle_blob(w, h, 80.0, 88.0, 24.0, LIGHT_BLUE_RGB)
+        mat_cr = make_material_spec("mat_crys_w6", "水晶", JP_CRYSTAL_PROMPT, LIGHT_BLUE_HEX, mask_cr, w, h)
+        lay_cr = extract_object_layouts(img_cr, (mat_cr,))[0]
+        crw, crh = lay_cr.generation_width, lay_cr.generation_height
+        crx0, cry0, _, _ = lay_cr.generation_box
+        crcx, crcy = lay_cr.centroid[0] - crx0, lay_cr.centroid[1] - cry0
+        buf_cr = bytearray(bytes(bg_light) * (crw * crh))
+        for y in range(crh):
+            for x in range(crw):
+                dx, dy = (x + 0.5) - crcx, (y + 0.5) - crcy
+                if abs(dx) <= 18.0 and abs(dy) <= 22.0:
+                    o3 = (y * crw + x) * 3
+                    if abs(dx) <= 5.0 and abs(dy) <= 6.0:
+                        buf_cr[o3 : o3 + 3] = bytes((145, 224, 255))  # bright saturated crystal facet (C=110)
+                    else:
+                        buf_cr[o3 : o3 + 3] = bytes((80, 178, 248))
+        for opt in (None, True):
+            ext_cr, _, holes_cr = extract_object_foreground_rgba(
+                lay_cr, bytes(buf_cr), backdrop_rgb=bg_light, allow_interior_holes=opt
+            )
+            self.assertEqual(holes_cr, 0, f"Crystal center facet must NEVER carve (allow_interior_holes={opt})")
+            self.assertEqual(ext_cr.get_pixel(int(round(crcx)), int(round(crcy)))[3], 255)
+
+    def test_wave6_aura_peeling_and_tinted_handle_numpy_stdlib_zero_lsb_parity_odd_dims(self) -> None:
+        # Verifies odd-dimension crops with Coons-patch shaded studio backdrops exercise both
+        # chroma-aura peeling and Tier-3 tinted handle carving with strict 0-LSB NumPy/stdlib parity.
+        w, h = 97, 89
+        img_b, mask_b = render_rough_circle_blob(w, h, 48.0, 50.0, 13.0, PINK_RGB)
+        mat_b = make_material_spec("mat_odd_pink", "薬瓶", JP_POTION_PROMPT, PINK_HEX, mask_b, w, h)
+        lay_b = extract_object_layouts(img_b, (mat_b,))[0]
+        gw, gh = lay_b.generation_width, lay_b.generation_height
+        gx0, gy0, _, _ = lay_b.generation_box
+        cx, cy = lay_b.centroid[0] - gx0, lay_b.centroid[1] - gy0
+
+        buf_b = bytearray(gw * gh * 3)
+        for y in range(gh):
+            for x in range(gw):
+                dx, dy = (x + 0.5) - cx, (y + 0.5) - cy
+                d = math.hypot(dx, dy)
+                o3 = (y * gw + x) * 3
+                br = 247 - (y * 5) // max(1, gh)
+                bg_c = 246 - (x * 4) // max(1, gw)
+                bb = 250 - (y * 3) // max(1, gh)
+                if abs(dx) <= 4.0 and -21.0 <= dy <= -14.0:
+                    buf_b[o3 : o3 + 3] = bytes((248, 230, 190) if dy <= -18.0 else (112, 74, 52))
+                elif abs(dx) <= 3.5 and -14.0 < dy <= -11.5:
+                    buf_b[o3 : o3 + 3] = bytes((72, 18, 56))
+                elif d <= 10.0:
+                    buf_b[o3 : o3 + 3] = bytes((236, 62, 206))
+                elif d <= 12.0:
+                    buf_b[o3 : o3 + 3] = bytes((72, 18, 56))
+                elif d <= 22.0 and dy > -19.0:
+                    t = (d - 12.0) / 10.0
+                    buf_b[o3] = int(round(248 - 26 * t))
+                    buf_b[o3 + 1] = int(round(176 - 68 * t))
+                    buf_b[o3 + 2] = int(round(236 - 48 * t))
+                else:
+                    buf_b[o3 : o3 + 3] = bytes((br, bg_c, bb))
+
+        ext_b, prot_b, holes_b = extract_object_foreground_rgba(lay_b, bytes(buf_b))
+        self.assertEqual(holes_b, 0)
+        self.assertEqual(count_invalid_transparent_pixels(ext_b), 0)
+        self.assertEqual(ext_b.get_pixel(int(round(cx + 18.0)), int(round(cy))), (0, 0, 0, 0))
+        self.assertEqual(ext_b.get_pixel(int(round(cx)), int(round(cy - 19.0)))[3], 255)
+
+        img_m, mask_m = render_rough_circle_blob(w, h, 42.0, 46.0, 15.0, LIGHT_BLUE_RGB)
+        mat_m = make_material_spec("mat_odd_mug", "マグカップ", JP_MUG_PROMPT, LIGHT_BLUE_HEX, mask_m, w, h)
+        lay_m = extract_object_layouts(img_m, (mat_m,))[0]
+        mw, mh = lay_m.generation_width, lay_m.generation_height
+        mx0, my0, _, _ = lay_m.generation_box
+        mcx, mcy = lay_m.centroid[0] - mx0, lay_m.centroid[1] - my0
+        buf_m = bytearray(mw * mh * 3)
+        for y in range(mh):
+            for x in range(mw):
+                dx, dy = (x + 0.5) - mcx, (y + 0.5) - mcy
+                o3 = (y * mw + x) * 3
+                br = 248 - (y * 4) // max(1, mh)
+                bg_c = 247 - (x * 4) // max(1, mw)
+                bb = 250
+                in_body = (-13.0 <= dx <= 6.0) and (abs(dy) <= 13.0)
+                hd = math.hypot(dx - 12.0, dy)
+                in_handle = (dx >= 5.0) and (5.0 <= hd <= 10.0)
+                in_cav = (dx > 6.0) and (hd < 5.0)
+                if in_body:
+                    buf_m[o3 : o3 + 3] = bytes((78, 152, 184))
+                elif in_handle:
+                    buf_m[o3 : o3 + 3] = bytes((48, 114, 152))
+                elif in_cav:
+                    buf_m[o3 : o3 + 3] = bytes((154, 188, 214))
+                else:
+                    buf_m[o3 : o3 + 3] = bytes((br, bg_c, bb))
+
+        ext_m, prot_m, holes_m = extract_object_foreground_rgba(lay_m, bytes(buf_m))
+        self.assertGreaterEqual(holes_m, 60)
+        self.assertEqual(ext_m.get_pixel(int(round(mcx + 12.0)), int(round(mcy))), (0, 0, 0, 0))
+        self.assertEqual(count_invalid_transparent_pixels(ext_m), 0)
+
+        if ls_mod._NP is not None:
+            saved_np = ls_mod._NP
+            try:
+                ls_mod._NP = None
+                ext_b_std, prot_b_std, holes_b_std = extract_object_foreground_rgba(lay_b, bytes(buf_b))
+                ext_m_std, prot_m_std, holes_m_std = extract_object_foreground_rgba(lay_m, bytes(buf_m))
+            finally:
+                ls_mod._NP = saved_np
+            self.assertEqual(ext_b.pixels, ext_b_std.pixels)
+            self.assertEqual((prot_b, holes_b), (prot_b_std, holes_b_std))
+            self.assertEqual(ext_m.pixels, ext_m_std.pixels)
+            self.assertEqual((prot_m, holes_m), (prot_m_std, holes_m_std))
+
 
 if __name__ == "__main__":
     unittest.main()
