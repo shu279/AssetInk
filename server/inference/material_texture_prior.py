@@ -71,6 +71,12 @@ _SQRT3 = math.sqrt(3.0)
 _TWO_PI = 2.0 * math.pi
 _WHITESPACE_RE = re.compile(r"\s+")
 
+_NONZERO_TO_01 = b"\x00" + b"\x01" * 255
+_EQ255_TO_01 = b"\x00" * 255 + b"\x01"
+_LUMA_R_LUT: tuple[float, ...] = tuple(0.299 * i for i in range(256))
+_LUMA_G_LUT: tuple[float, ...] = tuple(0.587 * i for i in range(256))
+_LUMA_B_LUT: tuple[float, ...] = tuple(0.114 * i for i in range(256))
+
 # ---------------------------------------------------------------------------
 # Material classification & plain/smooth/negation guards
 # ---------------------------------------------------------------------------
@@ -339,24 +345,39 @@ def _compute_region_luma_std_stdlib(
     region_mask: bytes | None,
     total_pixels: int,
 ) -> tuple[float, int]:
-    lumas_opaque: list[float] = []
-    lumas_any: list[float] = []
-    for idx in range(total_pixels):
-        if mask[idx] == 0:
-            continue
-        if region_mask is not None and region_mask[idx] == 0:
-            continue
-        o4 = idx * 4
-        a = pixels[o4 + 3]
-        if a == 0:
-            continue
-        y_val = 0.299 * pixels[o4] + 0.587 * pixels[o4 + 1] + 0.114 * pixels[o4 + 2]
-        if a == 255:
-            lumas_opaque.append(y_val)
-        elif not lumas_opaque:
-            lumas_any.append(y_val)
+    r_lut = _LUMA_R_LUT
+    g_lut = _LUMA_G_LUT
+    b_lut = _LUMA_B_LUT
 
-    vals = lumas_opaque if lumas_opaque else lumas_any
+    m_nz = int.from_bytes(mask.translate(_NONZERO_TO_01), "little")
+    if region_mask is not None:
+        m_nz &= int.from_bytes(region_mask.translate(_NONZERO_TO_01), "little")
+    if m_nz == 0:
+        return 0.0, 0
+
+    a_bytes = pixels[3::4]
+    opaq_i = m_nz & int.from_bytes(a_bytes.translate(_EQ255_TO_01), "little")
+    if opaq_i != 0:
+        target_b = opaq_i.to_bytes(total_pixels, "little")
+    else:
+        any_i = m_nz & int.from_bytes(a_bytes.translate(_NONZERO_TO_01), "little")
+        if any_i == 0:
+            return 0.0, 0
+        target_b = any_i.to_bytes(total_pixels, "little")
+
+    vals: list[float] = []
+    app = vals.append
+    pos = target_b.find(1, 0)
+    while pos != -1:
+        end = target_b.find(0, pos)
+        if end == -1:
+            end = total_pixels
+        o4 = pos * 4
+        for _ in range(pos, end):
+            app(r_lut[pixels[o4]] + g_lut[pixels[o4 + 1]] + b_lut[pixels[o4 + 2]])
+            o4 += 4
+        pos = target_b.find(1, end)
+
     n = len(vals)
     if n < 2:
         return 0.0, n
@@ -434,25 +455,32 @@ def _find_mask_bbox_stdlib(
     width: int,
     height: int,
 ) -> tuple[int, int, int, int] | None:
-    min_x = width
-    max_x = -1
+    total = width * height
+    act_i = int.from_bytes(mask.translate(_NONZERO_TO_01), "little") & int.from_bytes(
+        alpha.translate(_NONZERO_TO_01), "little"
+    )
+    if act_i == 0:
+        return None
+    nz_b = act_i.to_bytes(total, "little")
+    zero_row = b"\x00" * width
     min_y = height
     max_y = -1
+    min_x = width
+    max_x = -1
+    off = 0
     for y in range(height):
-        row = y * width
-        row_has = False
-        for x in range(width):
-            idx = row + x
-            if mask[idx] > 0 and alpha[idx] > 0:
-                row_has = True
-                if x < min_x:
-                    min_x = x
-                if x > max_x:
-                    max_x = x
-        if row_has:
+        row = nz_b[off : off + width]
+        off += width
+        if row != zero_row:
             if y < min_y:
                 min_y = y
             max_y = y
+            fx = row.find(1)
+            if fx < min_x:
+                min_x = fx
+            lx = row.rfind(1)
+            if lx > max_x:
+                max_x = lx
     if max_y < 0:
         return None
     return (min_x, min_y, max_x + 1, max_y + 1)
@@ -576,15 +604,21 @@ def _apply_zero_mean_and_clamp_stdlib(
     res_b = 0.0
     for i in range(n):
         wi = weights[i]
-        nr = _clamp_round_u8(orig_r[i] + dr[i] * wi)
-        ng = _clamp_round_u8(orig_g[i] + dg[i] * wi)
-        nb = _clamp_round_u8(orig_b[i] + db[i] * wi)
+        r0 = orig_r[i]
+        g0 = orig_g[i]
+        b0 = orig_b[i]
+        vr = r0 + (dr[i] if wi == 1.0 else dr[i] * wi)
+        vg = g0 + (dg[i] if wi == 1.0 else dg[i] * wi)
+        vb = b0 + (db[i] if wi == 1.0 else db[i] * wi)
+        nr = 0 if vr <= 0.0 else (255 if vr >= 255.0 else int(vr + 0.5))
+        ng = 0 if vg <= 0.0 else (255 if vg >= 255.0 else int(vg + 0.5))
+        nb = 0 if vb <= 0.0 else (255 if vb >= 255.0 else int(vb + 0.5))
         out_r[i] = nr
         out_g[i] = ng
         out_b[i] = nb
-        res_r += nr - orig_r[i]
-        res_g += ng - orig_g[i]
-        res_b += nb - orig_b[i]
+        res_r += nr - r0
+        res_g += ng - g0
+        res_b += nb - b0
 
     mean_res_r = res_r * inv_n
     mean_res_g = res_g * inv_n
@@ -611,17 +645,19 @@ def _apply_zero_mean_and_clamp_stdlib(
                 if ch_mean < 0.0:
                     for i in range(n):
                         wi = weights[i]
-                        di = ch_d[i] * wi
+                        di = ch_d[i] if wi == 1.0 else ch_d[i] * wi
                         if di < 0.0:
                             di *= scale_factor
-                        ch_vals[i] = _clamp_round_u8(ch_orig[i] + di)
+                        vc = ch_orig[i] + di
+                        ch_vals[i] = 0 if vc <= 0.0 else (255 if vc >= 255.0 else int(vc + 0.5))
                 else:
                     for i in range(n):
                         wi = weights[i]
-                        di = ch_d[i] * wi
+                        di = ch_d[i] if wi == 1.0 else ch_d[i] * wi
                         if di > 0.0:
                             di *= scale_factor
-                        ch_vals[i] = _clamp_round_u8(ch_orig[i] + di)
+                        vc = ch_orig[i] + di
+                        ch_vals[i] = 0 if vc <= 0.0 else (255 if vc >= 255.0 else int(vc + 0.5))
 
             res_r = sum(out_r[i] - orig_r[i] for i in range(n))
             res_g = sum(out_g[i] - orig_g[i] for i in range(n))
@@ -672,6 +708,24 @@ def _generate_region_stdlib(
     db_list: list[float] = []
     pore_flags: list[float] = []
 
+    idx_app = indices.append
+    r_app = orig_r.append
+    g_app = orig_g.append
+    b_app = orig_b.append
+    w_app = weights.append
+    dr_app = dr_list.append
+    dg_app = dg_list.append
+    db_app = db_list.append
+    pf_app = pore_flags.append
+
+    r_lut = _LUMA_R_LUT
+    g_lut = _LUMA_G_LUT
+    b_lut = _LUMA_B_LUT
+    has_rm = region_mask is not None
+    bw_f = float(bw)
+    bh_f = float(bh)
+    sqrt = math.sqrt
+
     if kind == "lace":
         # Hexagonal floral-lace filigree lattice with crisp recessed openwork eyelet pores
         base_pitch = max(12.0, min(26.0, eff_min_dim / 6.5))
@@ -691,10 +745,15 @@ def _generate_region_stdlib(
         pi_6 = math.pi / 6.0
         pi_3 = math.pi / 3.0
 
+        edge_e0 = edge_margin - 0.5
+        edge_e1 = edge_margin + 1.0
+        edge_inv = 1.0 / (edge_e1 - edge_e0)
+        x_u = [float(x - bx0) + 0.5 for x in range(bx0, bx1)]
+
         for y in range(by0, by1):
             v = float(y - by0) + 0.5
             row_off = y * width
-            dist_y_edge = min(v, float(bh) - v)
+            dist_y_edge = v if v < (bh_f - v) else (bh_f - v)
             r_est = int(floor(v * inv_row_h))
             rr0 = r_est
             rr1 = r_est + 1
@@ -705,24 +764,27 @@ def _generate_region_stdlib(
             xoff0 = half_p if (rr0 & 1) else 0.0
             xoff1 = half_p if (rr1 & 1) else 0.0
 
-            for x in range(bx0, bx1):
+            for lx, x in enumerate(range(bx0, bx1)):
                 idx = row_off + x
                 mv = mask[idx]
                 if mv == 0:
                     continue
-                rw = 255 if region_mask is None else region_mask[idx]
-                if rw == 0:
-                    continue
+                if has_rm:
+                    rw = region_mask[idx]
+                    if rw == 0:
+                        continue
+                else:
+                    rw = 255
                 o4 = idx * 4
                 a = pixels[o4 + 3]
                 if a == 0:
                     continue
 
-                u = float(x - bx0) + 0.5
+                u = x_u[lx]
                 r0 = pixels[o4]
                 g0 = pixels[o4 + 1]
                 b0 = pixels[o4 + 2]
-                y0 = 0.299 * r0 + 0.587 * g0 + 0.114 * b0
+                y0 = r_lut[r0] + g_lut[g0] + b_lut[b0]
 
                 # Inline O(1) nearest hex center (2 rows x 2 cols)
                 c0 = int(floor((u - xoff0) * inv_pitch))
@@ -749,7 +811,7 @@ def _generate_region_stdlib(
                     dx = dx_b
                     dy = dy1
 
-                dist = math.sqrt(best_d2)
+                dist = sqrt(best_d2)
                 r_norm = dist / half_p
                 theta = atan2(dy, dx)
 
@@ -762,11 +824,26 @@ def _generate_region_stdlib(
                 pore_r_eff = pore_r * (1.0 + 0.08 * cos(3.0 * phi_p))
 
                 dist_edge = dist_y_edge
-                dx_e = u if u < (float(bw) - u) else (float(bw) - u)
+                dx_e = u if u < (bw_f - u) else (bw_f - u)
                 if dx_e < dist_edge:
                     dist_edge = dx_e
-                edge_allow = _smoothstep(edge_margin - 0.5, edge_margin + 1.0, dist_edge)
-                pore_w = (1.0 - _smoothstep(pore_r_eff - 0.25, pore_r_eff + pore_rim, d_pore)) * edge_allow
+                if dist_edge >= edge_e1:
+                    edge_allow = 1.0
+                elif dist_edge <= edge_e0:
+                    edge_allow = 0.0
+                else:
+                    te = (dist_edge - edge_e0) * edge_inv
+                    edge_allow = te * te * (3.0 - 2.0 * te)
+
+                pe0 = pore_r_eff - 0.25
+                pe1 = pore_r_eff + pore_rim
+                if d_pore >= pe1:
+                    pore_w = 0.0
+                elif d_pore <= pe0:
+                    pore_w = edge_allow
+                else:
+                    tp = (d_pore - pe0) / (pe1 - pe0)
+                    pore_w = (1.0 - tp * tp * (3.0 - 2.0 * tp)) * edge_allow
 
                 # 6-petal scalloped floral rosette contour & fine connecting filigree threads
                 cos6 = cos(6.0 * theta)
@@ -795,9 +872,6 @@ def _generate_region_stdlib(
 
                 # Recessed openwork eyelet pore: dark (-38..-50 luma vs bright threads)
                 # AND strongly desaturated toward neutral gray so interior_alpha.py carves it cleanly!
-                # Gentle ceiling adaptation on saturated high-ceiling hues (e.g. #FFD4D4 where R=255)
-                # keeps mean RGB drift tiny while neutral white/ivory lace uses full -45 luma drop
-                # so both chromatic and neutral branches of interior_alpha.py carve cleanly.
                 max_ch = r0 if (r0 >= g0 and r0 >= b0) else (g0 if g0 >= b0 else b0)
                 min_ch = r0 if (r0 <= g0 and r0 <= b0) else (g0 if g0 <= b0 else b0)
                 chroma0 = max_ch - min_ch
@@ -810,23 +884,18 @@ def _generate_region_stdlib(
                         pore_luma_drop = -42.0
                 else:
                     pore_luma_drop = -0.36 * y0
-                target_pore_y = max(12.0, y0 + pore_luma_drop)
-                # Keep 12% residual tint -> low chroma (C<=10, S<=0.05) for crisp carving & clean SDXL voids
+                target_pore_y = 12.0 if (y0 + pore_luma_drop) < 12.0 else (y0 + pore_luma_drop)
                 pore_dr = (0.12 * (r0 + pore_luma_drop) + 0.88 * target_pore_y) - r0
                 pore_dg = (0.12 * (g0 + pore_luma_drop) + 0.88 * target_pore_y) - g0
                 pore_db = (0.12 * (b0 + pore_luma_drop) + 0.88 * target_pore_y) - b0
 
                 keep_t = 1.0 - pore_w
-                # On near-white neutral cream/ivory lace (chroma < 18, max_ch < 252), cap positive
-                # thread boost below 250 so creamy threads never clip into pure (255,255,255) studio backdrop.
                 if chroma0 < 18 and max_ch < 252 and luma_thread > 0.0:
                     max_headroom = float(250 - max_ch)
                     if max_headroom < 0.0:
                         max_headroom = 0.0
                     if luma_thread > max_headroom:
                         luma_thread = max_headroom
-                # On ceiling-clipped thread channels (e.g. R=255 in #FFD4D4), avoid unnecessary
-                # negative R on non-pore shading so mean R stays tightly anchored to base hue!
                 thr_r = luma_thread if (r0 < 250 or luma_thread >= 0.0) else (luma_thread * 0.25)
                 thr_g = luma_thread if (g0 < 250 or luma_thread >= 0.0) else (luma_thread * 0.25)
                 thr_b = luma_thread if (b0 < 250 or luma_thread >= 0.0) else (luma_thread * 0.25)
@@ -835,16 +904,16 @@ def _generate_region_stdlib(
                 dg_v = (keep_t * thr_g + pore_w * pore_dg) * strength
                 db_v = (keep_t * thr_b + pore_w * pore_db) * strength
 
-                w_px = (mv / 255.0) * (rw / 255.0) * (a / 255.0)
-                indices.append(idx)
-                orig_r.append(r0)
-                orig_g.append(g0)
-                orig_b.append(b0)
-                weights.append(w_px)
-                dr_list.append(dr_v)
-                dg_list.append(dg_v)
-                db_list.append(db_v)
-                pore_flags.append(pore_w)
+                w_px = 1.0 if (mv == 255 and rw == 255 and a == 255) else ((mv / 255.0) * (rw / 255.0) * (a / 255.0))
+                idx_app(idx)
+                r_app(r0)
+                g_app(g0)
+                b_app(b0)
+                w_app(w_px)
+                dr_app(dr_v)
+                dg_app(dg_v)
+                db_app(db_v)
+                pf_app(pore_w)
 
     elif kind == "floral":
         # Organic multi-petal flower rosettes + curved leaf stems (opaque woven fabric)
@@ -853,53 +922,135 @@ def _generate_region_stdlib(
         half_p = 0.5 * pitch
         vine_k = _TWO_PI / pitch
 
+        inv_row_h = 1.0 / row_h
+        inv_pitch = 1.0 / pitch
+        x_u = [float(x - bx0) + 0.5 for x in range(bx0, bx1)]
+        x_sin09 = [sin(u * 0.9) for u in x_u]
+        phi_step = _TWO_PI / 16.0
+
         for y in range(by0, by1):
             v = float(y - by0) + 0.5
             row_off = y * width
-            for x in range(bx0, bx1):
+            r_est = int(floor(v * inv_row_h))
+            rr0 = r_est
+            rr1 = r_est + 1
+            dy0 = v - (rr0 + 0.5) * row_h
+            dy1 = v - (rr1 + 0.5) * row_h
+            dy0_sq = dy0 * dy0
+            dy1_sq = dy1 * dy1
+            xoff0 = half_p if (rr0 & 1) else 0.0
+            xoff1 = half_p if (rr1 & 1) else 0.0
+            v_055 = 0.55 * v
+            v_sin_vine = 0.45 * sin(v * vine_k * 0.5)
+            v_08 = 0.8 * v
+            v_cos09 = 2.8 * cos(v * 0.9)
+
+            for lx, x in enumerate(range(bx0, bx1)):
                 idx = row_off + x
                 mv = mask[idx]
                 if mv == 0:
                     continue
-                rw = 255 if region_mask is None else region_mask[idx]
-                if rw == 0:
-                    continue
+                if has_rm:
+                    rw = region_mask[idx]
+                    if rw == 0:
+                        continue
+                else:
+                    rw = 255
                 o4 = idx * 4
                 a = pixels[o4 + 3]
                 if a == 0:
                     continue
 
-                u = float(x - bx0) + 0.5
+                u = x_u[lx]
                 r0 = pixels[o4]
                 g0 = pixels[o4 + 1]
                 b0 = pixels[o4 + 2]
 
-                dx, dy, cc, rr = _hex_nearest_scalar(u, v, pitch, row_h)
-                r_norm = hypot(dx, dy) / half_p
+                # Inline _hex_nearest_scalar
+                c0 = int(floor((u - xoff0) * inv_pitch))
+                dx = u - ((c0 + 0.5) * pitch + xoff0)
+                dy = dy0
+                best_d2 = dx * dx + dy0_sq
+                cc = c0
+                rr = rr0
+                dx_t = dx - pitch
+                d2_t = dx_t * dx_t + dy0_sq
+                if d2_t < best_d2:
+                    best_d2 = d2_t
+                    dx = dx_t
+                    cc = c0 + 1
+
+                c1 = int(floor((u - xoff1) * inv_pitch))
+                dx_a = u - ((c1 + 0.5) * pitch + xoff1)
+                d2_a = dx_a * dx_a + dy1_sq
+                if d2_a < best_d2:
+                    best_d2 = d2_a
+                    dx = dx_a
+                    dy = dy1
+                    cc = c1
+                    rr = rr1
+                dx_b = dx_a - pitch
+                d2_b = dx_b * dx_b + dy1_sq
+                if d2_b < best_d2:
+                    best_d2 = d2_b
+                    dx = dx_b
+                    dy = dy1
+                    cc = c1 + 1
+                    rr = rr1
+
+                r_norm = sqrt(best_d2) / half_p
                 theta = atan2(dy, dx)
-                # Deterministic per-rosette angle offset for organic floral arrangement
-                phi_cell = (((rr * 37 + cc * 17) & 15) * (_TWO_PI / 16.0))
+                phi_cell = ((rr * 37 + cc * 17) & 15) * phi_step
                 ang = theta - phi_cell
 
-                # 5-petal blossom silhouette + petal highlight / groove modulation
                 petal_wave = cos(5.0 * ang)
                 r_blossom = 0.50 + 0.14 * petal_wave
-                in_blossom = 1.0 - _smoothstep(r_blossom - 0.08, r_blossom + 0.08, r_norm)
-                petal_body = in_blossom * (0.55 + 0.45 * petal_wave) * _smoothstep(0.14, 0.30, r_norm)
-                petal_cleft = in_blossom * max(0.0, -petal_wave) * _smoothstep(0.16, 0.35, r_norm)
-                center_dot = 1.0 - _smoothstep(0.11, 0.17, r_norm)
-                pollen_ring = exp(-(((r_norm - 0.19) / 0.06) ** 2))
+                ib0 = r_blossom - 0.08
+                ib1 = r_blossom + 0.08
+                if r_norm >= ib1:
+                    in_blossom = 0.0
+                elif r_norm <= ib0:
+                    in_blossom = 1.0
+                else:
+                    tib = (r_norm - ib0) / (ib1 - ib0)
+                    in_blossom = 1.0 - tib * tib * (3.0 - 2.0 * tib)
 
-                # Curved leaf stems & paired botanical leaflets between blossoms
+                if r_norm <= 0.14:
+                    sm_14_30 = 0.0
+                elif r_norm >= 0.30:
+                    sm_14_30 = 1.0
+                else:
+                    t14 = (r_norm - 0.14) / 0.16
+                    sm_14_30 = t14 * t14 * (3.0 - 2.0 * t14)
+
+                if r_norm <= 0.16:
+                    sm_16_35 = 0.0
+                elif r_norm >= 0.35:
+                    sm_16_35 = 1.0
+                else:
+                    t16 = (r_norm - 0.16) / 0.19
+                    sm_16_35 = t16 * t16 * (3.0 - 2.0 * t16)
+
+                if r_norm <= 0.11:
+                    center_dot = 1.0
+                elif r_norm >= 0.17:
+                    center_dot = 0.0
+                else:
+                    tcd = (r_norm - 0.11) / 0.06
+                    center_dot = 1.0 - tcd * tcd * (3.0 - 2.0 * tcd)
+
+                petal_body = in_blossom * (0.55 + 0.45 * petal_wave) * sm_14_30
+                petal_cleft = in_blossom * (-petal_wave if petal_wave < 0.0 else 0.0) * sm_16_35
+                tpr = (r_norm - 0.19) / 0.06
+                pollen_ring = exp(-(tpr * tpr))
+
                 out_blossom = 1.0 - in_blossom
-                stem_curve = abs(sin((u + 0.55 * v) * vine_k * 0.5 + 0.45 * sin(v * vine_k * 0.5)))
-                stem = out_blossom * exp(-((stem_curve / 0.18) ** 2))
-                leaf_field = out_blossom * max(
-                    0.0,
-                    sin((u - 0.8 * v) * vine_k) * cos((0.6 * u + v) * vine_k),
-                )
-                # Subtle woven slub micro-texture
-                weave = 2.8 * (sin(u * 0.9) * cos(v * 0.9))
+                stem_curve = abs(sin((u + v_055) * vine_k * 0.5 + v_sin_vine))
+                tsc = stem_curve / 0.18
+                stem = out_blossom * exp(-(tsc * tsc))
+                lf_v = sin((u - v_08) * vine_k) * cos((0.6 * u + v) * vine_k)
+                leaf_field = out_blossom * (lf_v if lf_v > 0.0 else 0.0)
+                weave = x_sin09[lx] * v_cos09
 
                 luma_delta = (
                     24.0 * petal_body
@@ -911,22 +1062,20 @@ def _generate_region_stdlib(
                     + weave
                 ) * strength
 
-                # Subtle hue-preserving shading: petals slightly warmer/luminous, stems/leaves
-                # slightly deeper rose/cool-neutral (never breaking mean base color!)
                 stem_cool = (stem + leaf_field) * strength
                 dr_v = luma_delta - 2.5 * stem_cool
                 dg_v = luma_delta + 1.5 * stem_cool
                 db_v = luma_delta + 0.8 * stem_cool
 
-                w_px = (mv / 255.0) * (rw / 255.0) * (a / 255.0)
-                indices.append(idx)
-                orig_r.append(r0)
-                orig_g.append(g0)
-                orig_b.append(b0)
-                weights.append(w_px)
-                dr_list.append(dr_v)
-                dg_list.append(dg_v)
-                db_list.append(db_v)
+                w_px = 1.0 if (mv == 255 and rw == 255 and a == 255) else ((mv / 255.0) * (rw / 255.0) * (a / 255.0))
+                idx_app(idx)
+                r_app(r0)
+                g_app(g0)
+                b_app(b0)
+                w_app(w_px)
+                dr_app(dr_v)
+                dg_app(dg_v)
+                db_app(db_v)
 
     elif kind == "wood":
         # Directional wavy wood-grain fiber striations + subtle elongated growth-ring arcs
@@ -941,58 +1090,84 @@ def _generate_region_stdlib(
         knot_s = along_span * 0.38
         knot_t = grain_span * 0.44
 
+        x_u = [float(x - bx0) + 0.5 for x in range(bx0, bx1)]
+        if not is_vert:
+            x_sin012 = [0.25 * sin(u * 0.12) for u in x_u]
+            x_knot = [(u - knot_s) * 0.18 for u in x_u]
+
         for y in range(by0, by1):
             v = float(y - by0) + 0.5
             row_off = y * width
-            for x in range(bx0, bx1):
+            if not is_vert:
+                t_coord = v
+                t_knot = t_coord - knot_t
+                t_w1 = 0.14 * t_coord * warp_freq
+                t_w2 = 0.08 * t_coord * warp_freq
+            else:
+                s_coord = v
+                s_sin012 = 0.25 * sin(s_coord * 0.12)
+                s_knot = (s_coord - knot_s) * 0.18
+                s_w1 = s_coord * warp_freq
+                s_w2 = s_coord * warp_freq * 2.1
+
+            for lx, x in enumerate(range(bx0, bx1)):
                 idx = row_off + x
                 mv = mask[idx]
                 if mv == 0:
                     continue
-                rw = 255 if region_mask is None else region_mask[idx]
-                if rw == 0:
-                    continue
+                if has_rm:
+                    rw = region_mask[idx]
+                    if rw == 0:
+                        continue
+                else:
+                    rw = 255
                 o4 = idx * 4
                 a = pixels[o4 + 3]
                 if a == 0:
                     continue
 
-                u = float(x - bx0) + 0.5
+                u = x_u[lx]
                 r0 = pixels[o4]
                 g0 = pixels[o4 + 1]
                 b0 = pixels[o4 + 2]
 
-                s_coord = v if is_vert else u
-                t_coord = u if is_vert else v
+                if not is_vert:
+                    warp = (
+                        1.9 * sin(u * warp_freq + t_w1)
+                        + 0.85 * sin(u * warp_freq * 2.1 - t_w2)
+                    )
+                    ring_d = hypot(x_knot[lx], t_knot)
+                    phase = (t_coord + warp) * grain_freq + 0.28 * ring_d * grain_freq
+                    s_term = x_sin012[lx]
+                else:
+                    t_coord = u
+                    warp = (
+                        1.9 * sin(s_w1 + 0.14 * t_coord * warp_freq)
+                        + 0.85 * sin(s_w2 - 0.08 * t_coord * warp_freq)
+                    )
+                    ring_d = hypot(s_knot, t_coord - knot_t)
+                    phase = (t_coord + warp) * grain_freq + 0.28 * ring_d * grain_freq
+                    s_term = s_sin012
 
-                warp = (
-                    1.9 * sin(s_coord * warp_freq + 0.14 * t_coord * warp_freq)
-                    + 0.85 * sin(s_coord * warp_freq * 2.1 - 0.08 * t_coord * warp_freq)
-                )
-                ring_d = hypot((s_coord - knot_s) * 0.18, t_coord - knot_t)
-                phase = (t_coord + warp) * grain_freq + 0.28 * ring_d * grain_freq
-
-                # Multi-harmonic earlywood/latewood profile + fine porous wood fibers
                 g_val = (
                     0.58 * sin(phase)
                     + 0.27 * sin(2.0 * phase + 0.65)
-                    + 0.15 * sin(4.0 * phase + 0.25 * sin(s_coord * 0.12))
+                    + 0.15 * sin(4.0 * phase + s_term)
                 )
                 luma_delta = (19.5 * g_val) * strength
-                # Preserve warm organic timber hue (slightly richer warm shift in light/dark bands)
                 dr_v = luma_delta * 1.12
                 dg_v = luma_delta * 0.96
                 db_v = luma_delta * 0.78
 
-                w_px = (mv / 255.0) * (rw / 255.0) * (a / 255.0)
-                indices.append(idx)
-                orig_r.append(r0)
-                orig_g.append(g0)
-                orig_b.append(b0)
-                weights.append(w_px)
-                dr_list.append(dr_v)
-                dg_list.append(dg_v)
-                db_list.append(db_v)
+                w_px = 1.0 if (mv == 255 and rw == 255 and a == 255) else ((mv / 255.0) * (rw / 255.0) * (a / 255.0))
+                idx_app(idx)
+                r_app(r0)
+                g_app(g0)
+                b_app(b0)
+                w_app(w_px)
+                dr_app(dr_v)
+                dg_app(dg_v)
+                db_app(db_v)
 
     elif kind == "metal":
         # Brushed anisotropic sheen + crisp angled specular highlight rib + beveled rim glint
@@ -1000,43 +1175,57 @@ def _generate_region_stdlib(
         inv_bh = 2.0 / float(max(1, bh))
         brush_k = _TWO_PI / (max(4.0, min(8.0, eff_min_dim / 20.0)) * scale)
 
+        x_u = [float(x - bx0) + 0.5 for x in range(bx0, bx1)]
+        x_nx = [u * inv_bw - 1.0 for u in x_u]
+        x_edge = [1.0 - abs(nx) for nx in x_nx]
+
         for y in range(by0, by1):
             v = float(y - by0) + 0.5
             ny = v * inv_bh - 1.0
-            abs_ny = abs(ny)
+            y_edge = 1.0 - abs(ny)
+            ny_diag = 0.67 * ny
+            ny_bev = -0.72 * ny
+            vb1 = v * brush_k
+            vb2 = v * brush_k * 2.1
             row_off = y * width
-            for x in range(bx0, bx1):
+            for lx, x in enumerate(range(bx0, bx1)):
                 idx = row_off + x
                 mv = mask[idx]
                 if mv == 0:
                     continue
-                rw = 255 if region_mask is None else region_mask[idx]
-                if rw == 0:
-                    continue
+                if has_rm:
+                    rw = region_mask[idx]
+                    if rw == 0:
+                        continue
+                else:
+                    rw = 255
                 o4 = idx * 4
                 a = pixels[o4 + 3]
                 if a == 0:
                     continue
 
-                u = float(x - bx0) + 0.5
-                nx = u * inv_bw - 1.0
+                u = x_u[lx]
+                nx = x_nx[lx]
                 r0 = pixels[o4]
                 g0 = pixels[o4 + 1]
                 b0 = pixels[o4 + 2]
 
-                # Crisp diagonal specular highlight rib + secondary bounce + metallic trough
-                diag = 0.74 * nx + 0.67 * ny
-                spec_primary = exp(-(((diag + 0.26) / 0.14) ** 2))
-                spec_secondary = exp(-(((diag - 0.44) / 0.18) ** 2))
-                spec_trough = exp(-(((diag - 0.08) / 0.22) ** 2))
+                diag = 0.74 * nx + ny_diag
+                t1 = (diag + 0.26) / 0.14
+                t2 = (diag - 0.44) / 0.18
+                t3 = (diag - 0.08) / 0.22
+                spec_primary = exp(-(t1 * t1))
+                spec_secondary = exp(-(t2 * t2))
+                spec_trough = exp(-(t3 * t3))
 
-                # Subtle beveled rim specular highlight along perimeter
-                edge_d = min(1.0 - abs(nx), 1.0 - abs_ny)
-                rim_env = exp(-((edge_d / 0.07) ** 2))
-                bevel_dir = max(-1.0, min(1.0, -0.72 * nx - 0.72 * ny))
+                xe = x_edge[lx]
+                edge_d = xe if xe < y_edge else y_edge
+                te = edge_d / 0.07
+                rim_env = exp(-(te * te))
+                bd = -0.72 * nx + ny_bev
+                bevel_dir = -1.0 if bd < -1.0 else (1.0 if bd > 1.0 else bd)
 
-                # Fine brushed anisotropic micro-streaks
-                brush = 0.6 * sin(v * brush_k + 0.05 * u) + 0.4 * sin(v * brush_k * 2.1 - 0.03 * u)
+                brush = 0.6 * sin(vb1 + 0.05 * u) + 0.4 * sin(vb2 - 0.03 * u)
 
                 luma_delta = (
                     24.5 * spec_primary
@@ -1045,20 +1234,19 @@ def _generate_region_stdlib(
                     + 20.0 * rim_env * bevel_dir
                     + 4.5 * brush
                 ) * strength
-                # Slight cool metallic glint on specular peaks
                 dr_v = luma_delta * 0.96
                 dg_v = luma_delta * 1.00
                 db_v = luma_delta * 1.05
 
-                w_px = (mv / 255.0) * (rw / 255.0) * (a / 255.0)
-                indices.append(idx)
-                orig_r.append(r0)
-                orig_g.append(g0)
-                orig_b.append(b0)
-                weights.append(w_px)
-                dr_list.append(dr_v)
-                dg_list.append(dg_v)
-                db_list.append(db_v)
+                w_px = 1.0 if (mv == 255 and rw == 255 and a == 255) else ((mv / 255.0) * (rw / 255.0) * (a / 255.0))
+                idx_app(idx)
+                r_app(r0)
+                g_app(g0)
+                b_app(b0)
+                w_app(w_px)
+                dr_app(dr_v)
+                dg_app(dg_v)
+                db_app(db_v)
 
     if not indices:
         return [], [], [], [], (0.0, 0.0, 0.0)
@@ -1721,16 +1909,37 @@ def apply_material_texture_prior_with_report(
             )
             continue
 
+        r_lut = _LUMA_R_LUT
+        g_lut = _LUMA_G_LUT
+        b_lut = _LUMA_B_LUT
+        lumas_op: list[float] = []
+        lumas_any: list[float] = []
+        op_app = lumas_op.append
+        any_app = lumas_any.append
         for k in range(len(idxs)):
-            o4 = idxs[k] * 4
-            out_buf[o4] = nr_list[k]
-            out_buf[o4 + 1] = ng_list[k]
-            out_buf[o4 + 2] = nb_list[k]
+            idx = idxs[k]
+            o4 = idx * 4
+            nr = nr_list[k]
+            ng = ng_list[k]
+            nb = nb_list[k]
+            out_buf[o4] = nr
+            out_buf[o4 + 1] = ng
+            out_buf[o4 + 2] = nb
             # Alpha byte out_buf[o4 + 3] is strictly untouched!
+            yv = r_lut[nr] + g_lut[ng] + b_lut[nb]
+            if alpha_bytes[idx] == 255:
+                op_app(yv)
+            elif not lumas_op:
+                any_app(yv)
         any_applied = True
-        luma_after, _ = _compute_region_luma_std_stdlib(
-            bytes(out_buf), rec.mask_weights, rm_bytes, total_pixels
-        )
+        vals_after = lumas_op if lumas_op else lumas_any
+        n_after = len(vals_after)
+        if n_after < 2:
+            luma_after = 0.0
+        else:
+            mean_ya = sum(vals_after) / float(n_after)
+            var_a = sum((v - mean_ya) * (v - mean_ya) for v in vals_after) / float(n_after)
+            luma_after = math.sqrt(var_a) if var_a > 0.0 else 0.0
         entries.append(
             MaterialTexturePriorEntry(
                 material_id=rec.material_id,
