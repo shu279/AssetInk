@@ -901,10 +901,10 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
     );
     assert.ok(dockRef, '#dock-tab-reference image icon tab must exist');
 
-    // Starts on essentials tab (Paint & Palette: Object Palette above Brush & Fill, no Layers or Global Prompts)
+    // Starts on essentials tab (Palette: Object Palette above Brush & Fill, no Layers or Global Prompts)
     assert.equal(app.getStudioTab(), 'essentials');
     assert.equal(sidebarEl.getAttribute('data-studio-tab'), 'essentials');
-    assert.equal(headerTitle.textContent, 'Paint & Palette');
+    assert.equal(headerTitle.textContent, 'Palette');
 
     // Switching tabs updates attribute, header title, and keeps all slots mounted
     dockLayers.click();
@@ -1081,7 +1081,7 @@ test('Circular ? help button links to English white-theme web/help.html and pane
   assert.match(helpHtml, /--bg-surface:\s*#ffffff\b/i);
   assert.match(helpHtml, /href="\.\/index\.html"/);
   assert.equal(jpRe.test(helpHtml), false, 'web/help.html must be 100% English');
-  for (const topic of ['Move / Transform', 'Eraser', 'Paint Bucket', 'Rectangular Marquee', 'Paint &amp; Palette Tab', 'Server Tab', 'Global Prompt Tab', 'Style Reference', 'Alt+Backspace', 'Delete', 'Ctrl+D', 'Pen Pressure Size', 'Renaming a material', 'Works Offline', '.assetink.json', 'Direct Export']) {
+  for (const topic of ['Move / Transform', 'Eraser', 'Paint Bucket', 'Rectangular Marquee', 'Palette Tab', 'Server Tab', 'Global Prompt Tab', 'Style Reference', 'Alt+Backspace', 'Delete', 'Ctrl+D', 'Pen Pressure Size', 'Renaming a material', 'Works Offline', '.assetink.json', 'Direct Export']) {
     assert.ok(helpHtml.includes(topic), `web/help.html must document "${topic}"`);
   }
   assert.equal(helpHtml.includes('Canvas Focus Mode'), false, 'web/help.html must not document removed Canvas Focus Mode');
@@ -1167,7 +1167,7 @@ test('Global Prompt tab mounts #global-prompt-panel above #editor-ref-panel with
       // NOT inside #palette-panel-slot or #generation-panel-slot
       assert.ok(globalPromptPanel, '#global-prompt-panel must exist');
       assert.ok(refPanel, '#editor-ref-panel must exist');
-      assert.equal(paletteSlot.querySelector('#global-prompt-panel'), null, 'Global Style Prompts moved out of Paint & Palette');
+      assert.equal(paletteSlot.querySelector('#global-prompt-panel'), null, 'Global Style Prompts moved out of Palette');
       assert.ok(refSlot.querySelector('#global-prompt-panel'), '#global-prompt-panel must be mounted inside #reference-panel-slot');
       assert.ok(refSlot.querySelector('#editor-ref-panel'), '#editor-ref-panel must be mounted inside #reference-panel-slot');
       assert.ok(

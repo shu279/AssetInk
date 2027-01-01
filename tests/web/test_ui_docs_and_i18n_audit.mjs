@@ -690,7 +690,7 @@ test('web/help.html documents current main tools, Studio tabs, Generation Streng
     'Move / Transform',
     'Selection Delete',
     // Studio tabs
-    'Paint &amp; Palette',
+    '<strong>Palette Tab</strong>',
     'Layers',
     'Global Prompt',
     'Server',
