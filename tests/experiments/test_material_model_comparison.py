@@ -8,12 +8,14 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 from experiments.compare_material_models import (
     CONTRAST_PAIRS,
@@ -21,6 +23,7 @@ from experiments.compare_material_models import (
     DEFAULT_SEEDS,
     DEFAULT_TRACKS,
     DiffusersMaterialModelBackend,
+    GenerationCallResult,
     MODEL_CANDIDATES,
     MODEL_CANDIDATES_BY_ID,
     ModelComparisonConfig,
@@ -778,6 +781,400 @@ class TestEndToEndCliAndBackends(unittest.TestCase):
         )
         self.assertIs(observed_vaes[-1][1], full_vae_sentinel)
         backend.unload_candidate()
+
+    def test_split_latency_by_fixture_kind_and_all_tracks_in_manifest_and_summary(self) -> None:
+        class _BimodalLatencyBackend(CpuSyntheticModelBackend):
+            def __init__(self) -> None:
+                super().__init__(mode_name="dry_run")
+                self._counters: dict[tuple[str, str, str, str], int] = {}
+
+            def generate_case(self, candidate: dict, case, *, track: str, mode: str, seed: int, reference_image):
+                base_res = super().generate_case(
+                    candidate,
+                    case,
+                    track=track,
+                    mode=mode,
+                    seed=seed,
+                    reference_image=reference_image,
+                )
+                key = (candidate["candidate_id"], track, mode, case.layout)
+                idx = self._counters.get(key, 0)
+                self._counters[key] = idx + 1
+                track_offset = {"jp_only": 0.0, "en_equivalent": 10.0, "with_reference": 20.0}[track]
+                cand_offset = {
+                    "sdxl_baseline": 0.0,
+                    "sdxl_tuned": 30.0,
+                    "flux1_schnell": 50.0,
+                }.get(candidate["candidate_id"], 0.0)
+                mode_base = 100.0 if mode == "preview" else 200.0
+                mult = 1.0 if case.layout == "single" else 3.0
+                # Distinct deterministic latencies: single (~100-180ms) vs adjacent_3mat (~300-750ms)
+                gpu_ms = round((mode_base + cand_offset + track_offset) * mult + (idx % 5), 3)
+                return GenerationCallResult(
+                    image=base_res.image,
+                    gpu_ms=gpu_ms,
+                    wall_ms=gpu_ms,
+                    peak_vram_allocated_mib=None,
+                    peak_vram_reserved_mib=None,
+                    timing_method=base_res.timing_method,
+                    effective_steps=base_res.effective_steps,
+                )
+
+        cfg = ModelComparisonConfig(
+            output_dir=self.tmp_dir / "bimodal_runs",
+            run_id="i78-bimodal",
+            candidates=("sdxl_baseline", "sdxl_tuned", "flux1_schnell"),
+            tracks=("jp_only", "en_equivalent", "with_reference"),
+            modes=("preview", "finish"),
+            layouts=("single", "adjacent_3mat"),
+            seeds=(42, 101, 202),
+            size=48,
+            backend="dry-run",
+            save_contact_sheets=False,
+        )
+        code, manifest, _ = run_material_model_comparison(cfg, backend_override=_BimodalLatencyBackend())
+        self.assertEqual(code, EXIT_OK)
+        summary_text = Path(manifest["artifacts"]["summary_md"]).read_text(encoding="utf-8")
+
+        # Verify split single vs adjacent_3mat stats across ALL evaluated tracks and modes
+        for cid in ("sdxl_baseline", "sdxl_tuned"):
+            for track in ("jp_only", "en_equivalent", "with_reference"):
+                for mode in ("preview", "finish"):
+                    mrec = manifest["candidates"][cid]["tracks"][track]["modes"][mode]
+                    wstats = mrec["warm_latency_stats"]
+                    self.assertEqual(wstats["count"], 33)
+                    by_kind = wstats["by_fixture_kind"]
+                    self.assertEqual(list(by_kind.keys()), ["single", "adjacent_3mat"])
+
+                    single_s = by_kind["single"]
+                    adj_s = by_kind["adjacent_3mat"]
+                    self.assertEqual(single_s["count"], 18)
+                    self.assertEqual(single_s["passes_per_case"], 1)
+                    self.assertEqual(adj_s["count"], 15)
+                    self.assertEqual(adj_s["passes_per_case"], 3)
+
+                    # Bimodal separation: adjacent_3mat median is ~3x single median; p95 of single stays < adj median
+                    self.assertLess(single_s["p95_gpu_ms"], adj_s["median_gpu_ms"])
+                    self.assertGreater(adj_s["median_gpu_ms"], single_s["median_gpu_ms"] * 2.5)
+                    # Pooled p95 was previously polluted by adjacent_3mat while pooled median reflected single
+                    self.assertAlmostEqual(wstats["p95_gpu_ms"], adj_s["p95_gpu_ms"], delta=5.0)
+                    self.assertLess(wstats["median_gpu_ms"], single_s["p95_gpu_ms"] + 5.0)
+
+                    # Every case record records explicit layout and passes_per_case
+                    self.assertTrue(all("layout" in c and "passes_per_case" in c for c in mrec["cases"]))
+
+                    # Summary §1.2 prints BOTH single and adjacent_3mat Med / p95 for EVERY track & mode
+                    expected_row_prefix = f"| `{cid}` | `{track}` | `{mode}` | `ok` |"
+                    self.assertIn(expected_row_prefix, summary_text)
+                    expected_split_cols = (
+                        f"| {single_s['median_gpu_ms']:.2f} / {single_s['p95_gpu_ms']:.2f} "
+                        f"| {adj_s['median_gpu_ms']:.2f} / {adj_s['p95_gpu_ms']:.2f} |"
+                    )
+                    self.assertIn(expected_split_cols, summary_text)
+
+                    # Tuning delta records per-fixture-kind median deltas for every track:mode
+                    if cid == "sdxl_tuned":
+                        delta_entry = manifest["comparison_deltas"]["tuned_sdxl_vs_baseline"][f"{track}:{mode}"]
+                        kind_deltas = delta_entry["warm_median_gpu_ms_delta_by_fixture_kind"]
+                        self.assertIn("single", kind_deltas)
+                        self.assertIn("adjacent_3mat", kind_deltas)
+                        self.assertGreater(kind_deltas["adjacent_3mat"], kind_deltas["single"] * 2.0)
+
+        # Unsupported track renders skipped_unsupported cleanly in §1.2
+        self.assertIn("| `flux1_schnell` | `with_reference` | all | `skipped_unsupported` |", summary_text)
+
+        # Single-layout-only run populates only "single" and marks adjacent_3mat N/A in summary.md
+        single_only_cfg = ModelComparisonConfig(
+            output_dir=self.tmp_dir / "single_only_runs",
+            run_id="i78-single-only",
+            candidates=("sdxl_baseline",),
+            tracks=("jp_only", "en_equivalent"),
+            modes=("preview",),
+            layouts=("single",),
+            seeds=(42,),
+            size=48,
+            backend="dry-run",
+            save_contact_sheets=False,
+        )
+        code2, manifest2, _ = run_material_model_comparison(single_only_cfg)
+        self.assertEqual(code2, EXIT_OK)
+        wstats2 = manifest2["candidates"]["sdxl_baseline"]["tracks"]["en_equivalent"]["modes"]["preview"][
+            "warm_latency_stats"
+        ]
+        self.assertEqual(list(wstats2["by_fixture_kind"].keys()), ["single"])
+        summary2 = Path(manifest2["artifacts"]["summary_md"]).read_text(encoding="utf-8")
+        self.assertIn("| `sdxl_baseline` | `en_equivalent` | `preview` | `ok` |", summary2)
+        self.assertIn("| N/A |", summary2)
+
+    def test_dry_run_leaves_model_and_auxiliary_revisions_none_even_with_local_hf_cache(self) -> None:
+        hub_dir = self.tmp_dir / "fake_hf_hub_dry_run"
+        for repo_folder, sha in (
+            ("models--cagliostrolab--animagine-xl-4.0", "1111111111111111111111111111111111111111"),
+            ("models--latent-consistency--lcm-lora-sdxl", "2222222222222222222222222222222222222222"),
+            ("models--madebyollin--taesdxl", "3333333333333333333333333333333333333333"),
+        ):
+            refs_dir = hub_dir / repo_folder / "refs"
+            refs_dir.mkdir(parents=True)
+            (refs_dir / "main").write_text(sha + "\n", encoding="utf-8")
+
+        cfg = ModelComparisonConfig(
+            output_dir=self.tmp_dir / "dryrun_rev",
+            run_id="i78-dryrun-rev",
+            candidates=("sdxl_baseline", "animagine_xl_4"),
+            tracks=("jp_only",),
+            modes=("preview",),
+            layouts=("single",),
+            seeds=(42,),
+            size=48,
+            backend="dry-run",
+            save_contact_sheets=False,
+        )
+        with mock.patch.dict(os.environ, {"HF_HUB_CACHE": str(hub_dir)}, clear=False):
+            code, manifest, _ = run_material_model_comparison(cfg)
+        self.assertEqual(code, EXIT_OK)
+        self.assertFalse(manifest["real_gpu_verified"])
+
+        # CPU dry-run must keep runtime model_revision & resolved_revision strictly None (never read cache)
+        for cid in ("sdxl_baseline", "animagine_xl_4"):
+            crec = manifest["candidates"][cid]
+            self.assertIsNone(crec["model_revision"])
+            self.assertIsNone(crec["model_metadata"]["model_revision"])
+            self.assertIsNone(crec["model_metadata"]["resolved_revision"])
+            for role in ("lcm_lora", "taesdxl"):
+                self.assertFalse(crec["auxiliary_model_revisions"][role]["used"])
+                self.assertIsNone(crec["auxiliary_model_revisions"][role]["model_revision"])
+
+        # Static catalog requested_revision is preserved accurately
+        self.assertEqual(
+            manifest["candidates"]["sdxl_baseline"]["model_metadata"]["requested_revision"],
+            SDXL_VERIFIED_REVISION,
+        )
+        self.assertIsNone(
+            manifest["candidates"]["animagine_xl_4"]["model_metadata"]["requested_revision"]
+        )
+        # Top-level auxiliary_model_revisions stays unused / None on CPU dry-run
+        self.assertFalse(manifest["auxiliary_model_revisions"]["lcm_lora"]["used"])
+        self.assertIsNone(manifest["auxiliary_model_revisions"]["lcm_lora"]["model_revision"])
+        self.assertFalse(manifest["auxiliary_model_revisions"]["taesdxl"]["used"])
+        self.assertIsNone(manifest["auxiliary_model_revisions"]["taesdxl"]["model_revision"])
+
+    def test_diffusers_resolves_community_model_and_auxiliary_revisions_from_hf_cache(self) -> None:
+        animagine_sha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+        lcm_lora_sha = "b2c3d4e5f60718293a4b5c6d7e8f901234567890"
+        taesdxl_sha = "c3d4e5f60718293a4b5c6d7e8f901234567890ab"
+        ip_adapter_sha = "d4e5f60718293a4b5c6d7e8f901234567890abcd"
+
+        hub_dir = self.tmp_dir / "fake_hf_hub_gpu"
+        # animagine_xl_4: snapshot directory only (no refs/main, no pipe._commit_hash)
+        anim_snap = hub_dir / "models--cagliostrolab--animagine-xl-4.0" / "snapshots" / animagine_sha
+        anim_snap.mkdir(parents=True)
+        (anim_snap / "model_index.json").write_text("{}", encoding="utf-8")
+        # lcm-lora-sdxl: refs/main
+        lcm_refs = hub_dir / "models--latent-consistency--lcm-lora-sdxl" / "refs"
+        lcm_refs.mkdir(parents=True)
+        (lcm_refs / "main").write_text(lcm_lora_sha + "\n", encoding="utf-8")
+        # taesdxl: snapshot directory only
+        tae_snap = hub_dir / "models--madebyollin--taesdxl" / "snapshots" / taesdxl_sha
+        tae_snap.mkdir(parents=True)
+        (tae_snap / "config.json").write_text("{}", encoding="utf-8")
+        # ip-adapter: refs/main
+        ip_refs = hub_dir / "models--h94--IP-Adapter" / "refs"
+        ip_refs.mkdir(parents=True)
+        (ip_refs / "main").write_text(ip_adapter_sha + "\n", encoding="utf-8")
+
+        class _FakeEvent:
+            def __init__(self, enable_timing: bool = True) -> None:
+                pass
+
+            def record(self) -> None:
+                pass
+
+            def elapsed_time(self, other: _FakeEvent) -> float:
+                return 31.5
+
+        class _FakeGenerator:
+            def __init__(self, device: str = "cuda") -> None:
+                pass
+
+            def manual_seed(self, seed: int) -> _FakeGenerator:
+                return self
+
+        fake_cuda = types.SimpleNamespace(
+            is_available=lambda: True,
+            get_device_name=lambda idx: "NVIDIA A100-SXM4-40GB",
+            reset_peak_memory_stats=lambda idx: None,
+            Event=_FakeEvent,
+            synchronize=lambda idx: None,
+            max_memory_allocated=lambda idx: 8 * 1024 * 1024 * 1024,
+            max_memory_reserved=lambda idx: 9 * 1024 * 1024 * 1024,
+            empty_cache=lambda: None,
+        )
+        fake_torch = types.SimpleNamespace(
+            cuda=fake_cuda,
+            bfloat16="bf16_dtype",
+            float16="fp16_dtype",
+            float32="fp32_dtype",
+            Generator=_FakeGenerator,
+            inference_mode=lambda: nullcontext(),
+        )
+
+        class _FakePilImg:
+            def __init__(self, size: tuple[int, int], raw: bytes) -> None:
+                self.size = size
+                self._raw = raw
+
+            def convert(self, mode: str) -> _FakePilImg:
+                return self
+
+            def resize(self, size: tuple[int, int]) -> _FakePilImg:
+                return self
+
+            def tobytes(self) -> bytes:
+                return self._raw
+
+        fake_pil = types.SimpleNamespace(frombytes=lambda mode, size, data: _FakePilImg(size, data))
+
+        class _FakeSdxlPipeNoCommit:
+            _commit_hash = None  # Simulate Diffusers pipeline without _commit_hash on community models
+
+            def __init__(self, model_id: str) -> None:
+                self.model_id = model_id
+                self.vae = object()
+                self.scheduler = types.SimpleNamespace(config={"num_train_timesteps": 1000})
+
+            @classmethod
+            def from_pretrained(cls, model_id: str, **kwargs):
+                return cls(model_id)
+
+            def to(self, **kwargs):
+                return self
+
+            def load_lora_weights(self, repo_id: str, **kwargs) -> None:
+                pass
+
+            def enable_lora(self) -> None:
+                pass
+
+            def disable_lora(self) -> None:
+                pass
+
+            def load_ip_adapter(self, repo_id: str, **kwargs) -> None:
+                pass
+
+            def set_ip_adapter_scale(self, scale) -> None:
+                pass
+
+            def unload_ip_adapter(self) -> None:
+                pass
+
+            def __call__(self, **kwargs):
+                img = kwargs["image"]
+                return types.SimpleNamespace(images=[img])
+
+        class _FakeTinyVaeNoCommit:
+            _commit_hash = None
+
+            @classmethod
+            def from_pretrained(cls, repo_id: str, **kwargs):
+                return cls()
+
+            def to(self, **kwargs):
+                return self
+
+        fake_diffusers = types.SimpleNamespace(
+            StableDiffusionXLImg2ImgPipeline=_FakeSdxlPipeNoCommit,
+            AutoPipelineForImage2Image=_FakeSdxlPipeNoCommit,
+            AutoencoderTiny=_FakeTinyVaeNoCommit,
+            LCMScheduler=types.SimpleNamespace(from_config=lambda cfg: types.SimpleNamespace(config=cfg)),
+            DPMSolverMultistepScheduler=types.SimpleNamespace(
+                from_config=lambda cfg: types.SimpleNamespace(config=cfg)
+            ),
+            EulerAncestralDiscreteScheduler=types.SimpleNamespace(
+                from_config=lambda cfg: types.SimpleNamespace(config=cfg)
+            ),
+            EulerDiscreteScheduler=types.SimpleNamespace(
+                from_config=lambda cfg: types.SimpleNamespace(config=cfg)
+            ),
+        )
+
+        backend = DiffusersMaterialModelBackend(
+            device="cuda",
+            dtype="bf16",
+            cache_dir=hub_dir,
+            torch_module=fake_torch,
+            diffusers_module=fake_diffusers,
+            pil_image_module=fake_pil,
+        )
+        cfg = ModelComparisonConfig(
+            output_dir=self.tmp_dir / "gpu_rev_mock",
+            run_id="mock-a100-rev",
+            candidates=("sdxl_baseline", "animagine_xl_4"),
+            tracks=("jp_only", "with_reference"),
+            modes=("preview", "finish"),
+            layouts=("single", "adjacent_3mat"),
+            seeds=(42,),
+            size=48,
+            backend="diffusers",
+            device="cuda",
+            dtype="bf16",
+            save_contact_sheets=False,
+        )
+        code, manifest, _ = run_material_model_comparison(cfg, backend_override=backend)
+        self.assertEqual(code, EXIT_OK)
+        self.assertTrue(manifest["real_gpu_verified"])
+
+        # Community model animagine_xl_4 resolves exact 40-char snapshot SHA cleanly into manifest & blind_key
+        anim_rec = manifest["candidates"]["animagine_xl_4"]
+        self.assertEqual(anim_rec["model_revision"], animagine_sha)
+        self.assertEqual(anim_rec["model_metadata"]["model_revision"], animagine_sha)
+        self.assertEqual(anim_rec["model_metadata"]["resolved_revision"], animagine_sha)
+        self.assertIsNone(anim_rec["model_metadata"]["requested_revision"])
+
+        base_rec = manifest["candidates"]["sdxl_baseline"]
+        self.assertEqual(base_rec["model_revision"], SDXL_VERIFIED_REVISION)
+        self.assertEqual(base_rec["model_metadata"]["model_revision"], SDXL_VERIFIED_REVISION)
+        self.assertEqual(base_rec["model_metadata"]["resolved_revision"], SDXL_VERIFIED_REVISION)
+
+        blind_key = json.loads(Path(manifest["blind_key_path"]).read_text(encoding="utf-8"))
+        anim_bid = blind_key["candidate_to_blind"]["animagine_xl_4"]
+        self.assertEqual(blind_key["blind_to_candidate"][anim_bid]["model_revision"], animagine_sha)
+
+        # Per-candidate auxiliary model provenance
+        self.assertTrue(base_rec["auxiliary_model_revisions"]["lcm_lora"]["used"])
+        self.assertEqual(base_rec["auxiliary_model_revisions"]["lcm_lora"]["model_revision"], lcm_lora_sha)
+        self.assertTrue(base_rec["auxiliary_model_revisions"]["taesdxl"]["used"])
+        self.assertEqual(base_rec["auxiliary_model_revisions"]["taesdxl"]["model_revision"], taesdxl_sha)
+        self.assertTrue(base_rec["auxiliary_model_revisions"]["ip_adapter"]["used"])
+        self.assertEqual(base_rec["auxiliary_model_revisions"]["ip_adapter"]["model_revision"], ip_adapter_sha)
+
+        self.assertTrue(anim_rec["auxiliary_model_revisions"]["lcm_lora"]["used"])
+        self.assertEqual(anim_rec["auxiliary_model_revisions"]["lcm_lora"]["model_revision"], lcm_lora_sha)
+        self.assertFalse(anim_rec["auxiliary_model_revisions"]["taesdxl"]["used"])
+        self.assertIsNone(anim_rec["auxiliary_model_revisions"]["taesdxl"]["model_revision"])
+
+        # Top-level aggregated auxiliary_model_revisions in manifest.json
+        top_aux = manifest["auxiliary_model_revisions"]
+        self.assertEqual(top_aux["lcm_lora"]["repo_id"], "latent-consistency/lcm-lora-sdxl")
+        self.assertTrue(top_aux["lcm_lora"]["used"])
+        self.assertEqual(top_aux["lcm_lora"]["used_by_candidates"], ["sdxl_baseline", "animagine_xl_4"])
+        self.assertEqual(top_aux["lcm_lora"]["model_revision"], lcm_lora_sha)
+
+        self.assertEqual(top_aux["taesdxl"]["repo_id"], "madebyollin/taesdxl")
+        self.assertTrue(top_aux["taesdxl"]["used"])
+        self.assertEqual(top_aux["taesdxl"]["used_by_candidates"], ["sdxl_baseline"])
+        self.assertEqual(top_aux["taesdxl"]["model_revision"], taesdxl_sha)
+
+        self.assertEqual(top_aux["ip_adapter"]["repo_id"], "h94/IP-Adapter")
+        self.assertTrue(top_aux["ip_adapter"]["used"])
+        self.assertEqual(top_aux["ip_adapter"]["model_revision"], ip_adapter_sha)
+
+        # Summary markdown includes resolved SHAs and Auxiliary Model Revisions table
+        summary_text = Path(manifest["artifacts"]["summary_md"]).read_text(encoding="utf-8")
+        self.assertIn("Auxiliary Model Revisions", summary_text)
+        self.assertIn(animagine_sha, summary_text)
+        self.assertIn(lcm_lora_sha, summary_text)
+        self.assertIn(taesdxl_sha, summary_text)
+        self.assertIn(ip_adapter_sha, summary_text)
 
 
 if __name__ == "__main__":

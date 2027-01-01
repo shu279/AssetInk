@@ -34,7 +34,9 @@ import hashlib
 import json
 import math
 from operator import sub
+import os
 from pathlib import Path
+import re
 import shlex
 import sys
 import time
@@ -43,7 +45,7 @@ from typing import Any, Protocol, Sequence
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from experiments.hf_revision import resolve_hf_commit_hash
+from experiments.hf_revision import is_commit_sha, resolve_hf_commit_hash
 from experiments.png_utils import (
     RgbaImage,
     apply_alpha_to_rgb,
@@ -92,6 +94,125 @@ DEFAULT_TINY_VAE_REPO = "madebyollin/taesdxl"
 DEFAULT_IP_ADAPTER_REPO = "h94/IP-Adapter"
 DEFAULT_IP_ADAPTER_SUBFOLDER = "sdxl_models"
 DEFAULT_IP_ADAPTER_WEIGHT = "ip-adapter_sdxl.bin"
+
+AUXILIARY_MODEL_REPOS: tuple[tuple[str, str], ...] = (
+    ("lcm_lora", DEFAULT_LCM_LORA_REPO),
+    ("taesdxl", DEFAULT_TINY_VAE_REPO),
+    ("ip_adapter", DEFAULT_IP_ADAPTER_REPO),
+)
+_SNAPSHOT_SHA_PATH_RE = re.compile(r"(?:^|[\\/])snapshots[\\/]([0-9a-fA-F]{40})(?:[\\/]|$)")
+
+
+def _empty_auxiliary_model_revisions() -> dict[str, dict[str, Any]]:
+    return {
+        role: {
+            "repo_id": repo_id,
+            "used": False,
+            "model_revision": None,
+        }
+        for role, repo_id in AUXILIARY_MODEL_REPOS
+    }
+
+
+def _extract_sha_from_loaded_component(obj: Any) -> str | None:
+    """Inspect a loaded Diffusers/Transformers subcomponent for an embedded commit SHA."""
+    if obj is None:
+        return None
+    raw = getattr(obj, "_commit_hash", None)
+    if is_commit_sha(raw):
+        return raw.strip()
+    cfg = getattr(obj, "config", None)
+    if isinstance(cfg, dict):
+        cfg_hash = cfg.get("_commit_hash")
+        if is_commit_sha(cfg_hash):
+            return cfg_hash.strip()
+        name_or_path = cfg.get("_name_or_path")
+    elif cfg is not None:
+        cfg_hash = getattr(cfg, "_commit_hash", None)
+        if is_commit_sha(cfg_hash):
+            return cfg_hash.strip()
+        name_or_path = getattr(cfg, "_name_or_path", None)
+    else:
+        name_or_path = None
+    for candidate_path in (name_or_path, getattr(obj, "_name_or_path", None)):
+        if isinstance(candidate_path, (str, os.PathLike)):
+            match = _SNAPSHOT_SHA_PATH_RE.search(os.fspath(candidate_path))
+            if match:
+                return match.group(1)
+    return None
+
+
+def _resolve_loaded_repo_revision(
+    repo_id: str,
+    *,
+    requested_revision: str | None = None,
+    loaded_obj: Any = None,
+    cache_dir: str | Path | None = None,
+) -> str | None:
+    """Resolve the exact HF commit SHA for a loaded Diffusers model/aux repo offline."""
+    resolved = resolve_hf_commit_hash(
+        repo_id,
+        requested_revision=requested_revision,
+        pipe=loaded_obj,
+        cache_dir=cache_dir,
+    )
+    if is_commit_sha(resolved):
+        return resolved
+
+    # Inspect additional pipeline components (e.g. vae/scheduler/components) before fallback lookups
+    if loaded_obj is not None:
+        extra_components: list[Any] = []
+        for attr in ("vae", "scheduler", "tokenizer", "tokenizer_2"):
+            comp = getattr(loaded_obj, attr, None)
+            if comp is not None:
+                extra_components.append(comp)
+        comp_map = getattr(loaded_obj, "components", None)
+        if isinstance(comp_map, dict):
+            extra_components.extend(v for v in comp_map.values() if v is not None)
+        for comp in extra_components:
+            comp_rev = _extract_sha_from_loaded_component(comp)
+            if is_commit_sha(comp_rev):
+                return comp_rev
+
+    # If a non-SHA branch/tag (e.g. "main") came from pipe metadata, try resolving it from cache
+    lookup_rev = resolved if (resolved and not is_commit_sha(resolved)) else requested_revision
+    if resolved and not is_commit_sha(resolved):
+        from_cache = resolve_hf_commit_hash(
+            repo_id,
+            requested_revision=lookup_rev,
+            pipe=None,
+            cache_dir=cache_dir,
+        )
+        if is_commit_sha(from_cache):
+            return from_cache
+
+    # Check alternate HF hub cache locations (huggingface_hub.constants.HF_HUB_CACHE, XDG_CACHE_HOME)
+    if cache_dir is None:
+        alt_dirs: list[Path] = []
+        try:
+            from huggingface_hub import constants as hf_constants  # type: ignore[import-not-found]
+
+            hub_const = getattr(hf_constants, "HF_HUB_CACHE", None)
+            if hub_const:
+                alt_dirs.append(Path(hub_const))
+        except Exception:
+            pass
+        xdg_cache = os.environ.get("XDG_CACHE_HOME")
+        if xdg_cache:
+            alt_dirs.append(Path(xdg_cache) / "huggingface" / "hub")
+        for alt_dir in alt_dirs:
+            alt_rev = resolve_hf_commit_hash(
+                repo_id,
+                requested_revision=lookup_rev,
+                pipe=None,
+                cache_dir=alt_dir,
+            )
+            if is_commit_sha(alt_rev):
+                return alt_rev
+            if resolved is None and alt_rev:
+                resolved = alt_rev
+
+    return resolved
 
 REQUIRED_CANDIDATE_KEYS: tuple[str, ...] = (
     "candidate_id",
@@ -1577,7 +1698,7 @@ class CpuSyntheticModelBackend:
                 "NOT real GPU model quality, latency, or VRAM measurements."
             ),
             pipeline_class=f"Cpu{mode_tag}MaterialModelPipeline({candidate['pipeline_family']})",
-            resolved_revision=candidate.get("model_revision") or f"{self._mode_name}-unverified",
+            resolved_revision=None,
             cold_model_load_ms=load_ms,
             gpu={
                 "available": False,
@@ -1661,6 +1782,9 @@ class CpuSyntheticModelBackend:
             effective_steps=eff_steps,
         )
 
+    def get_auxiliary_model_revisions(self) -> dict[str, dict[str, Any]]:
+        return _empty_auxiliary_model_revisions()
+
     def unload_candidate(self) -> None:
         return None
 
@@ -1674,6 +1798,7 @@ class DiffusersMaterialModelBackend:
         device: str = "cuda",
         dtype: str = "bf16",
         local_files_only: bool = False,
+        cache_dir: str | Path | None = None,
         torch_module: Any | None = None,
         diffusers_module: Any | None = None,
         pil_image_module: Any | None = None,
@@ -1692,6 +1817,7 @@ class DiffusersMaterialModelBackend:
         self._device = device
         self._dtype_name = dtype
         self._local_files_only = local_files_only
+        self._cache_dir = Path(cache_dir) if cache_dir is not None else None
         self._torch = torch_module
         self._diffusers = diffusers_module
         self._pil_image = pil_image_module
@@ -1701,6 +1827,7 @@ class DiffusersMaterialModelBackend:
         self._lcm_lora_loaded: bool = False
         self._full_vae: Any | None = None
         self._tiny_vae: Any | None = None
+        self._auxiliary_revisions: dict[str, dict[str, Any]] = _empty_auxiliary_model_revisions()
 
     def _import_deps(self) -> tuple[Any, Any, Any]:
         torch_mod = self._torch
@@ -1827,10 +1954,12 @@ class DiffusersMaterialModelBackend:
 
         self._pipe = pipe
         self._loaded_candidate_id = candidate["candidate_id"]
-        resolved_rev = resolve_hf_commit_hash(
+        self._auxiliary_revisions = _empty_auxiliary_model_revisions()
+        resolved_rev = _resolve_loaded_repo_revision(
             candidate["model_id"],
             requested_revision=candidate.get("model_revision"),
-            pipe=pipe,
+            loaded_obj=pipe,
+            cache_dir=self._cache_dir,
         )
         return CandidateLoadInfo(
             execution_mode="gpu_diffusers",
@@ -1846,6 +1975,30 @@ class DiffusersMaterialModelBackend:
                 "driver_version": _query_nvidia_driver_version(),
             },
         )
+
+    def _record_auxiliary_revision(
+        self,
+        role: str,
+        repo_id: str,
+        *,
+        loaded_obj: Any = None,
+    ) -> None:
+        entry = self._auxiliary_revisions.setdefault(
+            role,
+            {"repo_id": repo_id, "used": False, "model_revision": None},
+        )
+        entry["repo_id"] = repo_id
+        entry["used"] = True
+        if entry.get("model_revision") is None:
+            entry["model_revision"] = _resolve_loaded_repo_revision(
+                repo_id,
+                requested_revision=None,
+                loaded_obj=loaded_obj,
+                cache_dir=self._cache_dir,
+            )
+
+    def get_auxiliary_model_revisions(self) -> dict[str, dict[str, Any]]:
+        return {role: dict(info) for role, info in self._auxiliary_revisions.items()}
 
     def _configure_sdxl_mode(self, diffusers_mod: Any, candidate: dict[str, Any], mode: str) -> None:
         """Apply mode-specific scheduler and LCM-LoRA toggle on SDXL pipelines when available."""
@@ -1873,6 +2026,7 @@ class DiffusersMaterialModelBackend:
             if not self._lcm_lora_loaded:
                 self._pipe.load_lora_weights(DEFAULT_LCM_LORA_REPO, adapter_name="lcm")
                 self._lcm_lora_loaded = True
+                self._record_auxiliary_revision("lcm_lora", DEFAULT_LCM_LORA_REPO)
             if hasattr(self._pipe, "enable_lora"):
                 self._pipe.enable_lora()
         elif not want_lora and self._lcm_lora_loaded and hasattr(self._pipe, "disable_lora"):
@@ -1893,6 +2047,7 @@ class DiffusersMaterialModelBackend:
                     if hasattr(tiny, "to"):
                         tiny = tiny.to(device=self._device, dtype=self._torch_dtype)
                     self._tiny_vae = tiny
+                    self._record_auxiliary_revision("taesdxl", DEFAULT_TINY_VAE_REPO, loaded_obj=tiny)
                 if self._tiny_vae is not None:
                     self._pipe.vae = self._tiny_vae
             elif self._full_vae is not None:
@@ -1937,6 +2092,7 @@ class DiffusersMaterialModelBackend:
                         subfolder=DEFAULT_IP_ADAPTER_SUBFOLDER,
                         weight_name=DEFAULT_IP_ADAPTER_WEIGHT,
                     )
+                    self._record_auxiliary_revision("ip_adapter", DEFAULT_IP_ADAPTER_REPO)
                     if hasattr(self._pipe, "set_ip_adapter_scale"):
                         self._pipe.set_ip_adapter_scale({"up": {"block_0": [0.0, 0.8, 0.0]}})
                     if self._torch_dtype is not None and hasattr(self._pipe, "to"):
@@ -2077,6 +2233,7 @@ class DiffusersMaterialModelBackend:
             self._lcm_lora_loaded = False
             self._full_vae = None
             self._tiny_vae = None
+            self._auxiliary_revisions = _empty_auxiliary_model_revisions()
             gc.collect()
             if self._torch is not None and getattr(self._torch, "cuda", None) is not None:
                 if self._torch.cuda.is_available():
@@ -2252,6 +2409,18 @@ def _mean_pairwise_l1(images: Sequence[RgbaImage], region: MaterialMaskRegion) -
     return _mean(diffs)
 
 
+def _compute_latency_stats(values_ms: Sequence[float]) -> dict[str, Any]:
+    """Compute count/median/p95/mean latency stats for a list of millisecond durations."""
+    sorted_vals = sorted(float(v) for v in values_ms)
+    return {
+        "count": len(sorted_vals),
+        "values_ms": [round(float(v), 3) for v in values_ms],
+        "median_gpu_ms": round(compute_percentile(sorted_vals, 50.0), 3) if sorted_vals else 0.0,
+        "p95_gpu_ms": round(compute_percentile(sorted_vals, 95.0), 3) if sorted_vals else 0.0,
+        "mean_gpu_ms": round(sum(sorted_vals) / float(len(sorted_vals)), 3) if sorted_vals else 0.0,
+    }
+
+
 def _summarize_mode_track(
     *,
     suite: MaterialBenchmarkSuite,
@@ -2262,6 +2431,8 @@ def _summarize_mode_track(
     invariants_list: Sequence[dict[str, int]],
     case_records: list[dict[str, Any]],
     seeds: Sequence[int],
+    warm_gpu_ms_by_layout: dict[str, Sequence[float]] | None = None,
+    passes_by_layout: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Compute contrast, multi-seed variance, bleed, stroke stability, and latency stats."""
     same_color_contrasts: dict[str, dict[str, Any]] = {}
@@ -2372,13 +2543,38 @@ def _summarize_mode_track(
     all_detail_delta = [v["detail_energy_delta_mean"] for v in same_color_contrasts.values()]
     all_seed_var = [v["seed_pairwise_l1_mean"] for v in same_color_contrasts.values()]
 
-    sorted_warm = sorted(float(v) for v in warm_gpu_ms)
+    layout_values: dict[str, list[float]] = {}
+    layout_passes: dict[str, int] = dict(passes_by_layout or {})
+    if warm_gpu_ms_by_layout is not None:
+        for kind, vals in warm_gpu_ms_by_layout.items():
+            if vals:
+                layout_values[kind] = [float(v) for v in vals]
+    else:
+        for rec in case_records:
+            kind = rec.get("layout")
+            if not kind and rec.get("case_id"):
+                try:
+                    kind = suite.get_case(str(rec["case_id"])).layout
+                except KeyError:
+                    kind = None
+            if kind:
+                layout_values.setdefault(str(kind), []).append(float(rec["gpu_ms"]))
+                if str(kind) not in layout_passes and "passes_per_case" in rec:
+                    layout_passes[str(kind)] = int(rec["passes_per_case"])
+
+    ordered_kinds = [k for k in VALID_LAYOUTS if k in layout_values] + sorted(
+        k for k in layout_values if k not in VALID_LAYOUTS
+    )
+    by_fixture_kind: dict[str, dict[str, Any]] = {}
+    for kind in ordered_kinds:
+        by_fixture_kind[kind] = {
+            "passes_per_case": layout_passes.get(kind, 1 if kind == "single" else 3),
+            **_compute_latency_stats(layout_values[kind]),
+        }
+
     warm_stats = {
-        "count": len(sorted_warm),
-        "values_ms": [round(v, 3) for v in warm_gpu_ms],
-        "median_gpu_ms": round(compute_percentile(sorted_warm, 50.0), 3) if sorted_warm else 0.0,
-        "p95_gpu_ms": round(compute_percentile(sorted_warm, 95.0), 3) if sorted_warm else 0.0,
-        "mean_gpu_ms": round(sum(sorted_warm) / float(len(sorted_warm)), 3) if sorted_warm else 0.0,
+        **_compute_latency_stats(warm_gpu_ms),
+        "by_fixture_kind": by_fixture_kind,
     }
 
     invariants_summary = {
@@ -2434,6 +2630,15 @@ def _compute_comparison_deltas(
         r_agg = ref["aggregate_metrics"]
         t_vram = target.get("peak_vram_allocated_mib")
         r_vram = ref.get("peak_vram_allocated_mib")
+        t_by_kind = (target.get("warm_latency_stats") or {}).get("by_fixture_kind") or {}
+        r_by_kind = (ref.get("warm_latency_stats") or {}).get("by_fixture_kind") or {}
+        kind_deltas: dict[str, float] = {}
+        for kind in VALID_LAYOUTS:
+            if kind in t_by_kind and kind in r_by_kind:
+                kind_deltas[kind] = round(
+                    t_by_kind[kind]["median_gpu_ms"] - r_by_kind[kind]["median_gpu_ms"],
+                    3,
+                )
         return {
             "contrast_l1_delta": round(t_agg["mean_contrast_l1"] - r_agg["mean_contrast_l1"], 4),
             "detail_energy_delta_diff": round(
@@ -2444,6 +2649,7 @@ def _compute_comparison_deltas(
                 - ref["warm_latency_stats"]["median_gpu_ms"],
                 3,
             ),
+            "warm_median_gpu_ms_delta_by_fixture_kind": kind_deltas,
             "peak_vram_mib_delta": (
                 round(t_vram - r_vram, 2)
                 if (t_vram is not None and r_vram is not None)
@@ -2481,6 +2687,18 @@ def _fmt_opt(val: float | None, suffix: str = "") -> str:
     return f"{val:.2f}{suffix}"
 
 
+def _fmt_med_p95(stats: dict[str, Any] | None) -> str:
+    if not stats or not stats.get("count"):
+        return "N/A"
+    return f"{stats['median_gpu_ms']:.2f} / {stats['p95_gpu_ms']:.2f}"
+
+
+def _fmt_signed_opt(val: float | None, digits: int = 3) -> str:
+    if val is None:
+        return "—"
+    return f"{val:+.{digits}f}"
+
+
 def _render_summary_md(manifest: dict[str, Any]) -> str:
     """Render concise Markdown summary separating cold/warm latency, VRAM, tracks, and deltas."""
     lines: list[str] = []
@@ -2493,6 +2711,7 @@ def _render_summary_md(manifest: dict[str, Any]) -> str:
     lines.append(f"- Seeds: `{manifest['config']['seeds']}`")
     lines.append(f"- Tracks: `{', '.join(manifest['config']['tracks'])}`")
     lines.append(f"- Modes: `{', '.join(manifest['config']['modes'])}`")
+    lines.append(f"- Layouts: `{', '.join(manifest['config']['layouts'])}`")
     lines.append(f"- Blind key: `{manifest['blind_key_path']}` (keep closed during visual scoring)")
     lines.append("")
     if not manifest["real_gpu_verified"]:
@@ -2503,47 +2722,97 @@ def _render_summary_md(manifest: dict[str, Any]) -> str:
         )
         lines.append("")
 
-    # 1. Cold-load vs Warm-inference Latency & Peak VRAM Table
+    # 1. Cold-load vs Warm-inference Latency & Peak VRAM Tables
     lines.append("## 1. Cold Load vs Warm Inference Latency & Peak VRAM")
     lines.append("")
+    lines.append("### 1.1 Candidate Cold Load, First Inference, Provenance & Peak VRAM")
+    lines.append("")
     lines.append(
-        "| Candidate | Blind ID | License | Min VRAM (GB) | Cold Load (ms) | First Infer (ms) | "
-        "Preview Warm Med / p95 (ms) | Finish Warm Med / p95 (ms) | Peak VRAM (MiB) |"
+        "| Candidate | Blind ID | Status | Model Revision | License | Min VRAM (GB) | "
+        "Cold Load (ms) | First Infer (ms) | Peak VRAM Alloc / Res (MiB) |"
     )
-    lines.append("| --- | --- | --- | ---: | ---: | ---: | --- | --- | ---: |")
+    lines.append("| --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: |")
     for cid, rec in manifest["candidates"].items():
         meta = rec["model_metadata"]
         bid = rec["blind_id"]
+        rev = rec.get("model_revision")
+        if rev is None:
+            rev = meta.get("resolved_revision")
+        rev_str = f"`{rev}`" if rev else "`null`"
+        alloc = rec.get("peak_vram_allocated_mib")
+        res = rec.get("peak_vram_reserved_mib")
+        vram_str = "N/A (CPU)" if (alloc is None and res is None) else f"{_fmt_opt(alloc)} / {_fmt_opt(res)}"
+        if rec.get("status") != "ok":
+            err = rec.get("error") or {}
+            err_code = err.get("error_code", "FAILED")
+            status_str = f"`failed` (`{err_code}`)"
+        else:
+            status_str = "`ok`"
+        lines.append(
+            f"| `{cid}` | `{bid}` | {status_str} | {rev_str} | {meta['license']} | "
+            f"{meta['min_vram_gb']:.1f} | {rec['cold_model_load_ms']:.2f} | "
+            f"{rec['first_inference_ms']:.2f} | {vram_str} |"
+        )
+    lines.append("")
+
+    lines.append("### 1.2 Warm Inference Latency by Track, Mode & Fixture Kind (`single` 1-pass vs `adjacent_3mat` 3-pass)")
+    lines.append("")
+    lines.append(
+        "> Pooled warm latency mixes 1-pass (`single`) and 3-pass (`adjacent_3mat`) fixtures into a "
+        "bimodal distribution. Compare models using the split `single` and `adjacent_3mat` columns below."
+    )
+    lines.append("")
+    lines.append(
+        "| Candidate | Track | Mode | Status | `single` Med / p95 (ms) | "
+        "`adjacent_3mat` Med / p95 (ms) | Pooled Med / p95 (ms) | Peak VRAM (MiB) |"
+    )
+    lines.append("| --- | --- | --- | --- | --- | --- | --- | ---: |")
+    for cid, rec in manifest["candidates"].items():
         if rec.get("status") != "ok":
             err = rec.get("error") or {}
             err_code = err.get("error_code", "FAILED")
             lines.append(
-                f"| `{cid}` | `{bid}` | {meta['license']} | {meta['min_vram_gb']:.1f} | "
-                f"{rec['cold_model_load_ms']:.2f} | {rec['first_inference_ms']:.2f} | "
-                f"FAILED (`{err_code}`) | FAILED (`{err_code}`) | "
+                f"| `{cid}` | all | all | `failed` (`{err_code}`) | — | — | — | "
                 f"{_fmt_opt(rec.get('peak_vram_allocated_mib'))} |"
             )
             continue
-        primary_track = manifest["config"]["tracks"][0]
-        t_rec = rec.get("tracks", {}).get(primary_track, {})
-        prev_stats = t_rec.get("modes", {}).get("preview", {}).get("warm_latency_stats")
-        fin_stats = t_rec.get("modes", {}).get("finish", {}).get("warm_latency_stats")
-        prev_str = (
-            f"{prev_stats['median_gpu_ms']:.2f} / {prev_stats['p95_gpu_ms']:.2f}"
-            if prev_stats
-            else "N/A"
-        )
-        fin_str = (
-            f"{fin_stats['median_gpu_ms']:.2f} / {fin_stats['p95_gpu_ms']:.2f}"
-            if fin_stats
-            else "N/A"
-        )
-        lines.append(
-            f"| `{cid}` | `{bid}` | {meta['license']} | {meta['min_vram_gb']:.1f} | "
-            f"{rec['cold_model_load_ms']:.2f} | {rec['first_inference_ms']:.2f} | "
-            f"{prev_str} | {fin_str} | {_fmt_opt(rec.get('peak_vram_allocated_mib'))} |"
-        )
+        for track in manifest["config"]["tracks"]:
+            t_rec = rec.get("tracks", {}).get(track)
+            if t_rec is None:
+                lines.append(f"| `{cid}` | `{track}` | all | `not_run` | — | — | — | — |")
+                continue
+            if t_rec.get("status") != "ok":
+                lines.append(f"| `{cid}` | `{track}` | all | `{t_rec['status']}` | — | — | — | — |")
+                continue
+            for mode in manifest["config"]["modes"]:
+                m_rec = t_rec.get("modes", {}).get(mode)
+                if m_rec is None:
+                    lines.append(f"| `{cid}` | `{track}` | `{mode}` | `not_run` | — | — | — | — |")
+                    continue
+                wstats = m_rec.get("warm_latency_stats") or {}
+                by_kind = wstats.get("by_fixture_kind") or {}
+                lines.append(
+                    f"| `{cid}` | `{track}` | `{mode}` | `ok` | "
+                    f"{_fmt_med_p95(by_kind.get('single'))} | "
+                    f"{_fmt_med_p95(by_kind.get('adjacent_3mat'))} | "
+                    f"{_fmt_med_p95(wstats)} | "
+                    f"{_fmt_opt(m_rec.get('peak_vram_allocated_mib'))} |"
+                )
     lines.append("")
+
+    aux_revs = manifest.get("auxiliary_model_revisions") or {}
+    if aux_revs:
+        lines.append("### 1.3 Auxiliary Model Revisions")
+        lines.append("")
+        lines.append("| Role | Repo ID | Used | Used By Candidates | Resolved Revision |")
+        lines.append("| --- | --- | --- | --- | --- |")
+        for role, aux in aux_revs.items():
+            used_by = ", ".join(f"`{c}`" for c in aux.get("used_by_candidates", [])) or "—"
+            aux_rev = f"`{aux['model_revision']}`" if aux.get("model_revision") else "`null`"
+            lines.append(
+                f"| `{role}` | `{aux['repo_id']}` | `{aux['used']}` | {used_by} | {aux_rev} |"
+            )
+        lines.append("")
 
     # 2. Strictly Separated Track Results
     lines.append("## 2. Results by Conditioning Track (Strictly Separated)")
@@ -2615,14 +2884,17 @@ def _render_summary_md(manifest: dict[str, Any]) -> str:
     lines.append("")
     if deltas["tuned_sdxl_vs_baseline"]:
         lines.append(
-            "| Track:Mode | Contrast L1 Delta | Detail Energy Delta Diff | Warm Median GPU ms Delta | Peak VRAM MiB Delta |"
+            "| Track:Mode | Contrast L1 Delta | Detail Energy Delta Diff | "
+            "`single` Med ms Delta | `adjacent_3mat` Med ms Delta | Peak VRAM MiB Delta |"
         )
-        lines.append("| --- | ---: | ---: | ---: | ---: |")
+        lines.append("| --- | ---: | ---: | ---: | ---: | ---: |")
         for key, item in deltas["tuned_sdxl_vs_baseline"].items():
+            by_kind_d = item.get("warm_median_gpu_ms_delta_by_fixture_kind") or {}
             lines.append(
                 f"| `{key}` | {item['contrast_l1_delta']:+.4f} | "
                 f"{item['detail_energy_delta_diff']:+.4f} | "
-                f"{item['warm_median_gpu_ms_delta']:+.3f} | "
+                f"{_fmt_signed_opt(by_kind_d.get('single'))} | "
+                f"{_fmt_signed_opt(by_kind_d.get('adjacent_3mat'))} | "
                 f"{_fmt_opt(item['peak_vram_mib_delta'])} |"
             )
     else:
@@ -2634,9 +2906,9 @@ def _render_summary_md(manifest: dict[str, Any]) -> str:
     if deltas["alternatives_vs_baseline_and_tuned"]:
         lines.append(
             "| Candidate | Track:Mode | Contrast L1 vs Baseline | Contrast L1 vs Tuned SDXL | "
-            "Detail Delta vs Tuned SDXL | Warm Med ms vs Tuned SDXL |"
+            "Detail Delta vs Tuned SDXL | `single` Med ms vs Tuned | `adjacent_3mat` Med ms vs Tuned |"
         )
-        lines.append("| --- | --- | ---: | ---: | ---: | ---: |")
+        lines.append("| --- | --- | ---: | ---: | ---: | ---: | ---: |")
         for cid, per_key in deltas["alternatives_vs_baseline_and_tuned"].items():
             for key, pair_d in per_key.items():
                 vs_b = pair_d["vs_sdxl_baseline"]
@@ -2644,8 +2916,12 @@ def _render_summary_md(manifest: dict[str, Any]) -> str:
                 b_l1 = f"{vs_b['contrast_l1_delta']:+.4f}" if vs_b else "—"
                 t_l1 = f"{vs_t['contrast_l1_delta']:+.4f}" if vs_t else "—"
                 t_de = f"{vs_t['detail_energy_delta_diff']:+.4f}" if vs_t else "—"
-                t_ms = f"{vs_t['warm_median_gpu_ms_delta']:+.3f}" if vs_t else "—"
-                lines.append(f"| `{cid}` | `{key}` | {b_l1} | {t_l1} | {t_de} | {t_ms} |")
+                t_kind = (vs_t.get("warm_median_gpu_ms_delta_by_fixture_kind") or {}) if vs_t else {}
+                t_single = _fmt_signed_opt(t_kind.get("single"))
+                t_adj = _fmt_signed_opt(t_kind.get("adjacent_3mat"))
+                lines.append(
+                    f"| `{cid}` | `{key}` | {b_l1} | {t_l1} | {t_de} | {t_single} | {t_adj} |"
+                )
     else:
         lines.append("_No alternative models evaluated alongside baseline/tuned SDXL in this run._")
     lines.append("")
@@ -2841,6 +3117,15 @@ def run_material_model_comparison(
     disclaimer: str | None = None
     gpu_info: dict[str, Any] = {}
     had_failures = False
+    blind_key_updated = False
+
+    def _snapshot_backend_aux() -> dict[str, dict[str, Any]]:
+        getter = getattr(backend, "get_auxiliary_model_revisions", None)
+        if callable(getter):
+            raw = getter()
+            if isinstance(raw, dict):
+                return {role: dict(info) for role, info in raw.items()}
+        return _empty_auxiliary_model_revisions()
 
     for cid in cfg.candidates:
         spec = get_model_candidate(cid)
@@ -2856,7 +3141,14 @@ def run_material_model_comparison(
                 "blind_id": blind_id,
                 "status": "failed",
                 "error": exc.to_dict(),
-                "model_metadata": spec,
+                "model_revision": None,
+                "model_metadata": {
+                    **spec,
+                    "requested_revision": spec.get("model_revision"),
+                    "model_revision": None,
+                    "resolved_revision": None,
+                },
+                "auxiliary_model_revisions": _empty_auxiliary_model_revisions(),
                 "cold_model_load_ms": 0.0,
                 "first_inference_ms": 0.0,
                 "peak_vram_allocated_mib": None,
@@ -2869,11 +3161,16 @@ def run_material_model_comparison(
         real_gpu_verified = load_info.real_gpu_verified
         disclaimer = load_info.disclaimer
         gpu_info = load_info.gpu
+        if load_info.resolved_revision is not None:
+            if blind_key["blind_to_candidate"][blind_id].get("model_revision") != load_info.resolved_revision:
+                blind_key["blind_to_candidate"][blind_id]["model_revision"] = load_info.resolved_revision
+                blind_key_updated = True
 
         first_inference_ms: float | None = None
         cand_peak_alloc: float | None = None
         cand_peak_res: float | None = None
         tracks_out: dict[str, Any] = {}
+        cand_aux_revisions = _empty_auxiliary_model_revisions()
 
         try:
             # Explicit cold first-inference warmup so every recorded track/mode call is strictly warm
@@ -2912,6 +3209,8 @@ def run_material_model_comparison(
                 for mode in cfg.modes:
                     outputs_by_case_seed: dict[str, dict[int, RgbaImage]] = {}
                     warm_gpu_ms: list[float] = []
+                    warm_gpu_ms_by_layout: dict[str, list[float]] = {}
+                    passes_by_layout: dict[str, int] = {}
                     invariants_list: list[dict[str, int]] = []
                     case_records: list[dict[str, Any]] = []
                     mode_peak_alloc: float | None = None
@@ -2919,6 +3218,7 @@ def run_material_model_comparison(
 
                     for case in suite.cases:
                         outputs_by_case_seed[case.case_id] = {}
+                        passes_by_layout[case.layout] = len(case.regions)
                         for seed in cfg.seeds:
                             call_res = backend.generate_case(
                                 spec,
@@ -2936,6 +3236,7 @@ def run_material_model_comparison(
                             invariants_list.append(inv)
                             outputs_by_case_seed[case.case_id][seed] = call_res.image
                             warm_gpu_ms.append(call_res.gpu_ms)
+                            warm_gpu_ms_by_layout.setdefault(case.layout, []).append(call_res.gpu_ms)
 
                             if call_res.peak_vram_allocated_mib is not None:
                                 mode_peak_alloc = max(
@@ -2969,6 +3270,8 @@ def run_material_model_comparison(
                             case_records.append(
                                 {
                                     "case_id": case.case_id,
+                                    "layout": case.layout,
+                                    "passes_per_case": len(case.regions),
                                     "seed": seed,
                                     "blinded_output_path": str(out_rel),
                                     "output_sha256": sha256_file(out_abs),
@@ -2991,6 +3294,8 @@ def run_material_model_comparison(
                         suite=suite,
                         outputs_by_case_seed=outputs_by_case_seed,
                         warm_gpu_ms=warm_gpu_ms,
+                        warm_gpu_ms_by_layout=warm_gpu_ms_by_layout,
+                        passes_by_layout=passes_by_layout,
                         peak_alloc_mib=mode_peak_alloc,
                         peak_res_mib=mode_peak_res,
                         invariants_list=invariants_list,
@@ -3003,7 +3308,9 @@ def run_material_model_comparison(
                     "skip_reason": None,
                     "modes": modes_out,
                 }
+            cand_aux_revisions = _snapshot_backend_aux()
         except BaselineError as exc:
+            cand_aux_revisions = _snapshot_backend_aux()
             if not cfg.continue_on_error:
                 raise
             had_failures = True
@@ -3012,11 +3319,15 @@ def run_material_model_comparison(
                 "blind_id": blind_id,
                 "status": "failed",
                 "error": exc.to_dict(),
+                "model_revision": load_info.resolved_revision,
                 "model_metadata": {
                     **spec,
+                    "requested_revision": spec.get("model_revision"),
+                    "model_revision": load_info.resolved_revision,
                     "resolved_revision": load_info.resolved_revision,
                     "pipeline_class": load_info.pipeline_class,
                 },
+                "auxiliary_model_revisions": cand_aux_revisions,
                 "cold_model_load_ms": load_info.cold_model_load_ms,
                 "first_inference_ms": first_inference_ms if first_inference_ms is not None else 0.0,
                 "peak_vram_allocated_mib": cand_peak_alloc,
@@ -3031,17 +3342,54 @@ def run_material_model_comparison(
             "candidate_id": cid,
             "blind_id": blind_id,
             "status": "ok",
+            "model_revision": load_info.resolved_revision,
             "model_metadata": {
                 **spec,
+                "requested_revision": spec.get("model_revision"),
+                "model_revision": load_info.resolved_revision,
                 "resolved_revision": load_info.resolved_revision,
                 "pipeline_class": load_info.pipeline_class,
             },
+            "auxiliary_model_revisions": cand_aux_revisions,
             "cold_model_load_ms": load_info.cold_model_load_ms,
             "first_inference_ms": first_inference_ms if first_inference_ms is not None else 0.0,
             "peak_vram_allocated_mib": cand_peak_alloc,
             "peak_vram_reserved_mib": cand_peak_res,
             "tracks": tracks_out,
         }
+
+    if blind_key_updated:
+        blind_key_path.write_text(
+            json.dumps(blind_key, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+    # Aggregate auxiliary HF repo provenance across all evaluated candidates
+    auxiliary_model_revisions: dict[str, dict[str, Any]] = {
+        role: {
+            "repo_id": repo_id,
+            "used": False,
+            "used_by_candidates": [],
+            "model_revision": None,
+        }
+        for role, repo_id in AUXILIARY_MODEL_REPOS
+    }
+    for cid, crec in candidates_results.items():
+        for role, aux in (crec.get("auxiliary_model_revisions") or {}).items():
+            agg_entry = auxiliary_model_revisions.setdefault(
+                role,
+                {
+                    "repo_id": aux.get("repo_id", ""),
+                    "used": False,
+                    "used_by_candidates": [],
+                    "model_revision": None,
+                },
+            )
+            if aux.get("used"):
+                agg_entry["used"] = True
+                agg_entry["used_by_candidates"].append(cid)
+            if agg_entry["model_revision"] is None and aux.get("model_revision") is not None:
+                agg_entry["model_revision"] = aux["model_revision"]
 
     # Build blinded contact sheets (ordered strictly by blind_id: candidate_A, candidate_B, ...)
     contact_sheet_paths: dict[str, str] = {}
@@ -3113,6 +3461,7 @@ def run_material_model_comparison(
         },
         "fixtures": fixture_manifest,
         "model_catalog": [get_model_candidate(c) for c in cfg.candidates],
+        "auxiliary_model_revisions": auxiliary_model_revisions,
         "blind_key_path": str(blind_key_path),
         "candidates": candidates_results,
         "comparison_deltas": deltas,
