@@ -86,6 +86,9 @@ from server.inference.material_reference import (
     prepare_material_reference_isolation_guard,
     resolve_regional_references,
 )
+from server.inference.material_texture_prior import (
+    apply_material_texture_prior_with_report,
+)
 from server.inference.presets import LoadedPresets, load_inference_presets
 from server.inference.preview_accel import (
     PromptEmbedCache,
@@ -539,6 +542,7 @@ class DiffusersInferenceEngine:
         preload_ip_adapter: bool = False,
         ip_adapter_embed_cache_max_entries: int = DEFAULT_IP_ADAPTER_EMBED_CACHE_MAX_ENTRIES,
         ip_adapter_embed_cache_max_bytes: int = DEFAULT_IP_ADAPTER_EMBED_CACHE_MAX_BYTES,
+        enable_texture_prior: bool = True,
     ) -> None:
         self._config = config or InferenceEngineConfig(backend="diffusers", device="cuda")
         if self._config.scheduler is not None and self._config.scheduler not in VALID_SCHEDULERS:
@@ -596,6 +600,9 @@ class DiffusersInferenceEngine:
         self._preload_ip_adapter = bool(
             preload_ip_adapter or getattr(self._config, "preload_ip_adapter", False)
         )
+        self._enable_texture_prior = bool(
+            enable_texture_prior and getattr(self._config, "enable_texture_prior", True)
+        )
         self._ip_adapter_mgr = ResidentIpAdapterManager(
             max_entries=ip_adapter_embed_cache_max_entries,
             max_bytes=ip_adapter_embed_cache_max_bytes,
@@ -609,6 +616,10 @@ class DiffusersInferenceEngine:
     @property
     def preload_ip_adapter(self) -> bool:
         return self._preload_ip_adapter
+
+    @property
+    def enable_texture_prior(self) -> bool:
+        return self._enable_texture_prior
 
     @property
     def ip_adapter_load_count(self) -> int:
@@ -1138,6 +1149,21 @@ class DiffusersInferenceEngine:
         mode_preset = self._presets.finish if req.mode == "finish" else self._presets.preview
         is_refine = self._config.silhouette_mode == "refine"
 
+        texture_prior_applied = False
+        texture_prior_materials: dict[str, str] = {}
+        sketch_for_img2img = req.image
+        if self._enable_texture_prior and req.materials:
+            tp_res = apply_material_texture_prior_with_report(
+                req.image,
+                req.materials,
+                region_mask_weights=req.region_mask_weights,
+            )
+            sketch_for_img2img = tp_res.image
+            texture_prior_applied = tp_res.applied
+            texture_prior_materials = {
+                e.material_id: e.kind for e in tp_res.entries if e.applied
+            }
+
         sil_pos_cue = ""
         sil_neg_cue = ""
         if is_refine:
@@ -1180,7 +1206,7 @@ class DiffusersInferenceEngine:
                 prioritize_material_prompt=not bool(raw_global),
             )
             rgb_in = prepare_shape_guide_rgb(
-                req.image,
+                sketch_for_img2img,
                 backdrop_rgb,
                 region_mask_weights=req.region_mask_weights,
             )
@@ -1188,7 +1214,7 @@ class DiffusersInferenceEngine:
             backdrop_rgb = self._config.background_rgb
             refinement_margin_px = 0
             plan = build_regional_conditioning_plan(req, silhouette_mode="preserve")
-            rgb_in = composite_rgba_over_rgb(req.image, backdrop_rgb)
+            rgb_in = composite_rgba_over_rgb(sketch_for_img2img, backdrop_rgb)
 
         ref_supported = self._presets.reference_style.method != "disabled"
         scene_cohesion_plan, scene_cohesion_active, scene_cohesion_summary = (
@@ -1459,6 +1485,9 @@ class DiffusersInferenceEngine:
                     "crop_detail_mode": effective_crop_detail_mode,
                     "crop_detail_applied": False,
                     "crop_detail_rois_processed": 0,
+                    "texture_prior_enabled": self._enable_texture_prior,
+                    "texture_prior_applied": texture_prior_applied,
+                    "texture_prior_materials": dict(texture_prior_materials),
                     "synthesis_mode": effective_synthesis_mode,
                     "layout_guided_applied": False,
                     "layout_object_count": 0,
@@ -2283,18 +2312,41 @@ class DiffusersInferenceEngine:
                 max(min_for_one_step, min(0.55, req.settings.strength * 0.75)),
             )
 
+            orig_mat_by_id = {m.id: m for m in req.materials}
+
             def _generate_crop_diffusers(
                 crop_img: RgbaImage,
                 crop_mask: bytes,
                 roi: CropRoiPlan,
                 mat: CropDetailMaterial,
             ) -> bytes:
-                nonlocal total_gpu_ms, total_steps_executed, pass_count
+                nonlocal total_gpu_ms, total_steps_executed, pass_count, texture_prior_applied
                 if cancel_event.is_set():
                     raise JobCancelledError(
                         f"Cancelled before Diffusers crop-detail pass for '{mat.material_id}'"
                     )
-                crop_rgb_in = composite_rgba_over_rgb(crop_img, backdrop_rgb)
+                crop_sketch = crop_img
+                if self._enable_texture_prior:
+                    orig_m = orig_mat_by_id.get(mat.material_id)
+                    crop_tp = apply_material_texture_prior_with_report(
+                        crop_img,
+                        [
+                            {
+                                "id": mat.material_id,
+                                "name": orig_m.name if orig_m is not None else mat.name,
+                                "prompt": orig_m.prompt if orig_m is not None else mat.prompt,
+                                "mask_weights": crop_mask,
+                            }
+                        ],
+                        scale_factor=roi.upscale_factor,
+                    )
+                    crop_sketch = crop_tp.image
+                    if crop_tp.applied:
+                        texture_prior_applied = True
+                        for entry in crop_tp.entries:
+                            if entry.applied:
+                                texture_prior_materials[entry.material_id] = entry.kind
+                crop_rgb_in = composite_rgba_over_rgb(crop_sketch, backdrop_rgb)
                 c_padded, c_pad_w, c_pad_h = pad_rgb_to_multiple(
                     crop_rgb_in, crop_img.width, crop_img.height, 8
                 )
@@ -2456,6 +2508,9 @@ class DiffusersInferenceEngine:
             "crop_detail_mode": effective_crop_detail_mode,
             "crop_detail_applied": crop_detail_applied,
             "crop_detail_rois_processed": crop_detail_rois_processed,
+            "texture_prior_enabled": self._enable_texture_prior,
+            "texture_prior_applied": texture_prior_applied,
+            "texture_prior_materials": dict(texture_prior_materials),
             "synthesis_mode": effective_synthesis_mode,
             "layout_guided_applied": layout_guided_applied,
             "layout_object_count": layout_object_count,
