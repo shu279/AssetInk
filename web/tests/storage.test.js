@@ -953,6 +953,11 @@ const storageTests = [
         );
         assert(!panel.statusEl.classList.contains('is-hidden'), 'save status shown');
         assert(panel.errorBanner.classList.contains('is-hidden'), 'error banner hidden on save');
+        // A browser can still be asking for permission or block the download.
+        const notice = panel.statusEl.textContent;
+        assert(notice.includes(h.downloads[0].filename), 'identify the requested file');
+        assert(!notice.includes('保存しました'), 'download request does not confirm a disk write');
+        assert(notice.includes('ダウンロード履歴'), 'tell the user where to check before closing');
 
         const savedJson = h.downloads[0].jsonText;
 
