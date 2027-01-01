@@ -7,7 +7,7 @@
  * - Displays project cards sorted newest-first with thumbnail, name, and last updated timestamp.
  * - Supports New Project, Open, Rename, Duplicate, Delete (with explicit project-name confirmation
  *   stating exported `.assetink.json` files on disk are preserved), Import `.assetink.json`,
- *   and Export Backup `.assetink.json`.
+ *   and export of saved projects. Unsaved work opens directly from the live canvas.
  * - Displays concise Auto-Save status (`Saving...` / `Saved` / `Save failed`) synced with
  *   `ProjectSessionCoordinator`, never displaying `Saved` on failure, and presenting inline
  *   `Retry` and `Export .assetink.json` backup actions.
@@ -152,7 +152,7 @@ export function describeSaveStatus(state) {
       errorMessage: '',
     };
   }
-  if (isDirty) {
+  if (isDirty || (state?.hasActiveEditorSession && !state.activeProjectId)) {
     return {
       status: SAVE_STATUSES.IDLE,
       cls: 'is-unsaved',
@@ -468,13 +468,6 @@ export function mountProjectMenuView({
 
   // Header Primary Action Buttons
   const actionsWrap = createEl(doc, 'div', { className: 'project-menu-actions' });
-  const btnReturnEditor = createEl(doc, 'button', {
-    id: 'btn-menu-return-editor',
-    className: 'btn',
-    text: 'Return to Editor',
-    attrs: { type: 'button' },
-  });
-
   const inputImportFile = createEl(doc, 'input', {
     id: 'menu-import-file-input',
     className: 'storage-hidden-input',
@@ -492,13 +485,6 @@ export function mountProjectMenuView({
     attrs: { type: 'button' },
   });
 
-  const btnExportBackup = createEl(doc, 'button', {
-    id: 'btn-menu-export-backup',
-    className: 'btn btn-subtle',
-    text: 'Export Backup',
-    attrs: { type: 'button', 'data-tooltip-title': 'Download .assetink.json' },
-  });
-
   const btnNewProject = createEl(doc, 'button', {
     id: 'btn-menu-new-project',
     className: 'btn btn-primary',
@@ -506,10 +492,8 @@ export function mountProjectMenuView({
     attrs: { type: 'button' },
   });
 
-  actionsWrap.appendChild(btnReturnEditor);
   actionsWrap.appendChild(inputImportFile);
   actionsWrap.appendChild(btnImport);
-  actionsWrap.appendChild(btnExportBackup);
   actionsWrap.appendChild(btnNewProject);
 
   headerInner.appendChild(brandWrap);
@@ -614,7 +598,7 @@ export function mountProjectMenuView({
   const cardGrid = createEl(doc, 'div', {
     id: 'project-card-grid',
     className: 'project-card-grid',
-    attrs: { role: 'list', 'aria-label': 'Saved projects' },
+    attrs: { role: 'list', 'aria-label': 'Projects' },
   });
   bodyEl.appendChild(cardGrid);
 
@@ -624,13 +608,7 @@ export function mountProjectMenuView({
     className: 'project-menu-empty',
   });
   emptyState.appendChild(
-    createEl(doc, 'h3', { className: 'project-empty-title', text: 'No saved projects yet' })
-  );
-  emptyState.appendChild(
-    createEl(doc, 'p', {
-      className: 'project-empty-desc',
-      text: 'Create a new project, import a .assetink.json file, or return to the editor.',
-    })
+    createEl(doc, 'h3', { className: 'project-empty-title', text: 'No projects yet' })
   );
   const emptyActions = createEl(doc, 'div', { className: 'project-empty-actions' });
   const btnEmptyNew = createEl(doc, 'button', {
@@ -856,6 +834,8 @@ export function mountProjectMenuView({
 
   // --- Internal State ---
   let cachedProjects = [];
+  let visitedEditor = false;
+  let liveThumbnail;
   let pendingRenameId = null;
   let pendingDeletePrompt = null;
   let gpuTickInterval = null;
@@ -917,9 +897,8 @@ export function mountProjectMenuView({
     const effectiveState =
       typeof resolveSaveState === 'function' ? resolveSaveState(state) : state;
     const desc = describeSaveStatus(effectiveState);
-    const hasSession = Boolean(effectiveState && effectiveState.hasActiveEditorSession);
-    menuSaveBar.classList.toggle('is-hidden', !hasSession);
-    menuSaveBar.className = `menu-save-bar ${desc.cls}${hasSession ? '' : ' is-hidden'}`;
+    const showRecovery = effectiveState?.hasActiveEditorSession && desc.showRecovery;
+    menuSaveBar.className = `menu-save-bar ${desc.cls}${showRecovery ? '' : ' is-hidden'}`;
 
     menuActiveLabel.textContent = effectiveState?.activeProjectName || 'Untitled Project';
 
@@ -933,8 +912,27 @@ export function mountProjectMenuView({
     btnMenuSaveBackup.classList.toggle('is-hidden', !desc.showRecovery);
   }
 
-  function renderProjectCards(projects) {
-    const activeId = coordinator.activeProjectId;
+  function renderProjectCards(stored, state = coordinator.getState()) {
+    if (state.view !== WORKSPACE_VIEWS.MENU) return;
+    const activeId = state.activeProjectId;
+    const hasWork = state.hasActiveEditorSession && (visitedEditor || activeId || state.isDirty);
+    const unsaved = !activeId || state.isDirty;
+    let projects = stored;
+    let live = null;
+    // The editor can be newer than IndexedDB, or accessible even when the library fails.
+    if (hasWork && (unsaved || !stored.some((project) => project.id === activeId))) {
+      // Encode once per visit, not on every GPU status update.
+      if (liveThumbnail === undefined) liveThumbnail = coordinator.captureCurrentThumbnail() || null;
+      live = {
+        id: activeId,
+        name: state.activeProjectName || 'Untitled Project',
+        width: app.layerStore.width,
+        height: app.layerStore.height,
+        layerCount: app.layerStore.getLayers().length,
+        thumbnailDataUrl: liveThumbnail,
+      };
+      projects = [live, ...stored.filter((project) => project.id !== activeId)];
+    }
     cardGrid.innerHTML = '';
 
     const count = projects.length;
@@ -943,7 +941,9 @@ export function mountProjectMenuView({
     cardGrid.classList.toggle('is-hidden', count === 0);
 
     for (const proj of projects) {
-      const isActive = Boolean(activeId && proj.id === activeId);
+      const isLive = proj === live;
+      const isActive = isLive || proj.id === activeId;
+      const isDraft = isLive && unsaved;
       const card = createEl(doc, 'article', {
         className: `project-card${isActive ? ' is-active' : ''}`,
         attrs: {
@@ -958,7 +958,7 @@ export function mountProjectMenuView({
           type: 'button',
           'data-action': 'open',
           'data-project-id': proj.id,
-          'aria-label': `Open ${proj.name}`,
+          'aria-label': `Open ${proj.name}${isDraft ? ', unsaved' : ''}`,
         },
       });
 
@@ -984,8 +984,8 @@ export function mountProjectMenuView({
       if (isActive) {
         thumbBtn.appendChild(
           createEl(doc, 'span', {
-            className: 'project-card-active-badge',
-            text: 'Active',
+            className: `project-card-active-badge${isDraft ? ' is-unsaved' : ''}`,
+            text: isDraft ? 'Unsaved' : 'Active',
           })
         );
       }
@@ -1000,13 +1000,15 @@ export function mountProjectMenuView({
       );
 
       const metaRow = createEl(doc, 'div', { className: 'project-card-meta' });
-      metaRow.appendChild(
-        createEl(doc, 'span', {
-          className: 'project-card-updated',
-          text: formatProjectTimestamp(proj.updatedAt),
-          attrs: { 'data-updated-at': proj.updatedAt || '' },
-        })
-      );
+      if (proj.updatedAt) {
+        metaRow.appendChild(
+          createEl(doc, 'span', {
+            className: 'project-card-updated',
+            text: formatProjectTimestamp(proj.updatedAt),
+            attrs: { 'data-updated-at': proj.updatedAt },
+          })
+        );
+      }
       const layersLabel = proj.layerCount === 1 ? '1 layer' : `${proj.layerCount || 1} layers`;
       metaRow.appendChild(
         createEl(doc, 'span', {
@@ -1022,6 +1024,22 @@ export function mountProjectMenuView({
         text: 'Open',
         attrs: { type: 'button', 'data-action': 'open', 'data-project-id': proj.id },
       });
+      const open = () => {
+        if (isLive) {
+          app.returnToEditor();
+        } else {
+          void handleOpenProject(proj.id);
+        }
+      };
+      btnOpen.addEventListener('click', open);
+      thumbBtn.addEventListener('click', open);
+      cardActions.appendChild(btnOpen);
+      cardBody.appendChild(cardActions);
+      card.appendChild(cardBody);
+      cardGrid.appendChild(card);
+
+      // Storage actions must never target an older snapshot behind an unsaved thumbnail.
+      if (isLive) continue;
       const btnRename = createEl(doc, 'button', {
         className: 'btn btn-xs btn-subtle',
         text: 'Rename',
@@ -1035,7 +1053,13 @@ export function mountProjectMenuView({
       const btnExport = createEl(doc, 'button', {
         className: 'btn btn-xs btn-subtle',
         text: 'Export',
-        attrs: { type: 'button', 'data-action': 'export', 'data-project-id': proj.id },
+        attrs: {
+          type: 'button',
+          'data-action': 'export',
+          'data-project-id': proj.id,
+          'data-tooltip-title': 'Download .assetink.json',
+          'aria-label': `Export ${proj.name} as .assetink.json`,
+        },
       });
       const btnDelete = createEl(doc, 'button', {
         className: 'btn btn-xs btn-subtle project-card-delete-btn',
@@ -1043,18 +1067,11 @@ export function mountProjectMenuView({
         attrs: { type: 'button', 'data-action': 'delete', 'data-project-id': proj.id },
       });
 
-      cardActions.appendChild(btnOpen);
       cardActions.appendChild(btnRename);
       cardActions.appendChild(btnDuplicate);
       cardActions.appendChild(btnExport);
       cardActions.appendChild(btnDelete);
 
-      btnOpen.addEventListener('click', () => {
-        void handleOpenProject(proj.id);
-      });
-      thumbBtn.addEventListener('click', () => {
-        void handleOpenProject(proj.id);
-      });
       btnRename.addEventListener('click', () => {
         openRenameDialog(proj);
       });
@@ -1067,10 +1084,6 @@ export function mountProjectMenuView({
       btnDelete.addEventListener('click', () => {
         void openDeleteDialog(proj.id);
       });
-
-      cardBody.appendChild(cardActions);
-      card.appendChild(cardBody);
-      cardGrid.appendChild(card);
     }
   }
 
@@ -1099,18 +1112,18 @@ export function mountProjectMenuView({
     viewEl.classList.toggle('is-hidden', !isMenuVisible);
     viewEl.setAttribute('aria-hidden', String(!isMenuVisible));
 
-    const canReturn = Boolean(state.hasActiveEditorSession);
-    btnReturnEditor.disabled = !canReturn;
-    btnReturnEditor.classList.toggle('is-hidden', !canReturn);
-    btnExportBackup.disabled = !canReturn;
-    btnExportBackup.classList.toggle('is-hidden', !canReturn);
+    if (!isMenuVisible) {
+      // The app mounts an unused blank canvas underneath the library at startup.
+      visitedEditor = true;
+      liveThumbnail = undefined;
+    }
 
     renderSaveStatus(state);
     renderGpuStatus(state.gpu);
     syncGpuTimer(state);
 
     if (isMenuVisible) {
-      renderProjectCards(cachedProjects);
+      renderProjectCards(cachedProjects, state);
     }
   }
 
@@ -1181,7 +1194,7 @@ export function mountProjectMenuView({
       const msg =
         (res.error && res.error.message) ||
         (res.reason === 'save_failed'
-          ? 'Failed to save current project before switching. Retry or export backup.'
+          ? 'Save failed. Retry or export .assetink.json.'
           : 'Failed to open project.');
       showFeedback(msg, { isError: true });
       return res;
@@ -1299,10 +1312,10 @@ export function mountProjectMenuView({
     try {
       const backup = coordinator.exportActiveProjectBackupJson({ pretty: true });
       downloadProjectJson(backup.jsonText, backup.filename);
-      showFeedback(`Exported backup ${backup.filename}.`);
+      showFeedback(`Exported ${backup.filename}.`);
       return backup;
     } catch (err) {
-      const msg = err && err.message ? err.message : 'Failed to export backup.';
+      const msg = err && err.message ? err.message : 'Failed to export project.';
       showFeedback(msg, { isError: true });
       return { ok: false, error: msg };
     }
@@ -1349,9 +1362,6 @@ export function mountProjectMenuView({
   }
 
   // --- Event Listeners ---
-  const onReturnEditorClick = () => {
-    coordinator.returnToEditor();
-  };
   const onNewProjectClick = () => {
     openNewProjectDialog();
   };
@@ -1419,13 +1429,11 @@ export function mountProjectMenuView({
     closeDialog(deleteDialog);
   };
 
-  btnReturnEditor.addEventListener('click', onReturnEditorClick);
   btnNewProject.addEventListener('click', onNewProjectClick);
   btnEmptyNew.addEventListener('click', onNewProjectClick);
   btnImport.addEventListener('click', onImportClick);
   btnEmptyImport.addEventListener('click', onImportClick);
   inputImportFile.addEventListener('change', onImportChange);
-  btnExportBackup.addEventListener('click', onExportBackupClick);
   btnMenuSaveBackup.addEventListener('click', onExportBackupClick);
   btnMenuSaveRetry.addEventListener('click', onRetrySaveClick);
   btnMenuGpuStop.addEventListener('click', onStopGpuBtnClick);
@@ -1511,13 +1519,11 @@ export function mountProjectMenuView({
       unsubCoordSaved();
       unsubLibrary();
 
-      btnReturnEditor.removeEventListener('click', onReturnEditorClick);
       btnNewProject.removeEventListener('click', onNewProjectClick);
       btnEmptyNew.removeEventListener('click', onNewProjectClick);
       btnImport.removeEventListener('click', onImportClick);
       btnEmptyImport.removeEventListener('click', onImportClick);
       inputImportFile.removeEventListener('change', onImportChange);
-      btnExportBackup.removeEventListener('click', onExportBackupClick);
       btnMenuSaveBackup.removeEventListener('click', onExportBackupClick);
       btnMenuSaveRetry.removeEventListener('click', onRetrySaveClick);
       btnMenuGpuStop.removeEventListener('click', onStopGpuBtnClick);
