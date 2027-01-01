@@ -9,7 +9,7 @@ AssetInk のブラウザ描画画面（`web/`）と画像生成サーバー（�
 - 座標系: 左上を原点 `(0, 0)` とし、右方向に `+x`（`0 <= x < width`）、下方向に `+y`（`0 <= y < height`）を取る。画素 `(x, y)` の中心座標は `(x + 0.5, y + 0.5)` とする。
 - 寸法: `width` と `height` は正の整数ピクセル値とする。画面のズーム、パン、CSS 表示サイズ、`devicePixelRatio` は表示変換のみに使い、送受信する画像の寸法は変更しない。受け付け可能な最小・最大寸法は `GET /capabilities` の `resolution` で通知する（テスト用サーバーの既定値は `64x64`〜`2048x2048`）。
 - 画像形式と透過: 8 bit/ch の RGBA PNG（color type 6、bit depth 8、sRGB）とし、アルファ値はストレートアルファ（非乗算、0〜255）とする。`*_png_base64` フィールドには `data:image/png;base64,` 接頭辞を含めない生の標準 Base64 文字列を入れる。
-- 透明・半透明画素の扱い: 完全透明画素（`A == 0`）は背景とみなし `(0, 0, 0, 0)` に正規化する。半透明画素（`1 <= A <= 254`）は元のアルファ値を維持し、生成応答は入力と同じ `(width, height)` とアルファ値を返す。
+- 透明・半透明画素の扱い: 完全透明画素（`A == 0`）は背景とみなし `(0, 0, 0, 0)` に正規化する。実機 GPU サーバーの既定（`silhouette_mode: "refine"`）では、入力のラフな色塊を形状・配置・配色の参考として輪郭をプロンプトに沿って程よく整え、背景色のデコンタミネーションを施したストレートアルファ 8 bit RGBA PNG を返す（空レイヤー・全面背景・投げ縄内の不透明領域編集は保護し、`region_mask_png_base64` の範囲外は入力と完全一致させる）。テスト用サーバーおよび `--silhouette-mode preserve` では入力のアルファ値をそのまま維持する。いずれのモードでも応答は入力と同じ `(width, height)` を返す。
 - マスク PNG: `materials[].mask_png_base64` と `region_mask_png_base64` は、入力画像 `image_png_base64` と縦横ピクセル数が完全一致していなければならない。標準形式は 8 bit RGBA PNG で、対象内を `(255, 255, 255, 255)`、対象外を `(0, 0, 0, 0)` とする（半透明境界 `(255, 255, 255, m)` および 8 bit グレースケール PNG も受理する）。サーバーは各画素の重み（0〜255）を `round(((R + G + B) / 3) * A / 255)` で算出する。
 - ID と版管理: `layer_id` はレイヤー固有の不変文字列（例: `layer_01`）、`edit_revision` はレイヤーごとの 0 以上の整数版番号（線描画・消去・取り消し・やり直し・手動確定など確定した編集のたびに増加し、プレビュー表示では増やさない）、`request_id` はリクエストごとに一意な ASCII 文字列（`^[A-Za-z0-9._:-]{1,128}$`）とする。
 
@@ -83,7 +83,7 @@ AssetInk のブラウザ描画画面（`web/`）と画像生成サーバー（�
 
 ## `GET /capabilities`
 
-サーバーが対応する生成モード（`preview`・`finish`）とパラメータの既定値・許容範囲を返す。あわせて、解像度制限やネガティブプロンプト・参考画像・マスクの対応状況も通知する。`preview` で高速化モデル（LCM や SD-Turbo など）を使いネガティブプロンプトを反映できない場合、サーバーは `modes.preview.supports_negative_prompt` を `false` に設定する。クライアント画面はその値を見て利用者へ通知できる。
+サーバーが対応する生成モード（`preview`・`finish`）とパラメータの既定値・許容範囲を返す。あわせて、解像度制限やネガティブプロンプト・参考画像・マスク・シルエット整形（`silhouette_mode` / `features.silhouette_refinement`）の対応状況も通知する。`preview` で高速化モデル（LCM や SD-Turbo など）を使いネガティブプロンプトを反映できない場合、サーバーは `modes.preview.supports_negative_prompt` を `false` に設定する。クライアント画面はその値を見て利用者へ通知できる。
 
 ### 応答例（`200 OK`）
 
@@ -258,6 +258,7 @@ AssetInk のブラウザ描画画面（`web/`）と画像生成サーバー（�
     "reference_image_applied": true,
     "region_mask_applied": true,
     "material_ids_applied": ["mat_wood", "mat_metal"],
+    "silhouette_mode": "refine",
     "model_id": "mock-stylizer-v1"
   },
   "timings": {

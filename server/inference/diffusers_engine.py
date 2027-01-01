@@ -31,6 +31,7 @@ from experiments.hf_revision import resolve_hf_commit_hash
 from server.inference.base import (
     VALID_DTYPES,
     VALID_SCHEDULERS,
+    VALID_SILHOUETTE_MODES,
     EngineLoadError,
     EngineRuntimeError,
     GpuOutOfMemoryError,
@@ -58,6 +59,13 @@ from server.inference.preview_accel import (
 from server.inference.regional import (
     build_regional_conditioning_plan,
     composite_regional_rgb,
+)
+from server.inference.silhouette import (
+    analyze_silhouette_context,
+    build_silhouette_refinement_prompts,
+    extract_refined_foreground_alpha,
+    prepare_shape_guide_rgb,
+    select_studio_backdrop_rgb,
 )
 from server.protocol import ApiError, GenerateRequest
 
@@ -122,6 +130,11 @@ class DiffusersInferenceEngine:
             raise EngineLoadError(f"Unsupported scheduler '{self._config.scheduler}'")
         if self._config.dtype not in VALID_DTYPES:
             raise EngineLoadError(f"Unsupported dtype '{self._config.dtype}'")
+        if self._config.silhouette_mode not in VALID_SILHOUETTE_MODES:
+            raise EngineLoadError(
+                f"Unsupported silhouette_mode '{self._config.silhouette_mode}' "
+                f"(expected one of {VALID_SILHOUETTE_MODES})"
+            )
         if self._config.device != "cuda":
             raise GpuPolicyError(
                 f"DiffusersInferenceEngine requires device='cuda' on NVIDIA A100/H100, got '{self._config.device}'. "
@@ -151,6 +164,10 @@ class DiffusersInferenceEngine:
     @property
     def presets(self) -> LoadedPresets:
         return self._presets
+
+    @property
+    def silhouette_mode(self) -> str:
+        return self._config.silhouette_mode
 
     @property
     def load_count(self) -> int:
@@ -504,20 +521,50 @@ class DiffusersInferenceEngine:
         pil_mod = self._pil_image
         pipe = self._pipe
         mode_preset = self._presets.preview if req.mode == "preview" else self._presets.finish
-        plan = build_regional_conditioning_plan(req)
+        is_refine = self._config.silhouette_mode == "refine"
+
+        if is_refine:
+            backdrop_rgb = select_studio_backdrop_rgb(req.image)
+            sil_ctx = analyze_silhouette_context(req.image, req.region_mask_weights)
+            refinement_margin_px = sil_ctx.margin_px
+            base_global = req.global_prompt.strip() or "clean stylized game asset illustration"
+            refined_global, refined_neg = build_silhouette_refinement_prompts(
+                base_global,
+                req.negative_prompt,
+                backdrop_rgb,
+                has_region_mask=req.region_mask_weights is not None,
+                is_interior_only_region=sil_ctx.is_interior_only_region,
+                is_full_bleed=sil_ctx.is_full_bleed,
+            )
+            plan = build_regional_conditioning_plan(
+                req,
+                silhouette_mode="refine",
+                refinement_margin_px=refinement_margin_px,
+                global_prompt_override=refined_global,
+            )
+            rgb_in = prepare_shape_guide_rgb(
+                req.image,
+                backdrop_rgb,
+                region_mask_weights=req.region_mask_weights,
+            )
+        else:
+            backdrop_rgb = self._config.background_rgb
+            refinement_margin_px = 0
+            plan = build_regional_conditioning_plan(req, silhouette_mode="preserve")
+            refined_neg = plan.negative_prompt
+            rgb_in = composite_rgba_over_rgb(req.image, backdrop_rgb)
 
         mode_switched, switch_ms, active_scheduler, lora_active = self._switch_mode(req.mode)
 
         warnings: list[str] = []
         neg_allowed = mode_preset.supports_negative_prompt and req.settings.guidance_scale > 1.0
-        effective_neg = plan.negative_prompt if neg_allowed else None
-        if plan.negative_prompt and not neg_allowed:
+        effective_neg = (refined_neg or None) if neg_allowed else None
+        if req.negative_prompt.strip() and not neg_allowed:
             warnings.append(
                 "negative_prompt cannot be applied under current mode/CFG settings "
                 "(guidance_scale <= 1.0 or mode disables CFG)"
             )
 
-        rgb_in = composite_rgba_over_rgb(req.image, self._config.background_rgb)
         padded_rgb, pad_w, pad_h = pad_rgb_to_multiple(rgb_in, req.image.width, req.image.height, 8)
         pil_input = pil_mod.frombytes("RGB", (pad_w, pad_h), padded_rgb)
 
@@ -792,7 +839,16 @@ class DiffusersInferenceEngine:
             )
             ref_applied = True
 
-        output_image = compose_output_rgba(req.image, cropped_rgb, req.region_mask_weights)
+        if is_refine:
+            output_image = extract_refined_foreground_alpha(
+                req.image,
+                cropped_rgb,
+                backdrop_rgb,
+                region_mask_weights=req.region_mask_weights,
+                margin_px=refinement_margin_px,
+            )
+        else:
+            output_image = compose_output_rgba(req.image, cropped_rgb, req.region_mask_weights)
 
         applied: dict[str, Any] = {
             "mode": req.mode,
@@ -814,7 +870,10 @@ class DiffusersInferenceEngine:
             "timing_method": "cuda_event",
             "model_load_count": self._load_count,
             "lora_load_count": self._lora_load_count,
-            "alpha_preserved": True,
+            "silhouette_mode": self._config.silhouette_mode,
+            "studio_backdrop_rgb": list(backdrop_rgb),
+            "silhouette_margin_px": refinement_margin_px,
+            "alpha_preserved": not is_refine,
             "negative_prompt_applied": bool(effective_neg),
             "reference_image_applied": ref_applied,
             "reference_image_method": ref_method,

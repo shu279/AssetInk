@@ -30,6 +30,7 @@ ALLOWED_GPU_SUBSTRINGS = ("A100", "H100")
 DEFAULT_SDXL_MODEL_ID = "stabilityai/stable-diffusion-xl-base-1.0"
 VALID_SCHEDULERS = ("euler", "euler_a", "dpmpp_2m", "dpmpp_2m_karras", "ddim", "lcm")
 VALID_DTYPES = ("bf16", "fp16", "fp32")
+VALID_SILHOUETTE_MODES = ("refine", "preserve")
 
 _NONZERO_TO_FF = b"\x00" + b"\xff" * 255
 _ZERO_TO_FF = b"\xff" + b"\x00" * 255
@@ -96,6 +97,7 @@ class InferenceEngineConfig:
     preview_tiny_vae_repo: str = "madebyollin/taesdxl"
     regional_strategy: str = "latent_multidiffusion"  # "latent_multidiffusion" | "pixel"
     latent_feather_px: int = 1
+    silhouette_mode: str = "refine"  # "refine" | "preserve"
 
 
 @dataclass(frozen=True)

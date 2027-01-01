@@ -124,6 +124,10 @@ class StubInferenceEngine:
         return self._presets
 
     @property
+    def silhouette_mode(self) -> str:
+        return "preserve"
+
+    @property
     def load_count(self) -> int:
         return self._load_count
 
@@ -328,6 +332,7 @@ class StubInferenceEngine:
             "timing_method": "perf_counter_stub",
             "model_load_count": self._load_count,
             "lora_load_count": self._lora_load_count,
+            "silhouette_mode": "preserve",
             "alpha_preserved": True,
             "negative_prompt_applied": bool(effective_neg),
             "reference_image_applied": ref_applied,

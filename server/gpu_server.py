@@ -39,6 +39,7 @@ from server.inference.base import (
     DEFAULT_SDXL_MODEL_ID,
     VALID_DTYPES,
     VALID_SCHEDULERS,
+    VALID_SILHOUETTE_MODES,
     EngineLoadError,
     GpuOutOfMemoryError,
     GpuPolicyError,
@@ -123,6 +124,7 @@ class GpuServerRuntime:
                 engine_presets,
                 server_kind="gpu",
                 mock_fault_injection=False,
+                silhouette_mode=getattr(engine, "silhouette_mode", "preserve"),
             )
         else:
             self.capabilities = default_mock_capabilities(
@@ -828,6 +830,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Multi-material regional conditioning strategy (default: latent_multidiffusion, Issue #48)",
     )
     parser.add_argument(
+        "--silhouette-mode",
+        choices=VALID_SILHOUETTE_MODES,
+        default="refine",
+        help="Silhouette handling: 'refine' reshapes contours & extracts clean straight-alpha RGBA (default, Issue #70); 'preserve' locks exact input alpha",
+    )
+    parser.add_argument(
         "--disable-preview-tiny-vae",
         action="store_true",
         help="Disable TAESDXL tiny VAE swap in preview mode and use full SDXL AutoencoderKL",
@@ -872,6 +880,7 @@ def main(argv: list[str] | None = None) -> int:
         use_prompt_cache=not args.disable_prompt_cache,
         use_preview_tiny_vae=not args.disable_preview_tiny_vae,
         regional_strategy=args.regional_strategy,
+        silhouette_mode=args.silhouette_mode,
     )
     engine = create_engine_from_config(engine_cfg)
     runtime = GpuServerRuntime(

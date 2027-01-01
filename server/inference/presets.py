@@ -114,8 +114,8 @@ def load_inference_presets(
         lcm_lora_repo=prev_lora.get("repo", "latent-consistency/lcm-lora-sdxl"),
         lcm_lora_adapter_name=str(prev_lora.get("adapter_name", "lcm")),
         lcm_lora_scale=float(prev_lora.get("adapter_scale", 1.0)),
-        default_steps=int(prev_defaults.get("steps", 6)),
-        default_strength=float(prev_defaults.get("strength", 0.55)),
+        default_steps=int(prev_defaults.get("steps", 8)),
+        default_strength=float(prev_defaults.get("strength", 0.72)),
         default_guidance_scale=float(prev_defaults.get("guidance_scale", 1.5)),
         default_seed=int(prev_defaults.get("seed", 42)),
         recommended_limits=copy.deepcopy(prev_raw.get("limits", {})),
@@ -136,8 +136,8 @@ def load_inference_presets(
         lcm_lora_repo=fin_lora.get("repo"),
         lcm_lora_adapter_name=str(fin_lora.get("adapter_name", "lcm")),
         lcm_lora_scale=float(fin_lora.get("adapter_scale", 1.0)),
-        default_steps=int(fin_defaults.get("steps", 30)),
-        default_strength=float(fin_defaults.get("strength", 0.55)),
+        default_steps=int(fin_defaults.get("steps", 28)),
+        default_strength=float(fin_defaults.get("strength", 0.74)),
         default_guidance_scale=float(fin_defaults.get("guidance_scale", 7.5)),
         default_seed=int(fin_defaults.get("seed", 42)),
         recommended_limits=copy.deepcopy(fin_raw.get("limits", {})),
@@ -184,8 +184,9 @@ def build_capabilities_from_presets(
     *,
     server_kind: str = "gpu",
     mock_fault_injection: bool = False,
+    silhouette_mode: str = "refine",
 ) -> dict[str, Any]:
-    """Build GET /capabilities dynamically reflecting Issue #8/#11 presets and toggles."""
+    """Build GET /capabilities dynamically reflecting Issue #8/#11/#70 presets and toggles."""
     caps = default_mock_capabilities(
         server_kind=server_kind,
         mock_fault_injection=mock_fault_injection,
@@ -195,6 +196,7 @@ def build_capabilities_from_presets(
 
     caps["preset_id"] = presets.preset_id
     caps["preset_verification_status"] = presets.verification_status
+    caps["silhouette_mode"] = silhouette_mode
     caps["switch_strategy"] = {
         "mechanism": presets.switch_mechanism,
         "reloads_base_weights": presets.reloads_base_weights,
@@ -227,4 +229,5 @@ def build_capabilities_from_presets(
     caps["features"]["regional_materials"] = True
     caps["features"]["lasso_region_mask"] = True
     caps["features"]["single_unet_mode_switch"] = True
+    caps["features"]["silhouette_refinement"] = silhouette_mode == "refine"
     return caps

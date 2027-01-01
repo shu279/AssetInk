@@ -91,6 +91,8 @@ def compose_material_prompt(global_prompt: str, mat: MaterialSpec) -> str:
 def _build_regional_conditioning_plan_numpy(
     req: GenerateRequest,
     base_global: str,
+    *,
+    expanded_masks: dict[str, bytes] | None = None,
 ) -> RegionalConditioningPlan:
     assert _NP is not None
     width = req.image.width
@@ -100,14 +102,24 @@ def _build_regional_conditioning_plan_numpy(
     alpha = _NP.frombuffer(req.image.pixels, dtype=_NP.uint8).reshape(height, width, 4)[:, :, 3]
     active = alpha > 0
     if region_mask is not None:
-        active = active & (_NP.frombuffer(region_mask, dtype=_NP.uint8).reshape(height, width) > 0)
+        rm_active = _NP.frombuffer(region_mask, dtype=_NP.uint8).reshape(height, width) > 0
+        active = active & rm_active
+    else:
+        rm_active = None
 
     covered = _NP.zeros((height, width), dtype=_NP.uint8)
+    orig_covered = _NP.zeros((height, width), dtype=_NP.uint8)
     regions: list[MaterialRegionPlan] = []
 
     for mat in req.materials:
-        mat_w = _NP.frombuffer(mat.mask_weights, dtype=_NP.uint8).reshape(height, width)
-        eff = _NP.where(active, mat_w, _NP.uint8(0))
+        raw_mat = _NP.frombuffer(mat.mask_weights, dtype=_NP.uint8).reshape(height, width)
+        _NP.maximum(orig_covered, _NP.where(active, raw_mat, _NP.uint8(0)), out=orig_covered)
+        if expanded_masks is not None and mat.id in expanded_masks:
+            eff = _NP.frombuffer(expanded_masks[mat.id], dtype=_NP.uint8).reshape(height, width)
+            if rm_active is not None:
+                eff = _NP.where(rm_active, eff, _NP.uint8(0))
+        else:
+            eff = _NP.where(active, raw_mat, _NP.uint8(0))
         nz = eff > 0
         count = int(_NP.count_nonzero(nz))
         if count > 0:
@@ -129,10 +141,14 @@ def _build_regional_conditioning_plan_numpy(
                 )
             )
 
-    unassigned_mask = active & (covered < 255)
+    if expanded_masks is not None:
+        unassigned_mask = active & (orig_covered < 255)
+    else:
+        unassigned_mask = active & (covered < 255)
     unassigned_count = int(_NP.count_nonzero(unassigned_mask))
     if unassigned_count > 0:
-        unassigned_arr = _NP.where(unassigned_mask, _NP.uint8(255) - covered, _NP.uint8(0))
+        cov_ref = orig_covered if expanded_masks is not None else covered
+        unassigned_arr = _NP.where(unassigned_mask, _NP.uint8(255) - cov_ref, _NP.uint8(0))
         unassigned_bytes: bytes | None = unassigned_arr.tobytes()
     else:
         unassigned_bytes = None
@@ -158,6 +174,8 @@ def _build_regional_conditioning_plan_numpy(
 def _build_regional_conditioning_plan_stdlib(
     req: GenerateRequest,
     base_global: str,
+    *,
+    expanded_masks: dict[str, bytes] | None = None,
 ) -> RegionalConditioningPlan:
     width = req.image.width
     height = req.image.height
@@ -167,9 +185,11 @@ def _build_regional_conditioning_plan_stdlib(
 
     active_bytes = src_pixels[3::4].translate(_NONZERO_TO_FF)
     active_i = int.from_bytes(active_bytes, "little")
+    rm_i: int | None = None
     if region_mask is not None:
         rm_bytes = bytes(region_mask) if not isinstance(region_mask, bytes) else region_mask
-        active_i &= int.from_bytes(rm_bytes.translate(_NONZERO_TO_FF), "little")
+        rm_i = int.from_bytes(rm_bytes.translate(_NONZERO_TO_FF), "little")
+        active_i &= rm_i
 
     if not req.materials:
         if active_i == 0:
@@ -194,10 +214,40 @@ def _build_regional_conditioning_plan_stdlib(
     zero_row = b"\x00" * width
     covered_i = 0
     covered_nz_i = 0
+    orig_covered_i = 0
+    orig_covered_nz_i = 0
     regions: list[MaterialRegionPlan] = []
 
     for mat in req.materials:
-        eff_i = int.from_bytes(mat.mask_weights, "little") & active_i
+        raw_orig_i = int.from_bytes(mat.mask_weights, "little") & active_i
+        if raw_orig_i != 0:
+            raw_orig_b = raw_orig_i.to_bytes(total_pixels, "little")
+            raw_orig_nz_i = int.from_bytes(raw_orig_b.translate(_NONZERO_TO_FF), "little")
+            ov_o = orig_covered_nz_i & raw_orig_nz_i
+            if ov_o == 0:
+                orig_covered_i |= raw_orig_i
+            else:
+                prev_o = orig_covered_i.to_bytes(total_pixels, "little")
+                non_ov_o = all_ones ^ ov_o
+                buf_o = bytearray(
+                    ((orig_covered_i & non_ov_o) | (raw_orig_i & non_ov_o)).to_bytes(total_pixels, "little")
+                )
+                ov_ob = ov_o.to_bytes(total_pixels, "little")
+                pos = ov_ob.find(255, 0)
+                while pos != -1:
+                    av = prev_o[pos]
+                    bv = raw_orig_b[pos]
+                    buf_o[pos] = av if av >= bv else bv
+                    pos = ov_ob.find(255, pos + 1)
+                orig_covered_i = int.from_bytes(buf_o, "little")
+            orig_covered_nz_i |= raw_orig_nz_i
+
+        if expanded_masks is not None and mat.id in expanded_masks:
+            eff_i = int.from_bytes(expanded_masks[mat.id], "little")
+            if rm_i is not None:
+                eff_i &= rm_i
+        else:
+            eff_i = raw_orig_i
         if eff_i == 0:
             continue
         eff_bytes = eff_i.to_bytes(total_pixels, "little")
@@ -256,7 +306,8 @@ def _build_regional_conditioning_plan_stdlib(
             )
         )
 
-    covered_bytes = covered_i.to_bytes(total_pixels, "little")
+    cov_ref_i = orig_covered_i if expanded_masks is not None else covered_i
+    covered_bytes = cov_ref_i.to_bytes(total_pixels, "little")
     unassigned_i = int.from_bytes(covered_bytes.translate(_INV_255_LUT), "little") & active_i
     if unassigned_i == 0:
         unassigned_count = 0
@@ -283,14 +334,53 @@ def _build_regional_conditioning_plan_stdlib(
     )
 
 
-def build_regional_conditioning_plan(req: GenerateRequest) -> RegionalConditioningPlan:
-    """Build per-material regional conditioning plan over active opaque/in-lasso pixels."""
-    base_global = req.global_prompt.strip()
+def build_regional_conditioning_plan(
+    req: GenerateRequest,
+    *,
+    silhouette_mode: str = "preserve",
+    refinement_margin_px: int | None = None,
+    global_prompt_override: str | None = None,
+) -> RegionalConditioningPlan:
+    """Build per-material regional conditioning plan over active opaque/in-lasso pixels.
+
+    When `silhouette_mode="refine"` and materials are present, dilates material masks
+    into the silhouette refinement halo using Voronoi propagation so newly reshaped
+    edges inherit the nearest material prompt while preserving original interiors.
+    """
+    if global_prompt_override is not None and global_prompt_override.strip():
+        base_global = global_prompt_override.strip()
+    else:
+        base_global = req.global_prompt.strip()
     if not base_global:
         base_global = "clean stylized game asset illustration"
+
+    expanded_masks: dict[str, bytes] | None = None
+    if silhouette_mode == "refine" and req.materials:
+        from server.inference.silhouette import (
+            compute_refinement_margin_px,
+            expand_material_masks_for_refinement,
+        )
+
+        margin = (
+            compute_refinement_margin_px(req.image, req.region_mask_weights)
+            if refinement_margin_px is None
+            else int(refinement_margin_px)
+        )
+        if margin > 0:
+            expanded_masks = expand_material_masks_for_refinement(
+                req,
+                req.image.width,
+                req.image.height,
+                margin,
+            )
+
     if _NP is not None:
-        return _build_regional_conditioning_plan_numpy(req, base_global)
-    return _build_regional_conditioning_plan_stdlib(req, base_global)
+        return _build_regional_conditioning_plan_numpy(
+            req, base_global, expanded_masks=expanded_masks
+        )
+    return _build_regional_conditioning_plan_stdlib(
+        req, base_global, expanded_masks=expanded_masks
+    )
 
 
 def _feather_mask_weights_numpy(

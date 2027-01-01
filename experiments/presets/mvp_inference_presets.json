@@ -24,9 +24,10 @@
   },
   "modes": {
     "preview": {
-      "label": "SDXL + LCM-LoRA + TAESDXL + PromptEmbedCache (6-step CFG-on preview, single-UNet swap)",
+      "label": "SDXL + LCM-LoRA + TAESDXL + PromptEmbedCache (8-step CFG-on preview, silhouette refine, single-UNet swap)",
       "engine": "diffusers_sdxl_lcm_lora",
       "supported": true,
+      "silhouette_mode": "refine",
       "scheduler": "lcm",
       "scheduler_class": "LCMScheduler",
       "tiny_vae": {
@@ -50,9 +51,9 @@
         "reason": "Disabled by default for SDXL MVP: upstream StreamDiffusion primarily targets SD1.5/SD-Turbo and lacks verified out-of-the-box SDXL+IP-Adapter+ControlNet compatibility; additionally its default similarity filter (threshold 0.98) skips small incremental strokes (frames 6 and 7 of stroke_history_wood_metal.json). Re-evaluate on A100/H100 only with similar_image_filter=false if installed."
       },
       "defaults": {
-        "steps": 6,
-        "strength": 0.55,
-        "effective_steps": 3,
+        "steps": 8,
+        "strength": 0.72,
+        "effective_steps": 5,
         "guidance_scale": 1.5,
         "seed": 42
       },
@@ -86,9 +87,10 @@
       }
     },
     "finish": {
-      "label": "SDXL Standard (25-step DPM++ 2M Karras CFG 7.5 high-quality finish)",
+      "label": "SDXL Standard (28-step DPM++ 2M Karras CFG 7.5 high-quality finish, silhouette refine)",
       "engine": "diffusers_sdxl",
       "supported": true,
+      "silhouette_mode": "refine",
       "scheduler": "dpmpp_2m_karras",
       "scheduler_class": "DPMSolverMultistepScheduler",
       "lcm_lora": {
@@ -113,9 +115,9 @@
         }
       },
       "defaults": {
-        "steps": 25,
-        "strength": 0.55,
-        "effective_steps": 13,
+        "steps": 28,
+        "strength": 0.74,
+        "effective_steps": 20,
         "guidance_scale": 7.5,
         "seed": 42
       },
