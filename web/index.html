@@ -18,6 +18,8 @@
   <div id="app" class="app-shell">
     <!-- Photoshop-inspired Top Action & Options Bar -->
     <header class="topbar" aria-label="Toolbar">
+      <div id="topbar-status-slot" class="ext-slot-inline"></div>
+
       <div class="topbar-group topbar-brand">
         <button id="btn-project-menu" class="btn-brand-menu" type="button" aria-label="Return to Library" data-tooltip-title="Return to Library" data-tooltip-placement="bottom">
           <img class="brand-mark" src="./assets/assetink-gear.svg" width="32" height="32" alt="AssetInk" draggable="false">
@@ -63,7 +65,7 @@
       </div>
 
       <div class="topbar-group topbar-utilities">
-        <!-- Server status, preview actions, pause and stop -->
+        <!-- Preview actions, pause and stop -->
         <div id="topbar-ext-slot" class="ext-slot-inline"></div>
 
         <div class="btn-divider" aria-hidden="true"></div>

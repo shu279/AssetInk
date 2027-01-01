@@ -310,7 +310,7 @@ function createCapChip(doc, label, supported) {
 }
 
 /**
- * Mount both `topbar` and `generation` panels through `app.registerPanel(...)`.
+ * Mount the server status, preview controls and editor panels through `app.registerPanel(...)`.
  */
 export function mountEditorPanels({
   app,
@@ -361,7 +361,7 @@ export function mountEditorPanels({
 
   const statusPill = createEl(doc, 'button', {
     id: 'editor-topbar-status',
-    className: 'editor-status-pill is-disconnected',
+    className: 'btn editor-status-pill is-disconnected',
     attrs: { type: 'button', 'aria-live': 'polite' },
   });
   setTooltipAttrs(statusPill, {
@@ -456,7 +456,8 @@ export function mountEditorPanels({
     'M21 10a9 9 0 1 0-.6 6M21 4v6h-6'
   );
 
-  topbarEl.appendChild(statusPill);
+  // Embedded editors with a single toolbar slot keep the status beside the controls.
+  if (!app?.slots?.topbarStatus) topbarEl.appendChild(statusPill);
   topbarEl.appendChild(rasterizeButton);
   topbarEl.appendChild(regenerateButton);
   topbarEl.appendChild(btnTopbarPause);
@@ -2161,7 +2162,7 @@ export function mountEditorPanels({
   function renderState(state) {
     // 1. Topbar badge, studio dock AI status dot, & quick icon buttons
     const badge = describeConnectionBadge(state);
-    statusPill.className = `editor-status-pill ${badge.cls}`;
+    statusPill.className = `btn editor-status-pill ${badge.cls}`;
     statusText.textContent = badge.text;
     const dockAiDot =
       root && typeof root.getElementById === 'function' ? root.getElementById('dock-ai-dot') : null;
@@ -2807,6 +2808,9 @@ export function mountEditorPanels({
   // Mount via app.registerPanel extension hooks
   const unmountFns = [];
   if (app && typeof app.registerPanel === 'function') {
+    if (app.slots?.topbarStatus) {
+      unmountFns.push(app.registerPanel('topbarStatus', statusPill));
+    }
     if (app.slots && app.slots.topbar) {
       unmountFns.push(app.registerPanel('topbar', topbarEl));
     }
