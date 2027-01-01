@@ -919,6 +919,7 @@ export function createAssetInkApp(root = document, options = {}) {
 
   // Clean modular extension slots for #5, #6, #10/#12/#13, #14/#15
   const slots = Object.freeze({
+    topbarStatus: root.getElementById('topbar-status-slot'),
     topbar: root.getElementById('topbar-ext-slot'),
     toolRail: root.getElementById('tool-rail-ext-slot'),
     layers: root.getElementById('layers-panel-slot'),
