@@ -21,6 +21,8 @@ Key guarantees:
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 import copy
 import gc
@@ -30,7 +32,7 @@ import math
 import threading
 import time
 from types import MappingProxyType
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, NamedTuple
 
 try:
     import numpy as _NP  # type: ignore[import-not-found]
@@ -93,11 +95,7 @@ from server.inference.material_texture_prior import (
     apply_material_texture_prior_with_report,
 )
 from server.inference.presets import LoadedPresets, load_inference_presets
-from server.inference.preview_accel import (
-    PromptEmbedCache,
-    TinyVaePreviewManager,
-    prompt_kwargs_for_pipe,
-)
+from server.inference.preview_accel import TinyVaePreviewManager
 from server.inference.prompt_i18n import (
     DEFAULT_FALLBACK_STYLE_PROMPT,
     contains_japanese,
@@ -620,6 +618,453 @@ def resolve_preview_preset(
     return PREVIEW_PRESETS[key]
 
 
+DEFAULT_PROMPT_EMBED_CACHE_MAXSIZE: int = 32
+
+PromptEmbedsCacheKey = tuple[
+    str,        # prompt
+    str,        # negative_prompt
+    bool,       # do_classifier_free_guidance
+    int | None, # clip_skip
+    Any,        # lora_signature (hashable canonical adapter/LoRA state)
+    str,        # device_str
+    str,        # dtype_str
+    int,        # pipe_identity
+]
+
+
+class _CachedPromptEmbeds(NamedTuple):
+    """Cached SDXL Dual-CLIP text embeddings `(CLIP-L + OpenCLIP-bigG)`."""
+
+    prompt_embeds: Any
+    negative_prompt_embeds: Any
+    pooled_prompt_embeds: Any
+    negative_pooled_prompt_embeds: Any
+
+
+@dataclass(frozen=True)
+class _PromptEmbedsCacheStatsSnapshot:
+    hits: int = 0
+    misses: int = 0
+    entries: int = 0
+    maxsize: int = DEFAULT_PROMPT_EMBED_CACHE_MAXSIZE
+    fallbacks: int = 0
+    evictions: int = 0
+
+
+def _canonical_prompt_dtype_str(dtype: Any) -> str:
+    """Normalize string or `torch.dtype` values to a canonical cache key token."""
+    raw = str(dtype).strip().lower()
+    if raw in ("bf16", "bfloat16", "torch.bfloat16"):
+        return "bf16"
+    if raw in ("fp16", "float16", "half", "torch.float16"):
+        return "fp16"
+    if raw in ("fp32", "float32", "float", "torch.float32"):
+        return "fp32"
+    return raw
+
+
+def _canonical_prompt_device_str(device: Any) -> str:
+    return str(device).strip().lower()
+
+
+def _canonicalize_lora_signature(sig: Any) -> Any:
+    """Convert any LoRA/adapter state descriptor into a deterministic hashable token."""
+    if sig is None:
+        return ()
+    if isinstance(sig, (str, bytes, int, float, bool)):
+        return sig
+    if isinstance(sig, tuple):
+        return tuple(_canonicalize_lora_signature(item) for item in sig)
+    if isinstance(sig, list):
+        return tuple(_canonicalize_lora_signature(item) for item in sig)
+    if isinstance(sig, Mapping):
+        return tuple(
+            sorted((str(k), _canonicalize_lora_signature(v)) for k, v in sig.items())
+        )
+    if isinstance(sig, (set, frozenset)):
+        return tuple(sorted(str(item) for item in sig))
+    return str(sig)
+
+
+def _cast_prompt_tensor(
+    tensor: Any,
+    *,
+    device: Any | None,
+    torch_dtype: Any | None,
+) -> Any:
+    if tensor is None or not hasattr(tensor, "to"):
+        return tensor
+    kwargs: dict[str, Any] = {}
+    if device is not None:
+        kwargs["device"] = device
+    if torch_dtype is not None:
+        kwargs["dtype"] = torch_dtype
+    if not kwargs:
+        return tensor
+    try:
+        return tensor.to(**kwargs)
+    except TypeError:
+        if device is not None and torch_dtype is not None:
+            try:
+                return tensor.to(device, torch_dtype)
+            except TypeError:
+                return tensor.to(device)
+        if device is not None:
+            return tensor.to(device)
+        return tensor.to(torch_dtype)
+
+
+def _prompt_embed_kwargs_for_pipe(
+    embeds: _CachedPromptEmbeds,
+    *,
+    do_cfg: bool,
+) -> dict[str, Any]:
+    """Build Diffusers SDXL `pipe(...)` embedding kwargs without raw prompt strings."""
+    kwargs: dict[str, Any] = {
+        "prompt_embeds": embeds.prompt_embeds,
+        "pooled_prompt_embeds": embeds.pooled_prompt_embeds,
+    }
+    if do_cfg:
+        if embeds.negative_prompt_embeds is not None:
+            kwargs["negative_prompt_embeds"] = embeds.negative_prompt_embeds
+        if embeds.negative_pooled_prompt_embeds is not None:
+            kwargs["negative_pooled_prompt_embeds"] = embeds.negative_pooled_prompt_embeds
+    return kwargs
+
+
+class _PromptEmbedsCache:
+    """Thread-safe bounded LRU cache for SDXL Dual-CLIP prompt embeddings (Issues #149 / #75 / #108).
+
+    Keys strictly on:
+        `(prompt, negative_prompt, do_classifier_free_guidance, clip_skip,
+          lora_signature, device_str, dtype_str, pipe_identity)`
+
+    `lora_signature` captures active LoRA/adapter state so toggling between LCM-LoRA
+    and non-LCM Karras presets (`#75`) never serves stale text embeddings.
+    """
+
+    def __init__(
+        self,
+        maxsize: int = DEFAULT_PROMPT_EMBED_CACHE_MAXSIZE,
+        *,
+        torch_module: Any | None = None,
+    ) -> None:
+        if not isinstance(maxsize, int) or isinstance(maxsize, bool) or maxsize < 1:
+            raise ValueError(f"_PromptEmbedsCache maxsize must be an int >= 1, got {maxsize!r}")
+        self._maxsize = int(maxsize)
+        self._torch = torch_module
+        self._lock = threading.RLock()
+        self._state_lock = threading.Lock()
+        self._entries: OrderedDict[PromptEmbedsCacheKey, _CachedPromptEmbeds] = OrderedDict()
+        self._hits = 0
+        self._misses = 0
+        self._fallbacks = 0
+        self._evictions = 0
+        self._stats_snapshot = _PromptEmbedsCacheStatsSnapshot(maxsize=self._maxsize)
+
+    def _publish_stats_locked(self) -> None:
+        snap = _PromptEmbedsCacheStatsSnapshot(
+            hits=self._hits,
+            misses=self._misses,
+            entries=len(self._entries),
+            maxsize=self._maxsize,
+            fallbacks=self._fallbacks,
+            evictions=self._evictions,
+        )
+        with self._state_lock:
+            self._stats_snapshot = snap
+
+    @property
+    def maxsize(self) -> int:
+        return self._maxsize
+
+    def make_key(
+        self,
+        *,
+        prompt: str,
+        negative_prompt: str | None = None,
+        do_classifier_free_guidance: bool = True,
+        clip_skip: int | None = None,
+        lora_signature: Any = (),
+        device: Any = "cuda",
+        dtype: Any = "bf16",
+        pipe: Any | None = None,
+        pipe_identity: int | None = None,
+    ) -> PromptEmbedsCacheKey:
+        neg_str = "" if negative_prompt is None else str(negative_prompt)
+        resolved_clip_skip = None if clip_skip is None else int(clip_skip)
+        resolved_pipe_id = (
+            int(pipe_identity)
+            if pipe_identity is not None
+            else (id(pipe) if pipe is not None else 0)
+        )
+        return (
+            str(prompt),
+            neg_str,
+            bool(do_classifier_free_guidance),
+            resolved_clip_skip,
+            _canonicalize_lora_signature(lora_signature),
+            _canonical_prompt_device_str(device),
+            _canonical_prompt_dtype_str(dtype),
+            resolved_pipe_id,
+        )
+
+    def _resolve_inference_context(self) -> Any:
+        torch_mod = self._torch
+        if torch_mod is None:
+            try:
+                import torch as torch_mod  # type: ignore[import-not-found]
+            except ImportError:
+                return nullcontext()
+        inf_mode = getattr(torch_mod, "inference_mode", None)
+        if callable(inf_mode):
+            return inf_mode()
+        no_grad = getattr(torch_mod, "no_grad", None)
+        if callable(no_grad):
+            return no_grad()
+        return nullcontext()
+
+    def _resolve_device_arg(self, device: Any) -> Any:
+        if not isinstance(device, str):
+            return device
+        torch_mod = self._torch
+        if torch_mod is None:
+            try:
+                import torch as torch_mod  # type: ignore[import-not-found]
+            except ImportError:
+                return device
+        device_ctor = getattr(torch_mod, "device", None)
+        if callable(device_ctor):
+            try:
+                return device_ctor(device)
+            except Exception:
+                return device
+        return device
+
+    @staticmethod
+    def _build_encode_kwargs(
+        encode_fn: Any,
+        *,
+        prompt: str,
+        negative_prompt: str | None,
+        do_classifier_free_guidance: bool,
+        clip_skip: int | None,
+        device_arg: Any,
+        num_images_per_prompt: int,
+    ) -> dict[str, Any]:
+        desired: dict[str, Any] = {
+            "prompt": prompt,
+            "prompt_2": None,
+            "device": device_arg,
+            "num_images_per_prompt": num_images_per_prompt,
+            "do_classifier_free_guidance": do_classifier_free_guidance,
+            "negative_prompt": negative_prompt if do_classifier_free_guidance else None,
+            "negative_prompt_2": None,
+        }
+        if clip_skip is not None:
+            desired["clip_skip"] = clip_skip
+        try:
+            sig = inspect.signature(encode_fn)
+        except (TypeError, ValueError):
+            return desired
+
+        has_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        if has_var_kw:
+            return desired
+        return {k: v for k, v in desired.items() if k in sig.parameters}
+
+    def get_or_encode(
+        self,
+        pipe: Any,
+        *,
+        prompt: str,
+        negative_prompt: str | None = None,
+        do_classifier_free_guidance: bool = True,
+        clip_skip: int | None = None,
+        lora_signature: Any = (),
+        device: Any = "cuda",
+        dtype: Any = "bf16",
+        torch_dtype: Any | None = None,
+        num_images_per_prompt: int = 1,
+        pipe_identity: int | None = None,
+    ) -> _CachedPromptEmbeds | None:
+        """Return cached 4-tuple SDXL prompt embeds or encode under `torch.inference_mode()`.
+
+        Returns `None` transparently when `pipe` lacks a compatible `encode_prompt`.
+        """
+        encode_fn = getattr(pipe, "encode_prompt", None)
+        if not callable(encode_fn):
+            self.record_fallback()
+            return None
+
+        do_cfg = bool(do_classifier_free_guidance)
+        key = self.make_key(
+            prompt=prompt,
+            negative_prompt=negative_prompt,
+            do_classifier_free_guidance=do_cfg,
+            clip_skip=clip_skip,
+            lora_signature=lora_signature,
+            device=device,
+            dtype=dtype,
+            pipe=pipe,
+            pipe_identity=pipe_identity,
+        )
+
+        with self._lock:
+            cached = self._entries.get(key)
+            if cached is not None:
+                self._entries.move_to_end(key)
+                self._hits += 1
+                self._publish_stats_locked()
+                return cached
+
+            device_arg = self._resolve_device_arg(device)
+            encode_kwargs = self._build_encode_kwargs(
+                encode_fn,
+                prompt=prompt,
+                negative_prompt=negative_prompt,
+                do_classifier_free_guidance=do_cfg,
+                clip_skip=clip_skip,
+                device_arg=device_arg,
+                num_images_per_prompt=num_images_per_prompt,
+            )
+
+            try:
+                with self._resolve_inference_context():
+                    encoded = encode_fn(**encode_kwargs)
+            except TypeError:
+                self._fallbacks += 1
+                self._publish_stats_locked()
+                return None
+
+            if not isinstance(encoded, tuple) or len(encoded) != 4:
+                self._fallbacks += 1
+                self._publish_stats_locked()
+                return None
+
+            pe, npe, ppe, nppe = encoded
+            if pe is None or ppe is None or (do_cfg and (npe is None or nppe is None)):
+                self._fallbacks += 1
+                self._publish_stats_locked()
+                return None
+
+            if torch_dtype is not None:
+                pe = _cast_prompt_tensor(pe, device=device_arg, torch_dtype=torch_dtype)
+                npe = _cast_prompt_tensor(npe, device=device_arg, torch_dtype=torch_dtype)
+                ppe = _cast_prompt_tensor(ppe, device=device_arg, torch_dtype=torch_dtype)
+                nppe = _cast_prompt_tensor(nppe, device=device_arg, torch_dtype=torch_dtype)
+
+            result = _CachedPromptEmbeds(
+                prompt_embeds=pe,
+                negative_prompt_embeds=npe,
+                pooled_prompt_embeds=ppe,
+                negative_pooled_prompt_embeds=nppe,
+            )
+            self._misses += 1
+            self._entries[key] = result
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._maxsize:
+                self._entries.popitem(last=False)
+                self._evictions += 1
+            self._publish_stats_locked()
+            return result
+
+    def record_fallback(self) -> None:
+        with self._lock:
+            self._fallbacks += 1
+            self._publish_stats_locked()
+
+    def clear(self, *, reset_stats: bool = False) -> int:
+        """Clear all cached embeddings (optionally resetting counters) and return evicted count."""
+        with self._lock:
+            cleared = len(self._entries)
+            self._entries.clear()
+            if reset_stats:
+                self._hits = 0
+                self._misses = 0
+                self._fallbacks = 0
+                self._evictions = 0
+            self._publish_stats_locked()
+            return cleared
+
+    def stats(self) -> dict[str, int]:
+        """Return a non-blocking snapshot of cache metrics (`hits`, `misses`, `entries`, ...)."""
+        with self._state_lock:
+            snap = self._stats_snapshot
+        return {
+            "hits": snap.hits,
+            "misses": snap.misses,
+            "entries": snap.entries,
+            "maxsize": snap.maxsize,
+            "fallbacks": snap.fallbacks,
+            "evictions": snap.evictions,
+        }
+
+
+class _PromptCachedPipeProxy:
+    """Transparent proxy routing `pipe.encode_prompt(...)` through `_PromptEmbedsCache`
+    during Latent MultiDiffusion so repeated multi-material strokes share cached embeddings.
+    """
+
+    def __init__(
+        self,
+        pipe: Any,
+        cache: _PromptEmbedsCache,
+        *,
+        lora_signature: tuple[Any, ...],
+        dtype_key: str,
+        torch_dtype: Any | None,
+    ) -> None:
+        self._pipe = pipe
+        self._cache = cache
+        self._lora_signature = lora_signature
+        self._dtype_key = dtype_key
+        self._torch_dtype = torch_dtype
+
+    def encode_prompt(self, *args: Any, **kwargs: Any) -> Any:
+        if (
+            not args
+            and "prompt" in kwargs
+            and kwargs.get("prompt_2") is None
+            and kwargs.get("negative_prompt_2") is None
+            and int(kwargs.get("num_images_per_prompt", 1)) == 1
+            and kwargs.get("prompt_embeds") is None
+        ):
+            do_cfg = bool(kwargs.get("do_classifier_free_guidance", True))
+            device = kwargs.get("device", "cuda")
+            raw_clip_skip = kwargs.get("clip_skip")
+            clip_skip = (
+                int(raw_clip_skip)
+                if isinstance(raw_clip_skip, int) and not isinstance(raw_clip_skip, bool)
+                else None
+            )
+            embeds = self._cache.get_or_encode(
+                self._pipe,
+                prompt=str(kwargs["prompt"]),
+                negative_prompt=kwargs.get("negative_prompt"),
+                do_classifier_free_guidance=do_cfg,
+                clip_skip=clip_skip,
+                lora_signature=self._lora_signature,
+                device=device,
+                dtype=self._dtype_key,
+                torch_dtype=self._torch_dtype,
+                num_images_per_prompt=1,
+            )
+            if embeds is not None:
+                return (
+                    embeds.prompt_embeds,
+                    embeds.negative_prompt_embeds,
+                    embeds.pooled_prompt_embeds,
+                    embeds.negative_pooled_prompt_embeds,
+                )
+        return self._pipe.encode_prompt(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._pipe, name)
+
+
 @dataclass(frozen=True)
 class _PipelineStateSnapshot:
     """Snapshot of mutable resident pipeline state for `try/finally` restoration."""
@@ -705,6 +1150,7 @@ class DiffusersInferenceEngine:
         ip_adapter_embed_cache_max_bytes: int = DEFAULT_IP_ADAPTER_EMBED_CACHE_MAX_BYTES,
         enable_texture_prior: bool = True,
         preview_preset: str | PreviewPresetSpec | None = None,
+        prompt_embed_cache_maxsize: int = DEFAULT_PROMPT_EMBED_CACHE_MAXSIZE,
     ) -> None:
         self._config = config or InferenceEngineConfig(backend="diffusers", device="cuda")
         if self._config.scheduler is not None and self._config.scheduler not in VALID_SCHEDULERS:
@@ -764,7 +1210,25 @@ class DiffusersInferenceEngine:
         self._active_preview_preset_name: str | None = None
         self._load_count = 0
         self._metadata: ModelMetadata | None = None
-        self._prompt_cache: PromptEmbedCache | None = None
+        if (
+            not isinstance(prompt_embed_cache_maxsize, int)
+            or isinstance(prompt_embed_cache_maxsize, bool)
+            or prompt_embed_cache_maxsize < 1
+        ):
+            raise ValueError(
+                "prompt_embed_cache_maxsize must be an int >= 1, "
+                f"got {prompt_embed_cache_maxsize!r}"
+            )
+        self._prompt_cache_maxsize = int(prompt_embed_cache_maxsize)
+        self._prompt_cache: _PromptEmbedsCache | None = (
+            _PromptEmbedsCache(
+                maxsize=self._prompt_cache_maxsize,
+                torch_module=torch_module,
+            )
+            if self._config.use_prompt_cache
+            else None
+        )
+        self._rejected_prompt_embeds_pipe_id: int | None = None
         self._tiny_vae_mgr: TinyVaePreviewManager | None = None
         self._tiny_vae_loaded = False
         self._active_vae: str = "full"
@@ -840,6 +1304,98 @@ class DiffusersInferenceEngine:
         return self._ip_adapter_mgr.clear_reference_cache(reset_stats=reset_stats)
 
     @property
+    def prompt_embed_cache(self) -> _PromptEmbedsCache | None:
+        return self._prompt_cache
+
+    def prompt_embed_cache_stats(self) -> dict[str, Any]:
+        """Return a non-blocking summary of the SDXL Dual-CLIP prompt embedding cache."""
+        if self._prompt_cache is None:
+            return {
+                "enabled": False,
+                "hits": 0,
+                "misses": 0,
+                "entries": 0,
+                "maxsize": 0,
+                "fallbacks": 0,
+                "evictions": 0,
+            }
+        return {"enabled": True, **self._prompt_cache.stats()}
+
+    def clear_prompt_cache(self, *, reset_stats: bool = False) -> int:
+        """Clear cached SDXL Dual-CLIP prompt embeddings cleanly."""
+        if self._prompt_cache is None:
+            return 0
+        return self._prompt_cache.clear(reset_stats=reset_stats)
+
+    def diagnostics(self) -> dict[str, Any]:
+        """Return a non-blocking engine diagnostics/health snapshot including prompt cache stats."""
+        return {
+            "backend": "diffusers",
+            "loaded": self._pipe is not None,
+            "model_id": self._config.model_id,
+            "dtype": self._config.dtype,
+            "device": self._config.device,
+            "load_count": self._load_count,
+            "lora_load_count": self._lora_load_count,
+            "lora_enabled": self._lora_enabled,
+            "active_mode": self._active_mode,
+            "active_scheduler": self._active_scheduler_name,
+            "active_vae": self._active_vae,
+            "preview_preset": self._preview_preset.name,
+            "prompt_embed_cache": self.prompt_embed_cache_stats(),
+            "ip_adapter_load_count": self._ip_adapter_mgr.load_count,
+        }
+
+    def health_snapshot(self) -> dict[str, Any]:
+        """Return engine-level health diagnostics including `prompt_embed_cache` stats."""
+        return self.diagnostics()
+
+    def _current_lora_signature(self, pipe: Any) -> tuple[Any, ...]:
+        """Build a deterministic hashable signature of active LoRA/adapter state on `pipe`."""
+        active_adapters: tuple[str, ...] = ()
+        get_active = getattr(pipe, "get_active_adapters", None)
+        if callable(get_active):
+            try:
+                raw_active = get_active()
+                if isinstance(raw_active, (list, tuple, set, frozenset)):
+                    active_adapters = tuple(str(a) for a in raw_active)
+                elif raw_active:
+                    active_adapters = (str(raw_active),)
+            except Exception:
+                active_adapters = ()
+        else:
+            raw_attr = getattr(pipe, "active_adapters", None)
+            if isinstance(raw_attr, (list, tuple, set, frozenset)):
+                active_adapters = tuple(str(a) for a in raw_attr)
+            elif isinstance(raw_attr, str) and raw_attr:
+                active_adapters = (raw_attr,)
+
+        lora_scale = getattr(pipe, "_lora_scale", None)
+        if lora_scale is None:
+            lora_scale = getattr(pipe, "lora_scale", None)
+        lora_scale_key = (
+            round(float(lora_scale), 6)
+            if isinstance(lora_scale, (int, float)) and not isinstance(lora_scale, bool)
+            else None
+        )
+        lcm_adapter_state: tuple[Any, ...] = (
+            (
+                self._presets.preview.lcm_lora_adapter_name,
+                round(float(self._presets.preview.lcm_lora_scale), 6),
+            )
+            if (self._lcm_lora_loaded and self._lora_enabled)
+            else ()
+        )
+        return (
+            bool(self._lcm_lora_loaded),
+            bool(self._lora_enabled),
+            int(self._lora_load_count),
+            lcm_adapter_state,
+            active_adapters,
+            lora_scale_key,
+        )
+
+    @property
     def enable_stream_preview(self) -> bool:
         return self._config.enable_stream_preview
 
@@ -867,6 +1423,7 @@ class DiffusersInferenceEngine:
             )
         )
         cleared_ref_entries = self.clear_reference_cache() if should_clear_ref else 0
+        cleared_prompt_entries = self.clear_prompt_cache() if clear_prompt_cache else 0
         with self._stream_lock:
             if self._stream_engine is not None:
                 rec = self._stream_engine.reset_stream_state(
@@ -879,6 +1436,7 @@ class DiffusersInferenceEngine:
                     "cleared_slots": rec.cleared_slots,
                     "reason": rec.reason,
                     "cleared_prompt_cache": rec.cleared_prompt_cache,
+                    "cleared_prompt_cache_entries": cleared_prompt_entries,
                     "cleared_reference_cache_entries": cleared_ref_entries,
                 }
             self._stream_epoch += 1
@@ -887,6 +1445,7 @@ class DiffusersInferenceEngine:
                 "cleared_slots": 0,
                 "reason": str(reason),
                 "cleared_prompt_cache": bool(clear_prompt_cache),
+                "cleared_prompt_cache_entries": cleared_prompt_entries,
                 "cleared_reference_cache_entries": cleared_ref_entries,
             }
 
@@ -1156,10 +1715,14 @@ class DiffusersInferenceEngine:
                     self._tiny_vae_loaded = False
 
             self._prompt_cache = (
-                PromptEmbedCache(maxsize=32, torch_module=torch_mod)
+                _PromptEmbedsCache(
+                    maxsize=self._prompt_cache_maxsize,
+                    torch_module=torch_mod,
+                )
                 if self._config.use_prompt_cache
                 else None
             )
+            self._rejected_prompt_embeds_pipe_id = None
 
             # Optional Issue #108 SDXL Stream Batch adapter sharing the single resident pipe
             self._stream_engine = None
@@ -1264,6 +1827,7 @@ class DiffusersInferenceEngine:
         extra_meta["preview_preset"] = self._preview_preset.name
         extra_meta["available_preview_presets"] = list(VALID_PREVIEW_PRESETS)
         extra_meta["cached_schedulers"] = sorted(self._scheduler_cache.keys())
+        extra_meta["prompt_embed_cache"] = self.prompt_embed_cache_stats()
 
         supports_preview_neg = (
             self._preview_preset.supports_negative_prompt
@@ -1934,6 +2498,7 @@ class DiffusersInferenceEngine:
                     "prompt_cache_stats": (
                         self._prompt_cache.stats() if self._prompt_cache is not None else None
                     ),
+                    "prompt_embed_cache": self.prompt_embed_cache_stats(),
                     "stream_preview_applied": True,
                     "stream_fallback_reason": None,
                     "stream_fallback_reasons": [],
@@ -2034,12 +2599,6 @@ class DiffusersInferenceEngine:
         if guard is None and self._ip_adapter_mgr.is_attached:
             self._ip_adapter_mgr.detach(pipe)
 
-        supports_prompt_embeds = (
-            self._prompt_cache is not None
-            and self._pipe_accepts_kwarg(pipe, "prompt_embeds")
-            and callable(getattr(pipe, "encode_prompt", None))
-        )
-
         def _run_single_pass(
             prompt_text: str,
             *,
@@ -2096,27 +2655,47 @@ class DiffusersInferenceEngine:
                 "guidance_scale": run_guidance_scale,
                 "generator": generator,
             }
-            if supports_prompt_embeds and self._prompt_cache is not None:
+            raw_clip_skip = (
+                extra_call_kwargs.get("clip_skip")
+                if (extra_call_kwargs and "clip_skip" in extra_call_kwargs)
+                else getattr(pipe, "clip_skip", None)
+            )
+            clip_skip = (
+                int(raw_clip_skip)
+                if isinstance(raw_clip_skip, int) and not isinstance(raw_clip_skip, bool)
+                else None
+            )
+            can_use_prompt_embeds = (
+                self._prompt_cache is not None
+                and self._rejected_prompt_embeds_pipe_id != id(pipe)
+                and self._pipe_accepts_kwarg(pipe, "prompt_embeds")
+                and self._pipe_accepts_kwarg(pipe, "pooled_prompt_embeds")
+                and callable(getattr(pipe, "encode_prompt", None))
+            )
+            used_prompt_embeds = False
+            if can_use_prompt_embeds and self._prompt_cache is not None:
                 embeds = self._prompt_cache.get_or_encode(
                     pipe,
                     prompt=prompt_text,
                     negative_prompt=pass_neg,
-                    guidance_scale=run_guidance_scale,
-                    do_cfg=do_cfg,
-                    model_id=self._config.model_id,
+                    do_classifier_free_guidance=do_cfg,
+                    clip_skip=clip_skip,
+                    lora_signature=self._current_lora_signature(pipe),
                     device="cuda",
                     dtype=self._config.dtype,
                     torch_dtype=self._torch_dtype,
                 )
-                call_kwargs.update(
-                    prompt_kwargs_for_pipe(
-                        embeds,
-                        prompt=prompt_text,
-                        negative_prompt=pass_neg,
-                        do_cfg=do_cfg,
+                if embeds is not None:
+                    call_kwargs.update(
+                        _prompt_embed_kwargs_for_pipe(embeds, do_cfg=do_cfg)
                     )
-                )
+                    used_prompt_embeds = True
+                else:
+                    call_kwargs["prompt"] = prompt_text
+                    call_kwargs["negative_prompt"] = pass_neg
             else:
+                if self._prompt_cache is not None:
+                    self._prompt_cache.record_fallback()
                 call_kwargs["prompt"] = prompt_text
                 call_kwargs["negative_prompt"] = pass_neg
 
@@ -2134,7 +2713,30 @@ class DiffusersInferenceEngine:
             end_event = torch_mod.cuda.Event(enable_timing=True)
             start_event.record()
             with torch_mod.inference_mode():
-                result = pipe(**call_kwargs)
+                try:
+                    result = pipe(**call_kwargs)
+                except TypeError:
+                    if not used_prompt_embeds:
+                        raise
+                    # Transparent fallback when a pipeline/mock rejects precomputed embed kwargs
+                    fallback_kwargs = {
+                        k: v
+                        for k, v in call_kwargs.items()
+                        if k
+                        not in (
+                            "prompt_embeds",
+                            "negative_prompt_embeds",
+                            "pooled_prompt_embeds",
+                            "negative_pooled_prompt_embeds",
+                        )
+                    }
+                    fallback_kwargs["prompt"] = prompt_text
+                    fallback_kwargs["negative_prompt"] = pass_neg
+                    pass_steps = 0
+                    result = pipe(**fallback_kwargs)
+                    self._rejected_prompt_embeds_pipe_id = id(pipe)
+                    if self._prompt_cache is not None:
+                        self._prompt_cache.record_fallback()
             end_event.record()
             torch_mod.cuda.synchronize(0)
 
@@ -2482,8 +3084,19 @@ class DiffusersInferenceEngine:
                         plan,
                         negative_prompt_allowed=neg_allowed,
                     )
+                    md_pipe: Any = (
+                        _PromptCachedPipeProxy(
+                            pipe,
+                            self._prompt_cache,
+                            lora_signature=self._current_lora_signature(pipe),
+                            dtype_key=self._config.dtype,
+                            torch_dtype=self._torch_dtype,
+                        )
+                        if self._prompt_cache is not None
+                        else pipe
+                    )
                     md_res = run_latent_multidiffusion_img2img(
-                        pipe,
+                        md_pipe,
                         rgb_bytes=rgb_in,
                         width=req.image.width,
                         height=req.image.height,
@@ -2665,6 +3278,7 @@ class DiffusersInferenceEngine:
                 self._ip_adapter_mgr.detach(pipe)
             if self._is_oom(torch_mod, exc):
                 self.clear_reference_cache()
+                self.clear_prompt_cache()
                 if self._stream_engine is not None:
                     self.reset_stream_state(reason="cuda_oom", clear_prompt_cache=True)
                 details = self._snapshot_cuda_mb(torch_mod)
@@ -2844,6 +3458,7 @@ class DiffusersInferenceEngine:
                     self._ip_adapter_mgr.detach(pipe)
                 if self._is_oom(torch_mod, exc):
                     self.clear_reference_cache()
+                    self.clear_prompt_cache()
                     details = self._snapshot_cuda_mb(torch_mod)
                     self._cleanup_cuda(torch_mod)
                     raise GpuOutOfMemoryError(
@@ -2959,6 +3574,7 @@ class DiffusersInferenceEngine:
             "preview_tiny_vae_active": self._active_vae == "tiny",
             "prompt_cache_enabled": self._prompt_cache is not None,
             "prompt_cache_stats": self._prompt_cache.stats() if self._prompt_cache is not None else None,
+            "prompt_embed_cache": self.prompt_embed_cache_stats(),
             "stream_preview_applied": stream_preview_applied,
             "stream_fallback_reason": stream_fallback_reason,
             "stream_fallback_reasons": stream_fallback_reasons,
