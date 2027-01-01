@@ -570,5 +570,33 @@ class Issue73RegionalPipelineTests(unittest.TestCase):
             self.assertEqual(res_refine["manifest"]["silhouette_mode"], "refine")
 
 
+class PromptI18nLruCacheTests(unittest.TestCase):
+    def test_lru_cache_determinism_and_zero_mutable_leak(self) -> None:
+        from server.inference import prompt_i18n
+
+        prompt_i18n.clear_prompt_i18n_caches()
+        jp = "美しいふんわりしたレース。装飾感のある花柄がある。"
+        first = translate_prompt_to_english(jp)
+        second = translate_prompt_to_english(jp)
+        self.assertEqual(first, second)
+        self.assertIs(first, second)
+        self.assertGreaterEqual(prompt_i18n._translate_prompt_to_english_cached.cache_info().hits, 1)
+
+        mat_first = translate_material_prompt("無地のピンクの布", "布", global_prompt="柔らかな陰影")
+        mat_second = translate_material_prompt("無地のピンクの布", "布", global_prompt="柔らかな陰影")
+        self.assertEqual(mat_first, mat_second)
+        self.assertIs(mat_first, mat_second)
+        self.assertGreaterEqual(prompt_i18n._translate_material_prompt_cached.cache_info().hits, 1)
+
+        self.assertEqual(
+            normalize_english_prompt("lace, floral, lace"),
+            normalize_english_prompt("lace, floral, lace"),
+        )
+        self.assertGreaterEqual(prompt_i18n._normalize_english_prompt_cached.cache_info().hits, 1)
+
+        prompt_i18n.clear_prompt_i18n_caches()
+        self.assertEqual(prompt_i18n._translate_prompt_to_english_cached.cache_info().currsize, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
