@@ -519,17 +519,9 @@ export function mountProjectMenuView({
   bodyEl.appendChild(feedbackBanner);
 
   // Grid Section Header
-  const gridHeader = createEl(doc, 'div', { className: 'project-grid-header' });
-  gridHeader.appendChild(
+  bodyEl.appendChild(
     createEl(doc, 'h2', { className: 'project-grid-title', text: 'Projects' })
   );
-  const projectCountEl = createEl(doc, 'span', {
-    id: 'menu-project-count',
-    className: 'project-grid-count',
-    text: '0 projects',
-  });
-  gridHeader.appendChild(projectCountEl);
-  bodyEl.appendChild(gridHeader);
 
   // Project Card Grid
   const cardGrid = createEl(doc, 'div', {
@@ -824,10 +816,9 @@ export function mountProjectMenuView({
     }
     cardGrid.innerHTML = '';
 
-    const count = projects.length;
-    projectCountEl.textContent = count === 1 ? '1 project' : `${count} projects`;
-    emptyState.classList.toggle('is-hidden', count > 0);
-    cardGrid.classList.toggle('is-hidden', count === 0);
+    const isEmpty = projects.length === 0;
+    emptyState.classList.toggle('is-hidden', !isEmpty);
+    cardGrid.classList.toggle('is-hidden', isEmpty);
 
     for (const proj of projects) {
       const isLive = proj === live;

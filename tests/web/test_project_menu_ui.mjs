@@ -827,6 +827,7 @@ test('Main Menu mounts over the editor and supports thumbnail open, inline renam
 
     const cards = cardGrid.querySelectorAll('.project-card');
     assert.equal(cards.length, 2, 'Two project cards rendered');
+    assert.equal(doc.getElementById('menu-project-count'), null);
     assertCurrentCard(cardGrid, cards[0]);
     assert.equal(cards[0].querySelector('.project-card-name').textContent, 'Gem', 'Newest project sorted first');
     assert.equal(cards[1].querySelector('.project-card-name').textContent, 'Potion');
@@ -992,16 +993,16 @@ function assertSilentAutoSave(doc) {
 test('A visited canvas has a card without a save label or a blank project in storage', async () => {
   await withMockProjectMenuApp({}, async ({ app, doc, libraryStore }) => {
     const grid = doc.getElementById('project-card-grid');
-    const count = doc.getElementById('menu-project-count');
+    assert.equal(doc.getElementById('menu-project-count'), null);
     assert.equal(doc.getElementById('btn-menu-return-editor'), null);
     assert.equal(doc.getElementById('btn-menu-export-backup'), null);
-    assert.equal(count.textContent, '0 projects');
+    assert.equal(grid.querySelectorAll('.project-card').length, 0);
     assert.ok(doc.getElementById('menu-save-bar').classList.contains('is-hidden'));
     app.returnToEditor();
     assertSilentAutoSave(doc);
     await app.returnToProjectMenu();
     await app.projectMenu.refreshProjects();
-    assert.equal(count.textContent, '1 project');
+    assert.equal(grid.querySelectorAll('.project-card').length, 1);
     assertCurrentCard(grid);
     assert.equal(grid.querySelector('.project-card-name').textContent, 'Untitled Project');
     assert.equal(grid.querySelector('.project-card-thumb-btn').getAttribute('aria-label'), 'Open Untitled Project');
@@ -1015,7 +1016,7 @@ test('A visited canvas has a card without a save label or a blank project in sto
     await app.returnToProjectMenu();
     await app.projectMenu.refreshProjects();
     assert.equal((await libraryStore.listProjects()).length, 1);
-    assert.equal(count.textContent, '1 project');
+    assert.equal(grid.querySelectorAll('.project-card').length, 1);
     assertCurrentCard(grid);
     assert.ok(grid.querySelector('[data-action="export"]'));
   });
@@ -1712,7 +1713,7 @@ test('Startup scratch QuotaExceededError surfaces "Save failed" (never "Saved") 
 
       const grid = doc.getElementById('project-card-grid');
       assert.equal((await libraryStore.listProjects()).length, 0);
-      assert.equal(doc.getElementById('menu-project-count').textContent, '1 project');
+      assert.equal(grid.querySelectorAll('.project-card').length, 1);
       assertCurrentCard(grid);
       assert.match(grid.querySelector('.project-card-thumb').getAttribute('src'), /^data:image\/png/);
       assert.equal(grid.querySelector('[data-action="delete"]'), null);

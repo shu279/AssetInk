@@ -2131,24 +2131,11 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   display: none;
 }
 
-.project-grid-header {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-}
-
 .project-grid-title {
   margin: 0;
   font-size: 14px;
   font-weight: 600;
   color: var(--text);
-}
-
-.project-grid-count {
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  color: var(--text-muted);
 }
 
 .project-card-grid {
