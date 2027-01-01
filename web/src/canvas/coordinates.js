@@ -41,7 +41,24 @@ export function validateCanvasDimensions(width, height) {
 }
 
 /**
- * Compute zoom and pan that center the full canvas inside the viewport.
+ * Normalize optional safe insets (CSS pixels occluded by floating chrome around the viewport).
+ */
+export function normalizeSafeInsets(safeInsets) {
+  if (!safeInsets || typeof safeInsets !== 'object') {
+    return { top: 0, right: 0, bottom: 0, left: 0 };
+  }
+  return {
+    top: Number.isFinite(safeInsets.top) ? Math.max(0, safeInsets.top) : 0,
+    right: Number.isFinite(safeInsets.right) ? Math.max(0, safeInsets.right) : 0,
+    bottom: Number.isFinite(safeInsets.bottom) ? Math.max(0, safeInsets.bottom) : 0,
+    left: Number.isFinite(safeInsets.left) ? Math.max(0, safeInsets.left) : 0,
+  };
+}
+
+/**
+ * Compute zoom and pan that center the full canvas inside the unobstructed viewport area.
+ * Optional `safeInsets` keeps initial framing clear of floating chrome while allowing zoom
+ * and pan to expand the canvas full-bleed behind all translucent toolbars and panels.
  */
 export function fitCanvasInViewport(viewport, options = {}) {
   const padding = Number.isFinite(options.padding) ? Math.max(0, options.padding) : 32;
@@ -49,14 +66,25 @@ export function fitCanvasInViewport(viewport, options = {}) {
 
   const vw = Math.max(1, viewport.viewportWidth);
   const vh = Math.max(1, viewport.viewportHeight);
-  const availW = Math.max(1, vw - padding * 2);
-  const availH = Math.max(1, vh - padding * 2);
+  const rawInsets = normalizeSafeInsets(options.safeInsets);
+  const usableW = vw - rawInsets.left - rawInsets.right;
+  const usableH = vh - rawInsets.top - rawInsets.bottom;
+  const useInsets = usableW > 120 && usableH > 120;
+  const insetLeft = useInsets ? rawInsets.left : 0;
+  const insetRight = useInsets ? rawInsets.right : 0;
+  const insetTop = useInsets ? rawInsets.top : 0;
+  const insetBottom = useInsets ? rawInsets.bottom : 0;
+
+  const regionW = vw - insetLeft - insetRight;
+  const regionH = vh - insetTop - insetBottom;
+  const availW = Math.max(1, regionW - padding * 2);
+  const availH = Math.max(1, regionH - padding * 2);
 
   const rawZoom = Math.min(availW / viewport.canvasWidth, availH / viewport.canvasHeight);
   const zoom = clampZoom(Math.min(rawZoom, maxFitZoom));
 
-  const panX = (vw - viewport.canvasWidth * zoom) / 2;
-  const panY = (vh - viewport.canvasHeight * zoom) / 2;
+  const panX = insetLeft + (regionW - viewport.canvasWidth * zoom) / 2;
+  const panY = insetTop + (regionH - viewport.canvasHeight * zoom) / 2;
 
   return {
     ...viewport,
@@ -79,6 +107,7 @@ export function createViewportState({
   panX,
   panY,
   padding = 32,
+  safeInsets = null,
 }) {
   const { width, height } = validateCanvasDimensions(canvasWidth, canvasHeight);
   const safeVw = Math.max(1, Number.isFinite(viewportWidth) ? viewportWidth : 800);
@@ -105,7 +134,7 @@ export function createViewportState({
     };
   }
 
-  return fitCanvasInViewport(base, { padding });
+  return fitCanvasInViewport(base, { padding, safeInsets });
 }
 
 /**
