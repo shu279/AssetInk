@@ -40,18 +40,37 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from typing import Any, Sequence
 import zlib
 
 from experiments.compare_scene_lighting_cohesion import (
     BOTTLE_ROUND_ID,
     BOTTLE_TALL_ID,
+    COOL_RIGHT_GLOBAL_PROMPT,
+    DEFAULT_GLOBAL_REFERENCE_WEIGHT,
+    DEFAULT_LIGHTING_PRIOR_STRENGTH,
+    WARM_LEFT_GLOBAL_PROMPT,
     WOOD_SHELF_ID,
     DiffusersSceneCohesionBackend,
+    apply_lighting_sketch_prior,
+    build_global_reference_image,
+    composite_rgba_with_mask,
+    measure_object_lighting_metrics,
+    render_apothecary_fixture,
     run_scene_lighting_cohesion_comparison,
 )
 from experiments.sdxl_baseline import EnvironmentPolicyError
-from server.inference.scene_cohesion import CLIP_MAX_TOKENS, estimate_clip_token_count
+from server.inference import scene_cohesion as scene_cohesion_mod
+from server.inference.base import compose_output_rgba, composite_rgba_over_rgb
+from server.inference.scene_cohesion import (
+    CLIP_MAX_TOKENS,
+    build_scene_cohesion_plan,
+    estimate_clip_token_count,
+    extract_global_reference_cue,
+    parse_scene_lighting_profile,
+)
+from server.png_codec import RgbaImage
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CLI_SCRIPT = REPO_ROOT / "experiments" / "compare_scene_lighting_cohesion.py"
@@ -191,6 +210,7 @@ class TestSceneLightingCohesionCliDryRun(unittest.TestCase):
         self.assertIn("--dry-run", proc.stdout)
         self.assertIn("--output-dir", proc.stdout)
         self.assertIn("--backend", proc.stdout)
+        self.assertIn("--lighting-prior-strength", proc.stdout)
         self.assertEqual(proc.stderr.strip(), "")
 
     def test_dry_run_honesty_provenance_and_no_repo_writes(self) -> None:
@@ -216,6 +236,7 @@ class TestSceneLightingCohesionCliDryRun(unittest.TestCase):
         self.assertRegex(m["git_sha"], GIT_SHA_RE)
         self.assertEqual(m["canvas_size"], {"width": 96, "height": 96})
         self.assertEqual(m["seed"], 42)
+        self.assertEqual(m["lighting_prior_strength"], DEFAULT_LIGHTING_PRIOR_STRENGTH)
         self.assertIn("real_gpu_verified=False", self.summary_text)
 
     def test_all_artifacts_exist_valid_png_and_match_sha256(self) -> None:
@@ -271,9 +292,52 @@ class TestSceneLightingCohesionCliDryRun(unittest.TestCase):
         self.assertEqual(frost["wood_shelf_changed_pixels"], 0)
         self.assertTrue(frost["frosted_more_diffused_than_clear"])
         self.assertTrue(frost["shared_lighting_preserved"])
-        # Lasso finish variant guarantees strictly 0 px outside lasso
+        # Lasso finish variant guarantees strictly 0 px outside lasso and clean frosted consistency inside Bottle #2
         self.assertEqual(frost["lasso_finish_outside_changed_pixels"], 0)
         self.assertGreater(frost["lasso_finish_inside_bottle_tall_changed_pixels"], 0)
+        self.assertEqual(frost["lasso_frosted_consistency_l1"], 0.0)
+        self.assertEqual(frost["lasso_frosted_consistency_changed_pixels"], 0)
+        self.assertTrue(frost["lasso_frosted_no_contrast_blowout"])
+        self.assertEqual(self.manifest["invariants"]["lasso_frosted_consistency_l1"], 0.0)
+        self.assertTrue(self.manifest["invariants"]["lasso_frosted_no_contrast_blowout"])
+
+    def test_lighting_prior_strength_cli_opt_out_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="assetink_i156_prior_") as td:
+            out_zero = Path(td) / "zero"
+            proc_zero = _run_cli(
+                [
+                    "--dry-run",
+                    "--size",
+                    "64",
+                    "--seed",
+                    "42",
+                    "--steps",
+                    "4",
+                    "--lighting-prior-strength",
+                    "0.0",
+                    "--output-dir",
+                    str(out_zero),
+                ]
+            )
+            self.assertEqual(proc_zero.returncode, 0, proc_zero.stderr)
+            m_zero = json.loads((out_zero / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(m_zero["lighting_prior_strength"], 0.0)
+
+            out_bad = Path(td) / "bad"
+            proc_bad = _run_cli(
+                [
+                    "--dry-run",
+                    "--size",
+                    "64",
+                    "--lighting-prior-strength",
+                    "1.5",
+                    "--output-dir",
+                    str(out_bad),
+                ]
+            )
+            self.assertNotEqual(proc_bad.returncode, 0)
+            self.assertIn("ValidationError", proc_bad.stderr)
+            self.assertFalse((out_bad / "manifest.json").exists())
 
     def test_scenario_d_global_ref_replace_and_clear_zero_leak(self) -> None:
         ref_cmp = self.manifest["comparisons"]["global_ref_replace_and_clear"]
@@ -440,6 +504,7 @@ class _FakeSdxlPipeline:
         self.seen_prompts: list[str] = []
         self.seen_negative_prompts: list[str] = []
         self.seen_ip_images: list[bool] = []
+        self.seen_input_images: list[_FakePilImage] = []
 
     def to(self, *args: Any, **kwargs: Any) -> "_FakeSdxlPipeline":
         return self
@@ -472,6 +537,7 @@ class _FakeSdxlPipeline:
         if negative_prompt is not None:
             self.seen_negative_prompts.append(negative_prompt)
         self.seen_ip_images.append(ip_adapter_image is not None)
+        self.seen_input_images.append(image)
 
         w, h = image.size
         src = image.tobytes()
@@ -1175,6 +1241,322 @@ class TestSceneLightingCohesionMockedDiffusersCuda(unittest.TestCase):
         with self.assertRaises(EnvironmentPolicyError):
             backend.load()
         self.assertFalse(backend.real_gpu_verified)
+
+
+class TestWave4LassoSeedRefStyleAndLightingPrior(unittest.TestCase):
+    """Wave 4 regression tests for LASSO B2 clean seed, REF A/B painterly calibration, and lighting prior."""
+
+    BASE_SHA = "1111111111222222222233333333334444444444"
+
+    def test_global_reference_a_and_b_calibrated_style_weight_and_organic_palette(self) -> None:
+        size = 96
+        ref_a = build_global_reference_image("A", size=size)
+        ref_b = build_global_reference_image("B", size=size)
+
+        self.assertEqual(ref_a.mode, "style")
+        self.assertEqual(ref_b.mode, "style")
+        self.assertAlmostEqual(ref_a.weight, DEFAULT_GLOBAL_REFERENCE_WEIGHT, places=6)
+        self.assertAlmostEqual(ref_b.weight, DEFAULT_GLOBAL_REFERENCE_WEIGHT, places=6)
+        self.assertLessEqual(ref_a.weight, 0.42)
+        self.assertLessEqual(ref_b.weight, 0.42)
+
+        # Excessive raw weight stays conservatively capped for strict InstantStyle style-only mode
+        capped = build_global_reference_image("B", size=64, weight=0.60)
+        self.assertLessEqual(capped.weight, 0.42)
+
+        # Distinct outer borders verify 0-pixel background leak
+        self.assertEqual(tuple(ref_a.image.pixels[0:4]), (20, 82, 36, 255))
+        self.assertEqual(tuple(ref_b.image.pixels[0:4]), (216, 28, 192, 255))
+
+        # Distinct warm golden vs cool blue-slate painterly interiors
+        cue_a = extract_global_reference_cue(ref_a)
+        cue_b = extract_global_reference_cue(ref_b)
+        assert cue_a is not None and cue_b is not None
+        self.assertEqual(cue_a.inferred_temperature, "warm")
+        self.assertEqual(cue_b.inferred_temperature, "cool")
+        dom_dist = sum((a - b) ** 2 for a, b in zip(cue_a.dominant_rgb, cue_b.dominant_rgb)) ** 0.5
+        self.assertGreater(dom_dist, 120.0)
+
+        # Smooth organic brushwork inside interior (zero sharp geometric chevrons/stripes)
+        border = max(4, size // 6)
+        for label, spec in (("A", ref_a), ("B", ref_b)):
+            px = spec.image.pixels
+            max_adj_diff = 0
+            for y in range(border + 1, size - border - 1):
+                for x in range(border + 1, size - border - 1):
+                    o0 = (y * size + x) * 4
+                    ox = (y * size + x + 1) * 4
+                    oy = ((y + 1) * size + x) * 4
+                    max_adj_diff = max(
+                        max_adj_diff,
+                        max(abs(px[o0 + c] - px[ox + c]) for c in range(3)),
+                        max(abs(px[o0 + c] - px[oy + c]) for c in range(3)),
+                    )
+            self.assertLessEqual(max_adj_diff, 12, f"Ref {label} interior has sharp geometric edge")
+
+        # Delegates to scene_cohesion.recommended_global_reference_weight when present
+        seen_calls: list[tuple[float, str]] = []
+
+        def _fake_rec(raw_weight: float, *, mode: str = "style") -> float:
+            seen_calls.append((raw_weight, mode))
+            return 0.37
+
+        with mock.patch.object(
+            scene_cohesion_mod,
+            "recommended_global_reference_weight",
+            _fake_rec,
+            create=True,
+        ):
+            delegated = build_global_reference_image("B", size=64, weight=0.40)
+        self.assertEqual(seen_calls, [(0.40, "style")])
+        self.assertAlmostEqual(delegated.weight, 0.37, places=6)
+
+    def test_composite_rgba_with_mask_exact_inside_outside_blend_and_alpha_canonical(self) -> None:
+        w, h = 4, 1
+        outside = RgbaImage(
+            width=w,
+            height=h,
+            pixels=bytes([
+                10, 20, 30, 255,    # px 0: mask=0 -> keep outside
+                40, 50, 60, 255,    # px 1: mask=255 -> take inside
+                100, 100, 100, 255, # px 2: mask=128 -> blend
+                200, 150, 100, 0,   # px 3: transparent -> canonical (0,0,0,0)
+            ]),
+        )
+        inside = RgbaImage(
+            width=w,
+            height=h,
+            pixels=bytes([
+                250, 240, 230, 255,
+                210, 220, 230, 255,
+                200, 200, 200, 255,
+                90, 80, 70, 0,
+            ]),
+        )
+        mask = bytes([0, 255, 128, 255])
+        merged = composite_rgba_with_mask(outside, inside, mask)
+        self.assertEqual(tuple(merged.pixels[0:4]), (10, 20, 30, 255))
+        self.assertEqual(tuple(merged.pixels[4:8]), (210, 220, 230, 255))
+        self.assertEqual(tuple(merged.pixels[8:12]), (150, 150, 150, 255))
+        self.assertEqual(tuple(merged.pixels[12:16]), (0, 0, 0, 0))
+
+    def test_lighting_sketch_prior_direction_warmth_mask_isolation_and_delegation(self) -> None:
+        size = 96
+        fixture = render_apothecary_fixture(size=size)
+        rgb0 = composite_rgba_over_rgb(fixture.image, (255, 255, 255))
+        warm_profile = parse_scene_lighting_profile(WARM_LEFT_GLOBAL_PROMPT)
+        cool_profile = parse_scene_lighting_profile(COOL_RIGHT_GLOBAL_PROMPT)
+        ambient_profile = parse_scene_lighting_profile("apothecary wooden shelf")
+
+        # Disabled strength or implicit ambient/neutral -> byte-identical passthrough
+        self.assertEqual(
+            apply_lighting_sketch_prior(
+                rgb0, size, size, fixture.masks, fixture.bboxes, warm_profile, strength=0.0
+            ),
+            rgb0,
+        )
+        self.assertEqual(
+            apply_lighting_sketch_prior(
+                rgb0, size, size, fixture.masks, fixture.bboxes, ambient_profile, strength=0.22
+            ),
+            rgb0,
+        )
+
+        rgb_warm = apply_lighting_sketch_prior(
+            rgb0, size, size, fixture.masks, fixture.bboxes, warm_profile, strength=0.22
+        )
+        rgb_cool = apply_lighting_sketch_prior(
+            rgb0, size, size, fixture.masks, fixture.bboxes, cool_profile, strength=0.22
+        )
+
+        # Strictly 0 bytes mutated outside the union of object masks
+        union_mask = [
+            1 if (fixture.masks[BOTTLE_ROUND_ID][i] or fixture.masks[BOTTLE_TALL_ID][i] or fixture.masks[WOOD_SHELF_ID][i]) else 0
+            for i in range(size * size)
+        ]
+        for i, inside in enumerate(union_mask):
+            if not inside:
+                off = i * 3
+                self.assertEqual(rgb_warm[off : off + 3], rgb0[off : off + 3])
+                self.assertEqual(rgb_cool[off : off + 3], rgb0[off : off + 3])
+
+        # Clean directional L-R reversal & warm-to-cool R-B shift across all 3 objects
+        img_warm = compose_output_rgba(fixture.image, rgb_warm, None)
+        img_cool = compose_output_rgba(fixture.image, rgb_cool, None)
+        for oid in (BOTTLE_ROUND_ID, BOTTLE_TALL_ID, WOOD_SHELF_ID):
+            mw = measure_object_lighting_metrics(img_warm, fixture.masks[oid], fixture.bboxes[oid])
+            mc = measure_object_lighting_metrics(img_cool, fixture.masks[oid], fixture.bboxes[oid])
+            self.assertGreater(mw["left_minus_right_luma"], 10.0, oid)
+            self.assertLess(mc["left_minus_right_luma"], -10.0, oid)
+            self.assertGreater(mw["mean_warmth_r_minus_b"] - mc["mean_warmth_r_minus_b"], 15.0, oid)
+
+        # Lasso-scoped prior mutates ONLY inside lasso_bottle_tall_mask (0 px on Bottle #1 & Shelf)
+        rgb_lasso = apply_lighting_sketch_prior(
+            rgb0,
+            size,
+            size,
+            fixture.masks,
+            fixture.bboxes,
+            warm_profile,
+            strength=0.22,
+            region_mask_weights=fixture.lasso_bottle_tall_mask,
+        )
+        for i, lv in enumerate(fixture.lasso_bottle_tall_mask):
+            off = i * 3
+            if lv == 0:
+                self.assertEqual(rgb_lasso[off : off + 3], rgb0[off : off + 3])
+            elif fixture.masks[BOTTLE_TALL_ID][i] > 0:
+                self.assertEqual(rgb_lasso[off : off + 3], rgb_warm[off : off + 3])
+
+        # Delegates to scene_cohesion.apply_directional_lighting_sketch_hint when available
+        captured: dict[str, Any] = {}
+
+        def _fake_hint(
+            rgb_bytes: bytes,
+            width: int,
+            height: int,
+            masks: Any,
+            bboxes: Any,
+            lighting: Any,
+            *,
+            strength: float = 0.22,
+        ) -> bytes:
+            captured["width"] = width
+            captured["height"] = height
+            captured["mask_keys"] = sorted(masks.keys())
+            captured["lighting"] = lighting
+            captured["strength"] = strength
+            return rgb_bytes
+
+        with mock.patch.object(
+            scene_cohesion_mod,
+            "apply_directional_lighting_sketch_hint",
+            _fake_hint,
+            create=True,
+        ):
+            out = apply_lighting_sketch_prior(
+                rgb0,
+                size,
+                size,
+                fixture.masks,
+                fixture.bboxes,
+                warm_profile,
+                strength=0.18,
+                region_mask_weights=fixture.lasso_bottle_tall_mask,
+            )
+        self.assertEqual(out, rgb0)
+        self.assertEqual(captured["width"], size)
+        self.assertEqual(captured["height"], size)
+        self.assertEqual(captured["mask_keys"], [BOTTLE_TALL_ID])
+        self.assertIs(captured["lighting"], warm_profile)
+        self.assertAlmostEqual(captured["strength"], 0.18, places=6)
+
+    def test_diffusers_lasso_b2_uses_clean_sketch_seed_and_matches_frosted_b2(self) -> None:
+        """Regression for Wave 3 A100 LASSO B2 double-contrast streak artifact (`L1=43.78`)."""
+        with tempfile.TemporaryDirectory(prefix="assetink_i156_lasso_seed_") as td:
+            fake_pipe = _FakeSdxlPipeline(commit_hash=self.BASE_SHA)
+            backend = DiffusersSceneCohesionBackend(
+                model_id="stabilityai/stable-diffusion-xl-base-1.0",
+                dtype="bf16",
+                device="cuda",
+                local_files_only=True,
+                torch_module=_FakeTorch("NVIDIA A100-SXM4-80GB", available=True),
+                diffusers_module=_FakeDiffusersModule(fake_pipe),
+                pil_image_module=_FakePilModule(),
+            )
+            out_dir = Path(td) / "out"
+            manifest = run_scene_lighting_cohesion_comparison(
+                backend="diffusers",
+                device="cuda",
+                dtype="bf16",
+                size=64,
+                seed=42,
+                steps=4,
+                lighting_prior_strength=0.22,
+                output_dir=out_dir,
+                command_line="compare_scene_lighting_cohesion.py --backend diffusers --device cuda",
+                backend_instance=backend,
+            )
+
+            # 6 full scenarios * 3 objects + 1 lasso scenario * 1 overlapping object = 19 calls
+            self.assertEqual(len(fake_pipe.seen_input_images), 19)
+
+            # Compare pil_in fed into Diffusers for FROSTED B2 (call index 7) vs LASSO B2 (call index 9)
+            # Call layout: warm_left(0..2), cool_right(3..5), frosted(6=round, 7=tall, 8=shelf), lasso(9=tall)
+            fixture = render_apothecary_fixture(size=64)
+            frosted_in_rgb = fake_pipe.seen_input_images[7].tobytes()
+            lasso_in_rgb = fake_pipe.seen_input_images[9].tobytes()
+            for i, mv in enumerate(fixture.masks[BOTTLE_TALL_ID]):
+                if mv > 0:
+                    off = i * 3
+                    self.assertEqual(
+                        lasso_in_rgb[off : off + 3],
+                        frosted_in_rgb[off : off + 3],
+                        f"LASSO B2 img2img seed inside Bottle #2 diverged from clean FROSTED B2 seed at px {i}",
+                    )
+
+            frost = manifest["comparisons"]["single_bottle_frosted_and_lasso"]
+            self.assertEqual(frost["lasso_finish_outside_changed_pixels"], 0)
+            self.assertLessEqual(frost["lasso_frosted_consistency_l1"], 2.0)
+            self.assertTrue(frost["lasso_frosted_no_contrast_blowout"])
+            self.assertTrue(manifest["invariants"]["lasso_frosted_no_contrast_blowout"])
+            self.assertEqual(manifest["lighting_prior_strength"], 0.22)
+
+    def test_diffusers_lighting_prior_opt_in_vs_opt_out_on_img2img_input(self) -> None:
+        fixture = render_apothecary_fixture(size=64)
+        plan_warm = build_scene_cohesion_plan(
+            WARM_LEFT_GLOBAL_PROMPT,
+            [
+                {"object_id": BOTTLE_ROUND_ID, "name": "丸いガラスの薬瓶", "color": "#3FA9A6"},
+                {"object_id": BOTTLE_TALL_ID, "name": "細長いガラスの薬瓶", "color": "#7E6BC4"},
+                {"object_id": WOOD_SHELF_ID, "name": "木の棚", "color": "#9C6B3F"},
+            ],
+        )
+        fake_pipe = _FakeSdxlPipeline(commit_hash=self.BASE_SHA)
+        backend = DiffusersSceneCohesionBackend(
+            device="cuda",
+            dtype="bf16",
+            local_files_only=True,
+            torch_module=_FakeTorch("NVIDIA A100-SXM4-80GB", available=True),
+            diffusers_module=_FakeDiffusersModule(fake_pipe),
+            pil_image_module=_FakePilModule(),
+        )
+        backend.load()
+
+        # Opt-out (strength=0.0): pil_in matches raw composited sketch byte-for-byte
+        backend.render_scene(
+            fixture.image,
+            fixture.masks,
+            fixture.bboxes,
+            plan_warm,
+            seed=42,
+            steps=4,
+            strength=0.55,
+            guidance_scale=5.0,
+            lighting_prior_strength=0.0,
+        )
+        raw_rgb = composite_rgba_over_rgb(fixture.image, (255, 255, 255))
+        self.assertEqual(fake_pipe.seen_input_images[0].tobytes(), raw_rgb)
+
+        # Opt-in (strength=0.22): pil_in has directional L-R luminance gradient inside masks & 0 bg mutation
+        fake_pipe.seen_input_images.clear()
+        backend.render_scene(
+            fixture.image,
+            fixture.masks,
+            fixture.bboxes,
+            plan_warm,
+            seed=42,
+            steps=4,
+            strength=0.55,
+            guidance_scale=5.0,
+            lighting_prior_strength=0.22,
+        )
+        prior_rgb = fake_pipe.seen_input_images[0].tobytes()
+        self.assertNotEqual(prior_rgb, raw_rgb)
+        prior_rgba = compose_output_rgba(fixture.image, prior_rgb, None)
+        for oid in (BOTTLE_ROUND_ID, BOTTLE_TALL_ID, WOOD_SHELF_ID):
+            m = measure_object_lighting_metrics(prior_rgba, fixture.masks[oid], fixture.bboxes[oid])
+            self.assertGreater(m["left_minus_right_luma"], 10.0, oid)
 
 
 if __name__ == "__main__":
