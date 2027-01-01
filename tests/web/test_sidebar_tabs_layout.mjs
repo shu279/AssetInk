@@ -812,7 +812,7 @@ test('Server tab uses a 2-unit front-facing rack server SVG with left status LED
 // 3. Panel Order, Tab Isolation, Zero Duplicate Inputs, & Layers Actions
 // =============================================================================
 
-test('Palette and Layers keep a labelled plus button directly below each scrollable list', async () => {
+test('The object list scrolls with its add button and both lists keep labelled plus buttons', async () => {
   await withMockStudioApp({ width: 1069, height: 744 }, async ({ doc }) => {
     const header = doc.getElementById('object-palette-panel').querySelector('.panel-header-row');
     const title = header.querySelector('.panel-title');
@@ -829,6 +829,11 @@ test('Palette and Layers keep a labelled plus button directly below each scrolla
       const list = doc.getElementById(listId);
       const button = doc.getElementById(buttonId);
       const siblings = Array.from(list.parentNode.children);
+      if (listId === 'material-list') {
+        assert.ok(list.parentNode.classList.contains('material-list-scroll'));
+        assert.equal(siblings.at(-1), button);
+        assert.match(readText(STYLES_CSS_PATH), /\.material-list-scroll\s*\{[^}]*overflow-y:\s*auto\b/);
+      }
       assert.equal(siblings[siblings.indexOf(list) + 1], button);
       assert.equal(button.textContent, '+');
       assert.equal(button.getAttribute('aria-label'), label);
@@ -853,14 +858,40 @@ test('Object rows omit metadata and the editor labels its fields Name and Descri
       assert.equal(swatch.style.backgroundColor, material.color);
       assert.equal(swatch.style.opacity, String(material.opacity));
       assert.equal(row.querySelector('.material-name').textContent, material.name);
-      assert.equal(row.querySelector('button').textContent, '×');
-      assert.equal(row.textContent, `${material.name}×`, 'Hide the ID, hex code and opacity');
+      const remove = row.querySelector('.material-delete-btn');
+      assert.equal(remove?.tagName, 'BUTTON');
+      assert.ok(remove.querySelector('svg'));
+      assert.equal(remove.textContent, '');
+      assert.ok(remove.getAttribute('aria-label').includes(material.name));
+      assert.equal(row.textContent, material.name, 'Hide the ID, hex code and opacity');
     }
     for (const [id, caption] of [['input-material-name', 'Name'], ['input-material-prompt', 'Description']]) {
       const label = doc.getElementById(id).parentNode;
       assert.equal(label.tagName, 'LABEL');
       assert.equal(label.querySelector('span').textContent, caption);
     }
+  });
+});
+
+test('Object trash removes only the targeted row without selecting it and protects the last object', async () => {
+  await withMockStudioApp({}, async ({ app, doc }) => {
+    const list = doc.getElementById('material-list');
+    const [wood, metal] = list.children;
+    const { paletteStore } = app;
+    assert.equal(paletteStore.activeMaterialId, wood.dataset.materialId);
+    let rowClicked = false;
+    metal.addEventListener('click', () => { rowClicked = true; });
+    const remove = metal.querySelector('.material-delete-btn');
+    assert.ok(remove);
+    remove.click();
+    assert.equal(rowClicked, false, 'The trash click must not bubble to the object row');
+    assert.equal(paletteStore.activeMaterialId, wood.dataset.materialId);
+    assert.equal(paletteStore.getMaterial(metal.dataset.materialId), null);
+    assert.equal(list.children.length, 1);
+    assert.equal(list.querySelector('.material-delete-btn').disabled, true);
+    doc.getElementById('btn-material-add').click();
+    assert.equal(list.children.length, 2);
+    assert.equal(list.querySelector('.material-delete-btn').disabled, false);
   });
 });
 

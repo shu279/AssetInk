@@ -1133,7 +1133,7 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
 .tool-rail::-webkit-scrollbar,
 .studio-dock-rail::-webkit-scrollbar,
 .layers-list::-webkit-scrollbar,
-.material-list::-webkit-scrollbar,
+.material-list-scroll::-webkit-scrollbar,
 .diag-log::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -1143,7 +1143,7 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
 .tool-rail::-webkit-scrollbar-track,
 .studio-dock-rail::-webkit-scrollbar-track,
 .layers-list::-webkit-scrollbar-track,
-.material-list::-webkit-scrollbar-track,
+.material-list-scroll::-webkit-scrollbar-track,
 .diag-log::-webkit-scrollbar-track {
   background: transparent;
 }
@@ -1152,7 +1152,7 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
 .tool-rail::-webkit-scrollbar-thumb,
 .studio-dock-rail::-webkit-scrollbar-thumb,
 .layers-list::-webkit-scrollbar-thumb,
-.material-list::-webkit-scrollbar-thumb,
+.material-list-scroll::-webkit-scrollbar-thumb,
 .diag-log::-webkit-scrollbar-thumb {
   background: #cfd5e0;
   border-radius: 999px;
@@ -1875,6 +1875,17 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   border-color: var(--accent);
 }
 
+.material-list-scroll {
+  max-height: 182px;
+  overflow-y: auto;
+}
+
+.material-list-scroll .list-add-btn {
+  display: flex;
+  margin-top: 4px;
+  outline-offset: -3px;
+}
+
 .material-list {
   list-style: none;
   margin: 0;
@@ -1882,15 +1893,13 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  max-height: 165px;
-  overflow-y: auto;
 }
 
 .material-item {
   display: flex;
   align-items: center;
   gap: 7px;
-  padding: 5px 7px;
+  padding: 7px;
   border-radius: 7px;
   background: var(--bg-surface);
   border: 1px solid var(--border);
@@ -1905,6 +1914,35 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
 .material-item.is-active {
   background: var(--accent-soft);
   border-color: rgba(37, 99, 235, 0.42);
+}
+
+.material-delete-btn {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  opacity: 0.6;
+  cursor: pointer;
+}
+
+.material-delete-btn:hover:not(:disabled),
+.material-delete-btn:focus-visible {
+  color: var(--danger);
+  opacity: 1;
+}
+
+.material-delete-btn:disabled {
+  opacity: 0.25;
+  cursor: not-allowed;
+}
+
+.material-delete-btn svg {
+  pointer-events: none;
 }
 
 .material-color-dot {
