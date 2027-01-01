@@ -76,14 +76,6 @@
             <line x1="3" y1="21" x2="10" y2="14" />
           </svg>
         </button>
-
-        <div class="btn-divider" aria-hidden="true"></div>
-
-        <button id="btn-toggle-diagnostics" class="btn btn-icon btn-subtle" type="button" aria-expanded="false" aria-controls="diagnostics-panel" aria-label="Pen / Sidecar Diagnostics" data-tooltip-title="Pen Diagnostics" data-tooltip-desc="Toggle live pressure, tilt, DPR, and stroke telemetry overlay" data-tooltip-placement="bottom">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
-          </svg>
-        </button>
       </div>
 
       <div class="topbar-group topbar-utilities">
@@ -200,6 +192,8 @@
             <input id="input-fill-contiguous" type="checkbox" checked>
             <span>Contiguous fill</span>
           </label>
+
+          <button id="btn-toggle-diagnostics" class="btn" type="button" aria-expanded="false" aria-controls="diagnostics-panel">Diagnostics</button>
         </section>
 
         <!-- Modular extension mount slots for #5, #6, #10/#12/#13, #14/#15, #80, #91 -->
