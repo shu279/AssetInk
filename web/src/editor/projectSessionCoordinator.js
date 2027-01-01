@@ -166,6 +166,7 @@ export class ProjectSessionCoordinator {
     libraryStore,
     app = null,
     connectionManager = null,
+    generationSettings = null,
     autoPreview = null,
     manualFinish = null,
     studioSession = null,
@@ -193,6 +194,13 @@ export class ProjectSessionCoordinator {
     this._library = libraryStore;
     this._app = app;
     this._conn = connectionManager || (app ? app.connectionManager : null) || null;
+    this._generationSettings =
+      generationSettings ||
+      (app ? app.generationSettings : null) ||
+      (this._conn && typeof this._conn.getGenerationSettings === 'function'
+        ? this._conn.getGenerationSettings()
+        : null) ||
+      null;
     this._autoPreview = autoPreview || (app ? app.autoPreview : null) || null;
     this._manualFinish = manualFinish || (app ? app.manualFinish : null) || null;
     this._studio = studioSession || null;
@@ -406,6 +414,16 @@ export class ProjectSessionCoordinator {
           if (dirtyPaletteEvents.has(event.type) && this._hasActiveEditorSession) {
             this.markEdited({ reason: event.type });
           }
+        })
+      );
+    }
+
+    if (this._generationSettings && typeof this._generationSettings.subscribe === 'function') {
+      this._unsubs.push(
+        this._generationSettings.subscribe((_state, event) => {
+          if (this._destroyed || this._isLoadingProject || !this._hasActiveEditorSession) return;
+          if (!event || !event.strengthChanged || event.type === 'settings:restore') return;
+          this.markEdited({ reason: event.type || 'generation:strength' });
         })
       );
     }

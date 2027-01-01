@@ -31,6 +31,7 @@ import { LayerStore } from '../../web/src/canvas/layerStore.js';
 import { PaletteStore } from '../../web/src/canvas/paletteStore.js';
 import { SemanticMaskBuffer } from '../../web/src/canvas/semanticMask.js';
 import { ConnectionManager, CONNECTION_STATES } from '../../web/src/editor/connectionManager.js';
+import { GenerationSettingsStore } from '../../web/src/editor/generationSettingsStore.js';
 import { AutoPreviewScheduler } from '../../web/src/editor/autoPreviewScheduler.js';
 import { ManualFinishController } from '../../web/src/editor/manualFinishController.js';
 import {
@@ -500,9 +501,12 @@ function createLiveAppHarness({ apiClient = null, generateHandler = null } = {})
     },
   };
 
+  const generationSettings = new GenerationSettingsStore();
+
   const connectionManager = new ConnectionManager({
     engine,
     layerStore,
+    generationSettings,
     apiClient: defaultApiClient,
     storage: null,
     decodePngToCanvas: async (b64) => {
@@ -518,6 +522,7 @@ function createLiveAppHarness({ apiClient = null, generateHandler = null } = {})
     layerStore,
     paletteStore,
     connectionManager,
+    generationSettings,
     decodePng: async (b64) => decodePngBase64ToMockImage(b64),
     autoStart: false,
   });
@@ -527,6 +532,7 @@ function createLiveAppHarness({ apiClient = null, generateHandler = null } = {})
     layerStore,
     paletteStore,
     connectionManager,
+    generationSettings,
     decodePng: async (b64) => decodePngBase64ToMockImage(b64),
     createCanvas: makeMockCanvas,
   });
@@ -536,6 +542,7 @@ function createLiveAppHarness({ apiClient = null, generateHandler = null } = {})
     layerStore,
     paletteStore,
     connectionManager,
+    generationSettings,
     autoPreview,
     manualFinish,
   };
@@ -546,6 +553,7 @@ function createLiveAppHarness({ apiClient = null, generateHandler = null } = {})
     layerStore,
     paletteStore,
     connectionManager,
+    generationSettings,
     autoPreview,
     manualFinish,
     apiCalls,
@@ -554,6 +562,7 @@ function createLiveAppHarness({ apiClient = null, generateHandler = null } = {})
       manualFinish.destroy();
       autoPreview.destroy();
       connectionManager.destroy();
+      generationSettings.destroy();
     },
   };
 }
@@ -1835,6 +1844,97 @@ test('Auto-save failure: QuotaExceededError never reports "saved", preserves sto
     store.close();
   } finally {
     harness.cleanup();
+  }
+});
+
+test('Auto-save: generationSettings strength-only change triggers debounced auto-save and persists across reload while passive capabilities sync does not', async () => {
+  const backingMap = new Map();
+  const timers = createFakeTimerHarness();
+  const harness1 = createLiveAppHarness();
+
+  try {
+    const store1 = new ProjectLibraryStore({
+      adapter: createMemoryProjectLibraryAdapter({ backingMap }),
+    });
+    const coordinator1 = new ProjectSessionCoordinator({
+      libraryStore: store1,
+      app: harness1.app,
+      decodePng: harness1.decodePng,
+      autoSaveEnabled: true,
+      autoSaveDebounceMs: 600,
+      scheduleTimeout: timers.scheduleTimeout,
+      clearTimeoutFn: timers.clearTimeoutFn,
+    });
+
+    const created = await coordinator1.createAndOpenProject({
+      name: 'Strength Tune',
+      projectData: buildValidProjectFixture({ layerId: 'layer_01' }),
+    });
+    assert.equal(created.ok, true);
+    assert.equal(harness1.generationSettings.getStrengthOverride(), 0.65);
+    assert.equal(coordinator1.isDirty, false);
+    assert.equal(timers.pendingCount, 0);
+
+    // Passive capabilities sync where strengthChanged === false must NOT mark dirty or schedule auto-save
+    harness1.generationSettings.syncCapabilities({
+      modes: {
+        preview: { supported: true, defaults: { steps: 8, strength: 0.5 }, limits: { strength: { min: 0.1, max: 0.95 } } },
+        finish: { supported: true, defaults: { steps: 24, strength: 0.55 }, limits: { strength: { min: 0.1, max: 0.95 } } },
+      },
+    });
+    assert.equal(coordinator1.isDirty, false);
+    assert.equal(timers.pendingCount, 0);
+
+    // Strength-only change (NO strokes drawn!) MUST mark dirty and trigger debounced auto-save
+    harness1.generationSettings.setStrength(0.82);
+    assert.equal(coordinator1.isDirty, true);
+    assert.equal(timers.pendingCount, 1);
+
+    await timers.runAll();
+    assert.equal(coordinator1.isDirty, false);
+    assert.equal(coordinator1.saveStatus, SAVE_STATUSES.SAVED);
+
+    // Reload in a brand-new harness + store -> persisted strength (0.82) is restored cleanly
+    const harness2 = createLiveAppHarness();
+    try {
+      const store2 = new ProjectLibraryStore({
+        adapter: createMemoryProjectLibraryAdapter({ backingMap }),
+      });
+      const coordinator2 = new ProjectSessionCoordinator({
+        libraryStore: store2,
+        app: harness2.app,
+        decodePng: harness2.decodePng,
+        autoSaveEnabled: true,
+        autoSaveDebounceMs: 600,
+        scheduleTimeout: timers.scheduleTimeout,
+        clearTimeoutFn: timers.clearTimeoutFn,
+      });
+
+      const reopened = await coordinator2.requestSwitchProject(created.projectId);
+      assert.equal(reopened.ok, true);
+      assert.equal(harness2.generationSettings.getStrengthOverride(), 0.82);
+      assert.equal(coordinator2.isDirty, false);
+
+      // Resetting back to Default mode (null) ALSO triggers debounced auto-save and persists
+      harness2.generationSettings.reset();
+      assert.equal(coordinator2.isDirty, true);
+      assert.equal(timers.pendingCount, 1);
+      await timers.runAll();
+      assert.equal(coordinator2.saveStatus, SAVE_STATUSES.SAVED);
+
+      const reloadedRaw = await store2.getProject(created.projectId);
+      assert.equal(reloadedRaw.project.settings.generation_strength, null);
+
+      coordinator2.destroy();
+      store2.close();
+    } finally {
+      harness2.cleanup();
+    }
+
+    coordinator1.destroy();
+    store1.close();
+  } finally {
+    harness1.cleanup();
   }
 });
 
