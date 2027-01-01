@@ -102,6 +102,7 @@ export function mountEditorPanels({
   app,
   manager,
   autoPreview = null,
+  streamPreview = null,
   lassoTool = null,
   manualFinish = null,
   paletteStore = null,
@@ -520,11 +521,64 @@ export function mountEditorPanels({
   controlsStack.appendChild(btnStopGeneration);
   controlsStack.appendChild(activeJobsEl);
 
-  // --- Auto-Preview 5-second Scheduler & #16 Telemetry Section ---
+  // --- Auto-Preview Scheduler, Stream Preview Mode & #16/#108 Telemetry Section ---
   const autoPreviewBox = createEl(doc, 'div', {
     id: 'editor-autopreview-box',
-    className: `editor-autopreview-box${autoPreview ? '' : ' is-hidden'}`,
+    className: `editor-autopreview-box${autoPreview || streamPreview ? '' : ' is-hidden'}`,
   });
+
+  const previewModeWrap = createEl(doc, 'div', {
+    id: 'editor-preview-mode-field',
+    className: `editor-field-block${genSettings ? '' : ' is-hidden'}`,
+  });
+  const previewModeLabel = createEl(doc, 'label', {
+    className: 'editor-label',
+    text: 'Preview Mode',
+    attrs: { for: 'editor-select-preview-mode' },
+  });
+  const selectPreviewMode = createEl(doc, 'select', {
+    id: 'editor-select-preview-mode',
+    className: 'editor-select',
+    attrs: { 'aria-label': 'Preview Mode' },
+  });
+  setTooltipAttrs(selectPreviewMode, {
+    title: 'Preview Mode',
+    desc: 'Select 5s Interval (A), Low-Latency SDXL (B), or StreamDiffusion Live (C) preview updates',
+    placement: 'left',
+  });
+  selectPreviewMode.appendChild(
+    createEl(doc, 'option', {
+      text: '5s Interval (A)',
+      attrs: { value: 'poll_5s' },
+    })
+  );
+  selectPreviewMode.appendChild(
+    createEl(doc, 'option', {
+      text: 'Low-Latency SDXL (B)',
+      attrs: { value: 'low_latency_sdxl' },
+    })
+  );
+  selectPreviewMode.appendChild(
+    createEl(doc, 'option', {
+      text: 'StreamDiffusion Live (C)',
+      attrs: { value: 'stream_diffusion' },
+    })
+  );
+  selectPreviewMode.value =
+    genSettings && typeof genSettings.getPreviewMode === 'function'
+      ? genSettings.getPreviewMode()
+      : 'poll_5s';
+
+  const previewModeFallbackNote = createEl(doc, 'p', {
+    id: 'editor-preview-mode-fallback-note',
+    className: 'editor-inline-note is-hidden',
+    text: 'StreamDiffusion unavailable on server; using Low-Latency (B).',
+  });
+
+  previewModeWrap.appendChild(previewModeLabel);
+  previewModeWrap.appendChild(selectPreviewMode);
+  previewModeWrap.appendChild(previewModeFallbackNote);
+
   const autoPreviewStatus = createEl(doc, 'div', {
     id: 'editor-autopreview-status',
     className: 'editor-autopreview-status editor-mono',
@@ -590,6 +644,7 @@ export function mountEditorPanels({
   metricsDetails.appendChild(metricsBtnRow);
   metricsDetails.appendChild(metricsFeedbackEl);
 
+  autoPreviewBox.appendChild(previewModeWrap);
   autoPreviewBox.appendChild(autoPreviewStatus);
   autoPreviewBox.appendChild(btnAutoTickNow);
   autoPreviewBox.appendChild(metricsDetails);
@@ -1196,6 +1251,22 @@ export function mountEditorPanels({
     genSettings.setInteriorAlphaMode(selectInteriorAlpha.value);
   });
 
+  selectPreviewMode.addEventListener('change', () => {
+    if (!genSettings || typeof genSettings.setPreviewMode !== 'function') return;
+    genSettings.setPreviewMode(selectPreviewMode.value);
+  });
+
+  function getActivePreviewMode() {
+    if (genSettings && typeof genSettings.getPreviewMode === 'function') {
+      return genSettings.getPreviewMode();
+    }
+    return 'poll_5s';
+  }
+
+  function isStreamModeActive() {
+    return Boolean(streamPreview && getActivePreviewMode() !== 'poll_5s');
+  }
+
   function renderGenStrengthState(gsState) {
     if (!genSettings || !gsState) return;
     const limits = gsState.sliderLimits;
@@ -1229,6 +1300,11 @@ export function mountEditorPanels({
     if (selectInteriorAlpha.value !== iaMode) {
       selectInteriorAlpha.value = iaMode;
     }
+    const previewMode =
+      typeof gsState.previewMode === 'string' ? gsState.previewMode : 'poll_5s';
+    if (selectPreviewMode.value !== previewMode) {
+      selectPreviewMode.value = previewMode;
+    }
     const connState = manager && typeof manager.getState === 'function' ? manager.getState() : null;
     const isConnectedWithCaps = Boolean(
       connState && connState.isConnected && connState.capabilities
@@ -1236,6 +1312,12 @@ export function mountEditorPanels({
     const showInteriorAlphaUnsupported =
       isConnectedWithCaps && !gsState.supportsInteriorAlpha && iaMode !== 'preserve';
     interiorAlphaUnsupportedNote.classList.toggle('is-hidden', !showInteriorAlphaUnsupported);
+
+    const showStreamFallback =
+      isConnectedWithCaps &&
+      !gsState.supportsStreamDiffusion &&
+      previewMode === 'stream_diffusion';
+    previewModeFallbackNote.classList.toggle('is-hidden', !showStreamFallback);
   }
 
   // --- Issue #13 Manual Finish & Reference Image bindings ---
@@ -1491,15 +1573,18 @@ export function mountEditorPanels({
 
   let metricsFeedbackTimer = null;
   async function copyMetricsText(text, label) {
+    const helperRef = isStreamModeActive()
+      ? 'app.streamPreview.getMetricsSnapshot()'
+      : 'app.autoPreview.getMetricsSnapshot()';
     try {
       if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
         await navigator.clipboard.writeText(text);
         metricsFeedbackEl.textContent = `Copied ${label}.`;
       } else {
-        metricsFeedbackEl.textContent = 'Clipboard API unavailable (use app.autoPreview.getMetricsSnapshot()).';
+        metricsFeedbackEl.textContent = `Clipboard API unavailable (use ${helperRef}).`;
       }
     } catch {
-      metricsFeedbackEl.textContent = 'Copy failed (use app.autoPreview.getMetricsSnapshot()).';
+      metricsFeedbackEl.textContent = `Copy failed (use ${helperRef}).`;
     }
     if (metricsFeedbackTimer) clearTimeout(metricsFeedbackTimer);
     metricsFeedbackTimer = setTimeout(() => {
@@ -1508,31 +1593,39 @@ export function mountEditorPanels({
   }
 
   btnAutoTickNow.addEventListener('click', () => {
-    if (autoPreview) {
+    if (isStreamModeActive()) {
+      streamPreview.tick({ reason: 'manual_trigger' });
+    } else if (autoPreview) {
       autoPreview.tick({ reason: 'manual_trigger' });
     }
   });
 
   btnMetricsCopyMd.addEventListener('click', () => {
-    if (autoPreview) {
+    if (isStreamModeActive()) {
+      copyMetricsText(streamPreview.formatMetricsMarkdown(), 'Markdown table');
+    } else if (autoPreview) {
       copyMetricsText(autoPreview.formatMetricsMarkdown(), 'Markdown table');
     }
   });
 
   btnMetricsCopyJson.addEventListener('click', () => {
-    if (autoPreview) {
+    if (isStreamModeActive()) {
+      copyMetricsText(JSON.stringify(streamPreview.getMetricsSnapshot(), null, 2), 'JSON metrics');
+    } else if (autoPreview) {
       copyMetricsText(JSON.stringify(autoPreview.getMetricsSnapshot(), null, 2), 'JSON metrics');
     }
   });
 
   btnMetricsReset.addEventListener('click', () => {
-    if (autoPreview) {
+    if (isStreamModeActive()) {
+      streamPreview.resetMetrics();
+    } else if (autoPreview) {
       autoPreview.resetMetrics();
     }
   });
 
   function renderAutoPreviewState(apState) {
-    if (!autoPreview || !apState) return;
+    if (!autoPreview || !apState || isStreamModeActive()) return;
     const sec = Math.round(apState.intervalMs / 100) / 10;
     const modeLabel = apState.paused
       ? 'Paused'
@@ -1576,6 +1669,72 @@ export function mountEditorPanels({
     }
   }
 
+  function renderStreamPreviewState(spState) {
+    if (!streamPreview || !spState || !isStreamModeActive()) return;
+    const requestedMode = getActivePreviewMode();
+    const modeName =
+      requestedMode === 'stream_diffusion'
+        ? spState.effectiveMode === 'low_latency_sdxl'
+          ? 'StreamDiffusion (C->B)'
+          : 'StreamDiffusion (C)'
+        : 'Low-Latency (B)';
+    const runLabel = spState.paused
+      ? 'Paused'
+      : !spState.generatable
+        ? 'Offline (idle)'
+        : spState.running
+          ? 'Live'
+          : 'Stopped';
+
+    const fmtMs = (v) => (Number.isFinite(v) ? `${v.toFixed(1)}ms` : '-');
+    const summary = spState.summary || {};
+    const e2s = summary.edit_to_send_ms || {};
+    const e2d = summary.edit_to_display_ms || {};
+    const p2f = summary.pen_up_to_final_ms || {};
+    const fps = Number.isFinite(summary.displayed_fps) ? summary.displayed_fps : 0;
+    const strokeFps = Number.isFinite(summary.during_stroke_displayed_fps)
+      ? summary.during_stroke_displayed_fps
+      : 0;
+    const c = spState.counters || {};
+
+    autoPreviewStatus.textContent =
+      `Stream preview: ${modeName} · ${runLabel} · In-flight ${spState.inFlightCount} · ` +
+      `fps ${fps.toFixed(1)} · edit->send ${fmtMs(e2s.median)} · edit->display ${fmtMs(e2d.median)} · pen-up->final ${fmtMs(p2f.median)}`;
+
+    btnAutoTickNow.disabled = !spState.generatable || spState.paused;
+
+    metricsSummaryEl.textContent = [
+      `Mode ${spState.mode} (effective ${spState.effectiveMode}) · Applied ${c.applied || 0} / Stale ${c.stale_rejected_frames || 0} / Cancelled ${c.cancelled_frames || 0} / Failed ${c.failed_frames || 0} / Dropped ${c.dropped_frames || 0}`,
+      `fps: ${fps.toFixed(1)} (stroke ${strokeFps.toFixed(1)}) · edit->send: ${fmtMs(e2s.median)} (p95 ${fmtMs(e2s.p95)})`,
+      `edit->display: ${fmtMs(e2d.median)} (p95 ${fmtMs(e2d.p95)}) · pen-up->final: ${fmtMs(p2f.median)} (p95 ${fmtMs(p2f.p95)})`,
+    ].join('\n');
+
+    if (!spState.recentRecords || spState.recentRecords.length === 0) {
+      metricsLogEl.textContent = '(No timing records yet)';
+    } else {
+      metricsLogEl.textContent = spState.recentRecords
+        .slice()
+        .reverse()
+        .map((r) => {
+          const tag = r.discard_reason ? `${r.outcome}:${r.discard_reason}` : r.outcome;
+          const phaseStr = r.phase || '';
+          const e2sStr = Number.isFinite(r.edit_to_send_ms) ? `e2s=${r.edit_to_send_ms.toFixed(0)}ms` : '';
+          const e2dStr = Number.isFinite(r.edit_to_display_ms) ? `e2d=${r.edit_to_display_ms.toFixed(0)}ms` : '';
+          const p2fStr = Number.isFinite(r.pen_up_to_final_ms) ? `p2f=${r.pen_up_to_final_ms.toFixed(0)}ms` : '';
+          return `[${tag}] ${phaseStr} ${r.layer_id} rev${r.edit_revision} ${e2sStr} ${e2dStr} ${p2fStr} (${r.request_id})`.replace(/\s+/g, ' ');
+        })
+        .join('\n');
+    }
+  }
+
+  function renderPreviewTelemetry() {
+    if (isStreamModeActive()) {
+      renderStreamPreviewState(streamPreview.getState());
+    } else if (autoPreview) {
+      renderAutoPreviewState(autoPreview.getState());
+    }
+  }
+
   // --- Reactive render ---
   function renderState(state) {
     // 1. Topbar badge, studio dock AI status dot, & quick icon buttons
@@ -1602,11 +1761,16 @@ export function mountEditorPanels({
     pauseIconWrap.appendChild(isPaused ? iconPlaySvg : iconPauseSvg);
     btnTopbarPause.classList.toggle('is-paused', isPaused);
     btnTopbarPause.setAttribute('aria-pressed', String(isPaused));
+    const streamActive = isStreamModeActive();
     setTooltipAttrs(btnTopbarPause, {
       title: isPaused ? 'Auto-Preview: Paused (click to resume)' : 'Auto-Preview: ON (click to pause)',
-      desc: isPaused
-        ? '5-second auto-preview is paused (manual generation still works)'
-        : '5-second auto-preview is active (pausing does not block manual generation)',
+      desc: streamActive
+        ? isPaused
+          ? 'Stream auto-preview is paused (manual generation still works)'
+          : 'Stream auto-preview is active (pausing does not block manual generation)'
+        : isPaused
+          ? '5-second auto-preview is paused (manual generation still works)'
+          : '5-second auto-preview is active (pausing does not block manual generation)',
       placement: 'bottom',
     });
 
@@ -1714,6 +1878,16 @@ export function mountEditorPanels({
             state.capabilities.interior_alpha_modes.length > 0)
       );
       capChipsEl.appendChild(createCapChip(doc, 'Translucency', supportsTranslucency));
+      const supportsStreamDiff = Boolean(
+        feat.stream_diffusion === true ||
+          (state.capabilities.stream_preview &&
+            state.capabilities.stream_preview.supported === true) ||
+          (state.capabilities.stream_diffusion &&
+            state.capabilities.stream_diffusion.supported === true) ||
+          (state.capabilities.modes.stream_preview &&
+            state.capabilities.modes.stream_preview.supported === true)
+      );
+      capChipsEl.appendChild(createCapChip(doc, 'StreamDiffusion', supportsStreamDiff));
       capChipsEl.appendChild(createCapChip(doc, 'Cancel', Boolean(feat.cancellation)));
       capChipsEl.classList.remove('is-hidden');
 
@@ -1843,9 +2017,7 @@ export function mountEditorPanels({
     if (genSettings) {
       renderGenStrengthState(genSettings.getState());
     }
-    if (autoPreview) {
-      renderAutoPreviewState(autoPreview.getState());
-    }
+    renderPreviewTelemetry();
     if (manualFinish) {
       renderFinishState(manualFinish.getState());
     }
@@ -1853,8 +2025,17 @@ export function mountEditorPanels({
       renderReferenceState();
     }
   });
-  const unsubGenSettings = genSettings ? genSettings.subscribe(renderGenStrengthState) : null;
+  const unsubGenSettings = genSettings
+    ? genSettings.subscribe((gsState, event) => {
+        renderGenStrengthState(gsState);
+        if (event && (event.previewModeChanged || event.capabilitiesChanged)) {
+          renderState(manager.getState());
+          renderPreviewTelemetry();
+        }
+      })
+    : null;
   const unsubAutoPreview = autoPreview ? autoPreview.subscribe(renderAutoPreviewState) : null;
+  const unsubStreamPreview = streamPreview ? streamPreview.subscribe(renderStreamPreviewState) : null;
   const unsubFinish = manualFinish ? manualFinish.subscribe(renderFinishState) : null;
   const unsubLasso =
     lassoTool && manualFinish
@@ -1866,9 +2047,7 @@ export function mountEditorPanels({
   if (genSettings) {
     renderGenStrengthState(genSettings.getState());
   }
-  if (autoPreview) {
-    renderAutoPreviewState(autoPreview.getState());
-  }
+  renderPreviewTelemetry();
   if (manualFinish) {
     renderFinishState(manualFinish.getState());
   }
@@ -1899,6 +2078,7 @@ export function mountEditorPanels({
       unsub();
       if (unsubGenSettings) unsubGenSettings();
       if (unsubAutoPreview) unsubAutoPreview();
+      if (unsubStreamPreview) unsubStreamPreview();
       if (unsubFinish) unsubFinish();
       if (unsubLasso) unsubLasso();
       if (unsubPaletteRef) unsubPaletteRef();
