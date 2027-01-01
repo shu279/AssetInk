@@ -191,27 +191,12 @@
 
         <!-- Extension slot for #13 (lasso tool) -->
         <div id="tool-rail-ext-slot" class="ext-slot-stack"></div>
-
-        <!-- Photoshop-style Foreground Color & Brush Size Indicator at Bottom of Tool Rail -->
-        <div class="tool-rail-spacer" aria-hidden="true"></div>
-        <div id="rail-swatch-widget" class="rail-swatch-widget">
-          <button id="rail-swatch-btn" class="rail-swatch-btn" type="button" aria-label="Active foreground color" data-tooltip-title="Foreground Color" data-tooltip-desc="Click to open color settings in the Paint & Palette panel" data-tooltip-placement="right">
-            <span id="rail-fg-color" class="rail-fg-color" aria-hidden="true"></span>
-            <span class="rail-bg-color" aria-hidden="true"></span>
-          </button>
-          <span id="rail-size-indicator" class="rail-size-indicator" data-tooltip-title="Brush Size" data-tooltip-desc="Press [ or ] to quickly adjust brush size" data-tooltip-shortcut="[ / ]" data-tooltip-placement="right">12</span>
-        </div>
       </aside>
 
-      <!-- Center Light Neutral Artboard Stage + Photoshop Bottom Status Bar -->
+      <!-- Canvas workspace -->
       <section class="stage" aria-label="Canvas workspace">
         <div id="canvas-viewport" class="canvas-viewport">
           <canvas id="display-canvas" class="display-canvas"></canvas>
-        </div>
-        <div class="stage-statusbar" aria-label="Status bar">
-          <div id="canvas-status-chip" class="status-chip" aria-live="polite">
-            Pos: (- , -) · Input: - · DPR: 1
-          </div>
         </div>
       </section>
 

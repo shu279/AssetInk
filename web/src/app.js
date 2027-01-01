@@ -94,7 +94,6 @@ export function createAssetInkApp(root = document, options = {}) {
   const projectMenuSlot = root.getElementById('project-menu-slot');
   const docBadge = root.getElementById('doc-badge');
   const layerBadge = root.getElementById('layer-badge');
-  const statusChip = root.getElementById('canvas-status-chip');
 
   const btnUndo = root.getElementById('btn-undo');
   const btnRedo = root.getElementById('btn-redo');
@@ -113,10 +112,6 @@ export function createAssetInkApp(root = document, options = {}) {
   const topbarTransformReadout = root.getElementById('topbar-transform-readout');
   const btnTransformApply = root.getElementById('btn-transform-apply');
   const btnTransformCancel = root.getElementById('btn-transform-cancel');
-
-  const railSwatchBtn = root.getElementById('rail-swatch-btn');
-  const railFgColor = root.getElementById('rail-fg-color');
-  const railSizeIndicator = root.getElementById('rail-size-indicator');
 
   const btnZoomOut = root.getElementById('btn-zoom-out');
   const btnZoomReset = root.getElementById('btn-zoom-reset');
@@ -328,27 +323,6 @@ export function createAssetInkApp(root = document, options = {}) {
     if (topbarOpacityReadout) {
       topbarOpacityReadout.textContent = `${opacityPct}%`;
     }
-    if (railFgColor) {
-      railFgColor.style.backgroundColor = state.brushColor;
-    }
-    if (railSwatchBtn) {
-      setTooltipAttrs(railSwatchBtn, {
-        title: `Foreground Color (${upperColor})`,
-        desc: 'Click to open color settings in the Paint & Palette panel',
-        placement: 'right',
-      });
-    }
-    if (railSizeIndicator) {
-      railSizeIndicator.textContent = `${roundedSize}`;
-    }
-
-    const last = engine.diagnostics.lastEvent;
-    const coordStr =
-      last && last.canvasX !== null
-        ? `${last.canvasX.toFixed(1)}, ${last.canvasY.toFixed(1)}`
-        : '- , -';
-    const typeStr = last ? last.pointerType : '-';
-    statusChip.textContent = `Pos: (${coordStr}) · Input: ${typeStr} · DPR: ${state.viewport.dpr}`;
   }
 
   function updateDiagnosticsUI(snapshot) {
@@ -373,14 +347,6 @@ export function createAssetInkApp(root = document, options = {}) {
       diagCoalesced.textContent = '-';
       diagCoords.textContent = '-';
     }
-
-    // Update status chip coordinate readout even when diagnostics panel is collapsed.
-    const state = engine.getState();
-    const coordStr =
-      last && last.canvasX !== null
-        ? `${last.canvasX.toFixed(1)}, ${last.canvasY.toFixed(1)}`
-        : '- , -';
-    statusChip.textContent = `Pos: (${coordStr}) · Input: ${last ? last.pointerType : '-'} · DPR: ${state.viewport.dpr}`;
 
     if (diagPanel.classList.contains('is-hidden')) {
       return;
@@ -573,9 +539,6 @@ export function createAssetInkApp(root = document, options = {}) {
   };
   if (topbarColorBtn) {
     topbarColorBtn.addEventListener('click', openBrushColorPanel);
-  }
-  if (railSwatchBtn) {
-    railSwatchBtn.addEventListener('click', openBrushColorPanel);
   }
 
   if (sidebarBackdrop) {

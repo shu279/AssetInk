@@ -321,16 +321,13 @@ test('Responsive media queries cover Sidecar (1069x744) and narrow windows (1024
       assert.ok(stageW >= 700, `${vp.name}: canvas stage width (${stageW}px) should stay spacious (>= 700px)`);
     }
 
-    // All 8 tool-rail controls (Brush, Eraser, Paint Bucket, Pan, Rect Marquee, Lasso, Delete Selection, Clear Selection)
-    // plus bottom swatch indicator fit comfortably in workspace height at Sidecar & narrow viewports
+    // The tool rail spans the full height below the toolbar.
     const toolBtnH = parsePx(toolBtn.get('min-height'), 36);
     const clearBtnH = parsePx(lassoClear.get('min-height'), 24);
     const railGap = parsePx(toolRail.get('gap'), 4);
     const estimatedTopbarTwoRows = 80;
-    const statusBarH = 26;
-    const swatchWidgetH = 60;
-    const availableWorkspaceH = vp.height - estimatedTopbarTwoRows - statusBarH;
-    const totalToolRailContentH = 16 + toolBtnH * 6 + railGap * 7 + 12 + clearBtnH * 2 + swatchWidgetH;
+    const availableWorkspaceH = vp.height - estimatedTopbarTwoRows;
+    const totalToolRailContentH = 16 + toolBtnH * 6 + railGap * 7 + 12 + clearBtnH * 2;
     assert.ok(
       totalToolRailContentH < availableWorkspaceH,
       `${vp.name}: tool-rail content (${totalToolRailContentH}px) must fit in workspace (${availableWorkspaceH}px)`

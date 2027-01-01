@@ -634,12 +634,24 @@ test('All primary topbar, tool-rail, studio-dock, and extension icon buttons car
     }
 
     // Also verify status pill and zoom-reset have rich tooltip metadata
-    for (const id of ['btn-zoom-reset', 'editor-topbar-status', 'rail-swatch-btn']) {
+    for (const id of ['btn-zoom-reset', 'editor-topbar-status']) {
       const el = doc.getElementById(id);
       assert.ok(el, `Missing control #${id}`);
       assert.ok((el.getAttribute('data-tooltip-title') || '').trim().length > 0, `#${id} needs data-tooltip-title`);
       assert.ok((el.getAttribute('data-tooltip-desc') || '').trim().length > 0, `#${id} needs data-tooltip-desc`);
     }
+  });
+});
+
+test('The canvas has no bottom readouts and the toolbar still reflects brush settings', async () => {
+  await withMockStudioApp({ width: 1069, height: 744 }, async ({ app, doc }) => {
+    for (const selector of ['.stage-statusbar', '#canvas-status-chip', '#rail-swatch-widget', '#rail-size-indicator']) {
+      assert.equal(doc.querySelector(selector), null, selector);
+    }
+    app.engine.setBrushColor('#245A80');
+    app.engine.setBrushSize(24);
+    assert.equal(doc.getElementById('topbar-color-swatch').style.backgroundColor, '#245A80');
+    assert.equal(doc.getElementById('topbar-size-readout').textContent, '24px');
   });
 });
 
