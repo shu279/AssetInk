@@ -240,8 +240,6 @@ export function createAssetInkApp(root = document, options = {}) {
   const toolButtons = Array.from(root.querySelectorAll('.tool-btn[data-tool]'));
 
   const inputPressureSize = root.getElementById('input-pressure-size');
-  const inputFillTolerance = root.getElementById('input-fill-tolerance');
-  const inputFillToleranceNum = root.getElementById('input-fill-tolerance-num');
   const inputFillContiguous = root.getElementById('input-fill-contiguous');
 
   const shapeToolOptions = root.getElementById('shape-tool-options');
@@ -317,13 +315,6 @@ export function createAssetInkApp(root = document, options = {}) {
 
     inputPressureSize.checked = state.pressureAffectsSize;
 
-    const fillTol = Math.round(state.fillTolerance);
-    if (inputFillTolerance) {
-      inputFillTolerance.value = String(fillTol);
-    }
-    if (inputFillToleranceNum) {
-      inputFillToleranceNum.value = String(fillTol);
-    }
     if (inputFillContiguous) {
       inputFillContiguous.checked = Boolean(state.fillContiguous);
     }
@@ -510,16 +501,6 @@ export function createAssetInkApp(root = document, options = {}) {
     engine.setPressureAffectsSize(inputPressureSize.checked)
   );
 
-  if (inputFillTolerance) {
-    inputFillTolerance.addEventListener('input', () =>
-      engine.setFillTolerance(Number(inputFillTolerance.value))
-    );
-  }
-  if (inputFillToleranceNum) {
-    inputFillToleranceNum.addEventListener('change', () =>
-      engine.setFillTolerance(Number(inputFillToleranceNum.value))
-    );
-  }
   if (inputFillContiguous) {
     inputFillContiguous.addEventListener('change', () =>
       engine.setFillContiguous(inputFillContiguous.checked)
@@ -906,7 +887,10 @@ export function createAssetInkApp(root = document, options = {}) {
   });
 
   const layersPanel = createLayersPanel(engine);
-  const palettePanel = createPalettePanel(engine, { includeGlobalPrompts: false });
+  const palettePanel = createPalettePanel(engine, {
+    includeGlobalPrompts: false,
+    brushPanel: root.getElementById('brush-panel'),
+  });
   const globalPromptPanel = createGlobalPromptPanel(engine);
 
   let unsubLassoTool = null;

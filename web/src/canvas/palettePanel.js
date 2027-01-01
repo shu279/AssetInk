@@ -365,7 +365,7 @@ export function createGlobalPromptPanel(engine) {
   };
 }
 
-function createBrushControl(doc, { id, label, min, max, preview, onChange }) {
+function createBrushControl(doc, { id, label, min, max, preview, description, onChange }) {
   const block = doc.createElement('div');
   block.className = 'control-block';
   const header = doc.createElement('div');
@@ -373,6 +373,7 @@ function createBrushControl(doc, { id, label, min, max, preview, onChange }) {
   const caption = doc.createElement('label');
   caption.htmlFor = id;
   caption.textContent = label;
+  if (description) setTooltipAttrs(caption, { title: label, desc: description, placement: 'left' });
   header.appendChild(caption);
 
   const slider = doc.createElement('input');
@@ -441,6 +442,7 @@ export function createPalettePanel(
   engine,
   {
     includeGlobalPrompts = true,
+    brushPanel = null,
     promptSuggestions = null,
     connectionManager = null,
     getProjectContext = null,
@@ -601,13 +603,22 @@ export function createPalettePanel(
     onChange: (px) => engine.setBrushSize(px),
   });
 
+  const tolerance = createBrushControl(doc, {
+    id: 'input-fill-tolerance',
+    label: 'Fill Tolerance',
+    description: 'Color and alpha similarity range (0–255) for Paint Bucket fills',
+    min: 0,
+    max: 255,
+    onChange: (value) => engine.setFillTolerance(value),
+  });
+
   const overlayLabel = doc.createElement('label');
   overlayLabel.className = 'checkbox-row palette-overlay-toggle';
   const overlayCb = doc.createElement('input');
   overlayCb.type = 'checkbox';
   overlayCb.id = 'input-show-semantic-overlay';
   const overlayText = doc.createElement('span');
-  overlayText.textContent = 'Show Object Areas';
+  overlayText.textContent = 'Highlight Objects';
   setTooltipAttrs(overlayLabel, {
     title: overlayText.textContent,
     desc: 'Highlight each object on the active layer in a different color without changing your artwork.',
@@ -621,7 +632,9 @@ export function createPalettePanel(
   editor.appendChild(pickerBlock);
   editor.appendChild(opacity.block);
   editor.appendChild(size.block);
+  editor.appendChild(tolerance.block);
   editor.appendChild(overlayLabel);
+  if (brushPanel) editor.appendChild(brushPanel);
 
   const listScroll = doc.createElement('div');
   listScroll.className = 'material-list-scroll';
@@ -1389,6 +1402,7 @@ export function createPalettePanel(
     opacity.sync(engine.brushOpacity * 100);
     matSwatches.style.setProperty?.('--swatch-opacity', String(engine.brushOpacity));
     size.sync(engine.brushSize);
+    tolerance.sync(engine.fillTolerance);
     const dotPx = clamp(engine.brushSize, 4, 24);
     sizeDot.style.width = sizeDot.style.height = `${dotPx}px`;
     sizeDot.style.backgroundColor = engine.tool === TOOLS.ERASER ? '#dc2626' : engine.brushColor;

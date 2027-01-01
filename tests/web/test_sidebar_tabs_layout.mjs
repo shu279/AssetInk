@@ -8,7 +8,7 @@
  * 2. Front-facing rack-mounted Server SVG icon (2 stacked horizontal units + left LED dots,
  *    matching stroke style) positioned cleanly without overlapping #dock-ai-dot at desktop,
  *    Sidecar 1069px, and narrow <= 900px viewports.
- * 3. Palette tab displays Object Palette at the very top followed by Brush & Fill,
+ * 3. Palette tab groups object, brush and fill controls in a single panel,
  *    with Layers and Global Style Prompts strictly removed, while preserving Material Prompt
  *    IME composition and Safari focus-retained material switching (#73).
  * 4. Layers panel appears ONLY in the Layers tab and retains all layer actions.
@@ -718,6 +718,8 @@ test('Right-dock tabs keep their order, labels and tooltips without stale copy',
     const helpHtml = readText(HELP_HTML_PATH);
     for (const stale of [
       'Show Brush settings, Object Palette, and Layers together',
+      'Brush &amp; Fill',
+      'Show Object Areas',
       'Layers together',
       'AI Generate & Server',
       'AI Generate &amp; Server',
@@ -958,33 +960,65 @@ test('Object trash removes only the targeted row without selecting it and protec
   });
 });
 
-test('Object groups Opacity, Size and Show Object Areas in order without duplicate brush controls', async () => {
+test('Object groups brush and fill controls in order and keeps them synchronized with the engine', async () => {
   await withMockStudioApp({}, async ({ app, doc }) => {
     const panel = doc.getElementById('object-palette-panel');
     const editor = panel.querySelector('.material-editor');
     const opacity = editor.querySelector('#input-material-opacity')?.parentNode;
     const size = editor.querySelector('#input-size')?.parentNode;
+    const tolerance = editor.querySelector('#input-fill-tolerance');
+    assert.ok(tolerance, 'Fill Tolerance must be inside Object');
+    const toleranceBlock = tolerance.parentNode;
+    const toleranceNum = toleranceBlock.querySelector('#input-fill-tolerance-num');
     const toggle = editor.querySelector('.palette-overlay-toggle');
+    const brush = editor.querySelector('#brush-panel');
     const controls = Array.from(editor.children);
     assert.ok(controls.includes(opacity), 'Opacity must be inside Object');
-    assert.ok(controls.includes(size), 'Size must be inside Object');
-    assert.equal(controls.indexOf(size), controls.indexOf(opacity) + 1);
-    assert.equal(controls.indexOf(toggle), controls.indexOf(size) + 1);
+    for (const [i, control] of [size, toleranceBlock, toggle, brush].entries()) {
+      assert.equal(controls.indexOf(control), controls.indexOf(opacity) + 1 + i);
+    }
+    assert.ok(!toleranceBlock.classList.contains('control-divider-top'));
+    assert.ok(!brush.classList.contains('panel'));
+    assert.ok(!brush.querySelector('.panel-title'));
+    assert.doesNotMatch(panel.textContent, /Brush &(?:amp;)? Fill/);
+    const contiguous = brush.querySelector('#input-fill-contiguous');
+    const pressure = brush.querySelector('#input-pressure-size');
+    assert.ok(brush.children[0] === contiguous.parentNode);
+    assert.ok(brush.children[1] === pressure.parentNode);
+    assert.equal(brush.children[brush.children.length - 1].id, 'btn-toggle-diagnostics');
     assert.ok(opacity.querySelector('#input-material-opacity-num'));
     assert.ok(size.querySelector('#input-size-num'));
     assert.ok(size.querySelector('#size-preview-dot'));
-    for (const id of ['input-material-opacity', 'input-material-opacity-num', 'input-size', 'input-size-num']) {
+    for (const id of [
+      'input-material-opacity', 'input-material-opacity-num', 'input-size', 'input-size-num',
+      'input-fill-tolerance', 'input-fill-tolerance-num', 'input-show-semantic-overlay',
+      'input-fill-contiguous', 'input-pressure-size',
+    ]) {
       assert.equal(doc.querySelectorAll('#' + id).length, 1, id);
     }
     assert.equal(doc.getElementById('input-opacity'), null);
     assert.equal(doc.getElementById('input-opacity-num'), null);
     assert.equal(toggle.tagName, 'LABEL');
-    assert.equal(toggle.textContent.trim(), 'Show Object Areas');
-    const checkbox = toggle.querySelector('#input-show-semantic-overlay');
-    for (const enabled of [true, false]) {
-      checkbox.checked = enabled;
-      checkbox.dispatchEvent({ type: 'change', bubbles: true });
-      assert.equal(app.engine.showSemanticOverlay, enabled);
+    assert.equal(toggle.textContent.trim(), 'Highlight Objects');
+    tolerance.value = '77';
+    tolerance.dispatchEvent({ type: 'input', bubbles: true });
+    assert.equal(app.engine.fillTolerance, 77);
+    assert.equal(toleranceNum.value, '77');
+    toleranceNum.value = '12';
+    toleranceNum.dispatchEvent({ type: 'change', bubbles: true });
+    assert.equal(app.engine.fillTolerance, 12);
+    assert.equal(tolerance.value, '12');
+    for (const [checkbox, property] of [
+      [toggle.querySelector('#input-show-semantic-overlay'), 'showSemanticOverlay'],
+      [contiguous, 'fillContiguous'],
+      [pressure, 'pressureAffectsSize'],
+    ]) {
+      const initial = app.engine[property];
+      for (const enabled of [!initial, initial]) {
+        checkbox.checked = enabled;
+        checkbox.dispatchEvent({ type: 'change', bubbles: true });
+        assert.equal(app.engine[property], enabled, property);
+      }
     }
   });
 });
@@ -1056,7 +1090,7 @@ test('Dragging the left handle reorders top-first rows once and preserves the se
   });
 });
 
-test('Palette shows Object Palette above Brush & Fill (no Layers/Global Prompts); Layers tab is isolated; Global Prompt puts Global Style Prompts above Style Reference with 0 duplicates', async () => {
+test('Palette uses one Object panel; Layers tab is isolated; Global Prompt puts Global Style Prompts above Style Reference with 0 duplicates', async () => {
   const css = readText(STYLES_CSS_PATH);
 
   await withMockStudioApp({ width: 1069, height: 744 }, async ({ app, doc }) => {
@@ -1068,13 +1102,13 @@ test('Palette shows Object Palette above Brush & Fill (no Layers/Global Prompts)
     const refSlot = doc.getElementById('reference-panel-slot');
     const storageSlot = doc.getElementById('storage-panel-slot');
 
-    // 1. Palette DOM order: Object Palette slot immediately follows header and precedes Brush & Fill
+    // 1. The first slot contains Object and its brush controls.
     const directIds = sidebar.children.map((c) => c.id || c.className);
     const headerIdx = directIds.indexOf('studio-sidebar-header');
     const paletteIdx = directIds.indexOf('palette-panel-slot');
-    const brushIdx = directIds.indexOf('brush-panel');
     assert.ok(headerIdx >= 0 && paletteIdx === headerIdx + 1, 'Object Palette slot must be the very first panel in Palette');
-    assert.ok(paletteIdx < brushIdx, 'Object Palette must appear BEFORE Brush & Fill');
+    assert.ok(!directIds.includes('brush-panel'));
+    assert.ok(brushPanel && paletteSlot.querySelector('#brush-panel') === brushPanel);
 
     // Inside Palette slot: Object Palette present, Global Style Prompts & Layers absent
     assert.ok(paletteSlot.querySelector('#object-palette-panel'));
@@ -1086,7 +1120,6 @@ test('Palette shows Object Palette above Brush & Fill (no Layers/Global Prompts)
     // 2. CSS visibility matrix for all tabs
     const allSlots = [
       'palette-panel-slot',
-      'brush-panel',
       'layers-panel-slot',
       'generation-panel-slot',
       'reference-panel-slot',
@@ -1094,7 +1127,7 @@ test('Palette shows Object Palette above Brush & Fill (no Layers/Global Prompts)
       'storage-panel-slot',
     ];
     const expectedVisibleByTab = {
-      essentials: ['palette-panel-slot', 'brush-panel'],
+      essentials: ['palette-panel-slot'],
       layers: ['layers-panel-slot'],
       ai: ['generation-panel-slot'],
       reference: ['reference-panel-slot'],
@@ -1320,7 +1353,9 @@ test('web/help.html documents updated Server & Global Prompt tabs, Sidecar 1069p
   for (const needle of [
     '<strong>Palette Tab</strong>',
     '<strong>Object</strong>',
-    'Brush &amp; Fill',
+    'Highlight Objects',
+    'Fill Tolerance',
+    'Contiguous fill',
     'Layers Tab',
     'Server Tab (Rack Icon)',
     'Global Prompt Tab (Image Icon)',
