@@ -23,14 +23,6 @@ import { createTooltipController, setTooltipAttrs } from './ui/tooltip.js';
 import { createWorkspaceChrome, STUDIO_TABS } from './ui/workspaceChrome.js';
 import { mountProjectMenuView, describeSaveStatus } from './ui/projectMenuView.js';
 
-const TOOL_LABELS = Object.freeze({
-  [TOOLS.BRUSH]: 'Brush',
-  [TOOLS.ERASER]: 'Eraser',
-  [TOOLS.FILL]: 'Fill',
-  [TOOLS.MOVE]: 'Move',
-  [TOOLS.PAN]: 'Pan',
-});
-
 const NARROW_SIDEBAR_BREAKPOINT_PX = 960;
 
 function isTextInputFocused(doc = document) {
@@ -87,13 +79,6 @@ export function createAssetInkApp(root = document, options = {}) {
   const btnUndo = root.getElementById('btn-undo');
   const btnRedo = root.getElementById('btn-redo');
 
-  const topbarColorBtn = root.getElementById('topbar-color-btn');
-  const topbarColorSwatch = root.getElementById('topbar-color-swatch');
-  const topbarToolName = root.getElementById('topbar-tool-name');
-  const btnSizeDec = root.getElementById('btn-size-dec');
-  const btnSizeInc = root.getElementById('btn-size-inc');
-  const topbarSizeReadout = root.getElementById('topbar-size-readout');
-  const topbarOpacityReadout = root.getElementById('topbar-opacity-readout');
   const topbarTransformActions = root.getElementById('topbar-transform-actions');
   const topbarTransformReadout = root.getElementById('topbar-transform-readout');
   const btnTransformApply = root.getElementById('btn-transform-apply');
@@ -204,21 +189,6 @@ export function createAssetInkApp(root = document, options = {}) {
       inputFillContiguous.checked = Boolean(state.fillContiguous);
     }
 
-    // Sync the toolbar and studio dock layer count
-    if (topbarColorSwatch) {
-      topbarColorSwatch.classList.toggle('is-lasso', activeSelectionMode === 'lasso');
-      topbarColorSwatch.classList.toggle('is-rect', activeSelectionMode === 'rect');
-      topbarColorSwatch.classList.toggle(
-        'is-move',
-        !activeSelectionMode && state.tool === TOOLS.MOVE
-      );
-      topbarColorSwatch.style.backgroundColor =
-        activeSelectionMode || state.tool === TOOLS.MOVE
-          ? 'transparent'
-          : state.tool === TOOLS.ERASER
-            ? '#dc2626'
-            : state.brushColor;
-    }
     if (topbarTransformActions) {
       const showTransformActions = Boolean(
         state.transform && state.transform.active && state.transform.isDirty
@@ -231,23 +201,9 @@ export function createAssetInkApp(root = document, options = {}) {
           : `${Math.round((state.transform.scale || 1) * 100)}%`;
       }
     }
-    if (topbarToolName) {
-      topbarToolName.textContent =
-        activeSelectionMode === 'rect'
-          ? 'Rect'
-          : activeSelectionMode === 'lasso'
-            ? 'Lasso'
-            : TOOL_LABELS[state.tool] || 'Brush';
-    }
     if (dockLayersBadge) {
       dockLayersBadge.textContent = String(state.layerCount);
       dockLayersBadge.classList.toggle('is-hidden', state.layerCount <= 1);
-    }
-    if (topbarSizeReadout) {
-      topbarSizeReadout.textContent = `${roundedSize}px`;
-    }
-    if (topbarOpacityReadout) {
-      topbarOpacityReadout.textContent = `${opacityPct}%`;
     }
   }
 
@@ -329,12 +285,6 @@ export function createAssetInkApp(root = document, options = {}) {
   btnUndo.addEventListener('click', () => engine.undo());
   btnRedo.addEventListener('click', () => engine.redo());
 
-  if (btnSizeDec) {
-    btnSizeDec.addEventListener('click', () => engine.setBrushSize(engine.brushSize - 2));
-  }
-  if (btnSizeInc) {
-    btnSizeInc.addEventListener('click', () => engine.setBrushSize(engine.brushSize + 2));
-  }
   if (btnTransformApply) {
     btnTransformApply.addEventListener('click', () => engine.commitTransform());
   }
@@ -457,18 +407,6 @@ export function createAssetInkApp(root = document, options = {}) {
     isNarrowViewport,
     initialTab: STUDIO_TABS.ESSENTIALS,
   });
-
-  const openBrushColorPanel = () => {
-    workspaceChrome.setStudioTab(STUDIO_TABS.ESSENTIALS, {
-      openSidebar: true,
-      toggleIfSame: false,
-      reason: 'swatch-click',
-    });
-    palettePanel.focusColorPicker();
-  };
-  if (topbarColorBtn) {
-    topbarColorBtn.addEventListener('click', openBrushColorPanel);
-  }
 
   if (sidebarBackdrop) {
     sidebarBackdrop.addEventListener('click', () => {

@@ -922,8 +922,6 @@ function makePointer(type, engine, canvasX, canvasY, extra = {}) {
 test('Rectangular Marquee (M): normal drag, Shift square constraint, zoom/pan/DPR accuracy, Cmd+D/Esc deselect, and persistence across Paint Bucket switch', async () => {
   await withPixelStudioApp({ dpr: 2, canvasW: 64, canvasH: 64 }, async ({ app, doc, win, displayCanvas }) => {
     const { engine, lassoTool } = app;
-    const topbarToolName = doc.getElementById('topbar-tool-name');
-    const topbarSwatch = doc.getElementById('topbar-color-swatch');
     const btnRect = doc.getElementById('tool-rect-select');
     const btnLasso = doc.getElementById('tool-lasso');
     const btnFill = doc.getElementById('tool-fill');
@@ -941,8 +939,6 @@ test('Rectangular Marquee (M): normal drag, Shift square constraint, zoom/pan/DP
     assert.equal(lassoTool.getMode(), SELECTION_MODES.RECT);
     assert.equal(btnRect.classList.contains('is-active'), true);
     assert.equal(btnLasso.classList.contains('is-active'), false);
-    assert.equal(topbarToolName.textContent, 'Rect');
-    assert.equal(topbarSwatch.classList.contains('is-rect'), true);
 
     // Drag rectangle from canvas (10, 12) -> (42, 32)
     displayCanvas.dispatchEvent(makePointer('pointerdown', engine, 10, 12));
@@ -980,7 +976,6 @@ test('Rectangular Marquee (M): normal drag, Shift square constraint, zoom/pan/DP
     assert.equal(lassoTool.isActive(), false);
     assert.equal(engine.tool, TOOLS.FILL);
     assert.equal(btnFill.classList.contains('is-active'), true);
-    assert.equal(topbarToolName.textContent, 'Fill');
     assert.equal(lassoTool.hasSelection(), true, 'Selection must remain alive after switching to Paint Bucket (G)');
     assert.deepEqual(lassoTool.getState().maskBounds, { x: 20, y: 20, width: 20, height: 20 });
 

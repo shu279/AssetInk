@@ -51,41 +51,19 @@
         </button>
       </div>
 
-      <!-- Contextual Active Tool Quick Options Strip (Photoshop Options Bar style) -->
-      <div class="topbar-group topbar-tool-options" aria-label="Tool quick options">
-        <button id="topbar-color-btn" class="topbar-chip topbar-color-chip" type="button" aria-label="Open object colors" data-tooltip-title="Object Color" data-tooltip-desc="Choose a color in Object Palette" data-tooltip-placement="bottom">
-          <span id="topbar-color-swatch" class="topbar-swatch-dot" aria-hidden="true"></span>
-          <span id="topbar-tool-name" class="topbar-tool-name">Brush</span>
+      <div id="topbar-transform-actions" class="topbar-group topbar-transform-actions is-hidden" role="group" aria-label="Transform actions">
+        <span id="topbar-transform-readout" class="topbar-transform-readout" data-tooltip-title="Transform Preview" data-tooltip-desc="Current scale or rotation angle" data-tooltip-placement="bottom">100%</span>
+        <button id="btn-transform-cancel" class="btn btn-icon btn-xs btn-subtle" type="button" aria-label="Cancel Transform (Esc)" data-tooltip-title="Cancel Transform" data-tooltip-desc="Discard the current transform and restore original pixels and selection" data-tooltip-shortcut="Esc" data-tooltip-placement="bottom">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
         </button>
-        <div class="topbar-stepper" aria-label="Brush size adjustment">
-          <button id="btn-size-dec" class="btn btn-icon btn-stepper" type="button" aria-label="Decrease brush size ([)" data-tooltip-title="Decrease Size" data-tooltip-desc="Shrink brush or eraser size by 2 px" data-tooltip-shortcut="[" data-tooltip-placement="bottom">
-            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" aria-hidden="true">
-              <line x1="5" y1="12" x2="19" y2="12" />
-            </svg>
-          </button>
-          <span id="topbar-size-readout" class="topbar-readout" data-tooltip-title="Brush Size" data-tooltip-desc="Use [ / ] keys or the Brush panel slider to resize" data-tooltip-shortcut="[ / ]" data-tooltip-placement="bottom">12px</span>
-          <button id="btn-size-inc" class="btn btn-icon btn-stepper" type="button" aria-label="Increase brush size (])" data-tooltip-title="Increase Size" data-tooltip-desc="Expand brush or eraser size by 2 px" data-tooltip-shortcut="]" data-tooltip-placement="bottom">
-            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" aria-hidden="true">
-              <line x1="12" y1="5" x2="12" y2="19" />
-              <line x1="5" y1="12" x2="19" y2="12" />
-            </svg>
-          </button>
-        </div>
-        <span id="topbar-opacity-readout" class="topbar-chip topbar-opacity-chip" data-tooltip-title="Brush Opacity" data-tooltip-desc="Current brush stroke opacity percentage" data-tooltip-placement="bottom">100%</span>
-        <div id="topbar-transform-actions" class="topbar-transform-actions is-hidden" aria-label="Transform actions">
-          <span id="topbar-transform-readout" class="topbar-readout topbar-transform-readout" data-tooltip-title="Transform Preview" data-tooltip-desc="Current scale or rotation angle" data-tooltip-placement="bottom">100%</span>
-          <button id="btn-transform-cancel" class="btn btn-icon btn-xs btn-subtle" type="button" aria-label="Cancel Transform (Esc)" data-tooltip-title="Cancel Transform" data-tooltip-desc="Discard the current transform and restore original pixels and selection" data-tooltip-shortcut="Esc" data-tooltip-placement="bottom">
-            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
-              <line x1="18" y1="6" x2="6" y2="18" />
-              <line x1="6" y1="6" x2="18" y2="18" />
-            </svg>
-          </button>
-          <button id="btn-transform-apply" class="btn btn-icon btn-xs btn-primary" type="button" aria-label="Apply Transform (Enter)" data-tooltip-title="Apply Transform" data-tooltip-desc="Commit the current transform onto the current layer" data-tooltip-shortcut="Enter" data-tooltip-placement="bottom">
-            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <polyline points="20 6 9 17 4 12" />
-            </svg>
-          </button>
-        </div>
+        <button id="btn-transform-apply" class="btn btn-icon btn-xs btn-primary" type="button" aria-label="Apply Transform (Enter)" data-tooltip-title="Apply Transform" data-tooltip-desc="Commit the current transform onto the current layer" data-tooltip-shortcut="Enter" data-tooltip-placement="bottom">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="20 6 9 17 4 12" />
+          </svg>
+        </button>
       </div>
 
       <div class="topbar-group topbar-view" role="toolbar" aria-label="View controls">
