@@ -444,7 +444,7 @@ class _MockCudaPreCacheEngine:
 
 
 class _LeakyStubEngine:
-    """Configurable buggy engine wrapper proving the benchmark catches reference leaks & bleed."""
+    """Configurable buggy engine wrapper proving the benchmark catches reference leaks, bleed & silent drops."""
 
     def __init__(self, *, leak_mode: str) -> None:
         self._leak_mode = leak_mode
@@ -452,14 +452,13 @@ class _LeakyStubEngine:
             InferenceEngineConfig(backend="stub", device="cpu", model_id=DEFAULT_SDXL_MODEL_ID)
         )
         self._last_ref_rgb: tuple[int, int, int] | None = None
+        self._ref_calls_seen: int = 0
+        self._first_ref_rgb: tuple[int, int, int] | None = None
 
     def load(self) -> ModelMetadata:
         return self._inner.load()
 
     def generate(self, req: GenerateRequest, *, cancel_event: threading.Event) -> InferenceOutput:
-        out = self._inner.generate(req, cancel_event=cancel_event)
-        img = out.image
-
         # Track active reference RGB
         cur_ref_rgb: tuple[int, int, int] | None = None
         for m in req.materials:
@@ -468,6 +467,80 @@ class _LeakyStubEngine:
                 break
         if cur_ref_rgb is None and req.reference_image is not None:
             cur_ref_rgb = compute_average_opaque_rgb(req.reference_image.image)
+
+        if self._leak_mode == "silent_drop_after_first_ref" and cur_ref_rgb is not None:
+            self._ref_calls_seen += 1
+            if self._ref_calls_seen >= 2:
+                # Simulates real A100 Diffusers 0.33.1 FrozenDict bug: Call #1 applies
+                # IP-Adapter, every subsequent reference call silently ignores it while
+                # still reporting reference_image_applied=True.
+                from dataclasses import replace as _dc_replace
+
+                stripped_mats = tuple(_dc_replace(m, reference=None) for m in req.materials)
+                stripped_req = _dc_replace(req, reference_image=None, materials=stripped_mats)
+                out_noref = self._inner.generate(stripped_req, cancel_event=cancel_event)
+                applied = dict(out_noref.applied_settings)
+                applied["reference_image_applied"] = True
+                return InferenceOutput(
+                    image=out_noref.image,
+                    gpu_ms=out_noref.gpu_ms,
+                    timing_method=out_noref.timing_method,
+                    peak_vram_allocated_mb=out_noref.peak_vram_allocated_mb,
+                    peak_vram_reserved_mb=out_noref.peak_vram_reserved_mb,
+                    steps_executed=out_noref.steps_executed,
+                    applied_settings=applied,
+                    warnings=out_noref.warnings,
+                    switch_ms=out_noref.switch_ms,
+                    mode_switched=out_noref.mode_switched,
+                    weights_reloaded=out_noref.weights_reloaded,
+                )
+
+        if self._leak_mode == "identical_ref_a_and_ref_b" and cur_ref_rgb is not None:
+            # Simulates a buggy pipeline that applies a constant/stale conditioning for
+            # both ref_a and ref_b (returning identical images for ref_a and ref_b).
+            from dataclasses import replace as _dc_replace
+
+            if self._first_ref_rgb is None:
+                self._first_ref_rgb = cur_ref_rgb
+            stripped_mats = tuple(_dc_replace(m, reference=None) for m in req.materials)
+            stripped_req = _dc_replace(req, reference_image=None, materials=stripped_mats)
+            out_noref = self._inner.generate(stripped_req, cancel_event=cancel_event)
+            img = out_noref.image
+            # Apply the exact same tint inside whichever regions requested a reference
+            # (keeps control region bleed == 0 and clear residual == 0, but ref_a == ref_b!).
+            tinted = _tint_rgba_image(img, self._first_ref_rgb, strength=0.30)
+            merged = bytearray(img.pixels)
+            tp = tinted.pixels
+            has_mat_refs = any(m.reference is not None for m in req.materials)
+            if has_mat_refs:
+                for m in req.materials:
+                    if m.reference is None:
+                        continue
+                    for idx, w in enumerate(m.mask_weights):
+                        if w > 0:
+                            off = idx * 4
+                            merged[off : off + 4] = tp[off : off + 4]
+                img = RgbaImage(width=img.width, height=img.height, pixels=bytes(merged))
+            else:
+                img = tinted
+            applied = dict(out_noref.applied_settings)
+            applied["reference_image_applied"] = True
+            return InferenceOutput(
+                image=img,
+                gpu_ms=out_noref.gpu_ms,
+                timing_method=out_noref.timing_method,
+                peak_vram_allocated_mb=out_noref.peak_vram_allocated_mb,
+                peak_vram_reserved_mb=out_noref.peak_vram_reserved_mb,
+                steps_executed=out_noref.steps_executed,
+                applied_settings=applied,
+                warnings=out_noref.warnings,
+                switch_ms=out_noref.switch_ms,
+                mode_switched=out_noref.mode_switched,
+                weights_reloaded=out_noref.weights_reloaded,
+            )
+
+        out = self._inner.generate(req, cancel_event=cancel_event)
+        img = out.image
 
         if self._leak_mode == "residual_after_clear":
             if cur_ref_rgb is None and self._last_ref_rgb is not None:
@@ -939,13 +1012,21 @@ class TestReferenceBenchmarkDryRunCli(unittest.TestCase):
         self.assertIsNone(m["tracks"]["no_ref"]["embed_cache_hit_rate"])
         self.assertEqual(m["tracks"]["global_1ref"]["embed_cache_hit_rate"], 0.0)
 
-        # Strict 0-bleed & 0-residual-leak invariants
+        # Strict 0-bleed, non-zero reference-effect & 0-residual-leak invariants
         inv = m["invariants"]
+        self.assertTrue(inv["reference_effect_passed"])
         self.assertTrue(inv["all_leak_checks_passed"])
+        self.assertTrue(inv["all_invariants_passed"])
+        self.assertGreater(inv["global_1ref_effect_vs_no_ref_l1_rgb"], 0.0)
+        self.assertGreater(inv["material_1ref_effect_vs_no_ref_l1_rgb"], 0.0)
         self.assertEqual(inv["multi_material_control_bleed_l1_rgb"], 0.0)
         self.assertEqual(inv["multi_material_control_bleed_changed_pixels"], 0)
         self.assertGreater(inv["multi_material_mat_a_ref_effect_l1_rgb"], 0.0)
         self.assertGreater(inv["multi_material_mat_b_ref_effect_l1_rgb"], 0.0)
+        self.assertGreater(inv["replace_clear_material_add_a_effect_l1_rgb"], 0.0)
+        self.assertGreater(inv["replace_clear_material_replace_b_vs_a_l1_rgb"], 0.0)
+        self.assertGreater(inv["replace_clear_global_add_a_effect_l1_rgb"], 0.0)
+        self.assertGreater(inv["replace_clear_global_replace_b_vs_a_l1_rgb"], 0.0)
         self.assertEqual(inv["replace_clear_material_residual_l1_rgb"], 0.0)
         self.assertEqual(inv["replace_clear_material_residual_changed_pixels"], 0)
         self.assertEqual(inv["replace_clear_global_residual_l1_rgb"], 0.0)
@@ -1112,7 +1193,9 @@ class TestReferenceBenchmarkMockedCuda(unittest.TestCase):
 
             self.assertEqual(t_multi["generation_pass_count"], 3)
             self.assertEqual(t_multi["bleed_check"]["control_region_bleed_l1_rgb"], 0.0)
+            self.assertTrue(m["invariants"]["reference_effect_passed"])
             self.assertTrue(m["invariants"]["all_leak_checks_passed"])
+            self.assertTrue(m["invariants"]["all_invariants_passed"])
 
             # VRAM and artifact manifest completeness
             self.assertEqual(m["peak_vram_allocated_mb"], 8120.5)
@@ -1235,6 +1318,52 @@ class TestReferenceBenchmarkLeakChecks(unittest.TestCase):
             self.assertGreater(inv["multi_material_control_bleed_changed_pixels"], 0)
             self.assertFalse(bc["zero_bleed_passed"])
             self.assertFalse(inv["all_leak_checks_passed"])
+
+    def test_detects_identical_images_for_ref_a_and_ref_b(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="assetink_i149_ident_ab_") as tmp:
+            res = run_reference_latency_benchmark(
+                backend="stub",
+                device="cpu",
+                size=64,
+                repeats=2,
+                output_dir=Path(tmp) / "run",
+                engine=_LeakyStubEngine(leak_mode="identical_ref_a_and_ref_b"),
+            )
+            inv = res["manifest"]["invariants"]
+            bc = res["manifest"]["tracks"]["multi_material_2ref"]["bleed_check"]
+            lc = res["manifest"]["tracks"]["replace_and_clear_cycle"]["leak_check"]
+            # Even though zero_bleed and zero_residual_leak pass, ref_a == ref_b MUST fail!
+            self.assertTrue(bc["zero_bleed_passed"])
+            self.assertTrue(lc["zero_residual_leak_passed"])
+            self.assertEqual(bc["mat_a_ref_effect_l1_rgb"], 0.0)
+            self.assertEqual(bc["mat_b_ref_effect_l1_rgb"], 0.0)
+            self.assertEqual(lc["material_replace_b_vs_a_l1_rgb"], 0.0)
+            self.assertEqual(lc["global_replace_b_vs_a_l1_rgb"], 0.0)
+            self.assertFalse(inv["reference_effect_passed"])
+            self.assertFalse(inv["all_leak_checks_passed"])
+            self.assertFalse(inv["all_invariants_passed"])
+
+    def test_detects_silent_conditioning_drop_after_first_reference_call(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="assetink_i149_silent_drop_") as tmp:
+            res = run_reference_latency_benchmark(
+                backend="stub",
+                device="cpu",
+                size=64,
+                repeats=2,
+                output_dir=Path(tmp) / "run",
+                engine=_LeakyStubEngine(leak_mode="silent_drop_after_first_ref"),
+            )
+            inv = res["manifest"]["invariants"]
+            bc = res["manifest"]["tracks"]["multi_material_2ref"]["bleed_check"]
+            lc = res["manifest"]["tracks"]["replace_and_clear_cycle"]["leak_check"]
+            # Mirrors real A100 FrozenDict bug: Call #1 had effect > 0, all subsequent calls had 0.0!
+            self.assertGreater(inv["global_1ref_effect_vs_no_ref_l1_rgb"], 0.0)
+            self.assertEqual(inv["material_1ref_effect_vs_no_ref_l1_rgb"], 0.0)
+            self.assertTrue(bc["zero_bleed_passed"])
+            self.assertTrue(lc["zero_residual_leak_passed"])
+            self.assertFalse(inv["reference_effect_passed"])
+            self.assertFalse(inv["all_leak_checks_passed"])
+            self.assertFalse(inv["all_invariants_passed"])
 
 
 if __name__ == "__main__":

@@ -721,37 +721,100 @@ def _pipe_supports_embed_cache(pipe: Any) -> bool:
 def _get_encoder_hid_dim_type(unet: Any) -> Any:
     cfg = getattr(unet, "config", None)
     if cfg is not None:
+        attr_val = getattr(cfg, "encoder_hid_dim_type", None)
+        if attr_val is not None:
+            return attr_val
+        try:
+            cfg_dict = object.__getattribute__(cfg, "__dict__")
+        except Exception:
+            cfg_dict = None
+        if isinstance(cfg_dict, Mapping):
+            dict_attr_val = cfg_dict.get("encoder_hid_dim_type")
+            if dict_attr_val is not None:
+                return dict_attr_val
         if isinstance(cfg, Mapping):
-            return cfg.get("encoder_hid_dim_type", getattr(cfg, "encoder_hid_dim_type", None))
-        return getattr(cfg, "encoder_hid_dim_type", None)
+            map_val = cfg.get("encoder_hid_dim_type")
+            if map_val is not None:
+                return map_val
+    internal_dict = getattr(unet, "_internal_dict", None)
+    if internal_dict is not None and internal_dict is not cfg:
+        attr_val = getattr(internal_dict, "encoder_hid_dim_type", None)
+        if attr_val is not None:
+            return attr_val
+        try:
+            raw_internal_dict = object.__getattribute__(internal_dict, "__dict__")
+        except Exception:
+            raw_internal_dict = None
+        if isinstance(raw_internal_dict, Mapping):
+            dict_attr_val = raw_internal_dict.get("encoder_hid_dim_type")
+            if dict_attr_val is not None:
+                return dict_attr_val
+        if isinstance(internal_dict, Mapping):
+            map_val = internal_dict.get("encoder_hid_dim_type")
+            if map_val is not None:
+                return map_val
     return getattr(unet, "encoder_hid_dim_type", None)
+
+
+def _sync_config_obj_encoder_hid_dim_type(obj: Any, value: Any) -> None:
+    if obj is None:
+        return
+    if isinstance(obj, dict):
+        if "encoder_hid_dim_type" not in obj or obj.get("encoder_hid_dim_type") != value:
+            try:
+                obj["encoder_hid_dim_type"] = value
+            except Exception:
+                try:
+                    dict.__setitem__(obj, "encoder_hid_dim_type", value)
+                except Exception:
+                    pass
+    try:
+        setattr(obj, "encoder_hid_dim_type", value)
+    except Exception:
+        try:
+            if hasattr(obj, "__dict__"):
+                object.__setattr__(obj, "encoder_hid_dim_type", value)
+        except Exception:
+            pass
 
 
 def _set_encoder_hid_dim_type(unet: Any, value: Any) -> None:
     register_fn = getattr(unet, "register_to_config", None)
     if callable(register_fn):
         register_fn(encoder_hid_dim_type=value)
-        if _get_encoder_hid_dim_type(unet) == value:
-            return
+
+    # Re-fetch config after register_to_config because Diffusers replaces
+    # unet._internal_dict / unet.config with a fresh FrozenDict instance.
     cfg = getattr(unet, "config", None)
-    if cfg is not None:
-        if isinstance(cfg, dict):
-            try:
-                cfg["encoder_hid_dim_type"] = value
-                return
-            except Exception:
-                try:
-                    dict.__setitem__(cfg, "encoder_hid_dim_type", value)
-                    return
-                except Exception:
-                    pass
+    _sync_config_obj_encoder_hid_dim_type(cfg, value)
+
+    internal_dict = getattr(unet, "_internal_dict", None)
+    if internal_dict is not None and internal_dict is not cfg:
+        _sync_config_obj_encoder_hid_dim_type(internal_dict, value)
+
+    if hasattr(unet, "encoder_hid_dim_type"):
         try:
-            setattr(cfg, "encoder_hid_dim_type", value)
-            return
+            setattr(unet, "encoder_hid_dim_type", value)
         except Exception:
             pass
-    if hasattr(unet, "encoder_hid_dim_type"):
-        setattr(unet, "encoder_hid_dim_type", value)
+
+    cfg_after = getattr(unet, "config", None)
+    if cfg_after is not None:
+        supports_attr = (
+            hasattr(cfg_after, "__dict__")
+            or hasattr(cfg_after, "encoder_hid_dim_type")
+            or not isinstance(cfg_after, Mapping)
+        )
+        if supports_attr and getattr(cfg_after, "encoder_hid_dim_type", None) != value:
+            raise RuntimeError(
+                "Failed to update unet.config.encoder_hid_dim_type: "
+                f"expected {value!r}, got {getattr(cfg_after, 'encoder_hid_dim_type', None)!r}"
+            )
+        if isinstance(cfg_after, Mapping) and _get_encoder_hid_dim_type(unet) != value:
+            raise RuntimeError(
+                "Failed to update unet.config['encoder_hid_dim_type']: "
+                f"expected {value!r}, got {_get_encoder_hid_dim_type(unet)!r}"
+            )
 
 
 def _devices_match(actual: Any, target: Any) -> bool:
@@ -1313,6 +1376,31 @@ class ResidentIpAdapterManager:
                 ip_procs = dict(unet.attn_processors)
                 ip_proj = getattr(unet, "encoder_hid_proj", None)
                 ip_dim_type = _get_encoder_hid_dim_type(unet)
+                if ip_proj is not None and ip_dim_type is None:
+                    # Defensive inspection of raw instance __dict__ on config / _internal_dict
+                    # (Diffusers FrozenDict stores load_ip_adapter() mutations as instance attrs),
+                    # falling back to "ip_image_proj" if load_ip_adapter installed a new
+                    # encoder_hid_proj without exposing encoder_hid_dim_type.
+                    for candidate in (
+                        getattr(unet, "config", None),
+                        getattr(unet, "_internal_dict", None),
+                        unet,
+                    ):
+                        if candidate is None:
+                            continue
+                        try:
+                            raw_dict = object.__getattribute__(candidate, "__dict__")
+                        except Exception:
+                            raw_dict = None
+                        if isinstance(raw_dict, Mapping):
+                            found = raw_dict.get("encoder_hid_dim_type")
+                            if found is not None:
+                                ip_dim_type = found
+                                break
+                    if ip_dim_type is None and ip_proj is not base_proj:
+                        ip_dim_type = "ip_image_proj"
+                if ip_dim_type is not None:
+                    _set_encoder_hid_dim_type(unet, ip_dim_type)
             except BaseException:
                 # Best-effort restore base UNet state so failed load leaves 0 corruption.
                 try:
@@ -1348,6 +1436,8 @@ class ResidentIpAdapterManager:
                 unet.encoder_hid_proj = self._ip_encoder_hid_proj
                 _set_encoder_hid_dim_type(unet, self._ip_encoder_hid_dim_type)
                 self._attached = True
+            elif _get_encoder_hid_dim_type(pipe.unet) != self._ip_encoder_hid_dim_type:
+                _set_encoder_hid_dim_type(pipe.unet, self._ip_encoder_hid_dim_type)
             if hasattr(pipe, "set_ip_adapter_scale") and callable(pipe.set_ip_adapter_scale):
                 pipe.set_ip_adapter_scale(scale)
             return (time.perf_counter() - t0) * 1000.0
