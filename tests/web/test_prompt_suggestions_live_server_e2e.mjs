@@ -1212,6 +1212,16 @@ async function waitForCondition(predicate, { timeoutMs = 5000, pollMs = 10, labe
   throw new Error(`Timed out after ${timeoutMs}ms waiting for: ${label}`);
 }
 
+function editObjectName(doc, name) {
+  const list = doc.getElementById('material-list');
+  list.querySelector('.is-active').querySelector('.material-name').dispatchEvent({ type: 'dblclick' });
+  const input = list.querySelector('.is-active').querySelector('#input-material-name');
+  assert.ok(input, 'Double-click opens the name editor in the active object row');
+  input.value = name;
+  input.dispatchEvent({ type: 'input', isComposing: false });
+  return input;
+}
+
 function getVisibleChips(doc, containerId) {
   const container = doc.getElementById(containerId);
   if (!container || container.classList.contains('is-hidden') || container.hidden) {
@@ -1436,14 +1446,11 @@ test('1. Default-off live gpu_server: reports features.prompt_suggestions=false,
         `ConnectionPanel must show Prompt Suggestions: No (got: ${capChips.textContent})`
       );
 
-      const matNameInput = doc.getElementById('input-material-name');
       const matPromptInput = doc.getElementById('input-material-prompt');
       const globalPromptInput = doc.getElementById('input-global-prompt');
 
       // Naming object 薬瓶, focusing/editing Material Prompt, opening/editing Global Prompt -> 0 UI requests, chips hidden, 0 errors
-      matNameInput.focus();
-      matNameInput.value = '薬瓶';
-      matNameInput.dispatchEvent({ type: 'input', isComposing: false });
+      const matNameInput = editObjectName(doc, '薬瓶');
       matNameInput.dispatchEvent({ type: 'keydown', key: 'Enter', isComposing: false });
       matNameInput.blur();
 
@@ -1529,7 +1536,6 @@ test('2. Enabled live gpu_server: Material Prompt 薬瓶 -> 3 real JP chips -> t
       app.engine.updateMaterial(activeMat.id, { prompt: '' });
       app.paletteStore.setGlobalPrompt('');
 
-      const nameInput = doc.getElementById('input-material-name');
       const promptInput = doc.getElementById('input-material-prompt');
       const negPromptInput = doc.getElementById('input-negative-prompt');
       const editorEl = doc.querySelector('.material-editor');
@@ -1542,12 +1548,11 @@ test('2. Enabled live gpu_server: Material Prompt 薬瓶 -> 3 real JP chips -> t
       assert.equal(promptInput.value, '');
 
       // 2a. Name object `薬瓶` and confirm with Enter -> 3 real JP chips from live server
-      nameInput.focus();
-      nameInput.value = '薬瓶';
-      nameInput.dispatchEvent({ type: 'input', isComposing: false });
+      const nameInput = editObjectName(doc, '薬瓶');
       assert.equal(spy.suggestCalls.length, 0, 'Typing material name does not query until confirmed');
 
       nameInput.dispatchEvent({ type: 'keydown', key: 'Enter', isComposing: false });
+      nameInput.blur();
       await waitForCondition(
         () =>
           spy.suggestCalls.length >= 1 &&
@@ -1555,6 +1560,7 @@ test('2. Enabled live gpu_server: Material Prompt 薬瓶 -> 3 real JP chips -> t
         { label: '3 JP chips for 薬瓶' }
       );
 
+      assert.equal(spy.suggestCalls.length, 1, 'Enter followed by blur must request suggestions only once');
       const firstCall = spy.suggestCalls[0];
       assert.equal(firstCall.status, 200);
       assert.equal(firstCall.req.field_kind, 'material');
