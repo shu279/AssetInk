@@ -32,6 +32,14 @@ export const CONNECTION_STATES = Object.freeze({
   ERROR: 'error',
 });
 
+// The same SSH forwarding URL can serve a mock, a CPU stub, or an actual GPU.
+export function isTestServer(health) {
+  return health?.server_kind === 'mock' || (
+    health?.server_kind === 'gpu' && health.gpu?.available === false &&
+    (health.status === 'ready' || health.status === 'busy')
+  );
+}
+
 export const DEFAULT_SERVERS = Object.freeze([
   Object.freeze({
     id: 'default-local-mock',
@@ -946,6 +954,7 @@ export class ConnectionManager {
     const epoch = this.connectionEpoch;
     const docEpoch = this.documentEpoch;
     const serverUrl = server.url;
+    const testServer = isTestServer(this.health);
     const basePayload =
       typeof payloadInput === 'function' ? payloadInput({ server, epoch }) : payloadInput;
     const requestId =
@@ -1030,6 +1039,7 @@ export class ConnectionManager {
           height: data.height,
           imagePngBase64: data.image_png_base64,
           previewCanvas,
+          testServer,
           timings: data.timings || null,
           appliedSettings: data.applied_settings || null,
           warnings: Array.isArray(data.warnings) ? [...data.warnings] : [],
@@ -1053,7 +1063,7 @@ export class ConnectionManager {
         previewCanvas,
       });
       this._emitState();
-      return { status: 'completed', requestId: data.request_id, epoch, data, previewCanvas };
+      return { status: 'completed', requestId: data.request_id, epoch, data, previewCanvas, testServer };
     } catch (err) {
       this._activeJobs.delete(requestId);
 

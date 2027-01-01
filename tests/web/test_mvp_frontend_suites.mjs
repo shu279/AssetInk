@@ -2360,7 +2360,9 @@ test('Live gpu_server (--backend stub) #6 & #12: multi-layer auto-preview with s
     // Verify real server_timings & monotonic telemetry captured
     const metrics = h.autoPreview.getMetricsSnapshot();
     assert.equal(metrics.counters.applied, 2);
+    assert.equal(metrics.summary.server_gpu_ms.count, 0, 'CPU stub does not contribute GPU time');
     for (const rec of metrics.records) {
+      assert.equal(rec.server_is_test, true, 'gpu_server on CPU is a test backend');
       assert.ok(rec.server_timings && Number.isFinite(rec.server_timings.total_ms));
       assert.ok(Number.isFinite(rec.send_to_display_ms) && rec.send_to_display_ms >= 0);
     }

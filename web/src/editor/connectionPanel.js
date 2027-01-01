@@ -9,7 +9,7 @@
  */
 
 import { ERROR_KINDS } from '../api/client.js';
-import { CONNECTION_STATES } from './connectionManager.js';
+import { CONNECTION_STATES, isTestServer } from './connectionManager.js';
 import { FINISH_SCOPES, COMPARE_MODES } from './manualFinishController.js';
 import { stripPngDataUrlPrefix } from '../canvas/layerStore.js';
 
@@ -45,14 +45,21 @@ function describeConnectionBadge(state) {
   if (state.connectionState === CONNECTION_STATES.DISCONNECTED) {
     return { cls: 'is-disconnected', text: '未接続（オフライン）' };
   }
-  if (state.hasActiveJobs) {
-    return { cls: 'is-busy', text: `生成中 (${state.activeJobs.length}件)` };
-  }
   if (state.serverStatus === 'starting') {
     return { cls: 'is-starting', text: 'サーバー起動中' };
   }
   if (state.serverStatus === 'error') {
     return { cls: 'is-error', text: 'サーバー異常' };
+  }
+  if (isTestServer(state.health)) {
+    const busy = state.hasActiveJobs || state.serverStatus === 'busy';
+    return {
+      cls: busy ? 'is-busy is-test' : 'is-ready is-test',
+      text: busy ? 'AI生成なし・処理中' : 'AI生成なし',
+    };
+  }
+  if (state.hasActiveJobs) {
+    return { cls: 'is-busy', text: `生成中 (${state.activeJobs.length}件)` };
   }
   if (state.serverStatus === 'busy') {
     return { cls: 'is-busy', text: '接続済み · 処理中' };
@@ -1192,7 +1199,7 @@ export function mountEditorPanels({
           const e2dStr = Number.isFinite(r.edit_to_display_ms) ? `e2d=${r.edit_to_display_ms.toFixed(0)}ms` : '';
           const gpuStr =
             r.server_timings && Number.isFinite(r.server_timings.gpu_ms)
-              ? `gpu=${r.server_timings.gpu_ms.toFixed(0)}ms`
+              ? `${r.server_is_test ? 'テスト処理' : 'gpu'}=${r.server_timings.gpu_ms.toFixed(0)}ms`
               : '';
           return `[${tag}] ${r.layer_id} rev${r.edit_revision} sv${r.settings_version} ${s2dStr} ${e2dStr} ${gpuStr} (${r.request_id})`.replace(/\s+/g, ' ');
         })
@@ -1259,7 +1266,9 @@ export function mountEditorPanels({
     } else if (state.connectionState === CONNECTION_STATES.CONNECTING) {
       infoConn.textContent = '接続確認中...';
     } else if (state.connectionState === CONNECTION_STATES.CONNECTED) {
-      infoConn.textContent = '接続済み';
+      infoConn.textContent = isTestServer(state.health)
+        ? 'テスト用サーバーに接続しています。AIで生成するには、GPUサーバーに接続してください。'
+        : '接続済み';
     } else {
       infoConn.textContent = '接続エラー';
     }
@@ -1413,9 +1422,10 @@ export function mountEditorPanels({
           : '-';
       const gpuMs =
         preview.timings && Number.isFinite(preview.timings.gpu_ms)
-          ? `gpu ${preview.timings.gpu_ms.toFixed(1)} ms`
+          ? `${preview.testServer ? 'テスト処理' : 'gpu'} ${preview.timings.gpu_ms.toFixed(1)} ms`
           : '';
       previewMeta.textContent = [
+        ...(preview.testServer ? ['テスト結果（AI生成なし）'] : []),
         `${preview.layerId} · rev ${preview.editRevision} · ${preview.mode} · ${preview.width}×${preview.height}`,
         `req: ${preview.requestId}`,
         `応答: ${totalMs}${gpuMs ? ` (${gpuMs})` : ''}`,
