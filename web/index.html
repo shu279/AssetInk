@@ -176,6 +176,15 @@
           </svg>
         </button>
 
+        <button id="tool-fill" class="tool-btn" type="button" data-tool="fill" aria-label="Paint Bucket (G)" data-tooltip-title="Paint Bucket" data-tooltip-desc="Fill the active selection, an enclosed area, or the background with the active color" data-tooltip-shortcut="G" data-tooltip-placement="right">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M19 11l-8-8-8.6 8.6a2 2 0 0 0 0 2.8l5.2 5.2c.8.8 2 .8 2.8 0L19 11z" />
+            <path d="M5 2l5 5" />
+            <path d="M2 13h15" />
+            <path d="M22 20a2 2 0 1 1-4 0c0-1.6 1.7-2.4 2-4 .3 1.6 2 2.4 2 4z" />
+          </svg>
+        </button>
+
         <button id="tool-pan" class="tool-btn" type="button" data-tool="pan" aria-label="Pan / Hand (H)" data-tooltip-title="Hand / Pan" data-tooltip-desc="Drag to pan the canvas viewport (or hold Space + drag)" data-tooltip-shortcut="H" data-tooltip-placement="right">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polyline points="5 9 2 12 5 15" />
@@ -232,7 +241,7 @@
         </div>
 
         <section class="panel" id="brush-panel">
-          <h2 class="panel-title">Brush / Eraser</h2>
+          <h2 class="panel-title">Brush &amp; Fill</h2>
 
           <div class="control-row">
             <label for="input-color">Color</label>
@@ -266,6 +275,19 @@
           <label class="checkbox-row" data-tooltip-title="Pen Pressure Size" data-tooltip-desc="Scale stroke width by stylus pressure (mouse stays fixed width)" data-tooltip-placement="left">
             <input id="input-pressure-size" type="checkbox">
             <span>Pen pressure size</span>
+          </label>
+
+          <div class="control-block control-divider-top">
+            <div class="control-header">
+              <label for="input-fill-tolerance" data-tooltip-title="Fill Tolerance" data-tooltip-desc="Color and alpha similarity range (0–255) for Paint Bucket fills" data-tooltip-placement="left">Fill Tolerance</label>
+              <input id="input-fill-tolerance-num" class="num-input" type="number" min="0" max="255" value="32">
+            </div>
+            <input id="input-fill-tolerance" type="range" min="0" max="255" step="1" value="32">
+          </div>
+
+          <label class="checkbox-row" data-tooltip-title="Contiguous Fill" data-tooltip-desc="Fill only connected matching pixels (uncheck to fill the entire selection or all matching colors)" data-tooltip-placement="left">
+            <input id="input-fill-contiguous" type="checkbox" checked>
+            <span>Contiguous fill</span>
           </label>
         </section>
 

@@ -228,6 +228,12 @@ body {
   border-radius: 50%;
 }
 
+.topbar-swatch-dot.is-rect {
+  background: rgba(37, 99, 235, 0.14);
+  border: 1.5px dashed #2563eb;
+  border-radius: 2px;
+}
+
 .topbar-tool-name {
   font-weight: 500;
   color: var(--text);
@@ -615,6 +621,10 @@ body {
 
 .display-canvas.cursor-pan:active {
   cursor: grabbing;
+}
+
+.display-canvas.cursor-fill {
+  cursor: crosshair;
 }
 
 /* Slim Photoshop-style Bottom Status Bar */
@@ -1033,6 +1043,11 @@ body {
   flex-direction: column;
   gap: 4px;
   min-width: 0;
+}
+
+.control-divider-top {
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
 }
 
 .control-header {

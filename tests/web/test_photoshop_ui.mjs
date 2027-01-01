@@ -601,7 +601,9 @@ test('All primary topbar, tool-rail, studio-dock, and extension icon buttons car
       'btn-help',
       'tool-brush',
       'tool-eraser',
+      'tool-fill',
       'tool-pan',
+      'tool-rect-select',
       'tool-lasso',
       'btn-lasso-clear',
       'editor-btn-topbar-pause',
@@ -911,11 +913,24 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
     assert.equal(dockLayersBadge.textContent, '2');
     assert.equal(dockLayersBadge.classList.contains('is-hidden'), false);
 
-    // Activating Lasso tool syncs topbar contextual tool indicator
+    // Activating Rect Marquee (M), Lasso (L), and Paint Bucket (G) syncs topbar contextual tool indicator
+    win.dispatchKeyDown({ key: 'm' });
+    assert.equal(app.lassoTool.isActive(), true);
+    assert.equal(topbarToolName.textContent, 'Rect');
+    assert.equal(topbarSwatch.classList.contains('is-rect'), true);
+    assert.equal(topbarSwatch.classList.contains('is-lasso'), false);
+
     win.dispatchKeyDown({ key: 'l' });
     assert.equal(app.lassoTool.isActive(), true);
     assert.equal(topbarToolName.textContent, 'Lasso');
     assert.equal(topbarSwatch.classList.contains('is-lasso'), true);
+    assert.equal(topbarSwatch.classList.contains('is-rect'), false);
+
+    win.dispatchKeyDown({ key: 'g' });
+    assert.equal(app.lassoTool.isActive(), false);
+    assert.equal(topbarToolName.textContent, 'Fill');
+    assert.equal(topbarSwatch.classList.contains('is-lasso'), false);
+    assert.equal(topbarSwatch.classList.contains('is-rect'), false);
 
     win.dispatchKeyDown({ key: 'b' });
     assert.equal(app.lassoTool.isActive(), false);
@@ -996,7 +1011,7 @@ test('Circular ? help button links to English white-theme web/help.html and pane
   assert.match(helpHtml, /--bg-surface:\s*#ffffff\b/i);
   assert.match(helpHtml, /href="\.\/index\.html"/);
   assert.equal(jpRe.test(helpHtml), false, 'web/help.html must be 100% English');
-  for (const topic of ['Eraser', 'Pen Pressure Size', 'Renaming a material', 'Works Offline', '.assetink.json', 'Direct Export', 'Shift+Tab']) {
+  for (const topic of ['Eraser', 'Paint Bucket', 'Rectangular Marquee', 'Alt+Backspace', 'Ctrl+D', 'Pen Pressure Size', 'Renaming a material', 'Works Offline', '.assetink.json', 'Direct Export', 'Shift+Tab']) {
     assert.ok(helpHtml.includes(topic), `web/help.html must document "${topic}"`);
   }
 
