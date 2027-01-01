@@ -8,9 +8,7 @@
  * - Supports New Project, Open, Rename, Duplicate, Delete (with explicit project-name confirmation
  *   stating exported `.assetink.json` files on disk are preserved), Import `.assetink.json`,
  *   and export of saved projects. Unsaved work opens directly from the live canvas.
- * - Displays concise Auto-Save status (`Saving...` / `Saved` / `Save failed`) synced with
- *   `ProjectSessionCoordinator`, never displaying `Saved` on failure, and presenting inline
- *   `Retry` and `Export Project` backup actions.
+ * - Shows Retry and Export Project only when automatic saving fails.
  * - Displays live shared GPU / Studio session status (connected / starting / stopped, elapsed time,
  *   estimated cost, and Stop GPU button) synced 1-to-1 with the Editor's Server tab.
  * - 100% English runtime UI, zero innerHTML injection, zero external dependencies.
@@ -113,60 +111,15 @@ export function formatProjectTimestamp(isoString) {
   }
 }
 
-/**
- * Map ProjectSessionCoordinator save state to concise English status pill metadata.
- * Strictly guarantees `saveStatus === "failed"` NEVER returns "Saved".
- */
+// Keep tracking writes without moving toolbar controls or announcing each stroke.
 export function describeSaveStatus(state) {
-  const saveStatus = state && state.saveStatus ? state.saveStatus : SAVE_STATUSES.IDLE;
-  const isDirty = Boolean(state && state.isDirty);
-  const errorMsg =
-    state && state.lastSaveError && state.lastSaveError.message
-      ? state.lastSaveError.message
-      : 'Browser storage save failed.';
-
-  if (saveStatus === SAVE_STATUSES.SAVING) {
-    return {
-      status: SAVE_STATUSES.SAVING,
-      cls: 'is-saving',
-      text: 'Saving...',
-      showRecovery: false,
-      errorMessage: '',
-    };
-  }
-  if (saveStatus === SAVE_STATUSES.FAILED) {
-    return {
-      status: SAVE_STATUSES.FAILED,
-      cls: 'is-failed',
-      text: 'Save failed',
-      showRecovery: true,
-      errorMessage: errorMsg,
-    };
-  }
-  if (saveStatus === SAVE_STATUSES.SAVED) {
-    return {
-      status: SAVE_STATUSES.SAVED,
-      cls: 'is-saved',
-      text: 'Saved',
-      showRecovery: false,
-      errorMessage: '',
-    };
-  }
-  if (isDirty || (state?.hasActiveEditorSession && !state.activeProjectId)) {
-    return {
-      status: SAVE_STATUSES.IDLE,
-      cls: 'is-unsaved',
-      text: 'Unsaved',
-      showRecovery: false,
-      errorMessage: '',
-    };
-  }
+  const status = state?.saveStatus || SAVE_STATUSES.IDLE;
+  const showRecovery = status === SAVE_STATUSES.FAILED;
   return {
-    status: SAVE_STATUSES.IDLE,
-    cls: 'is-idle',
-    text: 'Saved',
-    showRecovery: false,
-    errorMessage: '',
+    status,
+    showRecovery,
+    text: showRecovery ? 'Save failed' : '',
+    errorMessage: showRecovery ? state.lastSaveError?.message || 'Browser storage save failed.' : '',
   };
 }
 
@@ -347,7 +300,6 @@ export function mountProjectMenuView({
   root = document,
   downloadImpl = null,
   onStopGpu = null,
-  onOpenServerSettings = null,
   resolveSaveState = null,
   onRetrySave = null,
 } = {}) {
@@ -449,19 +401,9 @@ export function mountProjectMenuView({
     placement: 'top',
   });
 
-  const btnMenuServerTab = createEl(doc, 'button', {
-    id: 'btn-menu-server-settings',
-    className: 'btn btn-xs btn-subtle',
-    text: 'Server',
-    attrs: { type: 'button' },
-  });
-
   gpuBar.appendChild(gpuPill);
   gpuBar.appendChild(gpuMetrics);
-  const gpuActions = createEl(doc, 'div', { className: 'menu-gpu-actions' });
-  gpuActions.appendChild(btnMenuGpuStop);
-  gpuActions.appendChild(btnMenuServerTab);
-  gpuBar.appendChild(gpuActions);
+  gpuBar.appendChild(btnMenuGpuStop);
 
   // Header Primary Action Buttons
   const actionsWrap = createEl(doc, 'div', { className: 'project-menu-actions' });
@@ -501,10 +443,10 @@ export function mountProjectMenuView({
   // --- Main Content Body ---
   const bodyEl = createEl(doc, 'div', { className: 'project-menu-body' });
 
-  // Active Project Auto-Save Status Strip (with Failure Recovery)
+  // Save failure recovery
   const menuSaveBar = createEl(doc, 'div', {
     id: 'menu-save-bar',
-    className: 'menu-save-bar is-idle',
+    className: 'menu-save-bar is-hidden',
     attrs: { role: 'status', 'aria-live': 'polite' },
   });
   const menuSaveInfo = createEl(doc, 'div', { className: 'menu-save-info' });
@@ -515,7 +457,7 @@ export function mountProjectMenuView({
   });
   const menuSavePill = createEl(doc, 'span', {
     id: 'menu-save-pill',
-    className: 'save-status-pill is-idle',
+    className: 'save-status-pill',
     attrs: { 'data-save-status': SAVE_STATUSES.IDLE },
   });
   const menuSaveDot = createEl(doc, 'span', {
@@ -525,7 +467,6 @@ export function mountProjectMenuView({
   const menuSaveText = createEl(doc, 'span', {
     id: 'menu-save-text',
     className: 'save-status-text',
-    text: 'Saved',
   });
   menuSavePill.appendChild(menuSaveDot);
   menuSavePill.appendChild(menuSaveText);
@@ -899,11 +840,10 @@ export function mountProjectMenuView({
       typeof resolveSaveState === 'function' ? resolveSaveState(state) : state;
     const desc = describeSaveStatus(effectiveState);
     const showRecovery = effectiveState?.hasActiveEditorSession && desc.showRecovery;
-    menuSaveBar.className = `menu-save-bar ${desc.cls}${showRecovery ? '' : ' is-hidden'}`;
+    menuSaveBar.classList.toggle('is-hidden', !showRecovery);
 
     menuActiveLabel.textContent = effectiveState?.activeProjectName || 'Untitled Project';
 
-    menuSavePill.className = `save-status-pill ${desc.cls}`;
     menuSavePill.setAttribute('data-save-status', desc.status);
     menuSaveText.textContent = desc.text;
 
@@ -944,7 +884,6 @@ export function mountProjectMenuView({
     for (const proj of projects) {
       const isLive = proj === live;
       const isActive = isLive || proj.id === activeId;
-      const isDraft = isLive && unsaved;
       const card = createEl(doc, 'article', {
         className: `project-card${isActive ? ' is-active' : ''}`,
         attrs: {
@@ -959,7 +898,7 @@ export function mountProjectMenuView({
           type: 'button',
           'data-action': 'open',
           'data-project-id': proj.id,
-          'aria-label': `Open ${proj.name}${isDraft ? ', unsaved' : ''}`,
+          'aria-label': `Open ${proj.name}`,
         },
       });
 
@@ -985,8 +924,8 @@ export function mountProjectMenuView({
       if (isActive) {
         thumbBtn.appendChild(
           createEl(doc, 'span', {
-            className: `project-card-active-badge${isDraft ? ' is-unsaved' : ''}`,
-            text: isDraft ? 'Unsaved' : 'Active',
+            className: 'project-card-active-badge',
+            text: 'Active',
           })
         );
       }
@@ -1385,7 +1324,7 @@ export function mountProjectMenuView({
       typeof onRetrySave === 'function' ? onRetrySave() : coordinator.retryAutoSave();
     void Promise.resolve(runner).then((res) => {
       if (res && res.ok) {
-        showFeedback('Project saved.');
+        showFeedback('');
         return refreshProjects();
       }
       return null;
@@ -1393,16 +1332,6 @@ export function mountProjectMenuView({
   };
   const onStopGpuBtnClick = () => {
     void handleStopGpuClick();
-  };
-  const onServerSettingsClick = () => {
-    if (typeof onOpenServerSettings === 'function') {
-      onOpenServerSettings();
-    } else if (coordinator.hasActiveEditorSession) {
-      coordinator.returnToEditor();
-      if (app && typeof app.setStudioTab === 'function') {
-        app.setStudioTab('ai', { openSidebar: true, toggleIfSame: false, reason: 'menu-server-btn' });
-      }
-    }
   };
   const onFeedbackCloseClick = () => showFeedback('');
 
@@ -1440,7 +1369,6 @@ export function mountProjectMenuView({
   btnMenuSaveBackup.addEventListener('click', onExportBackupClick);
   btnMenuSaveRetry.addEventListener('click', onRetrySaveClick);
   btnMenuGpuStop.addEventListener('click', onStopGpuBtnClick);
-  btnMenuServerTab.addEventListener('click', onServerSettingsClick);
   btnFeedbackClose.addEventListener('click', onFeedbackCloseClick);
 
   newProjectForm.addEventListener('submit', onNewProjectSubmit);
@@ -1530,7 +1458,6 @@ export function mountProjectMenuView({
       btnMenuSaveBackup.removeEventListener('click', onExportBackupClick);
       btnMenuSaveRetry.removeEventListener('click', onRetrySaveClick);
       btnMenuGpuStop.removeEventListener('click', onStopGpuBtnClick);
-      btnMenuServerTab.removeEventListener('click', onServerSettingsClick);
       btnFeedbackClose.removeEventListener('click', onFeedbackCloseClick);
 
       newProjectForm.removeEventListener('submit', onNewProjectSubmit);

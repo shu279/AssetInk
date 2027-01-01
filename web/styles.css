@@ -155,6 +155,10 @@ body {
   min-width: 0;
 }
 
+.save-status-group.is-hidden {
+  display: none;
+}
+
 .save-status-pill {
   display: inline-flex;
   align-items: center;
@@ -162,11 +166,11 @@ body {
   height: 24px;
   padding: 0 8px;
   border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--bg-panel);
-  color: var(--text-muted);
+  border: 1px solid #fca5a5;
+  background: #fef2f2;
+  color: #b91c1c;
   font-size: 11px;
-  font-weight: 500;
+  font-weight: 600;
   white-space: nowrap;
 }
 
@@ -174,54 +178,8 @@ body {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: #94a3b8;
-  flex-shrink: 0;
-}
-
-.save-status-pill.is-saved,
-.save-status-pill.is-idle {
-  background: #f8fafc;
-  border-color: var(--border);
-  color: var(--text-muted);
-}
-
-.save-status-pill.is-saved .save-status-dot {
-  background: #16a34a;
-}
-
-.save-status-pill.is-idle .save-status-dot {
-  background: #16a34a;
-}
-
-.save-status-pill.is-unsaved {
-  background: #fffbeb;
-  border-color: #fcd34d;
-  color: #92400e;
-}
-
-.save-status-pill.is-unsaved .save-status-dot {
-  background: #d97706;
-}
-
-.save-status-pill.is-saving {
-  background: #eff6ff;
-  border-color: #93c5fd;
-  color: #1d4ed8;
-}
-
-.save-status-pill.is-saving .save-status-dot {
-  background: #2563eb;
-}
-
-.save-status-pill.is-failed {
-  background: #fef2f2;
-  border-color: #fca5a5;
-  color: #b91c1c;
-  font-weight: 600;
-}
-
-.save-status-pill.is-failed .save-status-dot {
   background: #dc2626;
+  flex-shrink: 0;
 }
 
 .btn-save-retry {
@@ -2110,12 +2068,6 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   gap: 6px 16px;
 }
 
-.menu-gpu-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
 .menu-gpu-status-pill {
   display: inline-flex;
   align-items: center;
@@ -2231,13 +2183,8 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   gap: 8px 12px;
   padding: 8px 12px;
   border-radius: 10px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border);
-}
-
-.menu-save-bar.is-failed {
   background: #fef2f2;
-  border-color: #fca5a5;
+  border: 1px solid #fca5a5;
 }
 
 .menu-save-bar.is-hidden {
@@ -2397,12 +2344,6 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   font-size: 10px;
   font-weight: 600;
   letter-spacing: 0.02em;
-}
-
-.project-card-active-badge.is-unsaved {
-  background: #fff7ed;
-  color: #9a3412;
-  border: 1px solid #fed7aa;
 }
 
 .project-card-body {
