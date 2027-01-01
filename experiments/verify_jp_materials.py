@@ -53,10 +53,12 @@ from typing import Any, Sequence
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from experiments.hf_revision import resolve_hf_commit_hash
 from server.inference.base import (
     DEFAULT_SDXL_MODEL_ID,
     InferenceEngineConfig,
     VALID_DTYPES,
+    VALID_SILHOUETTE_MODES,
 )
 from server.inference.diffusers_engine import DiffusersInferenceEngine
 from server.inference.presets import build_capabilities_from_presets, load_inference_presets
@@ -700,6 +702,51 @@ def _git_info() -> dict[str, Any]:
     return {"git_sha": sha, "git_dirty": dirty}
 
 
+def _normalize_optional_mb(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return round(float(value), 2)
+    return None
+
+
+def resolve_auxiliary_model_revisions(
+    *,
+    backend: str,
+    lcm_lora_repo: str | None,
+    taesdxl_repo: str | None,
+    lcm_lora_loaded: bool = False,
+    taesdxl_loaded: bool = False,
+    taesdxl_vae: Any = None,
+    cache_dir: str | Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Resolve offline Hugging Face commit SHAs for auxiliary repos under `diffusers`.
+
+    Stays strictly `None` under CPU stub / `--dry-run` so no GPU/HF provenance is fabricated.
+    """
+    is_diffusers = backend == "diffusers"
+    lcm_rev = (
+        resolve_hf_commit_hash(lcm_lora_repo, cache_dir=cache_dir)
+        if (is_diffusers and lcm_lora_repo and lcm_lora_loaded)
+        else None
+    )
+    taesdxl_rev = (
+        resolve_hf_commit_hash(taesdxl_repo, pipe=taesdxl_vae, cache_dir=cache_dir)
+        if (is_diffusers and taesdxl_repo and taesdxl_loaded)
+        else None
+    )
+    return {
+        "lcm_lora_sdxl": {
+            "repo_id": lcm_lora_repo,
+            "revision": str(lcm_rev) if lcm_rev else None,
+            "loaded": bool(lcm_lora_loaded) if is_diffusers else False,
+        },
+        "taesdxl": {
+            "repo_id": taesdxl_repo,
+            "revision": str(taesdxl_rev) if taesdxl_rev else None,
+            "loaded": bool(taesdxl_loaded) if is_diffusers else False,
+        },
+    }
+
+
 def run_jp_materials_verification(
     *,
     backend: str = "stub",
@@ -707,6 +754,7 @@ def run_jp_materials_verification(
     dtype: str = "bf16",
     model_id: str = DEFAULT_SDXL_MODEL_ID,
     local_files_only: bool = False,
+    silhouette_mode: str = "preserve",
     size: int = 512,
     seed: int = 42,
     modes: Sequence[str] = ("preview", "finish"),
@@ -714,18 +762,30 @@ def run_jp_materials_verification(
     command_line: str = "",
 ) -> dict[str, Any]:
     """Execute the full #72/#73 3-material Japanese prompt benchmark and write artifacts."""
+    if silhouette_mode not in VALID_SILHOUETTE_MODES:
+        raise ValueError(
+            f"Unsupported silhouette_mode '{silhouette_mode}' "
+            f"(expected one of {', '.join(VALID_SILHOUETTE_MODES)})"
+        )
+
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_dir = Path(output_dir) if output_dir else Path("experiments/runs") / f"issue73-jp-materials-{ts}"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     presets = load_inference_presets()
-    caps = build_capabilities_from_presets(presets, server_kind="gpu", mock_fault_injection=False)
+    caps = build_capabilities_from_presets(
+        presets,
+        server_kind="gpu",
+        mock_fault_injection=False,
+        silhouette_mode=silhouette_mode,
+    )
     config = InferenceEngineConfig(
         backend=backend,
         model_id=model_id,
         dtype=dtype,
         device=device,
         local_files_only=local_files_only,
+        silhouette_mode=silhouette_mode,
     )
     engine: Any = (
         StubInferenceEngine(config)
@@ -733,6 +793,27 @@ def run_jp_materials_verification(
         else DiffusersInferenceEngine(config)
     )
     meta = engine.load()
+
+    resolved_model_revision = meta.model_revision
+    if backend == "diffusers" and not resolved_model_revision:
+        resolved_model_revision = resolve_hf_commit_hash(
+            meta.model_id,
+            pipe=getattr(engine, "_pipe", None),
+        )
+
+    tiny_vae_mgr = getattr(engine, "_tiny_vae_mgr", None)
+    tiny_vae_obj = getattr(tiny_vae_mgr, "tiny_vae", None) if tiny_vae_mgr is not None else None
+    tiny_vae_loaded = bool(getattr(engine, "_tiny_vae_loaded", False))
+    lcm_lora_repo = presets.preview.lcm_lora_repo if presets.preview.lcm_lora_enabled else None
+    taesdxl_repo = config.preview_tiny_vae_repo if config.use_preview_tiny_vae else None
+    auxiliary_model_revisions = resolve_auxiliary_model_revisions(
+        backend=backend,
+        lcm_lora_repo=lcm_lora_repo,
+        taesdxl_repo=taesdxl_repo,
+        lcm_lora_loaded=bool(getattr(meta, "lcm_lora_loaded", False)),
+        taesdxl_loaded=tiny_vae_loaded,
+        taesdxl_vae=tiny_vae_obj,
+    )
 
     fixture = build_issue72_three_material_fixture(size=size)
     (out_dir / "input_sketch_3mat.png").write_bytes(fixture.image_3mat.to_png_bytes())
@@ -747,10 +828,14 @@ def run_jp_materials_verification(
 
     conditions = build_default_conditions()
     mode_results: dict[str, Any] = {}
+    all_vram_alloc: list[float] = []
+    all_vram_resv: list[float] = []
 
     for mode in modes:
         outputs_by_name: dict[str, RgbaImage] = {}
         cond_records: list[dict[str, Any]] = []
+        mode_vram_alloc: list[float] = []
+        mode_vram_resv: list[float] = []
         panels: list[tuple[str, RgbaImage]] = [("INPUT SKETCH", fixture.image_3mat)]
 
         for cond in conditions:
@@ -773,6 +858,14 @@ def run_jp_materials_verification(
             inp_img = fixture.image_lace_only if cond.single_material else fixture.image_3mat
             alpha_check = verify_alpha_invariance(inp_img, inf_out.image)
             edge_energy = compute_region_edge_energy(inf_out.image, lace_interior)
+            peak_alloc_mb = _normalize_optional_mb(inf_out.peak_vram_allocated_mb)
+            peak_resv_mb = _normalize_optional_mb(inf_out.peak_vram_reserved_mb)
+            if peak_alloc_mb is not None:
+                mode_vram_alloc.append(peak_alloc_mb)
+                all_vram_alloc.append(peak_alloc_mb)
+            if peak_resv_mb is not None:
+                mode_vram_resv.append(peak_resv_mb)
+                all_vram_resv.append(peak_resv_mb)
 
             cond_records.append(
                 {
@@ -784,6 +877,8 @@ def run_jp_materials_verification(
                     "output_png": out_path.name,
                     "gpu_ms": round(inf_out.gpu_ms, 3),
                     "wall_ms": wall_ms,
+                    "peak_vram_allocated_mb": peak_alloc_mb,
+                    "peak_vram_reserved_mb": peak_resv_mb,
                     "steps_executed": inf_out.steps_executed,
                     "lace_interior_edge_energy": edge_energy,
                     "prompt_translations": translations,
@@ -859,6 +954,8 @@ def run_jp_materials_verification(
 
         mode_results[mode] = {
             "contact_sheet_png": sheet_path.name,
+            "peak_vram_allocated_mb": max(mode_vram_alloc) if mode_vram_alloc else None,
+            "peak_vram_reserved_mb": max(mode_vram_resv) if mode_vram_resv else None,
             "conditions": cond_records,
             "comparisons": comparisons,
         }
@@ -873,9 +970,13 @@ def run_jp_materials_verification(
         "backend": backend,
         "device": device,
         "dtype": dtype,
+        "silhouette_mode": silhouette_mode,
         "model_id": meta.model_id,
-        "model_revision": meta.model_revision,
+        "model_revision": resolved_model_revision,
+        "auxiliary_model_revisions": auxiliary_model_revisions,
         "gpu_device_name": meta.gpu_device_name,
+        "peak_vram_allocated_mb": max(all_vram_alloc) if all_vram_alloc else None,
+        "peak_vram_reserved_mb": max(all_vram_resv) if all_vram_resv else None,
         "canvas_size": {"width": fixture.width, "height": fixture.height},
         "seed": seed,
         "global_prompt": "",
@@ -899,6 +1000,8 @@ def run_jp_materials_verification(
         "# Issue #73 Japanese Material Prompt Verification Summary",
         "",
         f"- Backend: `{backend}` (`execution_mode={manifest['execution_mode']}`, `real_gpu_verified={manifest['real_gpu_verified']}`)",
+        f"- Silhouette mode: `{silhouette_mode}` | Model: `{manifest['model_id']}` (`revision={manifest['model_revision']}`)",
+        f"- Peak VRAM (MB): allocated `{manifest['peak_vram_allocated_mb']}`, reserved `{manifest['peak_vram_reserved_mb']}`",
         f"- Canvas: `{fixture.width}x{fixture.height}`, `seed={seed}`, `global_prompt=\"\"`, `negative_prompt=\"\"`, `reference_image=null`",
         f"- Git SHA: `{manifest['git_sha']}`",
         "",
@@ -906,15 +1009,22 @@ def run_jp_materials_verification(
     for mode, mdata in mode_results.items():
         summary_lines.append(f"## Mode: `{mode}` (`{mdata['contact_sheet_png']}`)")
         summary_lines.append("")
-        summary_lines.append("| Condition | Active Materials | Strategy | Lace Edge Energy | GPU ms | Alpha/BG Errors |")
-        summary_lines.append("| --- | --- | --- | ---: | ---: | ---: |")
+        summary_lines.append(
+            "| Condition | Active Materials | Strategy | Lace Edge Energy | GPU ms | Peak VRAM MB | Alpha/BG Errors |"
+        )
+        summary_lines.append("| --- | --- | --- | ---: | ---: | ---: | ---: |")
         for rec in mdata["conditions"]:
             aset = rec["applied_settings"]
             errs = rec["transparent_bg_changed_pixels"] + rec["alpha_mismatched_pixels"]
+            vram_str = (
+                f"{rec['peak_vram_allocated_mb']:.2f}"
+                if rec["peak_vram_allocated_mb"] is not None
+                else "-"
+            )
             summary_lines.append(
                 f"| `{rec['name']}` | `{','.join(aset.get('active_material_ids', []))}` | "
                 f"`{aset.get('regional_conditioning_strategy', '-')}` | "
-                f"{rec['lace_interior_edge_energy']:.3f} | {rec['gpu_ms']:.2f} | {errs} |"
+                f"{rec['lace_interior_edge_energy']:.3f} | {rec['gpu_ms']:.2f} | {vram_str} | {errs} |"
             )
         summary_lines.append("")
         summary_lines.append("| Comparison | Lace Interior L1 | Wood Interior Drift | Metal Interior Drift |")
@@ -957,6 +1067,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dtype", choices=VALID_DTYPES, default="bf16", help="Diffusers dtype (default: bf16).")
     parser.add_argument("--model-id", default=DEFAULT_SDXL_MODEL_ID, help="SDXL model ID or local path.")
     parser.add_argument("--local-files-only", action="store_true", help="Load HF weights strictly from cache.")
+    parser.add_argument(
+        "--silhouette-mode",
+        choices=("preserve", "refine"),
+        default="preserve",
+        help="Silhouette alpha policy for InferenceEngineConfig (default: preserve).",
+    )
     parser.add_argument("--size", type=int, default=512, help="Square canvas size in px (default: 512).")
     parser.add_argument("--seed", type=int, default=42, help="Fixed RNG seed (default: 42).")
     parser.add_argument(
@@ -983,6 +1099,7 @@ def main(argv: list[str] | None = None) -> int:
         dtype=args.dtype,
         model_id=args.model_id,
         local_files_only=args.local_files_only,
+        silhouette_mode=args.silhouette_mode,
         size=args.size,
         seed=args.seed,
         modes=args.modes,
