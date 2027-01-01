@@ -407,6 +407,7 @@ export class ProjectSessionCoordinator {
         'material:add',
         'material:update',
         'material:delete',
+        'palette:material-reference',
       ]);
       this._unsubs.push(
         this._app.paletteStore.subscribe((event) => {

@@ -2257,3 +2257,68 @@ test('ProjectSessionCoordinator: enforces continuous max session time limit even
     harness.cleanup();
   }
 });
+
+test('ProjectSessionCoordinator: per-material reference changes auto-save and persist across reload (#79 + #93)', async () => {
+  const harness = createLiveAppHarness();
+  try {
+    const backingMap = new Map();
+    const store1 = new ProjectLibraryStore({ adapter: createMemoryProjectLibraryAdapter({ backingMap }) });
+    const coordinator = new ProjectSessionCoordinator({
+      libraryStore: store1,
+      app: harness.app,
+      decodePng: harness.decodePng,
+      autoSaveEnabled: true,
+      autoSaveDebounceMs: 15,
+    });
+
+    const created = await coordinator.createAndOpenProject({
+      name: 'Material Ref Autosave',
+      projectData: buildValidProjectFixture({ layerId: 'layer_01', pixelRgba: [0, 0, 0, 0] }),
+    });
+    assert.equal(created.ok, true);
+    assert.equal(coordinator.isDirty, false);
+
+    // Passive server capability sync must NOT mark dirty or trigger auto-save.
+    harness.paletteStore.setServerPerMaterialReferenceSupport(true);
+    assert.equal(coordinator.isDirty, false);
+
+    const activeMat = harness.paletteStore.getActiveMaterial();
+    const pngBase64 = makeSolidPngBase64(16, 16, [255, 180, 210, 255]);
+    const setRes = harness.paletteStore.setMaterialReference(activeMat.id, {
+      image_png_base64: pngBase64,
+      mode: 'pattern',
+      weight: 0.72,
+    });
+    assert.equal(setRes.ok, true);
+    assert.equal(coordinator.isDirty, true);
+
+    await new Promise((r) => setTimeout(r, 45));
+    await coordinator.flushAutoSave({ trigger: 'verify_mat_ref' });
+    assert.equal(coordinator.saveStatus, SAVE_STATUSES.SAVED);
+    assert.equal(coordinator.isDirty, false);
+
+    // Simulate reload into a fresh store from the same backing storage.
+    const store2 = new ProjectLibraryStore({ adapter: createMemoryProjectLibraryAdapter({ backingMap }) });
+    const loaded = await store2.getProject(created.project.id);
+    const savedRef = loaded.project.palette.materialReferences.byMaterialId[activeMat.id];
+    assert.equal(savedRef.image_png_base64, pngBase64);
+    assert.equal(savedRef.mode, 'pattern');
+    assert.equal(savedRef.weight, 0.72);
+
+    // Clearing the per-material reference also triggers auto-save cleanly.
+    harness.paletteStore.clearMaterialReference(activeMat.id);
+    assert.equal(coordinator.isDirty, true);
+    await coordinator.flushAutoSave({ trigger: 'verify_mat_ref_clear' });
+    assert.equal(coordinator.saveStatus, SAVE_STATUSES.SAVED);
+
+    const reloadedAfterClear = await store2.getProject(created.project.id);
+    assert.equal(
+      reloadedAfterClear.project.palette.materialReferences?.byMaterialId?.[activeMat.id],
+      undefined
+    );
+
+    coordinator.destroy();
+  } finally {
+    harness.cleanup();
+  }
+});
