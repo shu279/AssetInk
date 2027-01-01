@@ -337,11 +337,22 @@ class TestGpuServerResidentAndQueue(unittest.TestCase):
             self.assertEqual(r1.applied_settings["model_load_count"], 1)
             self.assertEqual(r2.applied_settings["model_load_count"], 1)
             self.assertTrue(r1.applied_settings["alpha_preserved"])
+            self.assertIn("preview_preset", r1.applied_settings)
+            self.assertIn("prompt_embed_cache", r1.applied_settings)
+            self.assertIn("timings", b1)
+            self.assertIn("gpu_ms", b1["timings"])
 
             st_h, _, health = _http_request(base_url, "GET", "/health")
             self.assertEqual(st_h, 200)
             self.assertEqual(health["status"], "ready")
             self.assertEqual(health["model_load_count"], 1)
+            self.assertIn("prompt_embed_cache", health)
+            self.assertIsInstance(health["prompt_embed_cache"], dict)
+            self.assertIn("enabled", health["prompt_embed_cache"])
+            self.assertIn("hits", health["prompt_embed_cache"])
+            self.assertIn("misses", health["prompt_embed_cache"])
+            self.assertIn("entries", health["prompt_embed_cache"])
+            self.assertIn("maxsize", health["prompt_embed_cache"])
         finally:
             self._stop_server(srv, runtime)
 

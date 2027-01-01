@@ -265,6 +265,20 @@ class _DeviceScopedEngineAdapter:
                 return int(clear_fn(reset_stats=reset_stats))
         return 0
 
+    def prompt_embed_cache_stats(self) -> dict[str, Any]:
+        fn = getattr(self._engine, "prompt_embed_cache_stats", None)
+        if callable(fn):
+            return fn()
+        return {
+            "enabled": False,
+            "hits": 0,
+            "misses": 0,
+            "entries": 0,
+            "maxsize": 0,
+            "fallbacks": 0,
+            "evictions": 0,
+        }
+
     def __getattr__(self, name: str) -> Any:
         return getattr(self._engine, name)
 
@@ -980,6 +994,25 @@ class GpuServerRuntime:
             ip_adapter_load_count = (
                 ip_adapter_mgr.load_count if ip_adapter_mgr is not None else 0
             )
+
+        prompt_embed_cache_stats: dict[str, Any] | None = None
+        get_cache_stats = getattr(primary_healthy_engine, "prompt_embed_cache_stats", None)
+        if callable(get_cache_stats):
+            try:
+                prompt_embed_cache_stats = get_cache_stats()
+            except Exception:
+                pass
+        if not isinstance(prompt_embed_cache_stats, dict):
+            prompt_embed_cache_stats = {
+                "enabled": False,
+                "hits": 0,
+                "misses": 0,
+                "entries": 0,
+                "maxsize": 0,
+                "fallbacks": 0,
+                "evictions": 0,
+            }
+
         body: dict[str, Any] = {
             "api_version": API_VERSION,
             "status": status,
@@ -994,6 +1027,7 @@ class GpuServerRuntime:
             "ip_adapter_preload_ms": preload_ms,
             "preview_preset": self._preview_preset,
             "texture_prior_enabled": self._texture_prior_enabled,
+            "prompt_embed_cache": prompt_embed_cache_stats,
             "preset_id": meta.preset_id if meta is not None else self.capabilities.get("preset_id"),
             "active_jobs": active_jobs,
             "queued_jobs": queued_jobs,
@@ -1045,6 +1079,26 @@ class GpuServerRuntime:
         applied = copy.deepcopy(output.applied_settings)
         if extra_applied_settings:
             applied.update(extra_applied_settings)
+
+        applied.setdefault("preview_preset", self._preview_preset)
+        applied.setdefault("texture_prior_enabled", self._texture_prior_enabled)
+        if "prompt_embed_cache" not in applied or applied["prompt_embed_cache"] is None:
+            cache_stats_fn = getattr(self._engine, "prompt_embed_cache_stats", None)
+            if callable(cache_stats_fn):
+                try:
+                    applied["prompt_embed_cache"] = cache_stats_fn()
+                except Exception:
+                    applied["prompt_embed_cache"] = None
+            else:
+                applied["prompt_embed_cache"] = {
+                    "enabled": False,
+                    "hits": 0,
+                    "misses": 0,
+                    "entries": 0,
+                    "maxsize": 0,
+                    "fallbacks": 0,
+                    "evictions": 0,
+                }
 
         raw_out_timings = getattr(output, "timings", None)
         if not isinstance(raw_out_timings, dict):

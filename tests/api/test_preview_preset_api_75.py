@@ -181,6 +181,12 @@ class TestPreviewPresetCli75(unittest.TestCase):
             body = _wait_for_health_200(base_url, timeout_s=10.0)
             self.assertEqual(body["preview_preset"], "nonlcm_karras_fast")
             self.assertIs(body["texture_prior_enabled"], True)
+            self.assertIn("prompt_embed_cache", body)
+            self.assertIsInstance(body["prompt_embed_cache"], dict)
+            self.assertIn("hits", body["prompt_embed_cache"])
+            self.assertIn("misses", body["prompt_embed_cache"])
+            self.assertIn("entries", body["prompt_embed_cache"])
+            self.assertIn("maxsize", body["prompt_embed_cache"])
         finally:
             proc.terminate()
             try:
