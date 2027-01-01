@@ -21,6 +21,213 @@ const SERVER_STATUS_LABELS = Object.freeze({
   error: 'Server Error',
 });
 
+const GLOBAL_REF_SLOT_STYLE_ID = 'assetink-global-ref-slot-styles';
+const GLOBAL_REF_SUPPORTED_FORMATS_TEXT = 'PNG, JPEG, or WebP';
+const GLOBAL_REF_SLOT_CSS = `
+.editor-ref-dropzone.editor-ref-slot {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-width: 0;
+  min-height: 112px;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1.5px dashed var(--border-strong, #c8cfd9);
+  background: var(--bg-surface-2, #f1f3f7);
+  color: var(--text-muted, #5b6475);
+  cursor: pointer;
+  overflow: hidden;
+  touch-action: manipulation;
+  transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.editor-ref-dropzone.editor-ref-slot:hover {
+  border-color: var(--accent, #2563eb);
+  background: #f5f8ff;
+  color: var(--accent, #2563eb);
+}
+
+.editor-ref-dropzone.editor-ref-slot:focus-visible {
+  border-color: var(--accent, #2563eb);
+  background: #f5f8ff;
+  color: var(--accent, #2563eb);
+  outline: 2px solid var(--accent-ring, #2563eb);
+  outline-offset: 1px;
+}
+
+.editor-ref-dropzone.editor-ref-slot.has-image {
+  border-style: solid;
+  border-color: var(--border-strong, #c8cfd9);
+  background-color: #ffffff;
+  background-image:
+    linear-gradient(45deg, #e5e8ef 25%, transparent 25%),
+    linear-gradient(-45deg, #e5e8ef 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #e5e8ef 75%),
+    linear-gradient(-45deg, transparent 75%, #e5e8ef 75%);
+  background-size: 14px 14px;
+  background-position: 0 0, 0 7px, 7px -7px, -7px 0;
+  padding: 6px;
+}
+
+.editor-ref-dropzone.editor-ref-slot.has-image:hover {
+  border-color: var(--accent, #2563eb);
+  box-shadow: inset 0 0 0 1px rgba(37, 99, 235, 0.22);
+}
+
+.editor-ref-dropzone.editor-ref-slot.has-image:focus-visible {
+  border-color: var(--accent, #2563eb);
+  outline: 2px solid var(--accent-ring, #2563eb);
+  outline-offset: 1px;
+}
+
+.editor-ref-dropzone.editor-ref-slot.is-dragover {
+  border-style: dashed;
+  border-color: var(--accent, #2563eb);
+  background-color: #eff6ff;
+  color: var(--accent-hover, #1d4ed8);
+  box-shadow: inset 0 0 0 2px rgba(37, 99, 235, 0.24);
+}
+
+.editor-ref-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 92px;
+  pointer-events: none;
+}
+
+.editor-ref-plus {
+  font-size: 28px;
+  font-weight: 400;
+  line-height: 1;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.editor-ref-thumb-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-width: 0;
+  min-height: 92px;
+  padding: 4px 34px;
+  box-sizing: border-box;
+}
+
+.editor-ref-thumb-stage .editor-ref-thumb {
+  max-width: 100%;
+  max-height: 152px;
+  width: auto;
+  height: auto;
+  display: block;
+  border-radius: 5px;
+  object-fit: contain;
+}
+
+.editor-ref-remove-btn {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid rgba(17, 24, 39, 0.18);
+  background: rgba(255, 255, 255, 0.94);
+  color: var(--text, #111827);
+  font: inherit;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.16);
+  touch-action: manipulation;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease, transform 0.08s ease;
+}
+
+.editor-ref-remove-btn:hover:not(:disabled) {
+  background: #fef2f2;
+  border-color: #ef4444;
+  color: #b91c1c;
+}
+
+.editor-ref-remove-btn:focus-visible {
+  background: #fef2f2;
+  border-color: #ef4444;
+  color: #b91c1c;
+  outline: 2px solid var(--accent-ring, #2563eb);
+  outline-offset: 1px;
+}
+
+.editor-ref-remove-btn:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+.editor-ref-slot .is-hidden,
+.editor-ref-remove-btn[hidden] {
+  display: none !important;
+}
+
+#editor-ref-status.is-error {
+  color: var(--danger, #dc2626);
+  font-weight: 500;
+}
+
+@media (max-width: 1180px) {
+  .editor-ref-dropzone.editor-ref-slot {
+    min-height: 98px;
+  }
+
+  .editor-ref-empty,
+  .editor-ref-thumb-stage {
+    min-height: 82px;
+  }
+
+  .editor-ref-thumb-stage {
+    padding: 4px 36px;
+  }
+
+  .editor-ref-remove-btn {
+    width: 28px;
+    height: 28px;
+    min-width: 28px;
+    min-height: 28px;
+  }
+}
+`;
+
+function ensureGlobalRefSlotStyles(doc) {
+  if (!doc || typeof doc.createElement !== 'function') return;
+  if (typeof doc.getElementById === 'function' && doc.getElementById(GLOBAL_REF_SLOT_STYLE_ID)) {
+    return;
+  }
+  const host = doc.head || doc.body || doc.documentElement;
+  if (!host || typeof host.appendChild !== 'function') return;
+  const styleEl = doc.createElement('style');
+  styleEl.id = GLOBAL_REF_SLOT_STYLE_ID;
+  styleEl.textContent = GLOBAL_REF_SLOT_CSS;
+  host.appendChild(styleEl);
+}
+
+function isDescendantOf(parent, node) {
+  let cur = node;
+  while (cur) {
+    if (cur === parent) return true;
+    cur = cur.parentNode;
+  }
+  return false;
+}
+
 function createEl(doc, tag, { className = '', id = '', text = '', attrs = null } = {}) {
   const el = doc.createElement(tag);
   if (className) el.className = className;
@@ -110,6 +317,7 @@ export function mountEditorPanels({
   root = document,
 }) {
   const doc = (root && (root.ownerDocument || root)) || document;
+  ensureGlobalRefSlotStyles(doc);
   const genSettings =
     generationSettings ||
     (manager && typeof manager.getGenerationSettings === 'function'
@@ -1006,70 +1214,77 @@ export function mountEditorPanels({
 
   const refDropzone = createEl(doc, 'div', {
     id: 'editor-ref-dropzone',
-    className: 'editor-ref-dropzone',
+    className: 'editor-ref-dropzone editor-ref-slot is-empty',
     attrs: {
       role: 'button',
       tabindex: '0',
-      'aria-label': 'Drop a style reference image or click to browse',
     },
   });
-  const dropIcon = createSvgIcon(
-    [
-      'M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z',
-      'M8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z',
-      'M21 15l-5-5L5 21',
-    ],
-    22
-  );
-  refDropzone.appendChild(dropIcon);
-  refDropzone.appendChild(
+  setTooltipAttrs(refDropzone, {
+    title: 'Add Style Reference Image',
+    desc: `Click or drop a ${GLOBAL_REF_SUPPORTED_FORMATS_TEXT} image to guide overall style`,
+    placement: 'left',
+  });
+  refDropzone.setAttribute('aria-label', 'Add style reference image (PNG, JPEG, WebP)');
+
+  const refEmptyEl = createEl(doc, 'div', {
+    id: 'editor-ref-empty',
+    className: 'editor-ref-empty',
+  });
+  refEmptyEl.appendChild(
     createEl(doc, 'span', {
-      className: 'editor-ref-dropzone-title',
-      text: 'Drop Reference Image',
-    })
-  );
-  refDropzone.appendChild(
-    createEl(doc, 'span', {
-      className: 'editor-ref-dropzone-sub',
-      text: 'PNG, JPEG, WebP · or click to browse',
+      className: 'editor-ref-plus',
+      text: '+',
+      attrs: { 'aria-hidden': 'true' },
     })
   );
 
-  const inputRefFile = createEl(doc, 'input', {
-    id: 'editor-input-ref-file',
-    className: 'is-hidden',
-    attrs: { type: 'file', accept: 'image/png,image/jpeg,image/webp' },
-  });
-  const refBtnRow = createEl(doc, 'div', { className: 'editor-btn-row' });
-  const btnRefSelect = createEl(doc, 'button', {
-    id: 'editor-btn-ref-select',
-    className: 'btn btn-xs editor-btn-grow',
-    text: 'Choose Image',
-    attrs: { type: 'button' },
-  });
-  const btnRefClear = createEl(doc, 'button', {
-    id: 'editor-btn-ref-clear',
-    className: 'btn btn-xs btn-subtle',
-    text: 'Clear',
-    attrs: { type: 'button', disabled: 'disabled' },
-  });
-  refBtnRow.appendChild(btnRefSelect);
-  refBtnRow.appendChild(btnRefClear);
-
-  const refStatusEl = createEl(doc, 'div', {
-    id: 'editor-ref-status',
-    className: 'hint-text',
-    text: 'None',
-  });
   const refThumbStage = createEl(doc, 'div', {
     id: 'editor-ref-thumb-stage',
-    className: 'editor-preview-stage is-hidden',
+    className: 'editor-ref-thumb-stage is-hidden',
   });
   const refThumbCanvas = createEl(doc, 'canvas', {
     id: 'editor-ref-thumb',
     className: 'editor-ref-thumb',
   });
   refThumbStage.appendChild(refThumbCanvas);
+
+  const btnRefClear = createEl(doc, 'button', {
+    id: 'editor-btn-ref-clear',
+    className: 'editor-ref-remove-btn is-hidden',
+    text: '×',
+    attrs: {
+      type: 'button',
+      disabled: 'disabled',
+      hidden: '',
+      'aria-hidden': 'true',
+      tabindex: '-1',
+    },
+  });
+  btnRefClear.hidden = true;
+  setTooltipAttrs(btnRefClear, {
+    title: 'Remove Style Reference',
+    desc: 'Remove only the global style reference image',
+    placement: 'left',
+  });
+  btnRefClear.setAttribute('aria-label', 'Remove style reference image');
+
+  refDropzone.appendChild(refEmptyEl);
+  refDropzone.appendChild(refThumbStage);
+  refDropzone.appendChild(btnRefClear);
+
+  const inputRefFile = createEl(doc, 'input', {
+    id: 'editor-input-ref-file',
+    className: 'is-hidden',
+    attrs: { type: 'file', accept: 'image/png,image/jpeg,image/webp' },
+  });
+
+  const refStatusEl = createEl(doc, 'div', {
+    id: 'editor-ref-status',
+    className: 'hint-text',
+    text: 'None',
+    attrs: { role: 'status', 'aria-live': 'polite' },
+  });
 
   const refWeightRow = createEl(doc, 'div', {
     id: 'editor-ref-weight-row',
@@ -1078,7 +1293,14 @@ export function mountEditorPanels({
   refWeightRow.appendChild(createEl(doc, 'span', { text: 'Strength' }));
   const inputRefWeight = createEl(doc, 'input', {
     id: 'editor-input-ref-weight',
-    attrs: { type: 'range', min: '0', max: '100', step: '5', value: '60' },
+    attrs: {
+      type: 'range',
+      min: '0',
+      max: '100',
+      step: '5',
+      value: '60',
+      'aria-label': 'Style reference strength',
+    },
   });
   const refWeightLabel = createEl(doc, 'span', {
     id: 'editor-ref-weight-label',
@@ -1096,9 +1318,7 @@ export function mountEditorPanels({
 
   refSection.appendChild(inputRefFile);
   refSection.appendChild(refDropzone);
-  refSection.appendChild(refBtnRow);
   refSection.appendChild(refStatusEl);
-  refSection.appendChild(refThumbStage);
   refSection.appendChild(refWeightRow);
   refSection.appendChild(refUnsupportedNote);
 
@@ -1462,9 +1682,14 @@ export function mountEditorPanels({
     previewModeFallbackNote.classList.toggle('is-hidden', !showStreamFallback);
   }
 
-  // --- Issue #13 Manual Finish & Reference Image bindings ---
+  // --- Issue #13 Manual Finish & Issue #155 Unified Style Reference Slot bindings ---
   let lastRenderedFinishReqId = null;
-  let lastRenderedRefSig = null;
+  let lastRenderedRefB64 = null;
+  let refLoadSeq = 0;
+  let thumbRenderSeq = 0;
+  let paletteRestoreSeq = 0;
+  let panelDestroyed = false;
+  let refErrorText = '';
 
   btnScopeWhole.addEventListener('click', () => {
     if (manualFinish) manualFinish.setScope(FINISH_SCOPES.WHOLE);
@@ -1496,64 +1721,183 @@ export function mountEditorPanels({
 
   function isSupportedRefImageFile(file) {
     if (!file) return false;
-    const type = String(file.type || '').toLowerCase();
-    if (type === 'image/png' || type === 'image/jpeg' || type === 'image/webp') {
-      return true;
+    const type = String(file.type || '').trim().toLowerCase();
+    if (type) {
+      return (
+        type === 'image/png' ||
+        type === 'image/jpeg' ||
+        type === 'image/jpg' ||
+        type === 'image/webp'
+      );
     }
-    const name = String(file.name || '').toLowerCase();
+    const name = String(file.name || '').trim().toLowerCase();
     return /\.(png|jpe?g|webp)$/.test(name);
   }
 
+  function isInsideRemoveButton(target) {
+    if (!target) return false;
+    if (target === btnRefClear) return true;
+    if (typeof target.closest === 'function') {
+      return target.closest('#editor-btn-ref-clear') === btnRefClear;
+    }
+    return isDescendantOf(btnRefClear, target);
+  }
+
+  function getActiveLayerStore() {
+    return (
+      (app && app.layerStore) ||
+      (app && app.engine && app.engine.layerStore) ||
+      (manager && manager.layerStore) ||
+      null
+    );
+  }
+
+  function captureReferenceLoadContext() {
+    const ps = (app && app.projectSession) || null;
+    const ls = getActiveLayerStore();
+    return {
+      loadSeq: refLoadSeq,
+      projectId: ps ? ps.activeProjectId ?? null : null,
+      projectSwitchEpoch:
+        ps && Number.isInteger(ps.projectSwitchEpoch) ? ps.projectSwitchEpoch : 0,
+      documentEpoch: ls && Number.isInteger(ls.documentEpoch) ? ls.documentEpoch : 0,
+      paletteRestoreSeq,
+    };
+  }
+
+  function isReferenceLoadContextCurrent(ctx) {
+    if (!ctx || panelDestroyed) return false;
+    if (ctx.loadSeq !== refLoadSeq) return false;
+    if (ctx.paletteRestoreSeq !== paletteRestoreSeq) return false;
+    const ps = (app && app.projectSession) || null;
+    const ls = getActiveLayerStore();
+    const curProjectId = ps ? ps.activeProjectId ?? null : null;
+    const curSwitchEpoch =
+      ps && Number.isInteger(ps.projectSwitchEpoch) ? ps.projectSwitchEpoch : 0;
+    const curDocEpoch = ls && Number.isInteger(ls.documentEpoch) ? ls.documentEpoch : 0;
+    if (curProjectId !== ctx.projectId) return false;
+    if (curSwitchEpoch !== ctx.projectSwitchEpoch) return false;
+    if (curDocEpoch !== ctx.documentEpoch) return false;
+    return true;
+  }
+
+  function setRefError(message) {
+    refErrorText = String(message || '');
+    renderReferenceState();
+  }
+
+  function openRefFilePicker() {
+    if (!paletteStore || panelDestroyed) return;
+    inputRefFile.value = '';
+    inputRefFile.click();
+  }
+
+  function clearReferenceImage() {
+    if (!paletteStore || panelDestroyed) return;
+    refLoadSeq += 1;
+    thumbRenderSeq += 1;
+    refErrorText = '';
+    const restoreFocusToSlot = doc.activeElement === btnRefClear;
+    paletteStore.setReferenceImage(null);
+    if (restoreFocusToSlot && typeof refDropzone.focus === 'function') {
+      refDropzone.focus();
+    }
+  }
+
   function loadReferenceImageFile(file) {
-    if (!file || !paletteStore) return;
+    if (!file || !paletteStore || panelDestroyed) return;
     if (!isSupportedRefImageFile(file)) {
-      refStatusEl.textContent = 'Unsupported file type. Drop a PNG, JPEG, or WebP image.';
+      setRefError(`Unsupported file type. Choose a ${GLOBAL_REF_SUPPORTED_FORMATS_TEXT} image.`);
       return;
     }
+    refLoadSeq += 1;
+    const loadCtx = captureReferenceLoadContext();
     const reader = new FileReader();
+    reader.onerror = () => {
+      if (!isReferenceLoadContextCurrent(loadCtx)) return;
+      setRefError(`Could not read reference image. Choose a ${GLOBAL_REF_SUPPORTED_FORMATS_TEXT} file.`);
+    };
+    reader.onabort = () => {
+      // Aborted read preserves existing image and settings unchanged.
+    };
     reader.onload = () => {
+      if (!isReferenceLoadContextCurrent(loadCtx)) return;
       const dataUrl = typeof reader.result === 'string' ? reader.result : '';
-      if (!dataUrl) return;
+      if (!dataUrl) {
+        setRefError(`Could not load reference image. Choose a ${GLOBAL_REF_SUPPORTED_FORMATS_TEXT} file.`);
+        return;
+      }
       const img = new Image();
       img.onload = () => {
+        if (!isReferenceLoadContextCurrent(loadCtx)) return;
+        const naturalW = Number(img.naturalWidth || img.width || 0);
+        const naturalH = Number(img.naturalHeight || img.height || 0);
+        if (!Number.isFinite(naturalW) || !Number.isFinite(naturalH) || naturalW <= 0 || naturalH <= 0) {
+          setRefError(`Could not load reference image. Choose a ${GLOBAL_REF_SUPPORTED_FORMATS_TEXT} file.`);
+          return;
+        }
         const maxSide = 1024;
-        const scale = Math.min(1, maxSide / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
-        const w = Math.max(1, Math.round((img.naturalWidth || img.width) * scale));
-        const h = Math.max(1, Math.round((img.naturalHeight || img.height) * scale));
-        const cv = doc.createElement('canvas');
-        cv.width = w;
-        cv.height = h;
-        const ctx = cv.getContext('2d');
-        ctx.clearRect(0, 0, w, h);
-        ctx.drawImage(img, 0, 0, w, h);
-        const rawB64 = stripPngDataUrlPrefix(cv.toDataURL('image/png'));
-        const weight = Number(inputRefWeight.value) / 100;
+        const scale = Math.min(1, maxSide / Math.max(naturalW, naturalH));
+        const w = Math.max(1, Math.round(naturalW * scale));
+        const h = Math.max(1, Math.round(naturalH * scale));
+        let rawB64 = '';
+        try {
+          const cv = doc.createElement('canvas');
+          cv.width = w;
+          cv.height = h;
+          const ctx = cv.getContext('2d');
+          ctx.clearRect(0, 0, w, h);
+          ctx.drawImage(img, 0, 0, w, h);
+          rawB64 = stripPngDataUrlPrefix(cv.toDataURL('image/png'));
+        } catch {
+          rawB64 = '';
+        }
+        if (!rawB64) {
+          setRefError(`Could not load reference image. Choose a ${GLOBAL_REF_SUPPORTED_FORMATS_TEXT} file.`);
+          return;
+        }
+        if (!isReferenceLoadContextCurrent(loadCtx)) return;
+        const existing = paletteStore.referenceImage;
+        const sliderWeight = Number(inputRefWeight.value) / 100;
+        const resolvedWeight =
+          existing && Number.isFinite(existing.weight)
+            ? existing.weight
+            : Number.isFinite(sliderWeight)
+              ? sliderWeight
+              : 0.6;
+        const resolvedMode = existing && existing.mode ? existing.mode : 'style';
+        refErrorText = '';
         paletteStore.setReferenceImage({
           image_png_base64: rawB64,
-          mode: 'style',
-          weight: Number.isFinite(weight) ? weight : 0.6,
+          mode: resolvedMode,
+          weight: resolvedWeight,
         });
       };
       img.onerror = () => {
-        refStatusEl.textContent = 'Could not load reference image. Choose a PNG, JPEG, or WebP file.';
+        if (!isReferenceLoadContextCurrent(loadCtx)) return;
+        setRefError(`Could not load reference image. Choose a ${GLOBAL_REF_SUPPORTED_FORMATS_TEXT} file.`);
       };
       img.src = dataUrl;
     };
-    reader.readAsDataURL(file);
+    try {
+      reader.readAsDataURL(file);
+    } catch {
+      if (!isReferenceLoadContextCurrent(loadCtx)) return;
+      setRefError(`Could not read reference image. Choose a ${GLOBAL_REF_SUPPORTED_FORMATS_TEXT} file.`);
+    }
   }
 
-  btnRefSelect.addEventListener('click', () => {
-    inputRefFile.click();
-  });
-
-  refDropzone.addEventListener('click', () => {
-    inputRefFile.click();
+  refDropzone.addEventListener('click', (e) => {
+    if (isInsideRemoveButton(e && e.target)) return;
+    openRefFilePicker();
   });
 
   refDropzone.addEventListener('keydown', (e) => {
+    if (!e || e.repeat) return;
+    if (isInsideRemoveButton(e.target)) return;
     if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault();
-      inputRefFile.click();
+      if (typeof e.preventDefault === 'function') e.preventDefault();
+      openRefFilePicker();
     }
   });
 
@@ -1566,7 +1910,9 @@ export function mountEditorPanels({
   };
   refDropzone.addEventListener('dragenter', handleDragOver);
   refDropzone.addEventListener('dragover', handleDragOver);
-  refDropzone.addEventListener('dragleave', () => {
+  refDropzone.addEventListener('dragleave', (e) => {
+    const next = e && e.relatedTarget;
+    if (next && isDescendantOf(refDropzone, next)) return;
     refDropzone.classList.remove('is-dragover');
   });
   refDropzone.addEventListener('drop', (e) => {
@@ -1587,9 +1933,24 @@ export function mountEditorPanels({
     inputRefFile.value = '';
   });
 
-  btnRefClear.addEventListener('click', () => {
-    if (paletteStore) {
-      paletteStore.setReferenceImage(null);
+  btnRefClear.addEventListener('pointerdown', (e) => {
+    if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+  });
+
+  btnRefClear.addEventListener('click', (e) => {
+    if (e && typeof e.preventDefault === 'function') e.preventDefault();
+    if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+    if (btnRefClear.disabled) return;
+    clearReferenceImage();
+  });
+
+  btnRefClear.addEventListener('keydown', (e) => {
+    if (!e || e.repeat) return;
+    if (e.key === 'Enter' || e.key === ' ') {
+      if (typeof e.preventDefault === 'function') e.preventDefault();
+      if (typeof e.stopPropagation === 'function') e.stopPropagation();
+      if (btnRefClear.disabled) return;
+      clearReferenceImage();
     }
   });
 
@@ -1682,34 +2043,113 @@ export function mountEditorPanels({
       dockRefDot.classList.toggle('is-hidden', !hasRef);
     }
 
+    refDropzone.classList.toggle('is-empty', !hasRef);
+    refDropzone.classList.toggle('has-image', hasRef);
+    refEmptyEl.classList.toggle('is-hidden', hasRef);
+    refThumbStage.classList.toggle('is-hidden', !hasRef);
+
+    btnRefClear.classList.toggle('is-hidden', !hasRef);
+    btnRefClear.disabled = !hasRef;
+    btnRefClear.hidden = !hasRef;
     if (hasRef) {
-      btnRefClear.disabled = false;
-      refThumbStage.classList.remove('is-hidden');
+      btnRefClear.removeAttribute('disabled');
+      btnRefClear.removeAttribute('hidden');
+      btnRefClear.setAttribute('aria-hidden', 'false');
+      btnRefClear.setAttribute('tabindex', '0');
+    } else {
+      btnRefClear.setAttribute('disabled', 'disabled');
+      btnRefClear.setAttribute('hidden', '');
+      btnRefClear.setAttribute('aria-hidden', 'true');
+      btnRefClear.setAttribute('tabindex', '-1');
+    }
+
+    if (hasRef) {
+      setTooltipAttrs(refDropzone, {
+        title: 'Replace Style Reference Image',
+        desc: `Click the thumbnail or drop a new ${GLOBAL_REF_SUPPORTED_FORMATS_TEXT} image to replace it`,
+        placement: 'left',
+      });
+      refDropzone.setAttribute('aria-label', 'Replace style reference image (PNG, JPEG, WebP)');
+
       refWeightRow.classList.remove('is-hidden');
       const w = Number.isFinite(ref.weight) ? ref.weight : 0.6;
       inputRefWeight.value = String(Math.round(w * 100));
       refWeightLabel.textContent = w.toFixed(2);
-      refStatusEl.textContent = `Active (${ref.mode || 'style'} · strength ${w.toFixed(2)})`;
+      if (refErrorText) {
+        refStatusEl.textContent = refErrorText;
+        refStatusEl.classList.add('is-error');
+        refStatusEl.setAttribute('role', 'alert');
+      } else {
+        refStatusEl.textContent = `Active (${ref.mode || 'style'} · strength ${w.toFixed(2)})`;
+        refStatusEl.classList.remove('is-error');
+        refStatusEl.setAttribute('role', 'status');
+      }
 
-      const sig = `${ref.image_png_base64.length}:${ref.image_png_base64.slice(0, 24)}`;
-      if (lastRenderedRefSig !== sig && typeof Image !== 'undefined') {
-        lastRenderedRefSig = sig;
+      if (lastRenderedRefB64 !== ref.image_png_base64 && typeof Image !== 'undefined') {
+        lastRenderedRefB64 = ref.image_png_base64;
+        thumbRenderSeq += 1;
+        const renderSeq = thumbRenderSeq;
+        const expectedB64 = ref.image_png_base64;
         const img = new Image();
         img.onload = () => {
-          refThumbCanvas.width = img.naturalWidth || img.width;
-          refThumbCanvas.height = img.naturalHeight || img.height;
+          if (
+            panelDestroyed ||
+            renderSeq !== thumbRenderSeq ||
+            !paletteStore.referenceImage ||
+            paletteStore.referenceImage.image_png_base64 !== expectedB64
+          ) {
+            return;
+          }
+          const tw = img.naturalWidth || img.width || 1;
+          const th = img.naturalHeight || img.height || 1;
+          refThumbCanvas.width = tw;
+          refThumbCanvas.height = th;
           const ctx = refThumbCanvas.getContext('2d');
-          ctx.clearRect(0, 0, refThumbCanvas.width, refThumbCanvas.height);
-          ctx.drawImage(img, 0, 0);
+          if (ctx) {
+            ctx.clearRect(0, 0, tw, th);
+            ctx.drawImage(img, 0, 0);
+          }
         };
         img.src = `data:image/png;base64,${ref.image_png_base64}`;
       }
     } else {
-      lastRenderedRefSig = null;
-      btnRefClear.disabled = true;
-      refThumbStage.classList.add('is-hidden');
+      setTooltipAttrs(refDropzone, {
+        title: 'Add Style Reference Image',
+        desc: `Click or drop a ${GLOBAL_REF_SUPPORTED_FORMATS_TEXT} image to guide overall style`,
+        placement: 'left',
+      });
+      refDropzone.setAttribute('aria-label', 'Add style reference image (PNG, JPEG, WebP)');
+
+      lastRenderedRefB64 = null;
+      thumbRenderSeq += 1;
+      const ctx =
+        typeof refThumbCanvas.getContext === 'function' ? refThumbCanvas.getContext('2d') : null;
+      if (ctx) {
+        ctx.clearRect(0, 0, refThumbCanvas.width || 1, refThumbCanvas.height || 1);
+      }
       refWeightRow.classList.add('is-hidden');
-      refStatusEl.textContent = 'None';
+      if (refErrorText) {
+        refStatusEl.textContent = refErrorText;
+        refStatusEl.classList.add('is-error');
+        refStatusEl.setAttribute('role', 'alert');
+      } else {
+        refStatusEl.textContent = 'None';
+        refStatusEl.classList.remove('is-error');
+        refStatusEl.setAttribute('role', 'status');
+      }
+    }
+
+    if (app && app.tooltip) {
+      if (
+        !hasRef &&
+        typeof app.tooltip.getActiveTarget === 'function' &&
+        app.tooltip.getActiveTarget() === btnRefClear &&
+        typeof app.tooltip.hide === 'function'
+      ) {
+        app.tooltip.hide();
+      } else if (typeof app.tooltip.refresh === 'function') {
+        app.tooltip.refresh();
+      }
     }
   }
 
@@ -2197,7 +2637,21 @@ export function mountEditorPanels({
     lassoTool && manualFinish
       ? lassoTool.subscribe(() => renderFinishState(manualFinish.getState()))
       : null;
-  const unsubPaletteRef = paletteStore ? paletteStore.subscribe(() => renderReferenceState()) : null;
+  const unsubPaletteRef = paletteStore
+    ? paletteStore.subscribe((event) => {
+        const type = event && event.type;
+        if (type === 'palette:restore') {
+          paletteRestoreSeq += 1;
+          refLoadSeq += 1;
+          thumbRenderSeq += 1;
+          refErrorText = '';
+          lastRenderedRefB64 = null;
+        } else if (type === 'global:reference') {
+          refErrorText = '';
+        }
+        renderReferenceState();
+      })
+    : null;
 
   renderState(manager.getState());
   if (genSettings) {
@@ -2230,6 +2684,9 @@ export function mountEditorPanels({
     panelEl,
     refPanelEl: hasReferenceSlot ? refPanelEl : null,
     destroy() {
+      panelDestroyed = true;
+      refLoadSeq += 1;
+      thumbRenderSeq += 1;
       if (metricsFeedbackTimer) clearTimeout(metricsFeedbackTimer);
       unsub();
       if (unsubGenSettings) unsubGenSettings();
