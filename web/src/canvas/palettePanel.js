@@ -345,27 +345,82 @@ export function createPalettePanel(engine) {
     engine.addMaterialPaletteColor(active.id, hex);
   });
 
-  // Global prompts wiring
-  globalPromptInput.addEventListener('input', () => {
-    paletteStore.setGlobalPrompt(globalPromptInput.value);
-  });
-  negPromptInput.addEventListener('input', () => {
-    paletteStore.setNegativePrompt(negPromptInput.value);
-  });
+  // Global & material text input wiring (Japanese IME composition-safe + change fallback)
+  let globalComposing = false;
+  let negComposing = false;
+  let nameComposing = false;
+  let promptComposing = false;
 
-  // Material metadata wiring
-  nameInput.addEventListener('input', () => {
+  const commitGlobalPrompt = () => {
+    paletteStore.setGlobalPrompt(globalPromptInput.value);
+  };
+  const commitNegPrompt = () => {
+    paletteStore.setNegativePrompt(negPromptInput.value);
+  };
+  const commitMaterialName = () => {
     const active = paletteStore.getActiveMaterial();
     if (active && nameInput.value.trim()) {
       engine.updateMaterial(active.id, { name: nameInput.value });
     }
-  });
-  promptInput.addEventListener('input', () => {
+  };
+  const commitMaterialPrompt = () => {
     const active = paletteStore.getActiveMaterial();
     if (active) {
       engine.updateMaterial(active.id, { prompt: promptInput.value });
     }
+  };
+
+  globalPromptInput.addEventListener('compositionstart', () => {
+    globalComposing = true;
   });
+  globalPromptInput.addEventListener('compositionend', () => {
+    globalComposing = false;
+    commitGlobalPrompt();
+  });
+  globalPromptInput.addEventListener('input', (e) => {
+    if (globalComposing || (e && e.isComposing)) return;
+    commitGlobalPrompt();
+  });
+  globalPromptInput.addEventListener('change', commitGlobalPrompt);
+
+  negPromptInput.addEventListener('compositionstart', () => {
+    negComposing = true;
+  });
+  negPromptInput.addEventListener('compositionend', () => {
+    negComposing = false;
+    commitNegPrompt();
+  });
+  negPromptInput.addEventListener('input', (e) => {
+    if (negComposing || (e && e.isComposing)) return;
+    commitNegPrompt();
+  });
+  negPromptInput.addEventListener('change', commitNegPrompt);
+
+  nameInput.addEventListener('compositionstart', () => {
+    nameComposing = true;
+  });
+  nameInput.addEventListener('compositionend', () => {
+    nameComposing = false;
+    commitMaterialName();
+  });
+  nameInput.addEventListener('input', (e) => {
+    if (nameComposing || (e && e.isComposing)) return;
+    commitMaterialName();
+  });
+  nameInput.addEventListener('change', commitMaterialName);
+
+  promptInput.addEventListener('compositionstart', () => {
+    promptComposing = true;
+  });
+  promptInput.addEventListener('compositionend', () => {
+    promptComposing = false;
+    commitMaterialPrompt();
+  });
+  promptInput.addEventListener('input', (e) => {
+    if (promptComposing || (e && e.isComposing)) return;
+    commitMaterialPrompt();
+  });
+  promptInput.addEventListener('change', commitMaterialPrompt);
 
   opacitySlider.addEventListener('input', () => {
     const active = paletteStore.getActiveMaterial();
@@ -417,10 +472,10 @@ export function createPalettePanel(engine) {
     title.textContent = `Object Palette (${state.materials.length} / ${state.maxMaterials})`;
     overlayCb.checked = engine.showSemanticOverlay;
 
-    if (globalPromptInput.value !== state.globalPrompt) {
+    if (document.activeElement !== globalPromptInput && globalPromptInput.value !== state.globalPrompt) {
       globalPromptInput.value = state.globalPrompt;
     }
-    if (negPromptInput.value !== state.negativePrompt) {
+    if (document.activeElement !== negPromptInput && negPromptInput.value !== state.negativePrompt) {
       negPromptInput.value = state.negativePrompt;
     }
 
@@ -475,17 +530,18 @@ export function createPalettePanel(engine) {
     const active = paletteStore.getActiveMaterial();
     if (!active) return;
 
-    if (document.activeElement !== nameInput && nameInput.value !== active.name) {
+    const materialSwitched = active.id !== lastMaterialId;
+    if ((materialSwitched || document.activeElement !== nameInput) && nameInput.value !== active.name) {
       nameInput.value = active.name;
     }
-    if (document.activeElement !== promptInput && promptInput.value !== active.prompt) {
+    if ((materialSwitched || document.activeElement !== promptInput) && promptInput.value !== active.prompt) {
       promptInput.value = active.prompt;
     }
 
-    if (active.id !== lastMaterialId || active.color !== lastColorHex) {
+    if (materialSwitched || active.color !== lastColorHex) {
       const hsv = hexToHsv(active.color);
       // Preserve hue when dragging in grayscale unless switching materials
-      if (active.id !== lastMaterialId || hsv.s > 1e-4) {
+      if (materialSwitched || hsv.s > 1e-4) {
         currentHsv = hsv;
       } else {
         currentHsv = { h: currentHsv.h, s: hsv.s, v: hsv.v };
