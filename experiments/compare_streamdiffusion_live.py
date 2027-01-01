@@ -51,6 +51,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from experiments.benchmark_quality_multidiffusion import build_grid_contact_sheet_rgb
+from experiments.hf_revision import resolve_hf_commit_hash
 from experiments.png_utils import sha256_file, write_png_file
 from experiments.sdxl_baseline import (
     BaselineError,
@@ -224,6 +225,83 @@ def _resolve_effective_backend(config: StreamLiveBenchmarkConfig) -> tuple[str, 
         return "diffusers", config.device
     # "auto": prefer diffusers on cuda if torch+cuda available, else fail loudly unless --dry-run
     return "diffusers", config.device
+
+
+def resolve_stream_model_revision(
+    *,
+    backend: str,
+    real_gpu_verified: bool,
+    model_id: str,
+    requested_revision: str | None = None,
+    load_info: dict[str, Any] | None = None,
+    engine: Any = None,
+    cache_dir: str | Path | None = None,
+) -> str | None:
+    """Resolve base SDXL commit SHA on real Diffusers/CUDA runs (strictly None on CPU stub/dry-run)."""
+    if backend != "diffusers" or not real_gpu_verified:
+        return None
+    if isinstance(load_info, dict):
+        from_info = load_info.get("model_revision")
+        if isinstance(from_info, str) and from_info.strip():
+            return from_info.strip()
+    pipe = getattr(engine, "_pipe", None) if engine is not None else None
+    rev = resolve_hf_commit_hash(
+        model_id,
+        requested_revision=requested_revision,
+        pipe=pipe,
+        cache_dir=cache_dir,
+    )
+    return str(rev) if rev else None
+
+
+def resolve_stream_auxiliary_revisions(
+    *,
+    backend: str,
+    real_gpu_verified: bool,
+    lcm_lora_repo: str | None,
+    lcm_lora_revision: str | None = None,
+    lcm_lora_loaded: bool = False,
+    taesdxl_repo: str | None = None,
+    taesdxl_loaded: bool = False,
+    taesdxl_vae: Any = None,
+    cache_dir: str | Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Resolve auxiliary HF commit SHAs (`lcm_lora_sdxl`, `taesdxl`) on real Diffusers/CUDA runs.
+
+    Stays strictly `None` (`loaded=False`) on CPU `--dry-run` / `--backend stub`, and keeps
+    `revision=None` for any auxiliary model not loaded in the run.
+    """
+    is_real_diffusers = backend == "diffusers" and bool(real_gpu_verified)
+    lcm_rev = (
+        resolve_hf_commit_hash(
+            lcm_lora_repo,
+            requested_revision=lcm_lora_revision,
+            cache_dir=cache_dir,
+        )
+        if (is_real_diffusers and lcm_lora_repo and lcm_lora_loaded)
+        else None
+    )
+    taesdxl_rev = (
+        resolve_hf_commit_hash(
+            taesdxl_repo,
+            pipe=taesdxl_vae,
+            cache_dir=cache_dir,
+        )
+        if (is_real_diffusers and taesdxl_repo and taesdxl_loaded)
+        else None
+    )
+    return {
+        "lcm_lora_sdxl": {
+            "repo_id": lcm_lora_repo,
+            "revision": str(lcm_rev) if lcm_rev else None,
+            "loaded": bool(lcm_lora_loaded) if is_real_diffusers else False,
+        },
+        "taesdxl": {
+            "repo_id": taesdxl_repo,
+            "revision": str(taesdxl_rev) if taesdxl_rev else None,
+            "loaded": bool(taesdxl_loaded) if is_real_diffusers else False,
+        },
+    }
 
 
 def _build_run_id(config: StreamLiveBenchmarkConfig) -> str:
@@ -608,9 +686,16 @@ def _render_summary_markdown(manifest: dict[str, Any]) -> str:
 
     gpu = manifest.get("gpu") or {}
     cold = manifest.get("cold_load") or {}
+    aux_revs = manifest.get("auxiliary_model_revisions") or {}
+    lcm_aux = aux_revs.get("lcm_lora_sdxl") or {}
+    tae_aux = aux_revs.get("taesdxl") or {}
+    artifacts = manifest.get("artifacts") or {}
     lines.extend(
         [
             f"- **Execution Mode**: `{manifest['execution_mode']}` (`real_gpu_verified={manifest['real_gpu_verified']}`)",
+            f"- **Model**: `{manifest.get('model_id', manifest['parameters']['model_id'])}` (`revision={manifest.get('model_revision')}`)",
+            f"- **Auxiliary Models**: `lcm_lora_sdxl` (`{lcm_aux.get('repo_id')}`, `revision={lcm_aux.get('revision')}`, `loaded={lcm_aux.get('loaded')}`), "
+            f"`taesdxl` (`{tae_aux.get('repo_id')}`, `revision={tae_aux.get('revision')}`, `loaded={tae_aux.get('loaded')}`)",
             f"- **GPU**: `{gpu.get('device_name', 'unknown')}` | **Dtype**: `{manifest['parameters']['dtype']}`",
             f"- **Cold Load**: total `{cold.get('cold_total_load_ms', 0.0)}` ms "
             f"(base `{cold.get('cold_base_load_ms', 0.0)}` ms, LCM-LoRA `{cold.get('cold_lcm_lora_load_ms', 0.0)}` ms, "
@@ -618,6 +703,7 @@ def _render_summary_markdown(manifest: dict[str, Any]) -> str:
             f"- **StreamDiffusion Config**: `t_index_list={manifest['parameters']['t_index_list']}`, "
             f"`cfg_type={manifest['parameters']['cfg_type']}`, `similarity_skip=False`, "
             f"`taesdxl_loaded={cold.get('taesdxl_loaded', False)}`",
+            f"- **Saved PNG Artifacts**: `{artifacts.get('png_count', 0)}`",
             f"- **Invariants**: `final_frame_missing_count={manifest['invariants']['final_frame_missing_count']}`, "
             f"`cross_layer_leak_count={manifest['invariants']['cross_layer_leak_count']}`, "
             f"`stale_rollback_count={manifest['invariants']['stale_rollback_count']}`",
@@ -659,12 +745,17 @@ def _render_summary_markdown(manifest: dict[str, Any]) -> str:
             c_block = res_data["conditions"][cond_id]
             cold_t = c_block["cold_trials"]
             warm_t = c_block["warm_trials"]
-            if cold_t.get("trial_count", 0) > 0:
+            if cold_t.get("trial_count", 0) > 0 and warm_t.get("trial_count", 0) > 0:
                 lines.append(
                     f"- `{cond_id}`: cold GPU median `{cold_t['gpu_ms']['median']:.1f}` ms "
                     f"(pen-up `{cold_t['pen_up_to_final_ms']['median']:.1f}` ms) vs "
                     f"warm GPU median `{warm_t['gpu_ms']['median']:.1f}` ms "
                     f"(pen-up `{warm_t['pen_up_to_final_ms']['median']:.1f}` ms)"
+                )
+            elif cold_t.get("trial_count", 0) > 0:
+                lines.append(
+                    f"- `{cond_id}`: cold GPU median `{cold_t['gpu_ms']['median']:.1f}` ms "
+                    f"(pen-up `{cold_t['pen_up_to_final_ms']['median']:.1f}` ms); warm trials: n/a"
                 )
 
         assess = manifest["adoption_assessment"]["per_resolution"][size_key]
@@ -754,6 +845,17 @@ def run_streamdiffusion_live_benchmark(
         "finished_at_utc": None,
         "execution_mode": "dry_run" if eff_backend == "stub" else "gpu_diffusers",
         "real_gpu_verified": False,
+        "model_id": config.model_id,
+        "model_revision": None,
+        "auxiliary_model_revisions": resolve_stream_auxiliary_revisions(
+            backend=eff_backend,
+            real_gpu_verified=False,
+            lcm_lora_repo=config.lcm_lora_repo,
+            lcm_lora_revision=config.lcm_lora_revision,
+            lcm_lora_loaded=False,
+            taesdxl_repo=config.taesdxl_repo,
+            taesdxl_loaded=False,
+        ),
         "disclaimer": None,
         "reproduce_command": _build_reproduce_command(config),
         "parameters": {
@@ -778,9 +880,11 @@ def run_streamdiffusion_live_benchmark(
             "poll_interval_ms": config.poll_interval_ms,
             "transport_overhead_ms": config.transport_overhead_ms,
             "model_id": config.model_id,
-            "model_revision": config.model_revision,
+            "model_revision": None,
             "lcm_lora_repo": config.lcm_lora_repo,
+            "lcm_lora_revision": None,
             "taesdxl_repo": config.taesdxl_repo,
+            "taesdxl_revision": None,
         },
         "environment": _collect_environment_info(),
         "gpu": None,
@@ -844,6 +948,51 @@ def run_streamdiffusion_live_benchmark(
             if k.startswith("cold_") or k in ("taesdxl_loaded", "t_index_list", "lcm_sub_timesteps")
         }
 
+        pipe_obj = getattr(active_engine, "_pipe", None)
+        tiny_vae_mgr = getattr(active_engine, "_tiny_vae_mgr", None)
+        tiny_vae_obj = getattr(tiny_vae_mgr, "tiny_vae", None) if tiny_vae_mgr is not None else None
+        if "lcm_lora_loaded" in load_info:
+            lcm_lora_loaded = bool(load_info["lcm_lora_loaded"])
+        else:
+            lcm_lora_loaded = bool(
+                manifest["real_gpu_verified"]
+                and config.lcm_lora_repo
+                and (
+                    (pipe_obj is not None and hasattr(pipe_obj, "load_lora_weights"))
+                    or (pipe_obj is None and load_info.get("cold_lcm_lora_load_ms") is not None)
+                )
+            )
+        taesdxl_loaded = bool(load_info.get("taesdxl_loaded", False))
+
+        resolved_model_revision = resolve_stream_model_revision(
+            backend=eff_backend,
+            real_gpu_verified=manifest["real_gpu_verified"],
+            model_id=config.model_id,
+            requested_revision=config.model_revision,
+            load_info=load_info,
+            engine=active_engine,
+        )
+        auxiliary_model_revisions = resolve_stream_auxiliary_revisions(
+            backend=eff_backend,
+            real_gpu_verified=manifest["real_gpu_verified"],
+            lcm_lora_repo=config.lcm_lora_repo,
+            lcm_lora_revision=config.lcm_lora_revision,
+            lcm_lora_loaded=lcm_lora_loaded,
+            taesdxl_repo=config.taesdxl_repo,
+            taesdxl_loaded=taesdxl_loaded,
+            taesdxl_vae=tiny_vae_obj,
+        )
+        manifest["model_id"] = config.model_id
+        manifest["model_revision"] = resolved_model_revision
+        manifest["auxiliary_model_revisions"] = auxiliary_model_revisions
+        manifest["parameters"]["model_revision"] = resolved_model_revision
+        manifest["parameters"]["lcm_lora_revision"] = auxiliary_model_revisions["lcm_lora_sdxl"][
+            "revision"
+        ]
+        manifest["parameters"]["taesdxl_revision"] = auxiliary_model_revisions["taesdxl"][
+            "revision"
+        ]
+
         if config.probe_external_streamdiffusion:
             manifest["external_streamdiffusion_probe"] = probe_external_streamdiffusion(
                 pipe=None, attempt_sdxl_call=False
@@ -878,6 +1027,32 @@ def run_streamdiffusion_live_benchmark(
         last_sheet_bytes: bytes | None = None
         last_sheet_dims: tuple[int, int] = (0, 0)
         contact_sheets_written: dict[str, str] = {}
+        png_artifacts: list[dict[str, Any]] = []
+        outputs_by_resolution: dict[str, dict[str, dict[str, dict[str, Any]]]] = {}
+
+        def _record_png_artifact(
+            png_path: Path,
+            *,
+            kind: str,
+            resolution: str | None = None,
+            history_id: str | None = None,
+            tag: str | None = None,
+        ) -> dict[str, Any]:
+            rel = png_path.relative_to(out_dir).as_posix()
+            entry: dict[str, Any] = {
+                "path": str(png_path),
+                "relative_path": rel,
+                "sha256": sha256_file(png_path),
+                "kind": kind,
+            }
+            if resolution is not None:
+                entry["resolution"] = resolution
+            if history_id is not None:
+                entry["history_id"] = history_id
+            if tag is not None:
+                entry["tag"] = tag
+            png_artifacts.append(entry)
+            return entry
 
         for size in config.sizes:
             size_key = str(size)
@@ -937,18 +1112,47 @@ def run_streamdiffusion_live_benchmark(
                             )
 
             # Save representative PNG outputs for each history
+            res_output_records: dict[str, dict[str, dict[str, Any]]] = {}
             for hist in histories:
+                hist_records: dict[str, dict[str, Any]] = {}
                 in_path = res_out_dir / f"{hist.history_id}_input_final.png"
                 write_png_file(in_path, size, size, hist.frames[-1].rgb_bytes, color_type=2)
+                in_entry = _record_png_artifact(
+                    in_path,
+                    kind="input_final",
+                    resolution=size_key,
+                    history_id=hist.history_id,
+                    tag="input_final",
+                )
+                hist_records["input_final"] = {
+                    "path": in_entry["path"],
+                    "relative_path": in_entry["relative_path"],
+                    "sha256": in_entry["sha256"],
+                }
                 for tag, rgb in visual_samples[hist.history_id].items():
                     if rgb is not None:
+                        sample_path = res_out_dir / f"{hist.history_id}_{tag}.png"
                         write_png_file(
-                            res_out_dir / f"{hist.history_id}_{tag}.png",
+                            sample_path,
                             size,
                             size,
                             rgb,
                             color_type=2,
                         )
+                        sample_entry = _record_png_artifact(
+                            sample_path,
+                            kind="output_frame",
+                            resolution=size_key,
+                            history_id=hist.history_id,
+                            tag=tag,
+                        )
+                        hist_records[tag] = {
+                            "path": sample_entry["path"],
+                            "relative_path": sample_entry["relative_path"],
+                            "sha256": sample_entry["sha256"],
+                        }
+                res_output_records[hist.history_id] = hist_records
+            outputs_by_resolution[size_key] = res_output_records
 
             # Thin-stroke & eraser retention check for this resolution
             ret_records, ret_caps = _evaluate_thin_stroke_and_eraser_retention(
@@ -1015,6 +1219,11 @@ def run_streamdiffusion_live_benchmark(
             )
             sheet_path = out_dir / f"contact_sheet_{size}.png"
             write_png_file(sheet_path, sheet_w, sheet_h, sheet_rgb, color_type=2)
+            sheet_entry = _record_png_artifact(
+                sheet_path,
+                kind="contact_sheet_resolution",
+                resolution=size_key,
+            )
             contact_sheets_written[size_key] = str(sheet_path)
             last_sheet_bytes = sheet_rgb
             last_sheet_dims = (sheet_w, sheet_h)
@@ -1036,7 +1245,8 @@ def run_streamdiffusion_live_benchmark(
                     for h_id in trials_by_history
                 },
                 "contact_sheet_png": str(sheet_path),
-                "contact_sheet_sha256": sha256_file(sheet_path),
+                "contact_sheet_sha256": sheet_entry["sha256"],
+                "output_pngs": res_output_records,
             }
 
         # Isolation check across projects/layers/stop/disconnect/manual_finish
@@ -1056,6 +1266,7 @@ def run_streamdiffusion_live_benchmark(
 
         # Top-level contact_sheet.png (mirrors highest resolution contact sheet)
         top_sheet_path = out_dir / "contact_sheet.png"
+        top_sheet_entry: dict[str, Any] | None = None
         if last_sheet_bytes is not None:
             write_png_file(
                 top_sheet_path,
@@ -1063,6 +1274,10 @@ def run_streamdiffusion_live_benchmark(
                 last_sheet_dims[1],
                 last_sheet_bytes,
                 color_type=2,
+            )
+            top_sheet_entry = _record_png_artifact(
+                top_sheet_path,
+                kind="contact_sheet_top",
             )
 
         manifest["adoption_assessment"] = _build_adoption_assessment(
@@ -1106,7 +1321,15 @@ def run_streamdiffusion_live_benchmark(
             "manifest_json": str(manifest_path),
             "summary_md": str(summary_path),
             "contact_sheet_png": str(top_sheet_path),
+            "contact_sheet_sha256": top_sheet_entry["sha256"] if top_sheet_entry else None,
             "contact_sheets_by_resolution": contact_sheets_written,
+            "png_files": png_artifacts,
+            "png_by_relative_path": {
+                item["relative_path"]: {"path": item["path"], "sha256": item["sha256"]}
+                for item in png_artifacts
+            },
+            "outputs_by_resolution": outputs_by_resolution,
+            "png_count": len(png_artifacts),
         }
         summary_md = _render_summary_markdown(manifest)
         summary_path.write_text(summary_md, encoding="utf-8")
