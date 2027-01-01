@@ -13,6 +13,7 @@
  */
 
 import { clamp } from './coordinates.js';
+import { MaterialReferenceRegistry } from './materialReferenceHelper.js';
 
 export const MAX_MATERIALS = 16;
 
@@ -136,6 +137,8 @@ export class PaletteStore {
     this.globalPrompt = '';
     this.negativePrompt = '';
     this.referenceImage = null; // Optional slot: { image_png_base64, mode: 'style', weight: 0.6 }
+    this._materialReferences = new MaterialReferenceRegistry();
+    this._serverSupportsPerMaterialReference = null; // null = offline/unknown, true/false = connected capability
     this.materials = [];
     this.activeMaterialId = null;
 
@@ -372,6 +375,7 @@ export class PaletteStore {
     const idx = this.materials.findIndex((m) => m.id === id);
     if (idx < 0) return { ok: false, reason: 'not_found', id };
     const [removed] = this.materials.splice(idx, 1);
+    this._materialReferences.clear(removed.id);
     if (this.activeMaterialId === removed.id) {
       const nextIdx = Math.min(idx, this.materials.length - 1);
       this.activeMaterialId = this.materials[nextIdx].id;
@@ -382,6 +386,115 @@ export class PaletteStore {
       activeMaterialId: this.activeMaterialId,
     });
     return { ok: true, removed: this._cloneMaterial(removed), activeMaterialId: this.activeMaterialId };
+  }
+
+  // --- Per-Material Reference Images (Issue #79, strictly keyed by material.id) ---
+
+  setMaterialReference(materialId, rawRef) {
+    if (!this.getMaterial(materialId)) {
+      return { ok: false, reason: 'not_found', id: materialId };
+    }
+    const res = this._materialReferences.set(materialId, rawRef);
+    if (res.ok && res.changed) {
+      const detail = {
+        action: rawRef === null || rawRef === undefined ? 'clear' : 'set',
+        id: res.id,
+        reference: res.reference || null,
+        revision: res.revision,
+        globalRevision: this._materialReferences.getGlobalRevision(),
+      };
+      this._emit('palette:material-reference', detail);
+      this._emit('palette:change', { reason: 'material-reference', ...detail });
+    }
+    return res;
+  }
+
+  getMaterialReference(materialId) {
+    if (!this.getMaterial(materialId)) {
+      return null;
+    }
+    return this._materialReferences.get(materialId);
+  }
+
+  setMaterialReferenceWeight(materialId, weight) {
+    if (!this.getMaterial(materialId)) {
+      return { ok: false, reason: 'not_found', id: materialId };
+    }
+    const res = this._materialReferences.setWeight(materialId, weight);
+    if (res.ok && res.changed) {
+      const detail = {
+        action: 'weight',
+        id: res.id,
+        weight: res.reference.weight,
+        reference: res.reference,
+        revision: res.revision,
+        globalRevision: this._materialReferences.getGlobalRevision(),
+      };
+      this._emit('palette:material-reference', detail);
+      this._emit('palette:change', { reason: 'material-reference', ...detail });
+    }
+    return res;
+  }
+
+  setMaterialReferenceMode(materialId, mode) {
+    if (!this.getMaterial(materialId)) {
+      return { ok: false, reason: 'not_found', id: materialId };
+    }
+    const res = this._materialReferences.setMode(materialId, mode);
+    if (res.ok && res.changed) {
+      const detail = {
+        action: 'mode',
+        id: res.id,
+        mode: res.reference.mode,
+        reference: res.reference,
+        revision: res.revision,
+        globalRevision: this._materialReferences.getGlobalRevision(),
+      };
+      this._emit('palette:material-reference', detail);
+      this._emit('palette:change', { reason: 'material-reference', ...detail });
+    }
+    return res;
+  }
+
+  clearMaterialReference(materialId) {
+    const res = this._materialReferences.clear(materialId);
+    if (res.ok && res.changed) {
+      const detail = {
+        action: 'clear',
+        id: res.id,
+        reference: null,
+        revision: res.revision,
+        globalRevision: this._materialReferences.getGlobalRevision(),
+      };
+      this._emit('palette:material-reference', detail);
+      this._emit('palette:change', { reason: 'material-reference', ...detail });
+    }
+    return res;
+  }
+
+  getMaterialReferenceRegistry() {
+    return this._materialReferences;
+  }
+
+  getMaterialReferenceRevision(materialId = null) {
+    if (typeof materialId === 'string' && materialId.trim()) {
+      return this._materialReferences.getRevision(materialId);
+    }
+    return this._materialReferences.getGlobalRevision();
+  }
+
+  setServerPerMaterialReferenceSupport(supported) {
+    const next = supported === true ? true : supported === false ? false : null;
+    if (this._serverSupportsPerMaterialReference === next) {
+      return false;
+    }
+    this._serverSupportsPerMaterialReference = next;
+    this._emit('palette:capabilities', { supportsPerMaterialReference: next });
+    return true;
+  }
+
+  getServerPerMaterialReferenceSupport() {
+    return this._serverSupportsPerMaterialReference;
   }
 
   setGlobalPrompt(text) {
@@ -419,14 +532,18 @@ export class PaletteStore {
       activeMaterialId: this.activeMaterialId,
       maxMaterials: this.maxMaterials,
       materials: this.materials.map((m) => this._cloneMaterial(m)),
+      materialReferences: this._materialReferences.toJSON().byMaterialId,
+      materialReferenceRevision: this._materialReferences.getGlobalRevision(),
+      serverSupportsPerMaterialReference: this._serverSupportsPerMaterialReference,
     };
   }
 
   /**
-   * Lossless JSON serialization for Issue #14 project save/reload.
+   * Lossless JSON serialization for Issue #14 project save/reload and Issue #79 per-material references.
    */
   serialize() {
-    return {
+    const matRefs = this._materialReferences.toJSON();
+    const out = {
       version: 1,
       idSeq: this._idSeq,
       maskIndexSeq: this._maskIndexSeq,
@@ -436,10 +553,19 @@ export class PaletteStore {
       activeMaterialId: this.activeMaterialId,
       materials: this.materials.map((m) => this._cloneMaterial(m)),
     };
+    if (Object.keys(matRefs.byMaterialId).length > 0) {
+      out.materialReferences = matRefs;
+    }
+    return out;
+  }
+
+  toJSON() {
+    return this.serialize();
   }
 
   /**
-   * Restore exact palette state (including immutable ids and maskIndices) from serialized JSON.
+   * Restore exact palette state (including immutable ids, maskIndices, and optional
+   * per-material references) from serialized JSON with 100% legacy v1 backward compatibility.
    */
   deserialize(data) {
     if (!data || !Array.isArray(data.materials)) {
@@ -473,6 +599,26 @@ export class PaletteStore {
       );
     }
 
+    const validIds = new Set(this.materials.map((m) => m.id));
+    const parsedRefs = MaterialReferenceRegistry.fromJSON(data);
+    const filteredById = {};
+    for (const id of parsedRefs.listMaterialIds()) {
+      if (validIds.has(id)) {
+        const ref = parsedRefs.get(id);
+        if (ref) filteredById[id] = ref;
+      }
+    }
+    for (const m of data.materials) {
+      if (m && typeof m === 'object' && m.reference && validIds.has(m.id) && !filteredById[m.id]) {
+        const tmp = new MaterialReferenceRegistry();
+        const res = tmp.set(m.id, m.reference);
+        if (res.ok && res.reference) {
+          filteredById[m.id] = res.reference;
+        }
+      }
+    }
+    this._materialReferences.fromJSON({ version: 1, byMaterialId: filteredById }, { silent: true });
+
     if (data.activeMaterialId && this.getMaterial(data.activeMaterialId)) {
       this.activeMaterialId = data.activeMaterialId;
     } else if (this.materials.length > 0) {
@@ -483,6 +629,16 @@ export class PaletteStore {
 
     this._emit('palette:restore', this.getState());
     return this.getState();
+  }
+
+  fromJSON(data) {
+    return this.deserialize(data);
+  }
+
+  static fromJSON(data) {
+    const store = new PaletteStore({ initialMaterials: [] });
+    store.deserialize(data);
+    return store;
   }
 
   _cloneMaterial(m) {

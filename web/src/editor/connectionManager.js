@@ -154,6 +154,7 @@ export class ConnectionManager {
   constructor({
     engine = null,
     layerStore = null,
+    paletteStore = null,
     generationSettings = null,
     apiClient = null,
     fetchImpl = null,
@@ -166,6 +167,10 @@ export class ConnectionManager {
   } = {}) {
     this._engine = engine;
     this._layerStore = layerStore || (engine ? engine.layerStore : null);
+    this._paletteStore =
+      paletteStore ||
+      (engine ? engine.paletteStore : null) ||
+      (this._layerStore ? this._layerStore.paletteStore : null);
     this._generationSettings = generationSettings;
     this._api = apiClient || new AssetInkApiClient({ fetchImpl, timeouts: timeouts || {} });
     this._storage = storage === undefined ? getDefaultStorage() : storage;
@@ -191,9 +196,10 @@ export class ConnectionManager {
     this._cancelledRequestIds = new Set();
     this._connectAbortController = null;
 
-    // Last error, cancellation, and display-only preview state
+    // Last error, cancellation, warnings, and display-only preview state
     this.lastError = null;
     this.lastCancellation = null;
+    this.lastMaterialReferenceWarnings = [];
     this.lastPreview = null;
     this.previewOverlayVisible = true;
     this.previewOverlayOpacity = 1.0;
@@ -363,12 +369,118 @@ export class ConnectionManager {
     return explicitSettings ? { ...explicitSettings } : undefined;
   }
 
+  _getPaletteStore() {
+    return (
+      this._paletteStore ||
+      (this._engine ? this._engine.paletteStore : null) ||
+      (this._layerStore ? this._layerStore.paletteStore : null) ||
+      null
+    );
+  }
+
+  /**
+   * Read per-material reference image support from /capabilities.
+   * Defaults safely to false when absent or disconnected so older servers never receive
+   * unknown materials[].reference fields and per-material refs are NEVER promoted globally.
+   */
+  supportsPerMaterialReference() {
+    const caps = this.capabilities;
+    if (!caps || typeof caps !== 'object') {
+      return false;
+    }
+    if (caps.reference_image && caps.reference_image.supported === false) {
+      return false;
+    }
+    if (caps.features && typeof caps.features.supports_per_material_reference === 'boolean') {
+      return caps.features.supports_per_material_reference;
+    }
+    if (caps.materials && typeof caps.materials.supports_per_material_reference === 'boolean') {
+      return caps.materials.supports_per_material_reference;
+    }
+    if (caps.reference_image && typeof caps.reference_image.per_material_supported === 'boolean') {
+      return caps.reference_image.per_material_supported;
+    }
+    return false;
+  }
+
+  /**
+   * Overlay per-material `reference` (`{ image_png_base64, mode, weight }`) onto `materials[]`
+   * ONLY when the connected server supports per-material references. Never pollutes global
+   * `reference_image` when unsupported.
+   */
+  applyMaterialReferencesToPayload(payload, { paletteStore = this._getPaletteStore() } = {}) {
+    if (!payload || typeof payload !== 'object') {
+      return { payload, warnings: [], blockedMaterialIds: [], promotesToGlobal: false };
+    }
+
+    const nextPayload = { ...payload };
+    if (!Array.isArray(nextPayload.materials) || nextPayload.materials.length === 0) {
+      return { payload: nextPayload, warnings: [], blockedMaterialIds: [], promotesToGlobal: false };
+    }
+
+    const supported = this.supportsPerMaterialReference();
+    const registry =
+      paletteStore && typeof paletteStore.getMaterialReferenceRegistry === 'function'
+        ? paletteStore.getMaterialReferenceRegistry()
+        : null;
+
+    if (!registry) {
+      if (!supported) {
+        nextPayload.materials = nextPayload.materials.map((mat) => {
+          if (!mat || typeof mat !== 'object') return mat;
+          const { reference: _r, reference_image: _ri, ...cleanMat } = mat;
+          return cleanMat;
+        });
+      }
+      return { payload: nextPayload, warnings: [], blockedMaterialIds: [], promotesToGlobal: false };
+    }
+
+    const overlay = registry.buildApiMaterialsOverlay(nextPayload.materials, {
+      serverSupportsReference: supported,
+      capabilities: this.capabilities,
+    });
+
+    nextPayload.materials = overlay.materials.map((mat) => {
+      if (!mat || typeof mat !== 'object') return mat;
+      const { reference_image: overlaidRef, reference: _existingRef, ...cleanMat } = mat;
+      if (supported && overlaidRef && typeof overlaidRef === 'object' && overlaidRef.image_png_base64) {
+        return {
+          ...cleanMat,
+          reference: {
+            image_png_base64: overlaidRef.image_png_base64,
+            mode: overlaidRef.mode,
+            weight: overlaidRef.weight,
+          },
+        };
+      }
+      return cleanMat;
+    });
+
+    return {
+      payload: nextPayload,
+      warnings: overlay.warnings,
+      blockedMaterialIds: overlay.blockedMaterialIds,
+      promotesToGlobal: false,
+    };
+  }
+
   _syncGenerationCapabilities({ silent = false } = {}) {
     if (
       this._generationSettings &&
       typeof this._generationSettings.syncCapabilities === 'function'
     ) {
       this._generationSettings.syncCapabilities(this.capabilities, { silent });
+    }
+    const paletteStore = this._getPaletteStore();
+    if (
+      paletteStore &&
+      typeof paletteStore.setServerPerMaterialReferenceSupport === 'function'
+    ) {
+      const supportState =
+        this.isConnected() && this.capabilities
+          ? this.supportsPerMaterialReference()
+          : null;
+      paletteStore.setServerPerMaterialReferenceSupport(supportState);
     }
   }
 
@@ -1008,10 +1120,21 @@ export class ConnectionManager {
         ? basePayload.request_id
         : this._requestIdFactory(trigger === 'auto_preview' ? 'prev' : 'gen');
 
-    const payload = {
+    const rawPayload = {
       ...basePayload,
       request_id: requestId,
     };
+    const matRefOverlay = this.applyMaterialReferencesToPayload(rawPayload);
+    const payload = matRefOverlay.payload;
+    this.lastMaterialReferenceWarnings = matRefOverlay.warnings.slice();
+    if (matRefOverlay.blockedMaterialIds.length > 0) {
+      this._emit('material:reference:blocked', {
+        requestId,
+        blockedMaterialIds: matRefOverlay.blockedMaterialIds.slice(),
+        warnings: matRefOverlay.warnings.slice(),
+        promotesToGlobal: false,
+      });
+    }
 
     const abortController = new AbortController();
     const jobEntry = {
@@ -1339,6 +1462,8 @@ export class ConnectionManager {
       isGeneratable: this.isGeneratable(),
       health: this.health,
       capabilities: this.capabilities,
+      supportsPerMaterialReference: this.supportsPerMaterialReference(),
+      lastMaterialReferenceWarnings: this.lastMaterialReferenceWarnings.slice(),
       autoPreviewPaused: this.autoPreviewPaused,
       activeJobs,
       hasActiveJobs: activeJobs.length > 0,
@@ -1386,6 +1511,13 @@ export class ConnectionManager {
     if (this._destroyed) return;
     this._destroyed = true;
     this._invalidateCurrentSession({ cancelActive: false, clearPreview: true });
+    const paletteStore = this._getPaletteStore();
+    if (
+      paletteStore &&
+      typeof paletteStore.setServerPerMaterialReferenceSupport === 'function'
+    ) {
+      paletteStore.setServerPerMaterialReferenceSupport(null);
+    }
     if (this._unsubLayerStore) {
       this._unsubLayerStore();
       this._unsubLayerStore = null;
