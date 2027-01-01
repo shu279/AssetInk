@@ -836,6 +836,7 @@ export function mountProjectMenuView({
         className: `project-card${isActive ? ' is-active' : ''}`,
         attrs: {
           role: 'listitem',
+          'aria-current': isActive ? 'true' : null,
           'data-project-id': proj.id,
         },
       });
@@ -869,14 +870,6 @@ export function mountProjectMenuView({
         );
       }
 
-      if (isActive) {
-        thumbBtn.appendChild(
-          createEl(doc, 'span', {
-            className: 'project-card-active-badge',
-            text: 'Active',
-          })
-        );
-      }
       card.appendChild(thumbBtn);
 
       const cardBody = createEl(doc, 'div', { className: 'project-card-body' });
