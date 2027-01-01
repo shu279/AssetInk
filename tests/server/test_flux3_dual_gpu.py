@@ -1,0 +1,1264 @@
+"""Comprehensive unit & concurrency tests for FLUX 3 engine and Dual-GPU scheduler (Issue #159).
+
+Covers:
+1. Import safety & actionable `Flux3DependencyError` (`RuntimeError`) when FLUX 3
+   pipeline class or dedicated venv is missing, plus strict A100/H100 GPU policy.
+2. Mocked 2x NVIDIA H100 CUDA `flux3_diffusers` path: per-GPU device index binding
+   (`cuda:0` vs `cuda:1`), `cuda_event` timing, per-GPU peak VRAM, HF `model_revision`,
+   step-callback cancellation, and CUDA OOM cleanup.
+3. Unified `#155/#156` conditioning contract (hand-drawn layout/base color + Object
+   Palette + Global Prompt lighting + optional GLOBAL Style Reference ONLY; legacy
+   per-material references strictly ignored with non-fatal warning).
+4. Bounded `#149` `Flux3ConditioningCache`: prompt & reference reuse, entry/memory
+   LRU bounds, and clean invalidation on global lighting or global reference changes.
+5. Pixel-exact safety invariants: `0 px` outside-lasso drift, `0 px` other-layer
+   drift, `0 px` uncommitted base mutation, and floral lace openwork alpha preservation.
+6. True concurrent execution on 2 mocked GPUs (`threading.Barrier(2)` overlap proof),
+   non-blocking live drawing while `finish` runs, `auto_commit=False` enforcement,
+   and deterministic `per_object_sharding` with `0 px` cross-object bleed.
+7. Reliability invariants: explicit cancellation (queued, running, and sharded),
+   stale preview superseding & out-of-order response rejection, `project_id`/`session_id`
+   generation fencing on `switch_project`, and bidirectional single-GPU failover
+   (when `gpu0` or `gpu1` crashes/OOMs/stops, plus clean failure when both fail).
+
+Run standalone:
+    PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest tests/server/test_flux3_dual_gpu.py -v
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import threading
+import time
+import types
+from typing import Any
+import unittest
+
+from server.inference.base import (
+    GpuOutOfMemoryError,
+    GpuPolicyError,
+    InferenceOutput,
+    JobCancelledError,
+    ModelMetadata,
+)
+from server.inference.dual_gpu_scheduler import (
+    DualGpuInferenceScheduler,
+    DualGpuSchedulerConfig,
+    DualGpuUnavailableError,
+    partition_independent_objects,
+)
+from server.inference.flux3_engine import (
+    DEFAULT_FLUX3_MODEL_ID,
+    Flux3ConditioningCache,
+    Flux3DependencyError,
+    Flux3EngineConfig,
+    Flux3InferenceEngine,
+    extract_scene_lighting_directive,
+    probe_flux3_runtime,
+)
+from server.inference.material_reference import MaterialReferenceSpec
+from server.png_codec import RgbaImage, mask_weights_to_rgba_image
+from server.protocol import (
+    GenerateRequest,
+    GenerationSettings,
+    MaterialSpec,
+    ReferenceImageSpec,
+)
+
+FAKE_HF_SHA = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+
+
+# ---------------------------------------------------------------------------
+# Test fixtures & realistic 2x H100 CUDA / Diffusers / PIL mocks
+# ---------------------------------------------------------------------------
+
+
+def _make_solid_rgba(w: int, h: int, rgba: tuple[int, int, int, int]) -> RgbaImage:
+    return RgbaImage(width=w, height=h, pixels=bytes(rgba) * (w * h))
+
+
+def _make_two_object_scene(size: int = 32) -> tuple[RgbaImage, MaterialSpec, MaterialSpec, bytes]:
+    """Build two disjoint painted objects (left blue bottle + right green bottle) + left lasso."""
+    w = h = size
+    px = bytearray(w * h * 4)
+    mask_left = bytearray(w * h)
+    mask_right = bytearray(w * h)
+    lasso_left = bytearray(w * h)
+
+    for y in range(4, h - 4):
+        row = y * w
+        for x in range(2, w // 2 - 2):
+            idx = row + x
+            px[idx * 4 : idx * 4 + 4] = bytes((110, 205, 245, 255))
+            mask_left[idx] = 255
+        for x in range(w // 2 + 2, w - 2):
+            idx = row + x
+            px[idx * 4 : idx * 4 + 4] = bytes((82, 183, 136, 255))
+            mask_right[idx] = 255
+
+    for y in range(h):
+        row = y * w
+        for x in range(w // 2):
+            lasso_left[row + x] = 255
+
+    mat_left = MaterialSpec(
+        id="mat_bottle_blue",
+        name="水色の薬瓶",
+        prompt="丸いガラスの薬瓶",
+        color="#6ECDF5",
+        palette_colors=("#6ECDF5",),
+        opacity=0.8,
+        mask_image=mask_weights_to_rgba_image(w, h, bytes(mask_left)),
+        mask_weights=bytes(mask_left),
+    )
+    mat_right = MaterialSpec(
+        id="mat_bottle_green",
+        name="緑の薬瓶",
+        prompt="細長いガラスの薬瓶",
+        color="#52B788",
+        palette_colors=("#52B788",),
+        opacity=0.8,
+        mask_image=mask_weights_to_rgba_image(w, h, bytes(mask_right)),
+        mask_weights=bytes(mask_right),
+    )
+    return RgbaImage(width=w, height=h, pixels=bytes(px)), mat_left, mat_right, bytes(lasso_left)
+
+
+def _make_lace_scene(size: int = 32) -> tuple[RgbaImage, MaterialSpec, tuple[int, ...]]:
+    """Build pink floral lace band with explicit A==0 openwork holes & opaque threads."""
+    w = h = size
+    px = bytearray(w * h * 4)
+    mask = bytearray(w * h)
+    holes: list[int] = []
+    for y in range(4, h - 4):
+        row = y * w
+        for x in range(4, w - 4):
+            idx = row + x
+            is_border = x < 7 or x >= w - 7 or y < 7 or y >= h - 7
+            is_hole = (not is_border) and (2 <= (x % 8) <= 4) and (2 <= (y % 8) <= 4)
+            if is_hole:
+                holes.append(idx)
+                continue
+            px[idx * 4 : idx * 4 + 4] = bytes((255, 212, 212, 255))
+            mask[idx] = 255
+    mat = MaterialSpec(
+        id="mat_lace",
+        name="花柄レース",
+        prompt="美しいふんわりした花柄のレース。装飾感のある刺繍と透かし網目",
+        color="#FFD4D4",
+        palette_colors=("#FFD4D4",),
+        opacity=0.9,
+        mask_image=mask_weights_to_rgba_image(w, h, bytes(mask)),
+        mask_weights=bytes(mask),
+    )
+    return RgbaImage(width=w, height=h, pixels=bytes(px)), mat, tuple(holes)
+
+
+def _make_request(
+    *,
+    request_id: str,
+    image: RgbaImage,
+    materials: tuple[MaterialSpec, ...],
+    layer_id: str = "layer_01",
+    edit_revision: int = 1,
+    mode: str = "preview",
+    phase: str | None = "stroke_stream",
+    stream_mode: str | None = None,
+    global_prompt: str = "夕方、左の窓から暖かい光が差し込む薬屋",
+    reference_image: ReferenceImageSpec | None = None,
+    region_mask_weights: bytes | None = None,
+    steps: int = 4,
+    seed: int = 42,
+    interior_alpha_mode: str = "auto",
+) -> GenerateRequest:
+    return GenerateRequest(
+        request_id=request_id,
+        layer_id=layer_id,
+        edit_revision=edit_revision,
+        mode=mode,
+        phase=phase,
+        stream_mode=stream_mode,
+        image=image,
+        global_prompt=global_prompt,
+        negative_prompt="blurry",
+        materials=materials,
+        region_mask_image=(
+            mask_weights_to_rgba_image(image.width, image.height, region_mask_weights)
+            if region_mask_weights is not None
+            else None
+        ),
+        region_mask_weights=region_mask_weights,
+        reference_image=reference_image,
+        settings=GenerationSettings(
+            steps=steps,
+            strength=0.55,
+            guidance_scale=1.5,
+            seed=seed,
+            interior_alpha_mode=interior_alpha_mode,
+        ),
+    )
+
+
+class _FakePilImage:
+    def __init__(self, size: tuple[int, int], raw: bytes) -> None:
+        self.size = size
+        self._raw = raw
+
+    def convert(self, mode: str) -> _FakePilImage:
+        _ = mode
+        return self
+
+    def tobytes(self) -> bytes:
+        return self._raw
+
+
+def _build_fake_pil() -> Any:
+    mod = types.SimpleNamespace()
+
+    def frombytes(mode: str, size: tuple[int, int], data: bytes) -> _FakePilImage:
+        _ = mode
+        return _FakePilImage(size, bytes(data))
+
+    mod.frombytes = frombytes
+    return mod
+
+
+def _build_fake_torch(
+    *,
+    device_names: tuple[str, ...] = ("NVIDIA H100 80GB HBM3", "NVIDIA H100 80GB HBM3"),
+    cuda_available: bool = True,
+) -> tuple[Any, dict[str, Any]]:
+    state: dict[str, Any] = {
+        "synchronized_devices": [],
+        "reset_peak_devices": [],
+        "empty_cache_calls": 0,
+        "vram_alloc_by_dev": {i: (22 + i * 2) * 1024 * 1024 * 1024 for i in range(len(device_names))},
+        "vram_resv_by_dev": {i: (26 + i * 2) * 1024 * 1024 * 1024 for i in range(len(device_names))},
+    }
+
+    class _FakeOutOfMemoryError(RuntimeError):
+        pass
+
+    class _FakeEvent:
+        def __init__(self, enable_timing: bool = True) -> None:
+            self.enable_timing = enable_timing
+            self.ts = 0.0
+
+        def record(self) -> None:
+            self.ts = time.perf_counter()
+
+        def elapsed_time(self, end_event: _FakeEvent) -> float:
+            return max(0.5, (end_event.ts - self.ts) * 1000.0)
+
+    class _FakeGenerator:
+        def __init__(self, device: str = "cpu") -> None:
+            self.device = device
+            self.seed = 0
+
+        def manual_seed(self, seed: int) -> _FakeGenerator:
+            self.seed = seed
+            return self
+
+    cuda_ns = types.SimpleNamespace(
+        OutOfMemoryError=_FakeOutOfMemoryError,
+        Event=_FakeEvent,
+        is_available=lambda: cuda_available,
+        device_count=lambda: len(device_names) if cuda_available else 0,
+        get_device_name=lambda idx=0: device_names[idx],
+        get_device_properties=lambda idx=0: types.SimpleNamespace(
+            total_memory=80 * 1024 * 1024 * 1024
+        ),
+        synchronize=lambda idx=0: state["synchronized_devices"].append(idx),
+        reset_peak_memory_stats=lambda idx=0: state["reset_peak_devices"].append(idx),
+        memory_allocated=lambda idx=0: state["vram_alloc_by_dev"].get(idx, 0),
+        memory_reserved=lambda idx=0: state["vram_resv_by_dev"].get(idx, 0),
+        max_memory_allocated=lambda idx=0: state["vram_alloc_by_dev"].get(idx, 0),
+        max_memory_reserved=lambda idx=0: state["vram_resv_by_dev"].get(idx, 0),
+        empty_cache=lambda: state.__setitem__("empty_cache_calls", state["empty_cache_calls"] + 1),
+    )
+
+    torch_mod = types.SimpleNamespace(
+        cuda=cuda_ns,
+        bfloat16="torch.bfloat16",
+        float16="torch.float16",
+        float32="torch.float32",
+        Generator=_FakeGenerator,
+    )
+    return torch_mod, state
+
+
+def _build_fake_flux3_diffusers(
+    *,
+    commit_hash: str = FAKE_HF_SHA,
+    step_sleep_s: float = 0.0,
+    raise_oom_on_call: bool = False,
+    oom_cls: type[Exception] = RuntimeError,
+    barrier: threading.Barrier | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    log: dict[str, Any] = {
+        "from_pretrained_calls": [],
+        "to_devices": [],
+        "encode_prompt_calls": 0,
+        "encode_ref_calls": 0,
+        "pipe_calls": [],
+        "interrupted": False,
+    }
+
+    class _FakeFlux3Img2ImgPipeline:
+        def __init__(self, model_id: str) -> None:
+            self._commit_hash = commit_hash
+            self.model_id = model_id
+            self.device = "cpu"
+            self._interrupt = False
+
+        @classmethod
+        def from_pretrained(cls, model_id: str, **kwargs: Any) -> _FakeFlux3Img2ImgPipeline:
+            log["from_pretrained_calls"].append((model_id, kwargs))
+            return cls(model_id)
+
+        def to(self, device: str) -> _FakeFlux3Img2ImgPipeline:
+            self.device = device
+            log["to_devices"].append(device)
+            return self
+
+        def encode_prompt(self, prompt: str, device: str = "cuda:0", guidance_scale: float = 1.0) -> dict[str, Any]:
+            _ = (device, guidance_scale)
+            log["encode_prompt_calls"] += 1
+            return {"prompt_embeds": f"embeds:{prompt}".encode("utf-8")}
+
+        def encode_reference_image(self, pil_img: Any, weight: float = 0.6) -> bytes:
+            log["encode_ref_calls"] += 1
+            return f"ref:{pil_img.size}:{weight}".encode("utf-8")
+
+        def __call__(self, **kwargs: Any) -> Any:
+            log["pipe_calls"].append({"device": self.device, "kwargs": dict(kwargs)})
+            if raise_oom_on_call:
+                raise oom_cls("CUDA out of memory while running FLUX 3")
+            if barrier is not None:
+                barrier.wait(timeout=5.0)
+            steps = int(kwargs.get("num_inference_steps", 4))
+            cb = kwargs.get("callback_on_step_end")
+            for s in range(steps):
+                if step_sleep_s > 0:
+                    time.sleep(step_sleep_s)
+                if callable(cb):
+                    try:
+                        cb(self, s, s, {})
+                    except JobCancelledError:
+                        log["interrupted"] = bool(self._interrupt)
+                        raise
+            in_img: _FakePilImage = kwargs["image"]
+            raw = bytearray(in_img.tobytes())
+            # Slight deterministic transform so output differs visibly from input
+            for i in range(0, len(raw), 3):
+                raw[i] = min(255, raw[i] + 12)
+                raw[i + 2] = max(0, raw[i + 2] - 8)
+            return types.SimpleNamespace(images=[_FakePilImage(in_img.size, bytes(raw))])
+
+    diffusers_mod = types.SimpleNamespace(Flux3Img2ImgPipeline=_FakeFlux3Img2ImgPipeline)
+    return diffusers_mod, log
+
+
+class _FailingOnceOrAlwaysEngine:
+    """Mock InferenceEngine that fails with a configurable exception to test GPU failover."""
+
+    def __init__(self, gpu_slot_id: str, exc_factory: Any, *, delay_s: float = 0.0) -> None:
+        self._slot = gpu_slot_id
+        self._exc_factory = exc_factory
+        self._delay_s = delay_s
+        self._load_count = 0
+        self._metadata: ModelMetadata | None = None
+        self.calls = 0
+
+    @property
+    def load_count(self) -> int:
+        return self._load_count
+
+    @property
+    def metadata(self) -> ModelMetadata | None:
+        return self._metadata
+
+    def load(self) -> ModelMetadata:
+        self._load_count += 1
+        self._metadata = ModelMetadata(
+            backend="flux3_stub",
+            model_id=DEFAULT_FLUX3_MODEL_ID,
+            model_revision=None,
+            scheduler="flow_match_euler",
+            dtype="bf16",
+            pipeline_class="FailingMockPipeline",
+            gpu_available=False,
+            gpu_device_name=f"CPU (failing mock - {self._slot})",
+            gpu_policy_matched=None,
+            vram_total_mb=None,
+            load_wall_ms=0.1,
+            model_load_count=self._load_count,
+            real_gpu_verified=False,
+        )
+        return self._metadata
+
+    def current_vram_used_mb(self) -> float | None:
+        return None
+
+    def generate(self, req: GenerateRequest, *, cancel_event: threading.Event) -> InferenceOutput:
+        _ = (req, cancel_event)
+        self.calls += 1
+        if self._delay_s > 0:
+            time.sleep(self._delay_s)
+        raise self._exc_factory()
+
+    def reset_stream_state(
+        self,
+        reason: str = "manual_reset",
+        *,
+        clear_prompt_cache: bool = False,
+    ) -> dict[str, Any]:
+        return {"reason": reason, "clear_prompt_cache": clear_prompt_cache}
+
+
+# ---------------------------------------------------------------------------
+# 1. Dependency Gating, GPU Policy & Mocked 2x H100 CUDA Tests
+# ---------------------------------------------------------------------------
+
+
+class TestFlux3RuntimeGatingAndMockedCuda(unittest.TestCase):
+    def test_missing_flux3_pipeline_in_sdxl_only_diffusers_raises_actionable_runtime_error(self) -> None:
+        fake_torch, _ = _build_fake_torch()
+        # Simulate SDXL-only diffusers module (has SDXL, NO Flux3 pipeline!)
+        sdxl_only_diffusers = types.SimpleNamespace(
+            StableDiffusionXLImg2ImgPipeline=object,
+        )
+        fake_pil = _build_fake_pil()
+
+        avail = probe_flux3_runtime(
+            device="cuda:0",
+            torch_module=fake_torch,
+            diffusers_module=sdxl_only_diffusers,
+            pil_image_module=fake_pil,
+        )
+        self.assertFalse(avail.ready)
+        self.assertIsNone(avail.flux3_pipeline_class)
+        self.assertIn("FLUX 3", avail.missing_reason or "")
+        self.assertIn(".venv-flux3", avail.remediation or "")
+
+        engine = Flux3InferenceEngine(
+            Flux3EngineConfig(backend="flux3_diffusers", device="cuda:0"),
+            torch_module=fake_torch,
+            diffusers_module=sdxl_only_diffusers,
+            pil_image_module=fake_pil,
+        )
+        with self.assertRaises(Flux3DependencyError) as ctx:
+            engine.load()
+        self.assertIsInstance(ctx.exception, RuntimeError)
+        self.assertIn(".venv-flux3", str(ctx.exception))
+
+    def test_disallowed_gpu_raises_gpu_policy_error(self) -> None:
+        fake_torch, _ = _build_fake_torch(device_names=("NVIDIA GeForce RTX 4090",))
+        fake_diffusers, _ = _build_fake_flux3_diffusers()
+        fake_pil = _build_fake_pil()
+
+        engine = Flux3InferenceEngine(
+            Flux3EngineConfig(backend="flux3_diffusers", device="cuda:0"),
+            torch_module=fake_torch,
+            diffusers_module=fake_diffusers,
+            pil_image_module=fake_pil,
+        )
+        with self.assertRaises(GpuPolicyError):
+            engine.load()
+
+    def test_mocked_2x_h100_cuda_path_device_binding_vram_and_hf_revision(self) -> None:
+        fake_torch, torch_state = _build_fake_torch()
+        fake_diffusers, diff_log = _build_fake_flux3_diffusers()
+        fake_pil = _build_fake_pil()
+
+        eng1 = Flux3InferenceEngine(
+            Flux3EngineConfig(
+                backend="flux3_diffusers",
+                model_id=DEFAULT_FLUX3_MODEL_ID,
+                device="cuda:1",
+                gpu_slot_id="gpu1",
+            ),
+            torch_module=fake_torch,
+            diffusers_module=fake_diffusers,
+            pil_image_module=fake_pil,
+        )
+        meta = eng1.load()
+        self.assertEqual(meta.load_wall_ms >= 0.0, True)
+        self.assertEqual(meta.model_load_count, 1)
+        self.assertEqual(meta.model_revision, FAKE_HF_SHA)
+        self.assertEqual(meta.gpu_policy_matched, "H100")
+        self.assertTrue(meta.real_gpu_verified)
+        self.assertEqual(diff_log["to_devices"], ["cuda:1"])
+
+        img, mat_l, mat_r, _ = _make_two_object_scene(32)
+        ref = ReferenceImageSpec(image=_make_solid_rgba(16, 16, (220, 170, 100, 255)), mode="style", weight=0.6)
+        req = _make_request(
+            request_id="cuda-test-1",
+            image=img,
+            materials=(mat_l, mat_r),
+            mode="finish",
+            phase=None,
+            reference_image=ref,
+            steps=4,
+        )
+        out = eng1.generate(req, cancel_event=threading.Event())
+        self.assertEqual(out.timing_method, "cuda_event")
+        self.assertIn(1, torch_state["synchronized_devices"])
+        self.assertIn(1, torch_state["reset_peak_devices"])
+        self.assertEqual(out.peak_vram_allocated_mb, 24576.0)  # 24 GiB on cuda:1
+        self.assertEqual(out.peak_vram_reserved_mb, 28672.0)  # 28 GiB on cuda:1
+        self.assertFalse(out.applied_settings["auto_commit"])
+        self.assertFalse(out.applied_settings["per_material_reference_supported"])
+        self.assertEqual(diff_log["encode_ref_calls"], 1)
+
+        # Second call with identical lighting & reference MUST reuse cached ref & prompts!
+        out2 = eng1.generate(req, cancel_event=threading.Event())
+        self.assertTrue(out2.applied_settings["reference_cache_hit"])
+        self.assertEqual(diff_log["encode_ref_calls"], 1)
+        self.assertGreater(out2.applied_settings["prompt_cache_hits"], 0)
+
+    def test_mocked_cuda_step_callback_cancellation_and_oom_cleanup(self) -> None:
+        fake_torch, torch_state = _build_fake_torch()
+        fake_diffusers, diff_log = _build_fake_flux3_diffusers(step_sleep_s=0.015)
+        fake_pil = _build_fake_pil()
+
+        eng = Flux3InferenceEngine(
+            Flux3EngineConfig(backend="flux3_diffusers", device="cuda:0"),
+            torch_module=fake_torch,
+            diffusers_module=fake_diffusers,
+            pil_image_module=fake_pil,
+        )
+        eng.load()
+        img, mat_l, _, _ = _make_two_object_scene(32)
+        req = _make_request(request_id="cuda-cancel", image=img, materials=(mat_l,), steps=8)
+
+        cancel_ev = threading.Event()
+        timer = threading.Timer(0.02, cancel_ev.set)
+        timer.start()
+        try:
+            with self.assertRaises(JobCancelledError):
+                eng.generate(req, cancel_event=cancel_ev)
+        finally:
+            timer.cancel()
+        self.assertTrue(diff_log["interrupted"])
+
+        # OOM path
+        oom_diff, _ = _build_fake_flux3_diffusers(
+            raise_oom_on_call=True,
+            oom_cls=fake_torch.cuda.OutOfMemoryError,
+        )
+        eng_oom = Flux3InferenceEngine(
+            Flux3EngineConfig(backend="flux3_diffusers", device="cuda:0"),
+            torch_module=fake_torch,
+            diffusers_module=oom_diff,
+            pil_image_module=fake_pil,
+        )
+        eng_oom.load()
+        before_empty = torch_state["empty_cache_calls"]
+        with self.assertRaises(GpuOutOfMemoryError):
+            eng_oom.generate(req, cancel_event=threading.Event())
+        self.assertGreater(torch_state["empty_cache_calls"], before_empty)
+
+
+# ---------------------------------------------------------------------------
+# 2. Conditioning Contract (#155/#156), Cache Invalidation (#149), & Pixel Safety
+# ---------------------------------------------------------------------------
+
+
+class TestFlux3ConditioningCacheAndPixelSafety(unittest.TestCase):
+    def test_ignores_legacy_per_material_reference_and_uses_global_reference_only(self) -> None:
+        img, mat_l, mat_r, _ = _make_two_object_scene(32)
+        legacy_mat_ref = MaterialReferenceSpec(
+            image=_make_solid_rgba(16, 16, (250, 20, 20, 255)),
+            mode="style",
+            weight=0.9,
+        )
+        mat_l_with_legacy = MaterialSpec(
+            id=mat_l.id,
+            name=mat_l.name,
+            prompt=mat_l.prompt,
+            color=mat_l.color,
+            palette_colors=mat_l.palette_colors,
+            opacity=mat_l.opacity,
+            mask_image=mat_l.mask_image,
+            mask_weights=mat_l.mask_weights,
+            reference=legacy_mat_ref,
+        )
+
+        eng = Flux3InferenceEngine(Flux3EngineConfig(backend="flux3_stub"))
+        req_clean = _make_request(request_id="clean", image=img, materials=(mat_l, mat_r))
+        req_legacy = _make_request(request_id="legacy", image=img, materials=(mat_l_with_legacy, mat_r))
+
+        out_clean = eng.generate(req_clean, cancel_event=threading.Event())
+        out_legacy = eng.generate(req_legacy, cancel_event=threading.Event())
+
+        self.assertFalse(out_legacy.applied_settings["per_material_reference_applied"])
+        self.assertFalse(out_legacy.applied_settings["reference_image_applied"])
+        self.assertEqual(out_legacy.applied_settings["per_material_references_ignored"], ["mat_bottle_blue"])
+        self.assertTrue(any("Per-material reference image" in w for w in out_legacy.warnings))
+        # Output MUST be byte-for-byte identical because legacy per-material ref is NEVER applied!
+        self.assertEqual(out_clean.image.pixels, out_legacy.image.pixels)
+
+    def test_cache_invalidation_on_lighting_and_global_reference_change_and_bounds(self) -> None:
+        img, mat_l, mat_r, _ = _make_two_object_scene(32)
+        ref_warm = ReferenceImageSpec(image=_make_solid_rgba(16, 16, (240, 175, 95, 255)), mode="style", weight=0.6)
+        ref_cool = ReferenceImageSpec(image=_make_solid_rgba(16, 16, (85, 145, 235, 255)), mode="style", weight=0.6)
+
+        eng = Flux3InferenceEngine(Flux3EngineConfig(backend="flux3_stub"))
+        # 1. No reference, warm left lighting
+        out_no_ref_1 = eng.generate(
+            _make_request(
+                request_id="c1",
+                image=img,
+                materials=(mat_l, mat_r),
+                global_prompt="夕方、左の窓から暖かい光が差し込む薬屋",
+                reference_image=None,
+            ),
+            cancel_event=threading.Event(),
+        )
+        self.assertEqual(out_no_ref_1.applied_settings["scene_lighting"]["direction"], "left")
+        self.assertEqual(out_no_ref_1.applied_settings["scene_lighting"]["temperature"], "warm")
+
+        # 2. Add global reference A -> invalidates reference state, encodes Ref A
+        out_ref_a1 = eng.generate(
+            _make_request(
+                request_id="c2",
+                image=img,
+                materials=(mat_l, mat_r),
+                global_prompt="夕方、左の窓から暖かい光が差し込む薬屋",
+                reference_image=ref_warm,
+            ),
+            cancel_event=threading.Event(),
+        )
+        self.assertFalse(out_ref_a1.applied_settings["reference_cache_hit"])
+        self.assertTrue(out_ref_a1.applied_settings["cache_sync"]["reference_changed"])
+        self.assertNotEqual(out_no_ref_1.image.pixels, out_ref_a1.image.pixels)
+
+        # 3. Same global reference A -> cache HIT!
+        out_ref_a2 = eng.generate(
+            _make_request(
+                request_id="c3",
+                image=img,
+                materials=(mat_l, mat_r),
+                global_prompt="夕方、左の窓から暖かい光が差し込む薬屋",
+                reference_image=ref_warm,
+            ),
+            cancel_event=threading.Event(),
+        )
+        self.assertTrue(out_ref_a2.applied_settings["reference_cache_hit"])
+        self.assertGreater(out_ref_a2.applied_settings["prompt_cache_hits"], 0)
+
+        # 4. Replace global reference A -> B: clean invalidation, zero residual Ref A
+        out_ref_b = eng.generate(
+            _make_request(
+                request_id="c4",
+                image=img,
+                materials=(mat_l, mat_r),
+                global_prompt="夕方、左の窓から暖かい光が差し込む薬屋",
+                reference_image=ref_cool,
+            ),
+            cancel_event=threading.Event(),
+        )
+        self.assertFalse(out_ref_b.applied_settings["reference_cache_hit"])
+        self.assertTrue(out_ref_b.applied_settings["cache_sync"]["reference_changed"])
+        self.assertNotEqual(out_ref_a1.image.pixels, out_ref_b.image.pixels)
+        self.assertEqual(eng.conditioning_cache.stats()["ref_entries"], 1)
+
+        # 5. Clear global reference -> byte-identical to initial no_ref output (zero leak!)
+        out_no_ref_2 = eng.generate(
+            _make_request(
+                request_id="c5",
+                image=img,
+                materials=(mat_l, mat_r),
+                global_prompt="夕方、左の窓から暖かい光が差し込む薬屋",
+                reference_image=None,
+            ),
+            cancel_event=threading.Event(),
+        )
+        self.assertEqual(eng.conditioning_cache.stats()["ref_entries"], 0)
+        self.assertEqual(out_no_ref_1.image.pixels, out_no_ref_2.image.pixels)
+
+        # 6. Change global lighting direction/temp -> invalidates prompt cache & updates lighting!
+        out_cool_right = eng.generate(
+            _make_request(
+                request_id="c6",
+                image=img,
+                materials=(mat_l, mat_r),
+                global_prompt="夜、右の窓から冷たい光が差し込む薬屋",
+                reference_image=None,
+            ),
+            cancel_event=threading.Event(),
+        )
+        self.assertTrue(out_cool_right.applied_settings["cache_sync"]["lighting_changed"])
+        self.assertTrue(out_cool_right.applied_settings["cache_sync"]["dirty_all_objects"])
+        self.assertEqual(out_cool_right.applied_settings["scene_lighting"]["direction"], "right")
+        self.assertEqual(out_cool_right.applied_settings["scene_lighting"]["temperature"], "cool")
+        self.assertGreaterEqual(eng.conditioning_cache.stats()["lighting_invalidations"], 1)
+        self.assertNotEqual(out_no_ref_1.image.pixels, out_cool_right.image.pixels)
+
+        # 7. Bounded LRU memory & count limits on Flux3ConditioningCache
+        tiny_cache = Flux3ConditioningCache(
+            max_prompt_entries=2,
+            max_ref_entries=1,
+            max_memory_mb=0.002,  # ~2048 bytes
+        )
+        for i in range(5):
+            tiny_cache.get_or_compute_prompt(
+                (f"p{i}",),
+                lambda i=i: b"x" * 700,
+                lighting_signature="sig",
+            )
+        st = tiny_cache.stats()
+        self.assertLessEqual(st["prompt_entries"], 2)
+        self.assertLessEqual(st["estimated_memory_bytes"], st["max_memory_bytes"])
+        self.assertGreater(st["evictions"], 0)
+
+    def test_zero_px_outside_lasso_other_layer_uncommitted_base_and_lace_alpha_preserved(self) -> None:
+        img, mat_l, mat_r, lasso_left = _make_two_object_scene(32)
+        other_layer = _make_solid_rgba(32, 32, (200, 180, 140, 255))
+        base_snapshot = bytes(img.pixels)
+        other_snapshot = bytes(other_layer.pixels)
+
+        eng = Flux3InferenceEngine(Flux3EngineConfig(backend="flux3_stub"))
+        req = _make_request(
+            request_id="lasso-check",
+            image=img,
+            materials=(mat_l, mat_r),
+            mode="finish",
+            phase=None,
+            region_mask_weights=lasso_left,
+        )
+        out = eng.generate(req, cancel_event=threading.Event())
+
+        # Uncommitted base & other layer: 0 px mutated
+        self.assertEqual(img.pixels, base_snapshot)
+        self.assertEqual(other_layer.pixels, other_snapshot)
+
+        # Outside lasso (right half): strictly 0 px changed!
+        outside_changed = 0
+        for idx, mv in enumerate(lasso_left):
+            if mv == 0:
+                o4 = idx * 4
+                if out.image.pixels[o4 : o4 + 4] != base_snapshot[o4 : o4 + 4]:
+                    outside_changed += 1
+        self.assertEqual(outside_changed, 0)
+
+        # Lace openwork hole & transparent contour preservation
+        lace_img, mat_lace, hole_indices = _make_lace_scene(32)
+        self.assertGreater(len(hole_indices), 0)
+        lace_req = _make_request(
+            request_id="lace-check",
+            image=lace_img,
+            materials=(mat_lace,),
+            mode="finish",
+            phase=None,
+            interior_alpha_mode="lace_mesh",
+        )
+        lace_out = eng.generate(lace_req, cancel_event=threading.Event())
+        for h_idx in hole_indices:
+            o4 = h_idx * 4
+            self.assertEqual(
+                lace_out.image.pixels[o4 : o4 + 4],
+                b"\x00\x00\x00\x00",
+                "Lace openwork hole must remain canonical transparent (0, 0, 0, 0)",
+            )
+        # Ensure opaque lace threads still survive around the holes
+        opaque_threads = sum(
+            1 for i in range(3, len(lace_out.image.pixels), 4) if lace_out.image.pixels[i] >= 200
+        )
+        self.assertGreater(opaque_threads, 50)
+
+
+# ---------------------------------------------------------------------------
+# 3. Dual-GPU Scheduler: Concurrency, Sharding, Cancel, Stale, Project Fence, Failover
+# ---------------------------------------------------------------------------
+
+
+class TestDualGpuInferenceScheduler(unittest.TestCase):
+    def test_true_concurrent_execution_on_two_mocked_h100_gpus_with_barrier(self) -> None:
+        """Uses threading.Barrier(2) to mathematically prove both GPUs run simultaneously."""
+        fake_torch, _ = _build_fake_torch()
+        barrier = threading.Barrier(2)
+        fake_diff, _ = _build_fake_flux3_diffusers(step_sleep_s=0.01, barrier=barrier)
+        fake_pil = _build_fake_pil()
+
+        eng0 = Flux3InferenceEngine(
+            Flux3EngineConfig(backend="flux3_diffusers", device="cuda:0", gpu_slot_id="gpu0"),
+            torch_module=fake_torch,
+            diffusers_module=fake_diff,
+            pil_image_module=fake_pil,
+        )
+        eng1 = Flux3InferenceEngine(
+            Flux3EngineConfig(backend="flux3_diffusers", device="cuda:1", gpu_slot_id="gpu1"),
+            torch_module=fake_torch,
+            diffusers_module=fake_diff,
+            pil_image_module=fake_pil,
+        )
+
+        img, mat_l, _, _ = _make_two_object_scene(32)
+        with DualGpuInferenceScheduler(eng0, eng1) as sched:
+            h_finish = sched.submit(
+                _make_request(
+                    request_id="bar-finish",
+                    image=img,
+                    materials=(mat_l,),
+                    mode="finish",
+                    phase=None,
+                    steps=2,
+                )
+            )
+            h_preview = sched.submit(
+                _make_request(
+                    request_id="bar-preview",
+                    image=img,
+                    materials=(mat_l,),
+                    mode="preview",
+                    phase="stroke_stream",
+                    steps=2,
+                )
+            )
+            res_preview = h_preview.wait(timeout=10.0)
+            res_finish = h_finish.wait(timeout=10.0)
+
+            self.assertEqual(res_preview.status, "completed")
+            self.assertEqual(res_finish.status, "completed")
+            self.assertEqual(res_preview.gpu_id, "gpu0")
+            self.assertEqual(res_finish.gpu_id, "gpu1")
+
+            report = sched.compute_concurrency_report()
+            self.assertTrue(report["overlap_detected"])
+            self.assertGreaterEqual(report["overlap_pair_count"], 1)
+            self.assertIn("bar-finish", report["request_id_correlation"])
+            self.assertIn("bar-preview", report["request_id_correlation"])
+
+    def test_non_blocking_live_drawing_while_finish_runs_and_auto_commit_false(self) -> None:
+        eng0 = Flux3InferenceEngine(
+            Flux3EngineConfig(backend="flux3_stub", gpu_slot_id="gpu0", stub_step_delay_ms=2)
+        )
+        eng1 = Flux3InferenceEngine(
+            Flux3EngineConfig(backend="flux3_stub", gpu_slot_id="gpu1", stub_step_delay_ms=25)
+        )
+        img, mat_l, mat_r, _ = _make_two_object_scene(32)
+
+        with DualGpuInferenceScheduler(eng0, eng1) as sched:
+            # Start slow manual finish on gpu1 (~150ms)
+            h_finish = sched.submit(
+                _make_request(
+                    request_id="slow-finish",
+                    image=img,
+                    materials=(mat_l, mat_r),
+                    mode="finish",
+                    phase=None,
+                    edit_revision=1,
+                    steps=6,
+                )
+            )
+            time.sleep(0.015)
+
+            # User keeps drawing 3 live strokes on gpu0 while finish runs on gpu1!
+            live_results = []
+            for rev in (2, 3, 4):
+                r = sched.execute(
+                    _make_request(
+                        request_id=f"live-stroke-r{rev}",
+                        image=img,
+                        materials=(mat_l, mat_r),
+                        mode="preview",
+                        phase="stroke_stream",
+                        edit_revision=rev,
+                        steps=2,
+                    )
+                )
+                live_results.append(r)
+
+            # Live strokes MUST complete BEFORE slow finish on gpu1 completes!
+            self.assertFalse(h_finish.done(), "Live strokes should complete before slow finish finishes")
+            res_finish = h_finish.wait(timeout=10.0)
+
+            for r in live_results:
+                self.assertEqual(r.status, "completed")
+                self.assertTrue(r.accepted)
+                self.assertEqual(r.gpu_id, "gpu0")
+                self.assertFalse(r.auto_commit)
+
+            self.assertEqual(res_finish.status, "completed")
+            self.assertTrue(res_finish.accepted)
+            self.assertEqual(res_finish.gpu_id, "gpu1")
+            self.assertFalse(res_finish.auto_commit)
+
+            # Also verify post-pen-up high-detail preview routes to gpu1 with auto_commit=False
+            res_hd = sched.execute(
+                _make_request(
+                    request_id="pen-up-hd",
+                    image=img,
+                    materials=(mat_l, mat_r),
+                    mode="preview",
+                    phase="pen_up_final",
+                    stream_mode="high_detail_preview",
+                    edit_revision=4,
+                    steps=2,
+                )
+            )
+            self.assertEqual(res_hd.gpu_id, "gpu1")
+            self.assertEqual(res_hd.role, "high_detail_preview")
+            self.assertFalse(res_hd.auto_commit)
+            self.assertTrue(res_hd.accepted)
+
+            report = sched.compute_concurrency_report()
+            self.assertTrue(report["overlap_detected"])
+            self.assertGreaterEqual(report["overlap_pair_count"], 1)
+
+    def test_per_object_sharding_splits_independent_objects_with_zero_cross_bleed(self) -> None:
+        eng0 = Flux3InferenceEngine(
+            Flux3EngineConfig(backend="flux3_stub", gpu_slot_id="gpu0", stub_step_delay_ms=8)
+        )
+        eng1 = Flux3InferenceEngine(
+            Flux3EngineConfig(backend="flux3_stub", gpu_slot_id="gpu1", stub_step_delay_ms=8)
+        )
+        img, mat_l, mat_r, lasso_left = _make_two_object_scene(32)
+
+        s0, s1, fb = partition_independent_objects(
+            _make_request(request_id="p", image=img, materials=(mat_l, mat_r))
+        )
+        self.assertIsNone(fb)
+        self.assertEqual(len(s0), 1)
+        self.assertEqual(len(s1), 1)
+
+        with DualGpuInferenceScheduler(eng0, eng1) as sched:
+            req1 = _make_request(
+                request_id="shard-run-1",
+                image=img,
+                materials=(mat_l, mat_r),
+                mode="finish",
+                phase=None,
+                steps=4,
+            )
+            req2 = _make_request(
+                request_id="shard-run-2",
+                image=img,
+                materials=(mat_l, mat_r),
+                mode="finish",
+                phase=None,
+                steps=4,
+            )
+            res1 = sched.execute(req1, dispatch_mode="per_object_sharding")
+            res2 = sched.execute(req2, dispatch_mode="per_object_sharding")
+
+            self.assertTrue(res1.sharded)
+            self.assertEqual(res1.status, "completed")
+            self.assertTrue(res1.accepted)
+            self.assertFalse(res1.auto_commit)
+            self.assertEqual(set(res1.shard_gpu_ids), {"gpu0", "gpu1"})
+            assert res1.output is not None and res2.output is not None
+            # Deterministic across repeated runs
+            self.assertEqual(res1.output.image.pixels, res2.output.image.pixels)
+
+            # Explicit 0 px cross-object bleed check: mutating mat_l prompt changes 0 px inside mat_r!
+            mat_l_alt = MaterialSpec(
+                id=mat_l.id,
+                name=mat_l.name,
+                prompt="彫刻のある赤い陶器の壺",
+                color="#E05252",
+                palette_colors=("#E05252",),
+                opacity=1.0,
+                mask_image=mat_l.mask_image,
+                mask_weights=mat_l.mask_weights,
+            )
+            res_alt = sched.execute(
+                _make_request(
+                    request_id="shard-run-alt-left",
+                    image=img,
+                    materials=(mat_l_alt, mat_r),
+                    mode="finish",
+                    phase=None,
+                    steps=4,
+                ),
+                dispatch_mode="per_object_sharding",
+            )
+            self.assertTrue(res_alt.sharded)
+            assert res_alt.output is not None
+            right_bleed_px = 0
+            left_changed_px = 0
+            for idx in range(32 * 32):
+                o4 = idx * 4
+                if mat_r.mask_weights[idx] > 0:
+                    if res1.output.image.pixels[o4 : o4 + 4] != res_alt.output.image.pixels[o4 : o4 + 4]:
+                        right_bleed_px += 1
+                elif mat_l.mask_weights[idx] > 0:
+                    if res1.output.image.pixels[o4 : o4 + 4] != res_alt.output.image.pixels[o4 : o4 + 4]:
+                        left_changed_px += 1
+            self.assertEqual(right_bleed_px, 0, "Zero cross-object bleed into untouched shard object")
+            self.assertGreater(left_changed_px, 0, "Modified shard object should reflect prompt/color swap")
+
+            # Sharded job cancellation cancels both gpu0 & gpu1 sub-shards cleanly
+            h_sh_cancel = sched.submit(
+                _make_request(
+                    request_id="shard-cancel-both",
+                    image=img,
+                    materials=(mat_l, mat_r),
+                    mode="finish",
+                    phase=None,
+                    steps=12,
+                ),
+                dispatch_mode="per_object_sharding",
+            )
+            time.sleep(0.01)
+            c_info = sched.cancel("shard-cancel-both")
+            self.assertTrue(c_info["cancelled"])
+            self.assertTrue(c_info["sharded"])
+            res_sh_cancel = h_sh_cancel.wait()
+            self.assertEqual(res_sh_cancel.status, "cancelled")
+            self.assertFalse(res_sh_cancel.accepted)
+
+            # Transparent background pixels outside both objects remain strictly (0, 0, 0, 0)
+            for idx in range(32 * 32):
+                if mat_l.mask_weights[idx] == 0 and mat_r.mask_weights[idx] == 0:
+                    o4 = idx * 4
+                    self.assertEqual(res1.output.image.pixels[o4 : o4 + 4], b"\x00\x00\x00\x00")
+
+            # True 2-GPU overlap occurred during sharded execution
+            conc = sched.compute_concurrency_report()
+            self.assertTrue(conc["overlap_detected"])
+
+            # Lasso scoping down to 1 object falls back cleanly with 0 px outside lasso
+            res_lasso = sched.execute(
+                _make_request(
+                    request_id="shard-lasso-1obj",
+                    image=img,
+                    materials=(mat_l, mat_r),
+                    mode="finish",
+                    phase=None,
+                    region_mask_weights=lasso_left,
+                    steps=2,
+                ),
+                dispatch_mode="per_object_sharding",
+            )
+            self.assertFalse(res_lasso.sharded)
+            self.assertEqual(res_lasso.sharding_fallback_reason, "fewer_than_two_active_objects")
+            assert res_lasso.output is not None
+            for idx, mv in enumerate(lasso_left):
+                if mv == 0:
+                    o4 = idx * 4
+                    self.assertEqual(res_lasso.output.image.pixels[o4 : o4 + 4], img.pixels[o4 : o4 + 4])
+
+    def test_cancellation_out_of_order_rejection_and_project_switch_fence(self) -> None:
+        eng0 = Flux3InferenceEngine(
+            Flux3EngineConfig(backend="flux3_stub", gpu_slot_id="gpu0", stub_step_delay_ms=4)
+        )
+        eng1 = Flux3InferenceEngine(
+            Flux3EngineConfig(backend="flux3_stub", gpu_slot_id="gpu1", stub_step_delay_ms=15)
+        )
+        img, mat_l, mat_r, _ = _make_two_object_scene(32)
+
+        with DualGpuInferenceScheduler(eng0, eng1) as sched:
+            # 1. Explicit cancellation of running job on gpu1 + queued job behind it
+            h_run = sched.submit(
+                _make_request(
+                    request_id="cancel-running",
+                    image=img,
+                    materials=(mat_l,),
+                    mode="finish",
+                    phase=None,
+                    steps=12,
+                )
+            )
+            h_queued = sched.submit(
+                _make_request(
+                    request_id="cancel-queued",
+                    image=img,
+                    materials=(mat_l,),
+                    mode="finish",
+                    phase=None,
+                    steps=4,
+                )
+            )
+            time.sleep(0.01)
+            c_q = sched.cancel("cancel-queued")
+            c_r = sched.cancel("cancel-running")
+            self.assertTrue(c_q["cancelled"])
+            self.assertTrue(c_r["cancelled"])
+            res_q = h_queued.wait()
+            res_r = h_run.wait()
+            self.assertEqual(res_q.status, "cancelled")
+            self.assertFalse(res_q.accepted)
+            self.assertEqual(res_r.status, "cancelled")
+            self.assertFalse(res_r.accepted)
+
+            # 2. Out-of-order response rejection: slow rev 1 on gpu1 completes AFTER fast rev 2 on gpu0
+            h_rev1 = sched.submit(
+                _make_request(
+                    request_id="ooo-rev1-slow",
+                    layer_id="layer_ooo",
+                    edit_revision=1,
+                    image=img,
+                    materials=(mat_l,),
+                    mode="preview",
+                    phase="pen_up_final",
+                    stream_mode="high_detail_preview",
+                    steps=8,
+                )
+            )
+            time.sleep(0.015)  # ensure rev1 is actively executing on gpu1
+            h_rev2 = sched.submit(
+                _make_request(
+                    request_id="ooo-rev2-fast",
+                    layer_id="layer_ooo",
+                    edit_revision=2,
+                    image=img,
+                    materials=(mat_l,),
+                    mode="preview",
+                    phase="stroke_stream",
+                    steps=2,
+                )
+            )
+            res_rev2 = h_rev2.wait()
+            res_rev1 = h_rev1.wait()
+
+            self.assertTrue(res_rev2.accepted)
+            self.assertEqual(res_rev2.status, "completed")
+            self.assertFalse(res_rev1.accepted)
+            self.assertEqual(res_rev1.status, "superseded")
+            self.assertEqual(res_rev1.stale_reason, "out_of_order_stale_response")
+            layer_state = sched.get_accepted_layer_state("layer_ooo")
+            self.assertEqual(layer_state["latest_accepted_revision"], 2)
+            self.assertEqual(layer_state["latest_accepted_request_id"], "ooo-rev2-fast")
+
+            # Submitting an even older revision (rev 1) now is rejected immediately
+            res_stale_submit = sched.execute(
+                _make_request(
+                    request_id="ooo-rev1-late-submit",
+                    layer_id="layer_ooo",
+                    edit_revision=1,
+                    image=img,
+                    materials=(mat_l,),
+                    mode="preview",
+                    phase="stroke_stream",
+                    steps=2,
+                )
+            )
+            self.assertFalse(res_stale_submit.accepted)
+            self.assertEqual(res_stale_submit.status, "superseded")
+
+            # 3. Project-switch isolation fence
+            h_proj_a = sched.submit(
+                _make_request(
+                    request_id="proj-a-inflight",
+                    layer_id="layer_01",
+                    edit_revision=1,
+                    image=img,
+                    materials=(mat_l, mat_r),
+                    mode="finish",
+                    phase=None,
+                    steps=10,
+                ),
+                project_id=sched.active_project_id,
+                session_id=sched.active_session_id,
+            )
+            time.sleep(0.01)
+            sw = sched.switch_project("project-two", session_id="session-two")
+            self.assertEqual(sw["project_id"], "project-two")
+            self.assertEqual(sw["project_generation"], 2)
+
+            res_proj_a = h_proj_a.wait()
+            self.assertFalse(res_proj_a.accepted)
+            self.assertEqual(res_proj_a.status, "project_fenced")
+            self.assertEqual(res_proj_a.stale_reason, "project_switched")
+
+            # Engine caches were cleared on project switch
+            self.assertEqual(eng0.conditioning_cache.stats()["prompt_entries"], 0)
+            self.assertEqual(eng1.conditioning_cache.stats()["prompt_entries"], 0)
+
+            # Submitting with old project_id is immediately fenced
+            res_wrong_proj = sched.execute(
+                _make_request(request_id="wrong-proj", image=img, materials=(mat_l,)),
+                project_id="default-project",
+                session_id="default-session",
+            )
+            self.assertFalse(res_wrong_proj.accepted)
+            self.assertEqual(res_wrong_proj.status, "project_fenced")
+
+            # New project works cleanly
+            res_proj_b = sched.execute(
+                _make_request(request_id="proj-b-ok", image=img, materials=(mat_l,)),
+                project_id="project-two",
+                session_id="session-two",
+            )
+            self.assertTrue(res_proj_b.accepted)
+            self.assertEqual(res_proj_b.status, "completed")
+
+    def test_single_gpu_failover_both_directions_and_double_failure(self) -> None:
+        img, mat_l, mat_r, _ = _make_two_object_scene(32)
+
+        # Direction A: gpu1 crashes with CUDA OOM during finish -> reroutes seamlessly to gpu0!
+        healthy_gpu0 = Flux3InferenceEngine(Flux3EngineConfig(backend="flux3_stub", gpu_slot_id="gpu0"))
+        oom_gpu1 = _FailingOnceOrAlwaysEngine(
+            "gpu1", lambda: GpuOutOfMemoryError("Simulated H100 #1 OOM")
+        )
+        with DualGpuInferenceScheduler(healthy_gpu0, oom_gpu1) as sched:
+            res_finish = sched.execute(
+                _make_request(
+                    request_id="failover-g1-to-g0",
+                    image=img,
+                    materials=(mat_l, mat_r),
+                    mode="finish",
+                    phase=None,
+                    steps=4,
+                )
+            )
+            self.assertEqual(res_finish.status, "completed")
+            self.assertTrue(res_finish.accepted)
+            self.assertEqual(res_finish.gpu_id, "gpu0")
+            self.assertTrue(res_finish.failover_rerouted)
+            self.assertEqual(res_finish.original_gpu_id, "gpu1")
+
+            health = sched.health_snapshot()
+            self.assertTrue(health["degraded_single_gpu_mode"])
+            self.assertFalse(health["gpus"]["gpu1"]["healthy"])
+            self.assertTrue(health["gpus"]["gpu0"]["healthy"])
+            self.assertGreaterEqual(len(health["failover_events"]), 1)
+
+            # Subsequent live preview & finish both succeed on surviving gpu0
+            res_prev = sched.execute(
+                _make_request(request_id="after-g1-fail-prev", image=img, materials=(mat_l,))
+            )
+            self.assertEqual(res_prev.status, "completed")
+            self.assertEqual(res_prev.gpu_id, "gpu0")
+
+        # Direction B: gpu0 stops explicitly -> live preview reroutes seamlessly to gpu1!
+        eng0 = Flux3InferenceEngine(
+            Flux3EngineConfig(backend="flux3_stub", gpu_slot_id="gpu0", stub_step_delay_ms=10)
+        )
+        eng1 = Flux3InferenceEngine(
+            Flux3EngineConfig(backend="flux3_stub", gpu_slot_id="gpu1", stub_step_delay_ms=2)
+        )
+        with DualGpuInferenceScheduler(eng0, eng1) as sched:
+            info = sched.mark_gpu_unhealthy("gpu0", reason="gpu0_process_stopped")
+            self.assertEqual(info["surviving_gpu_id"], "gpu1")
+            res_live = sched.execute(
+                _make_request(
+                    request_id="failover-g0-to-g1",
+                    image=img,
+                    materials=(mat_l,),
+                    mode="preview",
+                    phase="stroke_stream",
+                    steps=2,
+                )
+            )
+            self.assertEqual(res_live.status, "completed")
+            self.assertTrue(res_live.accepted)
+            self.assertEqual(res_live.gpu_id, "gpu1")
+            self.assertTrue(res_live.failover_rerouted)
+            self.assertEqual(res_live.original_gpu_id, "gpu0")
+
+            # Direction C: Both GPUs become unhealthy -> clean structured failure (no crash/hang!)
+            sched.mark_gpu_unhealthy("gpu1", reason="gpu1_also_stopped")
+            res_both_down = sched.execute(
+                _make_request(request_id="both-down", image=img, materials=(mat_l,))
+            )
+            self.assertEqual(res_both_down.status, "failed")
+            self.assertFalse(res_both_down.accepted)
+            self.assertEqual(res_both_down.error_code, "ALL_GPUS_UNHEALTHY")
+
+
+if __name__ == "__main__":
+    unittest.main()
