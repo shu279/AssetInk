@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 import secrets
 import threading
@@ -36,10 +35,14 @@ class Session:
             self.lockfile.close()
             raise StudioError("Another Studio controller is already running.") from None
         self.path = self.root / f"{project}.json"
-        self.record = json.loads(self.path.read_text()) if self.path.exists() else {
-            "owner": secrets.token_hex(12), "id": None, "active": False, "elapsed": 0
-        }
-        self.cloud = factory(project, self.record["owner"], minutes)
+        try:
+            self.record = json.loads(self.path.read_text()) if self.path.exists() else {
+                "owner": secrets.token_hex(12), "id": None, "active": False, "elapsed": 0
+            }
+            self.cloud = factory(project, self.record["owner"], minutes)
+        except Exception:
+            self.lockfile.close()
+            raise
         self.lock = threading.RLock()
         self.cancel = threading.Event()
         self.worker = None
@@ -69,7 +72,9 @@ class Session:
 
     def _seconds(self):
         if self.record["active"]:
-            return max(0, int(self.clock() - self.record["since"]))
+            # The Mac may have been asleep well beyond the enforced GCE deadline.
+            return min(self.record.get("limit", self.minutes * 60),
+                       max(0, int(self.clock() - self.record["since"])))
         return self.record["elapsed"]
 
     def snapshot(self):
@@ -104,7 +109,11 @@ class Session:
                 self.state = "stopping"
                 self.cancel.set()
             elif action == "activity" and self.state == "ready":
-                self.last_input = self.clock()
+                now = self.clock()
+                # A delayed browser event on wake must not revive an expired session.
+                if now - self.last_input >= IDLE_SECONDS or self._seconds() >= self.minutes * 60:
+                    return False
+                self.last_input = now
             else:
                 return False
             return True
@@ -121,8 +130,9 @@ class Session:
             self._wait(0)
             with self.lock:
                 self.state = "starting" if vm else "creating"
-                self.record.update(active=True, since=self.clock())
+                self.record.update(active=True, since=self.clock(), limit=self.minutes * 60)
                 self._save()
+            self._wait(0)
             self.cloud.power_on(vm)
             vm = self.cloud.owned(self.record["id"])
             with self.lock:
@@ -132,6 +142,7 @@ class Session:
                 raise StudioError("Cloud run limit does not match the approved session.")
             self._phase("ssh")
             self.cloud.boot(self._wait, self._phase)
+            self._wait(0)
             self.cloud.forward()
             while not self.cloud.ready():
                 self._wait(3)

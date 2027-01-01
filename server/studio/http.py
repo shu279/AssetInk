@@ -19,7 +19,8 @@ def handle(handler):
     if handler.command == "POST":
         if (origin != "http://" + host or handler.headers.get("Content-Length", "0") != "0"
                 or "Transfer-Encoding" in handler.headers
-                or not secrets.compare_digest(handler.headers.get("X-AssetInk-Token", ""), session.nonce)):
+                or not secrets.compare_digest(handler.headers.get("X-AssetInk-Token", "").encode(),
+                                              session.nonce.encode())):
             handler.send_error(403)
             return
         action = handler.path.removeprefix("/studio/")

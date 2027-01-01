@@ -51,7 +51,7 @@ export function mountStudio({ panel, manager, autoPreview, layerStore }) {
   const key = 'assetink.studio.session';
   let latest, timer, endpoint, previous, ownedEntry;
   let desired = null, attaching = false, connecting = false, pending = false, disposed = false;
-  let lastEvent = 0, warned = false, sequence = 0;
+  let lastEvent = -Infinity, warned = false, sequence = 0;
   const listeners = new AbortController();
   try { desired = window.sessionStorage.getItem(key); } catch { /* optional */ }
 
@@ -76,7 +76,7 @@ export function mountStudio({ panel, manager, autoPreview, layerStore }) {
 
   function linked() {
     return endpoint && manager.getSelectedServer()?.id === endpoint
-      && manager.getState().connectionState === 'connected';
+      && manager.getSelectedServer().url === latest?.url && manager.isConnected();
   }
 
   function display(s) {
@@ -110,11 +110,15 @@ export function mountStudio({ panel, manager, autoPreview, layerStore }) {
     attaching = true;
     connecting = false;
     try {
+      if (endpoint && !manager.getServers().some(x => x.id === endpoint && x.url === s.url)) {
+        if (ownedEntry) manager.removeServer(ownedEntry);
+        endpoint = ownedEntry = null;
+      }
       if (!endpoint) {
         previous = manager.getSelectedServer()?.id;
         let entry = manager.getServers().find(x => x.url === s.url);
         if (!entry) {
-          entry = manager.registerServer({ url: s.url, name: 'Studio A100', kindHint: 'gpu' });
+          entry = manager.registerServer({ url: s.url, name: 'Studio A100', kindHint: 'gpu', transient: true });
           ownedEntry = entry.id;
         }
         endpoint = entry.id;
@@ -177,7 +181,7 @@ export function mountStudio({ panel, manager, autoPreview, layerStore }) {
   }
 
   start.onclick = () => {
-    if (!latest || pending || attaching) return;
+    if (!latest || pending || attaching || start.hidden) return;
     if (latest.state === 'ready') {
       selectSession(latest.session);
       void attach(latest);
@@ -188,7 +192,7 @@ export function mountStudio({ panel, manager, autoPreview, layerStore }) {
     }
   };
   stop.onclick = () => {
-    if (pending) return;
+    if (pending || stop.disabled || stop.hidden) return;
     release();
     stop.disabled = true;
     void sync('stop');
@@ -196,7 +200,7 @@ export function mountStudio({ panel, manager, autoPreview, layerStore }) {
   function onInput(event) {
     if (box.contains(event.target) || !event.isTrusted || pending || !linked() || latest?.state !== 'ready') return;
     if (event.type === 'pointermove' && !event.buttons) return;
-    const now = Date.now();
+    const now = performance.now();
     if (now - lastEvent < 10000) return;
     lastEvent = now;
     void sync('activity');

@@ -102,6 +102,37 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(off["seconds"], s.snapshot()["seconds"])
         self.cloud.power_off.assert_called_once_with("1234")
 
+    def test_expired_on_wake(self):
+        self.session.action("start", None)
+        token = self.wait("ready")["session"]
+        self.now += 36000
+        self.assertFalse(self.session.action("activity", token))
+        snap = self.wait("off")
+        self.assertEqual(snap["reason"], "idle")
+        self.assertEqual(snap["seconds"], 7200)
+        self.cloud.renew.assert_called_once()
+        self.cloud.power_off.assert_called_once_with("1234")
+
+    def test_hard_limit_during_active_use(self):
+        self.session.action("start", None)
+        token = self.wait("ready")["session"]
+        for _ in range(7):
+            self.now += 1000
+            self.assertTrue(self.session.action("activity", token))
+        self.now += 200
+        self.assertEqual(self.wait("off")["reason"], "limit")
+
+    def test_recovery_only_stops(self):
+        self.session.record.update(active=True, since=self.now, id="1234")
+        self.session._save()
+        self.session.close()
+        self.session = Session(PROJECT, 120, directory=Path(self.tmp.name),
+                               factory=lambda *_: self.cloud, clock=lambda: self.now)
+        self.addCleanup(self.session.close)
+        self.assertTrue(self.wait("off")["cached"])
+        self.cloud.power_on.assert_not_called()
+        self.cloud.power_off.assert_called_once_with("1234")
+
     def test_stop_and_resume(self):
         s = self.session
         for i in range(2):
@@ -161,6 +192,8 @@ class Lifecycle(unittest.TestCase):
                 self.assertEqual(request(), 200)
                 self.assertEqual(request(action="start"), 404)
                 self.assertEqual(request("POST", "start", Origin="http://" + host), 403)
+                self.assertEqual(request("POST", "start", Origin="http://" + host,
+                                         **{"X-AssetInk-Token": "é"}), 403)
                 self.cloud.power_on.assert_not_called()
                 headers = {"Origin": "http://" + host, "X-AssetInk-Token": self.session.nonce}
                 self.assertEqual(request("POST", "start", **headers), 200)
