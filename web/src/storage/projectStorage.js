@@ -434,12 +434,24 @@ export async function loadProjectIntoApp(
       decoded.settings && decoded.settings.generationStrength !== undefined
         ? decoded.settings.generationStrength
         : null;
+    const savedInteriorAlphaMode =
+      decoded.settings && decoded.settings.interiorAlphaMode !== undefined
+        ? decoded.settings.interiorAlphaMode
+        : 'preserve';
     if (typeof app.generationSettings.fromJSON === 'function') {
-      app.generationSettings.fromJSON({ generation_strength: savedStrength });
-    } else if (savedStrength === null && typeof app.generationSettings.reset === 'function') {
-      app.generationSettings.reset();
-    } else if (savedStrength !== null && typeof app.generationSettings.setStrength === 'function') {
-      app.generationSettings.setStrength(savedStrength);
+      app.generationSettings.fromJSON({
+        generation_strength: savedStrength,
+        interior_alpha_mode: savedInteriorAlphaMode,
+      });
+    } else {
+      if (savedStrength === null && typeof app.generationSettings.reset === 'function') {
+        app.generationSettings.reset();
+      } else if (savedStrength !== null && typeof app.generationSettings.setStrength === 'function') {
+        app.generationSettings.setStrength(savedStrength);
+      }
+      if (typeof app.generationSettings.setInteriorAlphaMode === 'function') {
+        app.generationSettings.setInteriorAlphaMode(savedInteriorAlphaMode);
+      }
     }
   }
 

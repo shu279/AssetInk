@@ -657,10 +657,67 @@ export function mountEditorPanels({
     text: 'Effective steps < 1; raise strength.',
   });
 
+  // --- Interior Material Translucency Control (Issue #77 — opt-in lace & tinted glass alpha) ---
+  const interiorAlphaWrap = createEl(doc, 'div', {
+    id: 'editor-interior-alpha-field',
+    className: 'editor-field-block',
+  });
+  const interiorAlphaLabel = createEl(doc, 'label', {
+    className: 'editor-label',
+    text: 'Interior Translucency',
+    attrs: { for: 'editor-select-interior-alpha' },
+  });
+  const selectInteriorAlpha = createEl(doc, 'select', {
+    id: 'editor-select-interior-alpha',
+    className: 'editor-select',
+    attrs: { 'aria-label': 'Interior Translucency' },
+  });
+  setTooltipAttrs(selectInteriorAlpha, {
+    title: 'Interior Translucency',
+    desc: 'Optional interior alpha for lace openwork or tinted glass (Preserve keeps input alpha unchanged)',
+    placement: 'left',
+  });
+  selectInteriorAlpha.appendChild(
+    createEl(doc, 'option', {
+      text: 'Preserve (Opaque / Input Alpha)',
+      attrs: { value: 'preserve' },
+    })
+  );
+  selectInteriorAlpha.appendChild(
+    createEl(doc, 'option', {
+      text: 'Auto (Lace & Glass by Material)',
+      attrs: { value: 'auto' },
+    })
+  );
+  selectInteriorAlpha.appendChild(
+    createEl(doc, 'option', {
+      text: 'Lace Mesh (Openwork)',
+      attrs: { value: 'lace_mesh' },
+    })
+  );
+  selectInteriorAlpha.appendChild(
+    createEl(doc, 'option', {
+      text: 'Tinted Glass (Translucent)',
+      attrs: { value: 'tinted_glass' },
+    })
+  );
+  selectInteriorAlpha.value = 'preserve';
+
+  const interiorAlphaUnsupportedNote = createEl(doc, 'p', {
+    id: 'editor-interior-alpha-unsupported-note',
+    className: 'editor-inline-note is-hidden',
+    text: 'Not supported on this server.',
+  });
+
+  interiorAlphaWrap.appendChild(interiorAlphaLabel);
+  interiorAlphaWrap.appendChild(selectInteriorAlpha);
+  interiorAlphaWrap.appendChild(interiorAlphaUnsupportedNote);
+
   genStrengthSection.appendChild(genStrengthHead);
   genStrengthSection.appendChild(genStrengthRow);
   genStrengthSection.appendChild(genStrengthStepsBadge);
   genStrengthSection.appendChild(genStrengthWarnEl);
+  genStrengthSection.appendChild(interiorAlphaWrap);
   panelEl.appendChild(genStrengthSection);
 
   // --- Manual Finish Generation & Candidate Confirmation (Issue #13) ---
@@ -1134,6 +1191,11 @@ export function mountEditorPanels({
     genSettings.reset();
   });
 
+  selectInteriorAlpha.addEventListener('change', () => {
+    if (!genSettings || typeof genSettings.setInteriorAlphaMode !== 'function') return;
+    genSettings.setInteriorAlphaMode(selectInteriorAlpha.value);
+  });
+
   function renderGenStrengthState(gsState) {
     if (!genSettings || !gsState) return;
     const limits = gsState.sliderLimits;
@@ -1161,6 +1223,19 @@ export function mountEditorPanels({
     btnGenStrengthReset.disabled = gsState.isDefault;
     const lowSteps = prev.effectiveSteps < 1 || fin.effectiveSteps < 1;
     genStrengthWarnEl.classList.toggle('is-hidden', !lowSteps);
+
+    const iaMode =
+      typeof gsState.interiorAlphaMode === 'string' ? gsState.interiorAlphaMode : 'preserve';
+    if (selectInteriorAlpha.value !== iaMode) {
+      selectInteriorAlpha.value = iaMode;
+    }
+    const connState = manager && typeof manager.getState === 'function' ? manager.getState() : null;
+    const isConnectedWithCaps = Boolean(
+      connState && connState.isConnected && connState.capabilities
+    );
+    const showInteriorAlphaUnsupported =
+      isConnectedWithCaps && !gsState.supportsInteriorAlpha && iaMode !== 'preserve';
+    interiorAlphaUnsupportedNote.classList.toggle('is-hidden', !showInteriorAlphaUnsupported);
   }
 
   // --- Issue #13 Manual Finish & Reference Image bindings ---
@@ -1632,6 +1707,13 @@ export function mountEditorPanels({
       capChipsEl.appendChild(createCapChip(doc, 'Reference Image', Boolean(refCap.supported)));
       capChipsEl.appendChild(createCapChip(doc, 'Lasso Mask', Boolean(finMode.supports_region_mask)));
       capChipsEl.appendChild(createCapChip(doc, 'Material Masks', Boolean(finMode.supports_material_masks)));
+      const supportsTranslucency = Boolean(
+        feat.interior_alpha_translucency === true ||
+          (feat.interior_alpha_translucency !== false &&
+            Array.isArray(state.capabilities.interior_alpha_modes) &&
+            state.capabilities.interior_alpha_modes.length > 0)
+      );
+      capChipsEl.appendChild(createCapChip(doc, 'Translucency', supportsTranslucency));
       capChipsEl.appendChild(createCapChip(doc, 'Cancel', Boolean(feat.cancellation)));
       capChipsEl.classList.remove('is-hidden');
 
