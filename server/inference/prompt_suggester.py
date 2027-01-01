@@ -44,7 +44,7 @@ from server.inference.base import (
 
 VALID_FIELD_KINDS: tuple[str, ...] = ("material", "global")
 SUGGESTION_COUNT: int = 3
-LLM_OVERSAMPLE_COUNT: int = 5
+LLM_OVERSAMPLE_COUNT: int = 4
 DEFAULT_LLM_MODEL_ID: str = "Qwen/Qwen2.5-1.5B-Instruct"
 RECOMMENDED_LLM_MODEL_IDS: tuple[str, ...] = (
     "Qwen/Qwen2.5-1.5B-Instruct",
@@ -1115,20 +1115,25 @@ def _build_llm_constraints(request: PromptSuggestionRequest, target_lang: str) -
     en_char_budget = min(request.max_phrase_length, 32)
     constraints: list[str] = [
         (
-            f"前置き・説明・番号・ラベル（「案1:」「1.」等）・コードブロックなしで、そのまま追記できる具体的な短い日本語表現{LLM_OVERSAMPLE_COUNT}件（各{request.max_phrase_length}文字以内）のJSON配列だけを返す（上位3件を採用）。"
+            f"前置き・番号・ラベル（「案1:」「1.」等）なしで、そのまま追記できる短い日本語表現{LLM_OVERSAMPLE_COUNT}件（各{request.max_phrase_length}文字以内）のJSON配列のみ返す。"
             if is_ja
-            else f"Write strictly in English (no Japanese characters). Return ONLY a raw JSON array of {LLM_OVERSAMPLE_COUNT} concrete, appendable English phrases (2-4 words, strictly <= {en_char_budget} chars each) with no preamble, numbering, labels (such as '1.' or 'option 1:'), bullets, markdown, or explanations."
+            else f"Write strictly in English (no Japanese). Return ONLY a raw JSON array of {LLM_OVERSAMPLE_COUNT} concrete, appendable English phrases (2-4 words, <= {en_char_budget} chars each); no numbering, labels ('1.', 'option 1:'), or prose."
         )
     ]
 
     if is_ja:
         constraints.append(
-            "日本の標準的な漢字（JIS漢字）のみを使い、簡体字は使わない。助詞（「を」「に」「へ」「で」「が」「は」「の」）で文を途中で終わらせず、自然な体言止めまたは完結した表現にする。"
+            "日本のJIS漢字のみ使用（簡体字禁止）。助詞（を・に・へ・で・が・は・の）で終わらず体言止めにする。"
+        )
+    elif request.field_kind == "material" and not request.current_text.strip():
+        mat_label = request.material_name.strip() or "the material"
+        constraints.append(
+            f"Describe {LLM_OVERSAMPLE_COUNT} distinct visual details for '{mat_label}' (shape, material, surface finish, or accessory) in English only."
         )
 
     if request.current_text.strip() or request.previous_suggestions:
         constraints.append(
-            f"current_textやprevious_suggestionsの重複・言い換えを避け、互いに異なる観点の新しい細部を{LLM_OVERSAMPLE_COUNT}件提案する。"
+            f"既存表現や直前候補の重複・言い換えを避け、異なる観点の細部を{LLM_OVERSAMPLE_COUNT}件出す。"
             if is_ja
             else f"Do not repeat or paraphrase current_text or previous_suggestions; provide {LLM_OVERSAMPLE_COUNT} distinct facets."
         )
@@ -1212,9 +1217,9 @@ def build_suggestion_messages(request: PromptSuggestionRequest) -> list[dict[str
     target_lang = request.resolved_language()
     en_char_budget = min(request.max_phrase_length, 32)
     output_format = (
-        f"具体的な短い日本語表現{LLM_OVERSAMPLE_COUNT}件のJSON配列のみを返す（例示文字や「1.」「案1:」などの番号・ラベルは付けない、各{request.max_phrase_length}文字以内、前置き・説明不要）"
+        f"{LLM_OVERSAMPLE_COUNT}件の短い日本語文字列のみのJSON配列（各{request.max_phrase_length}文字以内、番号・説明不要）"
         if target_lang == "ja"
-        else f"Raw JSON array of exactly {LLM_OVERSAMPLE_COUNT} concise English strings (2-4 words, strictly <= {en_char_budget} chars each; no Japanese, no numbering, no labels like '1.' or 'option 1:', no preamble or markdown)"
+        else f"JSON array of {LLM_OVERSAMPLE_COUNT} concise English strings (2-4 words, <= {en_char_budget} chars each; no Japanese, numbering, or prose)"
     )
     user_payload: dict[str, Any] = {
         "field_kind": request.field_kind,
@@ -2077,7 +2082,7 @@ class LocalTransformersSuggesterConfig:
     device: str = "cuda"
     dtype: str = "bf16"
     quantization: str = "none"  # "none" | "4bit" | "8bit"
-    max_new_tokens: int = 128
+    max_new_tokens: int = 96
     temperature: float = 0.0
     local_files_only: bool = False
     cache_dir: str | None = None
@@ -2115,6 +2120,56 @@ def _resolve_local_hf_revision(
         )
     except Exception:
         return requested_revision
+
+
+def _has_complete_json_array(text: str) -> bool:
+    """Return True once `text` contains at least one complete top-level `[...]` JSON array."""
+    in_string = False
+    escape = False
+    depth = 0
+    saw_open = False
+    for ch in text:
+        if escape:
+            escape = False
+            continue
+        if in_string:
+            if ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "[":
+            depth += 1
+            saw_open = True
+        elif ch == "]" and depth > 0:
+            depth -= 1
+            if saw_open and depth == 0:
+                return True
+    return False
+
+
+def _build_json_array_stopping_criteria(tokenizer: Any, input_len: int) -> Any:
+    """Build a transformers StoppingCriteriaList that stops as soon as a JSON array closes."""
+    try:
+        from transformers import StoppingCriteria, StoppingCriteriaList  # type: ignore[import-not-found]
+    except Exception:
+        return None
+
+    class _JsonArrayStoppingCriteria(StoppingCriteria):
+        def __call__(self, input_ids: Any, scores: Any, **kwargs: Any) -> bool:
+            _ = scores, kwargs
+            if input_ids is None or input_ids.shape[0] == 0 or input_ids.shape[1] <= input_len:
+                return False
+            last_id = int(input_ids[0, -1])
+            last_piece = str(tokenizer.decode([last_id], skip_special_tokens=True))
+            if "]" not in last_piece:
+                return False
+            decoded = str(tokenizer.decode(input_ids[0, input_len:], skip_special_tokens=True))
+            return _has_complete_json_array(decoded)
+
+    return StoppingCriteriaList([_JsonArrayStoppingCriteria()])
 
 
 class LocalTransformersPromptSuggester:
@@ -2354,6 +2409,9 @@ class LocalTransformersPromptSuggester:
         }
         if self.config.temperature > 0.0:
             gen_kwargs["temperature"] = self.config.temperature
+        stopping_criteria = _build_json_array_stopping_criteria(tok, input_len)
+        if stopping_criteria is not None:
+            gen_kwargs["stopping_criteria"] = stopping_criteria
 
         use_cuda_events = self._is_cuda and torch.cuda.is_available()
         start_ev = torch.cuda.Event(enable_timing=True) if use_cuda_events else None
