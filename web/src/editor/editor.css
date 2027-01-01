@@ -563,10 +563,59 @@
 
 .editor-ref-thumb {
   max-width: 100%;
-  max-height: 110px;
+  max-height: 160px;
   width: auto;
   height: auto;
   display: block;
+}
+
+.editor-ref-dropzone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 18px 12px;
+  border-radius: 8px;
+  border: 1.5px dashed var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  text-align: center;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.editor-ref-dropzone:hover,
+.editor-ref-dropzone:focus-visible {
+  border-color: var(--accent);
+  background: #f8fbff;
+  color: var(--text);
+  outline: none;
+}
+
+.editor-ref-dropzone.is-dragover {
+  border-color: var(--accent);
+  background: #eff6ff;
+  color: var(--accent-hover);
+  box-shadow: inset 0 0 0 1px rgba(37, 99, 235, 0.2);
+}
+
+.editor-ref-dropzone-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.editor-ref-dropzone-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.editor-details-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 7px;
 }
 
 .editor-panel .is-hidden,

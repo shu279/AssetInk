@@ -1,1 +1,1 @@
-"""Server inference unit and integration tests."""
+"""Server-side inference unit test package."""

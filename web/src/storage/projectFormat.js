@@ -425,6 +425,11 @@ export function serializeProject(app, { savedAt = null } = {}) {
       ? app.autoPreview.intervalMs
       : 5000;
 
+  const generationStrength =
+    app.generationSettings && typeof app.generationSettings.getStrengthOverride === 'function'
+      ? app.generationSettings.getStrengthOverride()
+      : null;
+
   const project = {
     format: PROJECT_FORMAT,
     schema_version: PROJECT_SCHEMA_VERSION,
@@ -452,6 +457,7 @@ export function serializeProject(app, { savedAt = null } = {}) {
     settings: {
       manual_finish_scope: manualFinishScope === 'lasso' ? 'lasso' : 'whole',
       auto_preview_interval_ms: autoPreviewIntervalMs,
+      generation_strength: generationStrength,
       show_previews: Boolean(engine.showPreviews),
       show_semantic_overlay: Boolean(engine.showSemanticOverlay),
       brush: {
@@ -694,6 +700,23 @@ function validateSettingsObject(rawSettings) {
       );
     }
     out.autoPreviewIntervalMs = rawSettings.auto_preview_interval_ms;
+  }
+  if (rawSettings.generation_strength !== undefined) {
+    if (rawSettings.generation_strength === null) {
+      out.generationStrength = null;
+    } else if (
+      typeof rawSettings.generation_strength !== 'number' ||
+      !Number.isFinite(rawSettings.generation_strength) ||
+      rawSettings.generation_strength < 0.01 ||
+      rawSettings.generation_strength > 1.0
+    ) {
+      throw new ProjectValidationError(
+        'INVALID_SETTINGS',
+        'Generation strength (settings.generation_strength) is out of range (0.01–1.0).'
+      );
+    } else {
+      out.generationStrength = Math.round(rawSettings.generation_strength * 10000) / 10000;
+    }
   }
   if (rawSettings.show_previews !== undefined) {
     if (typeof rawSettings.show_previews !== 'boolean') {

@@ -47,12 +47,18 @@ function roundMs(value) {
 
 /**
  * Compute a deterministic fingerprint of generation settings relevant to `layer`.
- * Includes global/negative prompt, reference image hash, and ONLY materials present
- * on `layer.semanticMask` (so editing an unrelated material does not dirty other layers).
+ * Includes global/negative prompt, reference image hash, generation strength override,
+ * and ONLY materials present on `layer.semanticMask` (so editing an unrelated material
+ * does not dirty other layers).
  */
-export function computeLayerSettingsFingerprint(layer, paletteStore) {
+export function computeLayerSettingsFingerprint(layer, paletteStore, generationSettings = null) {
+  const strengthOverride =
+    generationSettings && generationSettings.strengthOverride !== undefined
+      ? generationSettings.strengthOverride
+      : null;
+
   if (!paletteStore) {
-    return 'no-palette';
+    return strengthOverride === null ? 'no-palette' : JSON.stringify({ gs: strengthOverride });
   }
 
   const ref = paletteStore.referenceImage;
@@ -92,6 +98,7 @@ export function computeLayerSettingsFingerprint(layer, paletteStore) {
     n: paletteStore.negativePrompt || '',
     r: refSig,
     m: matSigs,
+    gs: strengthOverride,
   });
 }
 
@@ -132,6 +139,7 @@ export class AutoPreviewScheduler {
     layerStore = null,
     paletteStore = null,
     connectionManager,
+    generationSettings = null,
     intervalMs = DEFAULT_INTERVAL_MS,
     nowMs = defaultNowMs,
     scheduleInterval = (fn, ms) => setInterval(fn, ms),
@@ -152,6 +160,11 @@ export class AutoPreviewScheduler {
     this._layerStore = layerStore || engine.layerStore;
     this._paletteStore = paletteStore || engine.paletteStore || this._layerStore.paletteStore || null;
     this._conn = connectionManager;
+    this._generationSettings =
+      generationSettings ||
+      (typeof connectionManager.getGenerationSettings === 'function'
+        ? connectionManager.getGenerationSettings()
+        : null);
     this.intervalMs = Math.max(10, Number(intervalMs) || DEFAULT_INTERVAL_MS);
     this._nowMs = nowMs;
     this._scheduleInterval = scheduleInterval;
@@ -197,10 +210,14 @@ export class AutoPreviewScheduler {
     }
   }
 
+  _computeFingerprint(layer) {
+    return computeLayerSettingsFingerprint(layer, this._paletteStore, this._generationSettings);
+  }
+
   _initExistingLayerTrackers() {
     const now = this._nowMs();
     for (const layer of this._layerStore.getLayers()) {
-      const fp = computeLayerSettingsFingerprint(layer, this._paletteStore);
+      const fp = this._computeFingerprint(layer);
       const tracker = this._createTracker(layer.id, {
         lastEditAtMs: layer.editRevision > 0 ? now : null,
         lastEditRevision: layer.editRevision,
@@ -229,7 +246,7 @@ export class AutoPreviewScheduler {
   _getOrCreateTracker(layer) {
     let tracker = this._layerTrackers.get(layer.id);
     if (!tracker) {
-      const fp = computeLayerSettingsFingerprint(layer, this._paletteStore);
+      const fp = this._computeFingerprint(layer);
       tracker = this._createTracker(layer.id, {
         lastEditAtMs: layer.editRevision > 0 ? this._nowMs() : null,
         lastEditRevision: layer.editRevision,
@@ -238,6 +255,34 @@ export class AutoPreviewScheduler {
       this._layerTrackers.set(layer.id, tracker);
     }
     return tracker;
+  }
+
+  /**
+   * Mark every currently loaded layer as clean/up-to-date so project loads never
+   * auto-trigger generation while later edits or strength changes still dispatch.
+   */
+  markLoadedClean() {
+    const validIds = new Set();
+    for (const layer of this._layerStore.getLayers()) {
+      validIds.add(layer.id);
+      const fp = this._computeFingerprint(layer);
+      const tracker = this._getOrCreateTracker(layer);
+      tracker.guardEpoch += 1;
+      tracker.inFlight = null;
+      tracker.needsLatestDispatch = false;
+      tracker.lastEditAtMs = null;
+      tracker.lastEditRevision = layer.editRevision;
+      tracker.lastSettingsFingerprint = fp;
+      tracker.lastCompletedKey = makeLayerVersionKey(layer.editRevision, fp);
+      tracker.lastFailedNonRetryableKey = null;
+      tracker.lastOutcome = null;
+    }
+    for (const existingId of Array.from(this._layerTrackers.keys())) {
+      if (!validIds.has(existingId)) {
+        this._layerTrackers.delete(existingId);
+      }
+    }
+    this._emitState();
   }
 
   _getDocumentEpoch() {
@@ -271,7 +316,7 @@ export class AutoPreviewScheduler {
             const now = this._nowMs();
             tracker.lastEditAtMs = now;
             tracker.lastEditRevision = layer.editRevision;
-            tracker.lastSettingsFingerprint = computeLayerSettingsFingerprint(layer, this._paletteStore);
+            tracker.lastSettingsFingerprint = this._computeFingerprint(layer);
             tracker.lastFailedNonRetryableKey = null;
             if (tracker.inFlight) {
               tracker.needsLatestDispatch = true;
@@ -286,10 +331,7 @@ export class AutoPreviewScheduler {
               if (layer) {
                 const tracker = this._getOrCreateTracker(layer);
                 tracker.lastEditRevision = layer.editRevision;
-                tracker.lastSettingsFingerprint = computeLayerSettingsFingerprint(
-                  layer,
-                  this._paletteStore
-                );
+                tracker.lastSettingsFingerprint = this._computeFingerprint(layer);
                 if (layer.editRevision > 0) {
                   tracker.lastEditAtMs = this._nowMs();
                 }
@@ -322,7 +364,7 @@ export class AutoPreviewScheduler {
           let anyChanged = false;
           for (const layer of this._layerStore.getLayers()) {
             const tracker = this._getOrCreateTracker(layer);
-            const nextFp = computeLayerSettingsFingerprint(layer, this._paletteStore);
+            const nextFp = this._computeFingerprint(layer);
             if (nextFp !== tracker.lastSettingsFingerprint) {
               tracker.lastSettingsFingerprint = nextFp;
               tracker.lastFailedNonRetryableKey = null;
@@ -336,6 +378,37 @@ export class AutoPreviewScheduler {
             }
           }
           if (anyChanged) {
+            this._emitState();
+          }
+        })
+      );
+    }
+
+    if (this._generationSettings && typeof this._generationSettings.subscribe === 'function') {
+      this._unsubs.push(
+        this._generationSettings.subscribe((_state, event) => {
+          if (this._destroyed) return;
+          if (event && event.strengthChanged === false) return;
+
+          let anyChanged = false;
+          const now = this._nowMs();
+          for (const layer of this._layerStore.getLayers()) {
+            const tracker = this._getOrCreateTracker(layer);
+            const nextFp = this._computeFingerprint(layer);
+            if (nextFp !== tracker.lastSettingsFingerprint) {
+              tracker.lastSettingsFingerprint = nextFp;
+              tracker.lastFailedNonRetryableKey = null;
+              if (layer.editRevision > 0) {
+                tracker.lastEditAtMs = now;
+                if (tracker.inFlight) {
+                  tracker.needsLatestDispatch = true;
+                }
+              }
+              anyChanged = true;
+            }
+          }
+          if (anyChanged || (event && event.strengthChanged)) {
+            this.settingsVersion += 1;
             this._emitState();
           }
         })
@@ -361,7 +434,7 @@ export class AutoPreviewScheduler {
           }
 
           // Treat the freshly committed state as already up-to-date until the next edit or setting change.
-          const fp = computeLayerSettingsFingerprint(layer, this._paletteStore);
+          const fp = this._computeFingerprint(layer);
           tracker.lastSettingsFingerprint = fp;
           tracker.lastEditRevision = Number.isInteger(editRevision) ? editRevision : layer.editRevision;
           tracker.lastCompletedKey = makeLayerVersionKey(tracker.lastEditRevision, fp);
@@ -392,7 +465,7 @@ export class AutoPreviewScheduler {
               // or explicit resume/manual trigger.
               const layer = this._layerStore.getLayer(tracker.layerId);
               if (layer) {
-                const fp = computeLayerSettingsFingerprint(layer, this._paletteStore);
+                const fp = this._computeFingerprint(layer);
                 tracker.lastCompletedKey = makeLayerVersionKey(layer.editRevision, fp);
               }
             }
@@ -530,7 +603,7 @@ export class AutoPreviewScheduler {
         continue;
       }
 
-      const fp = computeLayerSettingsFingerprint(layer, this._paletteStore);
+      const fp = this._computeFingerprint(layer);
       const currentKey = makeLayerVersionKey(layer.editRevision, fp);
 
       if (!forceLayers && tracker.lastCompletedKey === currentKey) {
@@ -603,6 +676,16 @@ export class AutoPreviewScheduler {
       payload.reference_image = apiInput.reference_image;
     }
 
+    if (
+      this._generationSettings &&
+      typeof this._generationSettings.buildRequestSettings === 'function'
+    ) {
+      const reqSettings = this._generationSettings.buildRequestSettings('preview');
+      if (reqSettings) {
+        payload.settings = reqSettings;
+      }
+    }
+
     let mockHeaders = null;
     if (this._mockOptionsProvider) {
       const extra = this._mockOptionsProvider({
@@ -673,7 +756,7 @@ export class AutoPreviewScheduler {
     if (layer.editRevision !== entry.editRevision) {
       return { ok: false, reason: 'stale_revision' };
     }
-    const latestFp = computeLayerSettingsFingerprint(layer, this._paletteStore);
+    const latestFp = this._computeFingerprint(layer);
     if (latestFp !== entry.settingsFingerprint) {
       return { ok: false, reason: 'stale_settings' };
     }
@@ -719,7 +802,7 @@ export class AutoPreviewScheduler {
       if (!layer || !layer.autoPreviewEnabled || layer.editRevision === 0) {
         return;
       }
-      const fp = computeLayerSettingsFingerprint(layer, this._paletteStore);
+      const fp = this._computeFingerprint(layer);
       const latestKey = makeLayerVersionKey(layer.editRevision, fp);
       if (
         currentTracker.needsLatestDispatch &&

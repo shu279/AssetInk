@@ -7,7 +7,7 @@
  *    while preserving pre-hide panel states, canvas pixels, zoom/pan, and undo history.
  * 2. `Shift+Tab` inspector toggle: hides/restores only the right studio inspector panels while
  *    keeping the top bar, left tool rail, and far-right studio icon strip visible.
- * 3. Studio Dock Tabs (`essentials` | `layers` | `ai` | `storage`): keeps every
+ * 3. Studio Dock Tabs (`essentials` | `layers` | `ai` | `reference` | `storage`): keeps every
  *    extension mount slot alive in the DOM while switching which studio panels are displayed.
  */
 
@@ -15,6 +15,7 @@ export const STUDIO_TABS = Object.freeze({
   ESSENTIALS: 'essentials',
   LAYERS: 'layers',
   AI: 'ai',
+  REFERENCE: 'reference',
   STORAGE: 'storage',
 });
 
@@ -22,6 +23,7 @@ const STUDIO_TAB_LABELS = Object.freeze({
   [STUDIO_TABS.ESSENTIALS]: 'Paint & Palette',
   [STUDIO_TABS.LAYERS]: 'Layers',
   [STUDIO_TABS.AI]: 'AI Generate & Server',
+  [STUDIO_TABS.REFERENCE]: 'Style Reference',
   [STUDIO_TABS.STORAGE]: 'Save & Export',
 });
 
