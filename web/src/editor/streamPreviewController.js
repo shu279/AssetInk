@@ -912,7 +912,7 @@ export class StreamPreviewController {
             }
           }
           this._emitState();
-          if (!paused && this._conn.isGeneratable()) {
+          if (!paused && this._running && this._conn.isGeneratable()) {
             if (this._mode === STREAM_PREVIEW_MODES.POLL_5S) {
               this.tick({ reason: 'resume' });
             } else {
@@ -1060,10 +1060,10 @@ export class StreamPreviewController {
             this._sessionFirstEditAtMs = now;
           }
           if (this._mode === STREAM_PREVIEW_MODES.POLL_5S) {
-            if (tracker.inFlight) {
+            if (this._running && tracker.inFlight) {
               tracker.needsLatestDispatch = true;
             }
-          } else {
+          } else if (this._running) {
             tracker.pendingDispatch = {
               phase: tracker.isStrokeActive
                 ? STREAM_PHASES.STROKE_STREAM
@@ -1175,6 +1175,12 @@ export class StreamPreviewController {
     this._running = false;
     this._stopPollTimer();
     this._clearThrottleTimer();
+    for (const tracker of this._layerTrackers.values()) {
+      tracker.pendingDispatch = null;
+      tracker.needsLatestDispatch = false;
+      tracker.expectedFinalRevision = null;
+      tracker.pendingPenUpAtMs = null;
+    }
     this._emitState();
     return true;
   }
@@ -1367,7 +1373,7 @@ export class StreamPreviewController {
 
     this._counters.ticks += 1;
 
-    const gate = this._checkGlobalDispatchGate();
+    const gate = this._checkGlobalDispatchGate({ allowWhenStopped: true });
     if (!gate.ok) {
       return { reason, dispatched: [], skipped: [{ reason: gate.reason }], promises: [] };
     }
@@ -1450,8 +1456,11 @@ export class StreamPreviewController {
     return { reason, dispatched, skipped, promises };
   }
 
-  _checkGlobalDispatchGate() {
+  _checkGlobalDispatchGate({ allowWhenStopped = false } = {}) {
     if (this._destroyed) return { ok: false, reason: 'destroyed' };
+    if (!allowWhenStopped && !this._running) {
+      return { ok: false, reason: 'stopped' };
+    }
     if (
       this._projectCoordinator &&
       typeof this._projectCoordinator.getState === 'function' &&
@@ -2090,7 +2099,7 @@ export class StreamPreviewController {
   _canRetryPenUpFinal(tracker, entry) {
     if (entry.phase !== STREAM_PHASES.PEN_UP_FINAL) return false;
     if (entry.finalRetryCount >= 1) return false;
-    if (this._destroyed || this._manualFinishActive) return false;
+    if (!this._running || this._destroyed || this._manualFinishActive) return false;
     if (this._conn.isAutoPreviewPaused() || !this._conn.isGeneratable()) return false;
 
     const projCtx = this._getProjectContext();
@@ -2170,7 +2179,7 @@ export class StreamPreviewController {
   }
 
   _afterSettleFollowUp(tracker, entry) {
-    if (this._destroyed) return;
+    if (this._destroyed || !this._running) return;
     if (this._mode === STREAM_PREVIEW_MODES.POLL_5S) {
       if (this._conn.isAutoPreviewPaused() || !this._conn.isGeneratable()) return;
       const currentTracker = this._layerTrackers.get(entry.layerId);

@@ -2197,10 +2197,127 @@ test('7. Live HTTP integration against real `python3 -B -m server.gpu_server --b
 });
 
 // =============================================================================
-// 6. Zero Japanese Strings Static Audit
+// 6. Lifecycle Gating: autoStart: false and stop() / start() in Modes B & C
 // =============================================================================
 
-test('8. web/src/editor/streamPreviewController.js contains 0 Japanese runtime strings', () => {
+test('8. autoStart: false and stop() strictly halt Modes B & C dispatches until start() resumes cleanly', async () => {
+  for (const mode of [STREAM_PREVIEW_MODES.LOW_LATENCY_SDXL, STREAM_PREVIEW_MODES.STREAM_DIFFUSION]) {
+    const clock = new VirtualClock(8000);
+    const harness = createStreamTestHarness({ clock, gpuLatencyBMs: 60, gpuLatencyCMs: 30, decodeLatencyMs: 5 });
+    await harness.connect();
+
+    const controller = new StreamPreviewController({
+      engine: harness.engine,
+      connectionManager: harness.connectionManager,
+      generationSettings: harness.generationSettings,
+      mode,
+      nowMs: () => clock.nowMs(),
+      scheduleInterval: (fn, ms) => clock.setInterval(fn, ms),
+      clearIntervalFn: (id) => clock.clearInterval(id),
+      scheduleTimeout: (fn, ms) => clock.setTimeout(fn, ms),
+      clearTimeoutFn: (id) => clock.clearTimeout(id),
+      decodePng: harness.decodePng,
+      autoStart: false,
+    });
+
+    try {
+      const layer = harness.layerStore.getActiveLayer();
+      assert.equal(controller.isRunning(), false);
+
+      // With autoStart: false -> strokes, revisions, pen-up, settings edits, and pause/resume send 0 dispatches
+      controller.notifyStrokeStart({ layerId: layer.id, tool: 'brush' });
+      layer.drawingCtx.fillStyle = '#8B5A2B';
+      layer.drawingCtx.fillRect(4, 4, 8, 8);
+      harness.layerStore.incrementEditRevision(layer.id);
+      const endWhileStopped = controller.notifyStrokeEnd({ layerId: layer.id, tool: 'brush' });
+      assert.equal(endWhileStopped.dispatched, false);
+      assert.equal(endWhileStopped.reason, 'stopped');
+
+      harness.paletteStore.setGlobalPrompt('prompt edit while stopped');
+      harness.connectionManager.setAutoPreviewPaused(true);
+      harness.connectionManager.setAutoPreviewPaused(false);
+      await clock.advanceBy(2000);
+      assert.equal(
+        harness.serverCalls.generate.length,
+        0,
+        `${mode}: autoStart:false must send 0 automatic dispatches`
+      );
+
+      // Explicit manual tick() still works when stopped (parity with AutoPreviewScheduler)
+      const manualTick = controller.tick({ reason: 'manual_probe' });
+      assert.equal(manualTick.dispatched.length, 1);
+      await clock.drainOneShotTasks(1000);
+      await controller.waitForIdle();
+      assert.equal(harness.serverCalls.generate.length, 1);
+
+      // start() resumes automatic continuous & pen-up dispatches cleanly
+      assert.equal(controller.start(), true);
+      assert.equal(controller.isRunning(), true);
+      controller.notifyStrokeStart({ layerId: layer.id, tool: 'brush' });
+      controller.commitStrokeEnd({
+        layerId: layer.id,
+        tool: 'brush',
+        draw: () => {
+          layer.drawingCtx.fillStyle = '#B0B8C1';
+          layer.drawingCtx.fillRect(14, 4, 8, 8);
+          harness.layerStore.incrementEditRevision(layer.id);
+        },
+      });
+      await clock.drainOneShotTasks(1000);
+      await controller.waitForIdle();
+      assert.equal(harness.serverCalls.generate.length, 2);
+      assert.equal(layer.previewRevision, layer.editRevision);
+
+      // stop() immediately halts subsequent strokes, settings changes, and resume events
+      assert.equal(controller.stop(), true);
+      assert.equal(controller.isRunning(), false);
+      controller.notifyStrokeStart({ layerId: layer.id, tool: 'brush' });
+      layer.drawingCtx.fillStyle = '#FFFFFF';
+      layer.drawingCtx.fillRect(24, 4, 4, 4);
+      harness.layerStore.incrementEditRevision(layer.id);
+      const endAfterStop = controller.notifyStrokeEnd({ layerId: layer.id, tool: 'brush' });
+      assert.equal(endAfterStop.dispatched, false);
+      assert.equal(endAfterStop.reason, 'stopped');
+
+      harness.paletteStore.setGlobalPrompt('second prompt edit after stop');
+      harness.connectionManager.setAutoPreviewPaused(true);
+      harness.connectionManager.setAutoPreviewPaused(false);
+      await clock.advanceBy(5000);
+      assert.equal(
+        harness.serverCalls.generate.length,
+        2,
+        `${mode}: stop() must strictly halt all automatic dispatches`
+      );
+
+      // start() again resumes cleanly on next edit
+      assert.equal(controller.start(), true);
+      controller.notifyStrokeStart({ layerId: layer.id, tool: 'brush' });
+      controller.commitStrokeEnd({
+        layerId: layer.id,
+        tool: 'brush',
+        draw: () => {
+          layer.drawingCtx.fillStyle = '#10B981';
+          layer.drawingCtx.fillRect(30, 4, 6, 6);
+          harness.layerStore.incrementEditRevision(layer.id);
+        },
+      });
+      await clock.drainOneShotTasks(1000);
+      await controller.waitForIdle();
+      assert.equal(harness.serverCalls.generate.length, 3);
+      assert.equal(layer.previewRevision, layer.editRevision);
+      assert.equal(controller.getMetricsSnapshot().summary.final_frame_missing_count, 0);
+    } finally {
+      controller.destroy();
+      harness.cleanup();
+    }
+  }
+});
+
+// =============================================================================
+// 7. Zero Japanese Strings Static Audit
+// =============================================================================
+
+test('9. web/src/editor/streamPreviewController.js contains 0 Japanese runtime strings', () => {
   const src = fs.readFileSync(CONTROLLER_SOURCE_PATH, 'utf8');
   const jpPattern = /[\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]/g;
   const matches = src.match(jpPattern);
