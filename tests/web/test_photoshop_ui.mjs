@@ -1035,6 +1035,30 @@ test('Final Render selects a supported output size without resizing the project 
   });
 });
 
+test('Rasterize explains the whole-layer action on disabled hover and keyboard focus', async () => {
+  await withMockStudioApp({}, async ({ app, doc, win }) => {
+    const button = doc.getElementById('btn-rasterize');
+    const checkTooltip = () => {
+      assert.ok(app.tooltip.isVisible());
+      assert.equal(doc.getElementById('ui-tooltip-title').textContent, 'Rasterize');
+      const text = doc.getElementById('ui-tooltip-desc').textContent;
+      assert.match(text, /preview.*entire active layer.*editable pixels/i);
+      assert.equal(button.getAttribute('aria-description'), text);
+    };
+    assert.equal(button.disabled, true);
+    button.dispatchEvent({ type: 'pointerover', target: button, bubbles: true });
+    checkTooltip();
+    win.dispatchKeyDown({ key: 'Escape' });
+    assert.equal(app.tooltip.isVisible(), false);
+
+    const layer = app.layerStore.getActiveLayer();
+    app.engine.applyLayerPreview(layer.id, layer.editRevision, layer.drawingCanvas, { requestId: 'tip' });
+    assert.equal(button.disabled, false);
+    button.focus();
+    checkTooltip();
+  });
+});
+
 test('Rasterize ignores intermediate frames and previews from an earlier prompt', async () => {
   await withMockStudioApp({}, async ({ app, doc }) => {
     const button = doc.getElementById('btn-rasterize');
@@ -1065,7 +1089,10 @@ test('Rasterize commits the visible, current preview of the active layer in one 
     const { engine, layerStore, history } = app;
     const button = doc.getElementById('btn-rasterize');
     assert.ok(button?.closest('.topbar'));
-    assert.match(readText(INDEX_HTML_PATH), /<button\b[^>]*\bid="btn-rasterize"[^>]*>\s*Rasterize\s*<\/button>/);
+    assert.ok(button.classList.contains('btn-icon'));
+    assert.equal(button.getAttribute('aria-label'), 'Rasterize');
+    assert.equal(button.querySelector('svg').getAttribute('aria-hidden'), 'true');
+    assert.equal(button.textContent.trim(), '');
     assert.equal(button.disabled, true);
 
     const layer = layerStore.getActiveLayer();
