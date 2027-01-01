@@ -993,6 +993,8 @@ test('7. #16 引き継ぎ用の単調時計計測ログ（request_id / layer_id 
     assertEqual(rec.send_to_display_ms, 345, 'send_to_display_ms excludes 5s interval wait');
     assertEqual(rec.edit_to_display_ms, 4345, 'edit_to_display_ms includes 5s interval wait');
     assertEqual(rec.server_timings.gpu_ms, 290.0, 'server gpu_ms recorded separately');
+    assertEqual(rec.server_is_test, true, 'mock origin recorded with request');
+    assertEqual(snap.summary.server_gpu_ms.count, 0, 'mock timing excluded from GPU stats');
     assertEqual(snap.summary.send_to_display_ms.median, 345, 'summary send_to_display median');
     assertEqual(snap.summary.edit_to_display_ms.median, 4345, 'summary edit_to_display median');
 
@@ -1000,10 +1002,12 @@ test('7. #16 引き継ぎ用の単調時計計測ログ（request_id / layer_id 
     assert(md.includes(rec.request_id), 'Markdown report includes request_id');
     assert(md.includes('layer_01'), 'Markdown report includes layer_id');
     assert(md.includes('345.0'), 'Markdown report includes send_to_display_ms');
+    assert(md.includes('テスト') && !md.includes('290.0'), 'Markdown identifies simulated timing');
 
     // UI panel telemetry box updated cleanly
     const logText = h.generationSlot.querySelector('#editor-metrics-log').textContent;
     assert(logText.includes(rec.request_id), 'UI metrics log shows request_id');
+    assert(logText.includes('テスト処理') && !logText.includes('gpu='), 'test timing is labelled');
   } finally {
     h.cleanup();
   }
