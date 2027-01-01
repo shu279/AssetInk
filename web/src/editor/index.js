@@ -4,8 +4,15 @@
  */
 
 import { ConnectionManager } from './connectionManager.js';
-import { GenerationSettingsStore } from './generationSettingsStore.js';
+import {
+  GenerationSettingsStore,
+  DEFAULT_PREVIEW_MODE,
+} from './generationSettingsStore.js';
 import { AutoPreviewScheduler } from './autoPreviewScheduler.js';
+import {
+  StreamPreviewController,
+  STREAM_PREVIEW_MODES,
+} from './streamPreviewController.js';
 import { LassoTool, mountLassoToolButton } from './lassoTool.js';
 import { ManualFinishController } from './manualFinishController.js';
 import { mountStudio } from './studioSession.js';
@@ -23,6 +30,10 @@ export {
   FALLBACK_MODE_CONFIG,
   HARD_STRENGTH_MIN,
   HARD_STRENGTH_MAX,
+  VALID_INTERIOR_ALPHA_MODES,
+  DEFAULT_INTERIOR_ALPHA_MODE,
+  VALID_PREVIEW_MODES,
+  DEFAULT_PREVIEW_MODE,
 } from './generationSettingsStore.js';
 export {
   AutoPreviewScheduler,
@@ -31,6 +42,14 @@ export {
   computePercentile,
   summarizeTimingSeries,
 } from './autoPreviewScheduler.js';
+export {
+  StreamPreviewController,
+  STREAM_PREVIEW_MODES,
+  STREAM_CONDITION_ALIASES,
+  STREAM_PHASES,
+  normalizePreviewMode,
+  evaluateStreamDiffusionCompatibility,
+} from './streamPreviewController.js';
 export {
   LassoTool,
   SELECTION_MODES,
@@ -210,11 +229,17 @@ export function initEditorConnection(app, options = {}) {
     options.generationSettings || new GenerationSettingsStore();
 
   const manager = new ConnectionManager({
+    ...options,
     engine: app.engine,
     layerStore: app.layerStore,
     generationSettings,
-    ...options,
   });
+
+  const autoStartEnabled = options.autoStartAutoPreview !== false;
+  const initialPreviewMode =
+    typeof generationSettings.getPreviewMode === 'function'
+      ? generationSettings.getPreviewMode()
+      : DEFAULT_PREVIEW_MODE;
 
   const autoPreview = new AutoPreviewScheduler({
     engine: app.engine,
@@ -223,7 +248,11 @@ export function initEditorConnection(app, options = {}) {
     connectionManager: manager,
     generationSettings,
     intervalMs: options.autoPreviewIntervalMs,
-    autoStart: options.autoStartAutoPreview !== false,
+    ...(options.nowMs ? { nowMs: options.nowMs } : {}),
+    ...(options.scheduleInterval ? { scheduleInterval: options.scheduleInterval } : {}),
+    ...(options.clearIntervalFn ? { clearIntervalFn: options.clearIntervalFn } : {}),
+    ...(options.decodePng ? { decodePng: options.decodePng } : {}),
+    autoStart: autoStartEnabled && initialPreviewMode === DEFAULT_PREVIEW_MODE,
   });
 
   const lassoTool = new LassoTool({
@@ -241,6 +270,100 @@ export function initEditorConnection(app, options = {}) {
     lassoTool,
   });
 
+  const streamPreview = new StreamPreviewController({
+    engine: app.engine,
+    layerStore: app.layerStore,
+    paletteStore,
+    connectionManager: manager,
+    generationSettings,
+    manualFinishController: manualFinish,
+    projectSessionCoordinator: options.projectSessionCoordinator || null,
+    getProjectContext: () => {
+      const ps = options.projectSessionCoordinator || app.projectSession || null;
+      if (!ps) {
+        return { projectId: null, projectSwitchEpoch: 0, view: 'editor' };
+      }
+      return {
+        projectId: ps.activeProjectId ?? null,
+        projectSwitchEpoch: Number.isInteger(ps.projectSwitchEpoch) ? ps.projectSwitchEpoch : 0,
+        view: ps.view || 'editor',
+      };
+    },
+    mode: initialPreviewMode,
+    pollIntervalMs: options.autoPreviewIntervalMs,
+    ...(options.nowMs ? { nowMs: options.nowMs } : {}),
+    ...(options.scheduleInterval ? { scheduleInterval: options.scheduleInterval } : {}),
+    ...(options.clearIntervalFn ? { clearIntervalFn: options.clearIntervalFn } : {}),
+    ...(options.scheduleTimeout ? { scheduleTimeout: options.scheduleTimeout } : {}),
+    ...(options.clearTimeoutFn ? { clearTimeoutFn: options.clearTimeoutFn } : {}),
+    ...(options.decodePng ? { decodePng: options.decodePng } : {}),
+    ...(options.streamPreviewOptions || {}),
+    autoStart: false,
+  });
+
+  const initialDispatchOnResume = Boolean(autoPreview._dispatchOnResume);
+  const initialDispatchCoalesced = Boolean(autoPreview._dispatchCoalescedOnSettle);
+  let resumeAutoPreviewOnPollMode = autoStartEnabled;
+  let destroyed = false;
+
+  function cancelAutoPreviewPendingGuards() {
+    if (!autoPreview || !autoPreview._layerTrackers) return;
+    for (const tracker of autoPreview._layerTrackers.values()) {
+      tracker.guardEpoch += 1;
+      tracker.needsLatestDispatch = false;
+    }
+  }
+
+  function syncPreviewMode(nextMode) {
+    if (destroyed) return;
+    const mode = nextMode || DEFAULT_PREVIEW_MODE;
+    if (mode === DEFAULT_PREVIEW_MODE) {
+      streamPreview.stop();
+      streamPreview.setMode(STREAM_PREVIEW_MODES.POLL_5S);
+      autoPreview._dispatchOnResume = initialDispatchOnResume;
+      autoPreview._dispatchCoalescedOnSettle = initialDispatchCoalesced;
+      if (resumeAutoPreviewOnPollMode && !autoPreview.isRunning()) {
+        autoPreview.start();
+      }
+      return;
+    }
+
+    if (autoPreview.isRunning()) {
+      resumeAutoPreviewOnPollMode = true;
+    }
+    autoPreview.stop();
+    autoPreview._dispatchOnResume = false;
+    autoPreview._dispatchCoalescedOnSettle = false;
+    cancelAutoPreviewPendingGuards();
+
+    streamPreview.setMode(mode);
+    streamPreview.start();
+  }
+
+  if (initialPreviewMode !== DEFAULT_PREVIEW_MODE) {
+    syncPreviewMode(initialPreviewMode);
+  }
+
+  let lastSyncedPreviewMode = initialPreviewMode;
+  const unsubPreviewMode =
+    typeof generationSettings.subscribe === 'function'
+      ? generationSettings.subscribe((state, event) => {
+          if (destroyed) return;
+          const nextMode =
+            state && typeof state.previewMode === 'string'
+              ? state.previewMode
+              : DEFAULT_PREVIEW_MODE;
+          if (event && event.previewModeChanged === false && nextMode === lastSyncedPreviewMode) {
+            return;
+          }
+          if (nextMode === lastSyncedPreviewMode) {
+            return;
+          }
+          lastSyncedPreviewMode = nextMode;
+          syncPreviewMode(nextMode);
+        })
+      : () => {};
+
   const lassoButton = mountLassoToolButton({
     app,
     lassoTool,
@@ -251,6 +374,7 @@ export function initEditorConnection(app, options = {}) {
     app,
     manager,
     autoPreview,
+    streamPreview,
     lassoTool,
     manualFinish,
     paletteStore,
@@ -263,12 +387,27 @@ export function initEditorConnection(app, options = {}) {
     app.setStudioTab?.('ai', { openSidebar: true, toggleIfSame: false, reason: 'ai-bookmark' });
   }
 
+  const activePreviewForStudio = {
+    tick(opts) {
+      const activeMode =
+        typeof generationSettings.getPreviewMode === 'function'
+          ? generationSettings.getPreviewMode()
+          : DEFAULT_PREVIEW_MODE;
+      if (activeMode !== DEFAULT_PREVIEW_MODE) {
+        return streamPreview.tick(opts);
+      }
+      return autoPreview.tick(opts);
+    },
+  };
+
   const unmountStudio = mountStudio({
-    panel: panels.panelEl, manager, autoPreview, layerStore: app.layerStore,
+    panel: panels.panelEl,
+    manager,
+    autoPreview: activePreviewForStudio,
+    layerStore: app.layerStore,
   });
 
   const studioBridge = createStudioSessionBridge({ panelEl: panels.panelEl });
-  let destroyed = false;
 
   /**
    * Cancel active/queued preview and finish requests belonging to the current project
@@ -339,6 +478,9 @@ export function initEditorConnection(app, options = {}) {
     if (autoPreview && typeof autoPreview.markLoadedClean === 'function') {
       autoPreview.markLoadedClean();
     }
+    if (streamPreview && typeof streamPreview.markLoadedClean === 'function') {
+      streamPreview.markLoadedClean();
+    }
 
     return {
       ok: true,
@@ -350,6 +492,7 @@ export function initEditorConnection(app, options = {}) {
     manager,
     generationSettings,
     autoPreview,
+    streamPreview,
     lassoTool,
     manualFinish,
     lassoButton,
@@ -357,14 +500,20 @@ export function initEditorConnection(app, options = {}) {
     studioBridge,
     cancelPendingRequests,
     resetForProjectSwitch,
+    stop() {
+      autoPreview.stop();
+      streamPreview.stop();
+    },
     destroy() {
       if (destroyed) return;
       destroyed = true;
+      unsubPreviewMode();
       studioBridge.destroy();
       unmountStudio();
       manualFinish.destroy();
       lassoButton.destroy();
       lassoTool.destroy();
+      streamPreview.destroy();
       autoPreview.destroy();
       panels.destroy();
       manager.destroy();
@@ -375,6 +524,7 @@ export function initEditorConnection(app, options = {}) {
   app.connectionManager = manager;
   app.generationSettings = generationSettings;
   app.autoPreview = autoPreview;
+  app.streamPreview = streamPreview;
   app.lassoTool = lassoTool;
   app.manualFinish = manualFinish;
   app.editor = handle;
