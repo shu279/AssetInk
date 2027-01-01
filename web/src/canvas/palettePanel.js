@@ -545,18 +545,12 @@ export function createPalettePanel(
   hueRow.appendChild(hueLabel);
   hueRow.appendChild(hueSlider);
 
-  const colorInfoRow = doc.createElement('div');
-  colorInfoRow.className = 'hsv-info-row';
+  // The trailing + opens the native picker when the current color is already saved.
   const colorChip = doc.createElement('input');
   colorChip.type = 'color';
   colorChip.id = 'input-material-color';
-  colorChip.className = 'hsv-color-chip';
+  colorChip.hidden = true;
   colorChip.setAttribute('aria-label', 'Object color');
-  const hsvReadout = doc.createElement('code');
-  hsvReadout.id = 'hsv-hex-readout';
-  hsvReadout.textContent = '#8B5A2B';
-  colorInfoRow.appendChild(colorChip);
-  colorInfoRow.appendChild(hsvReadout);
 
   const addSwatchBtn = doc.createElement('button');
   addSwatchBtn.type = 'button';
@@ -576,7 +570,7 @@ export function createPalettePanel(
 
   pickerBlock.appendChild(svWrap);
   pickerBlock.appendChild(hueRow);
-  pickerBlock.appendChild(colorInfoRow);
+  pickerBlock.appendChild(colorChip);
   pickerBlock.appendChild(matSwatches);
 
   const opacity = createBrushControl(doc, {
@@ -1363,7 +1357,6 @@ export function createPalettePanel(
     if (!pendingAddFromPicker && colorChip.value.toUpperCase() !== active.color) {
       colorChip.value = active.color;
     }
-    hsvReadout.textContent = active.color;
     addSwatchBtn.disabled = false;
     drawSvCanvas();
 
