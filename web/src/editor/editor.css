@@ -536,14 +536,6 @@
   flex-shrink: 0;
 }
 
-.editor-lasso-clear-btn {
-  width: 30px;
-  min-width: 30px;
-  min-height: 26px;
-  padding: 2px;
-  flex-shrink: 0;
-}
-
 .editor-scope-row {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -653,12 +645,6 @@
     padding-top: 5px;
     gap: 4px;
   }
-
-  .editor-lasso-clear-btn {
-    width: 28px;
-    min-width: 28px;
-    min-height: 24px;
-  }
 }
 
 @media (max-width: 900px) {
@@ -673,10 +659,6 @@
     min-height: 28px;
     min-width: 26px;
     padding: 2px;
-  }
-
-  .editor-lasso-clear-btn {
-    width: 28px;
   }
 }
 

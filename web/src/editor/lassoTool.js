@@ -261,7 +261,6 @@ export class LassoTool {
     this._overlayId = overlayId;
     this._createCanvas = createCanvas;
     this._decodePng = decodePng;
-    this._root = root;
     this._doc = (root && (root.ownerDocument || root)) || (typeof document !== 'undefined' ? document : null);
 
     this.active = false;
@@ -300,14 +299,6 @@ export class LassoTool {
     this._onWindowBlur = () => this._interruptTrace('window-blur');
     this._onKeyDown = (e) => this._handleKeyDown(e);
     this._onKeyUp = (e) => this._handleKeyUp(e);
-    this._onToolRailClick = (e) => {
-      if (!this.active) return;
-      const target = e.target && typeof e.target.closest === 'function' ? e.target.closest('.tool-btn[data-tool]') : null;
-      if (target) {
-        this.deactivate();
-      }
-    };
-
     const vp = this._engine.viewportElement;
     // Capture phase on viewportElement runs strictly BEFORE displayCanvas target listeners!
     vp.addEventListener('pointerdown', this._onPointerDown, true);
@@ -321,10 +312,6 @@ export class LassoTool {
       window.addEventListener('blur', this._onWindowBlur);
       window.addEventListener('keydown', this._onKeyDown);
       window.addEventListener('keyup', this._onKeyUp);
-    }
-
-    if (this._root && typeof this._root.addEventListener === 'function') {
-      this._root.addEventListener('click', this._onToolRailClick, true);
     }
 
     this._unsubEngine = this._engine.on('state', (st) => {
@@ -1137,9 +1124,6 @@ export class LassoTool {
       window.removeEventListener('keydown', this._onKeyDown);
       window.removeEventListener('keyup', this._onKeyUp);
     }
-    if (this._root && typeof this._root.removeEventListener === 'function') {
-      this._root.removeEventListener('click', this._onToolRailClick, true);
-    }
     if (this._unsubEngine) this._unsubEngine();
     if (this._unsubLayers) this._unsubLayers();
     this._engine.setOverlayRenderer(this._overlayId, null);
@@ -1148,7 +1132,7 @@ export class LassoTool {
 }
 
 /**
- * Mount the Rectangular Marquee (`M`), Freehand Lasso (`L`), and Delete Selection buttons
+ * Mount the Rectangular Marquee (`M`) and Freehand Lasso (`L`) buttons
  * into the `toolRail` extension slot.
  */
 export function mountLassoToolButton({ app, lassoTool, root = document }) {
@@ -1223,45 +1207,8 @@ export function mountLassoToolButton({ app, lassoTool, root = document }) {
   svg.appendChild(path);
   btnLasso.appendChild(svg);
 
-  const btnDelete = doc.createElement('button');
-  btnDelete.id = 'btn-lasso-delete';
-  btnDelete.className = 'btn btn-icon btn-xs btn-subtle editor-lasso-clear-btn';
-  btnDelete.type = 'button';
-  btnDelete.disabled = true;
-  setTooltipAttrs(btnDelete, {
-    title: 'Delete Selection',
-    desc: 'Erase pixels inside the active selection to transparent',
-    disabledDesc: 'No active selection to delete',
-    shortcut: 'Del / ⌫',
-    placement: 'right',
-  });
-
-  const delSvg = doc.createElementNS(svgNS, 'svg');
-  delSvg.setAttribute('viewBox', '0 0 24 24');
-  delSvg.setAttribute('width', '14');
-  delSvg.setAttribute('height', '14');
-  delSvg.setAttribute('fill', 'none');
-  delSvg.setAttribute('stroke', 'currentColor');
-  delSvg.setAttribute('stroke-width', '1.9');
-  delSvg.setAttribute('stroke-linecap', 'round');
-  delSvg.setAttribute('stroke-linejoin', 'round');
-  delSvg.setAttribute('aria-hidden', 'true');
-  for (const d of [
-    'M3 6h18',
-    'M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6',
-    'M10 11v6',
-    'M14 11v6',
-    'M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2',
-  ]) {
-    const p = doc.createElementNS(svgNS, 'path');
-    p.setAttribute('d', d);
-    delSvg.appendChild(p);
-  }
-  btnDelete.appendChild(delSvg);
-
   wrap.appendChild(btnRect);
   wrap.appendChild(btnLasso);
-  wrap.appendChild(btnDelete);
 
   btnRect.addEventListener('click', () => {
     lassoTool.toggle(SELECTION_MODES.RECT);
@@ -1269,13 +1216,6 @@ export function mountLassoToolButton({ app, lassoTool, root = document }) {
 
   btnLasso.addEventListener('click', () => {
     lassoTool.toggle(SELECTION_MODES.LASSO);
-  });
-
-  btnDelete.addEventListener('click', () => {
-    const targetEngine = (app && app.engine) || lassoTool._engine;
-    if (targetEngine && typeof targetEngine.deleteSelectionPixels === 'function') {
-      targetEngine.deleteSelectionPixels(lassoTool.getRegionMaskCanvas());
-    }
   });
 
   function syncRailHighlight(st) {
@@ -1286,7 +1226,6 @@ export function mountLassoToolButton({ app, lassoTool, root = document }) {
     btnRect.setAttribute('aria-pressed', String(isRectActive));
     btnLasso.classList.toggle('is-active', isLassoActive);
     btnLasso.setAttribute('aria-pressed', String(isLassoActive));
-    btnDelete.disabled = !st.hasSelection;
 
     if (root && typeof root.querySelectorAll === 'function') {
       const coreButtons = root.querySelectorAll('.tool-btn[data-tool]');
@@ -1321,7 +1260,6 @@ export function mountLassoToolButton({ app, lassoTool, root = document }) {
     element: wrap,
     btnRect,
     btnLasso,
-    btnDelete,
     destroy() {
       unsub();
       if (unsubEngineState) unsubEngineState();
