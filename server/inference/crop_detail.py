@@ -50,6 +50,7 @@ import array
 from dataclasses import dataclass
 import inspect
 import math
+import operator
 import threading
 import time
 from typing import Any, Callable, Sequence
@@ -68,6 +69,7 @@ from server.inference.base import JobCancelledError
 from server.png_codec import RgbaImage
 
 _NONZERO_TO_FF = b"\x00" + b"\xff" * 255
+_INV255_TABLE = tuple(i * (1.0 / 255.0) for i in range(256))
 VALID_RESAMPLE_MODES = ("auto", "lanczos", "bicubic", "bilinear", "stdlib")
 
 
@@ -231,9 +233,18 @@ def _intersect_mask_bytes_stdlib(
     if n == 0:
         return b""
 
-    # Fast exact path when b is binary (only 0x00 and 0xff — the common AssetInk mask case)
-    a_nz = a.translate(_NONZERO_TO_FF)
+    # Fast exact paths for all-0x00 or all-0xff masks (common in sparse/full-canvas masks)
+    if b"\x00" not in b:
+        return a
+    if b"\x00" not in a:
+        return b
     b_nz = b.translate(_NONZERO_TO_FF)
+    if b"\xff" not in b_nz:
+        return b"\x00" * n
+    a_nz = a.translate(_NONZERO_TO_FF)
+    if b"\xff" not in a_nz:
+        return b"\x00" * n
+
     active_i = int.from_bytes(a_nz, "little") & int.from_bytes(b_nz, "little")
     if active_i == 0:
         return b"\x00" * n
@@ -265,7 +276,13 @@ def _intersect_mask_bytes(mask_a: bytes, mask_b: bytes, *, use_numpy: bool = Tru
     return _intersect_mask_bytes_stdlib(mask_a, mask_b)
 
 
-def _zero_where_alpha_zero(mask: bytes, rgba_pixels: bytes, *, use_numpy: bool = True) -> bytes:
+def _zero_where_alpha_zero(
+    mask: bytes,
+    rgba_pixels: bytes | bytearray | memoryview,
+    *,
+    use_numpy: bool = True,
+    _alpha_nz_cache: bytes | None = None,
+) -> bytes:
     n = len(mask)
     if len(rgba_pixels) != n * 4:
         raise ValueError("RGBA pixel buffer size does not match mask size")
@@ -276,7 +293,15 @@ def _zero_where_alpha_zero(mask: bytes, rgba_pixels: bytes, *, use_numpy: bool =
         a = _NP.frombuffer(rgba_pixels, dtype=_NP.uint8).reshape(n, 4)[:, 3]
         return _NP.where(a > 0, m, _NP.uint8(0)).tobytes()
     m_bytes = _as_bytes(mask)
-    alpha_nz = rgba_pixels[3::4].translate(_NONZERO_TO_FF)
+    alpha_nz = (
+        _alpha_nz_cache
+        if _alpha_nz_cache is not None
+        else _as_bytes(rgba_pixels[3::4]).translate(_NONZERO_TO_FF)
+    )
+    if b"\x00" not in alpha_nz:
+        return m_bytes
+    if b"\xff" not in alpha_nz:
+        return b"\x00" * n
     return (int.from_bytes(m_bytes, "little") & int.from_bytes(alpha_nz, "little")).to_bytes(
         n, "little"
     )
@@ -322,15 +347,12 @@ def _extract_connected_components(
     if use_numpy and _NP is not None:
         grid = _NP.frombuffer(eff_nz, dtype=_NP.uint8).reshape(height, width) > 0
         active_ys = _NP.flatnonzero(grid.any(axis=1))
-        for y_np in active_ys:
+        padded_grid = _NP.zeros((len(active_ys), width + 2), dtype=_NP.bool_)
+        padded_grid[:, 1 : width + 1] = grid[active_ys]
+        diffs = padded_grid[:, 1:] != padded_grid[:, :-1]
+        for idx_y, y_np in enumerate(active_ys):
             y = int(y_np)
-            row = grid[y]
-            # Pad with False on both ends to locate all 0->1 and 1->0 transitions
-            padded = _NP.empty(width + 2, dtype=_NP.bool_)
-            padded[0] = False
-            padded[1 : width + 1] = row
-            padded[width + 1] = False
-            transitions = _NP.flatnonzero(padded[1:] != padded[:-1])
+            transitions = _NP.flatnonzero(diffs[idx_y])
             runs_y: list[tuple[int, int, int]] = []
             for idx in range(0, len(transitions), 2):
                 x0 = int(transitions[idx])
@@ -340,24 +362,28 @@ def _extract_connected_components(
                 runs_y.append((x0, x1, rid))
             row_runs[y] = runs_y
     else:
-        zero_row = b"\x00" * width
-        row_off = 0
-        for y in range(height):
-            row = eff_nz[row_off : row_off + width]
-            row_off += width
-            if row == zero_row:
-                continue
+        pos = eff_nz.find(255, 0)
+        while pos != -1:
+            y = pos // width
+            row_start = y * width
+            row_end = row_start + width
             runs_y = []
-            pos = row.find(255, 0)
             while pos != -1:
-                end = row.find(0, pos + 1)
+                x0 = pos - row_start
+                end = eff_nz.find(0, pos + 1, row_end)
                 if end == -1:
-                    end = width
+                    x1 = width
+                    rid = len(all_runs)
+                    all_runs.append((y, x0, x1))
+                    runs_y.append((x0, x1, rid))
+                    break
+                x1 = end - row_start
                 rid = len(all_runs)
-                all_runs.append((y, pos, end))
-                runs_y.append((pos, end, rid))
-                pos = -1 if end >= width else row.find(255, end + 1)
+                all_runs.append((y, x0, x1))
+                runs_y.append((x0, x1, rid))
+                pos = eff_nz.find(255, end + 1, row_end)
             row_runs[y] = runs_y
+            pos = eff_nz.find(255, row_end)
 
     if not all_runs:
         return []
@@ -632,6 +658,7 @@ def plan_material_crop_rois(
     min_upscale_factor: float = 1.10,
     include_skipped: bool = False,
     use_numpy: bool = True,
+    _alpha_nz_cache: bytes | None = None,
 ) -> list[CropRoiPlan]:
     """Plan small-region crop ROIs for a single material mask.
 
@@ -674,7 +701,9 @@ def plan_material_crop_rois(
     if region_mask_weights is not None:
         eff_mask = _intersect_mask_bytes(eff_mask, region_mask_weights, use_numpy=use_numpy)
     if alpha_pixels is not None:
-        eff_mask = _zero_where_alpha_zero(eff_mask, alpha_pixels, use_numpy=use_numpy)
+        eff_mask = _zero_where_alpha_zero(
+            eff_mask, alpha_pixels, use_numpy=use_numpy, _alpha_nz_cache=_alpha_nz_cache
+        )
 
     components = _extract_connected_components(
         eff_mask, width, height, connectivity=8, use_numpy=use_numpy
@@ -831,18 +860,10 @@ def _resample_plane_1d_h_stdlib(
         return rows
     if dst_w > src_w:
         tbl = _build_1d_bilinear_table(src_w, dst_w)
-        out_rows: list[bytes] = []
-        for row in rows:
-            buf = bytearray(dst_w)
-            for dx, (i0, i1, w0, w1) in enumerate(tbl):
-                if w1 == 0:
-                    buf[dx] = row[i0]
-                elif w0 == 0:
-                    buf[dx] = row[i1]
-                else:
-                    buf[dx] = (row[i0] * w0 + row[i1] * w1 + 128) >> 8
-            out_rows.append(bytes(buf))
-        return out_rows
+        return [
+            bytes([(row[i0] * w0 + row[i1] * w1 + 128) >> 8 for i0, i1, w0, w1 in tbl])
+            for row in rows
+        ]
 
     area_tbl = _build_1d_area_table(src_w, dst_w)
     out_rows = []
@@ -1076,20 +1097,66 @@ def _resample_float_plane_1d_h_stdlib(
         tbl = _build_1d_bilinear_table(src_w, dst_w)
         inv256 = 1.0 / 256.0
         ftbl = [(i0, i1, w0 * inv256, w1 * inv256) for i0, i1, w0, w1 in tbl]
-        out_rows: list[list[float]] = []
-        for row in rows:
-            out_rows.append(
-                [
-                    row[i0] if w1 == 0.0 else (row[i1] if w0 == 0.0 else row[i0] * w0 + row[i1] * w1)
-                    for i0, i1, w0, w1 in ftbl
-                ]
-            )
-        return out_rows
+        return [
+            [row[i0] * w0 + row[i1] * w1 for i0, i1, w0, w1 in ftbl]
+            for row in rows
+        ]
 
     area_tbl = _build_1d_area_table(src_w, dst_w)
-    out_rows = []
+    spec: list[tuple[Any, ...]] = []
+    for entries in area_tbl:
+        n_ent = len(entries)
+        if n_ent <= 6:
+            flat: list[Any] = [n_ent]
+            for idx, wt in entries:
+                flat.append(idx)
+                flat.append(wt)
+            spec.append(tuple(flat))
+        else:
+            spec.append((0, entries))
+
+    out_rows: list[list[float]] = []
     for row in rows:
-        out_rows.append([sum(row[idx] * wt for idx, wt in entries) for entries in area_tbl])
+        out_r: list[float] = []
+        app = out_r.append
+        for item in spec:
+            k = item[0]
+            if k == 5:
+                app(
+                    row[item[1]] * item[2]
+                    + row[item[3]] * item[4]
+                    + row[item[5]] * item[6]
+                    + row[item[7]] * item[8]
+                    + row[item[9]] * item[10]
+                )
+            elif k == 6:
+                app(
+                    row[item[1]] * item[2]
+                    + row[item[3]] * item[4]
+                    + row[item[5]] * item[6]
+                    + row[item[7]] * item[8]
+                    + row[item[9]] * item[10]
+                    + row[item[11]] * item[12]
+                )
+            elif k == 4:
+                app(
+                    row[item[1]] * item[2]
+                    + row[item[3]] * item[4]
+                    + row[item[5]] * item[6]
+                    + row[item[7]] * item[8]
+                )
+            elif k == 3:
+                app(row[item[1]] * item[2] + row[item[3]] * item[4] + row[item[5]] * item[6])
+            elif k == 2:
+                app(row[item[1]] * item[2] + row[item[3]] * item[4])
+            elif k == 1:
+                app(row[item[1]] * item[2])
+            else:
+                acc = 0.0
+                for idx, wt in item[1]:
+                    acc += row[idx] * wt
+                app(acc)
+        out_rows.append(out_r)
     return out_rows
 
 
@@ -1203,6 +1270,62 @@ def _pil_premul_alpha_filter(pil_mod: Any, resample: str, *, is_downscale: bool)
     return bilinear
 
 
+def _to_u8_bytes_from_ints(vals: list[int]) -> bytes:
+    if not vals:
+        return b""
+    if min(vals) >= 0 and max(vals) <= 255:
+        return bytes(vals)
+    return bytes([0 if v < 0 else (255 if v > 255 else v) for v in vals])
+
+
+def _unpremultiply_rgba_planes_stdlib(
+    r_res: Sequence[float],
+    g_res: Sequence[float],
+    b_res: Sequence[float],
+    a_res_f: Sequence[float],
+    n_dst: int,
+    *,
+    min_alpha_f: float = -1.0,
+) -> bytes:
+    """Convert premultiplied float planes + alpha back to straight-alpha RGBA bytes."""
+    if n_dst == 0:
+        return b""
+    rnd = round
+    mul = operator.mul
+    a_ints = list(map(rnd, a_res_f))
+    if min_alpha_f > 0.0:
+        inv_a = [
+            0.0
+            if (af < min_alpha_f or ai <= 0)
+            else (1.0 if af == 255.0 else 255.0 / af)
+            for ai, af in zip(a_ints, a_res_f)
+        ]
+        a_ints = [
+            0 if (af < min_alpha_f or ai <= 0) else (255 if ai > 255 else ai)
+            for ai, af in zip(a_ints, a_res_f)
+        ]
+    else:
+        inv_a = [
+            0.0
+            if ai <= 0
+            else (1.0 if af == 255.0 else (255.0 / af if af > 1e-12 else 0.0))
+            for ai, af in zip(a_ints, a_res_f)
+        ]
+        if min(a_ints) < 0 or max(a_ints) > 255:
+            a_ints = [0 if v < 0 else (255 if v > 255 else v) for v in a_ints]
+
+    r_ints = list(map(rnd, map(mul, r_res, inv_a)))
+    g_ints = list(map(rnd, map(mul, g_res, inv_a)))
+    b_ints = list(map(rnd, map(mul, b_res, inv_a)))
+
+    out = bytearray(n_dst * 4)
+    out[0::4] = _to_u8_bytes_from_ints(r_ints)
+    out[1::4] = _to_u8_bytes_from_ints(g_ints)
+    out[2::4] = _to_u8_bytes_from_ints(b_ints)
+    out[3::4] = _to_u8_bytes_from_ints(a_ints)
+    return bytes(out)
+
+
 def _resample_rgba_pillow(
     image: RgbaImage,
     dst_w: int,
@@ -1304,33 +1427,10 @@ def _resample_rgba_pillow(
     a_res = array.array("f")
     a_res.frombytes(_resize_f32_bytes(af.tobytes()))
 
-    out_r = bytearray(n_dst)
-    out_g = bytearray(n_dst)
-    out_b = bytearray(n_dst)
-    out_a = bytearray(n_dst)
-    for i, af_v in enumerate(a_res):
-        if af_v < 0.5:
-            continue
-        ai = int(round(af_v))
-        if ai <= 0:
-            continue
-        if ai > 255:
-            ai = 255
-        out_a[i] = ai
-        inv_a = 255.0 / af_v
-        rv = int(round(r_res[i] * inv_a))
-        gv = int(round(g_res[i] * inv_a))
-        bv = int(round(b_res[i] * inv_a))
-        out_r[i] = 0 if rv < 0 else (255 if rv > 255 else rv)
-        out_g[i] = 0 if gv < 0 else (255 if gv > 255 else gv)
-        out_b[i] = 0 if bv < 0 else (255 if bv > 255 else bv)
-
-    out = bytearray(n_dst * 4)
-    out[0::4] = out_r
-    out[1::4] = out_g
-    out[2::4] = out_b
-    out[3::4] = out_a
-    return RgbaImage(width=dst_w, height=dst_h, pixels=bytes(out))
+    out = _unpremultiply_rgba_planes_stdlib(
+        r_res, g_res, b_res, a_res, n_dst, min_alpha_f=0.5
+    )
+    return RgbaImage(width=dst_w, height=dst_h, pixels=out)
 
 
 def _resample_rgba_image(
@@ -1425,43 +1525,21 @@ def _resample_rgba_image(
         out[3::4] = b"\xff" * n_dst
         return RgbaImage(width=dst_w, height=dst_h, pixels=bytes(out))
 
-    inv255 = 1.0 / 255.0
-    pm_r = [src_r[i] * (src_a[i] * inv255) for i in range(n_src)]
-    pm_g = [src_g[i] * (src_a[i] * inv255) for i in range(n_src)]
-    pm_b = [src_b[i] * (src_a[i] * inv255) for i in range(n_src)]
-    a_f_in = [float(v) for v in src_a]
+    mul = operator.mul
+    inv255_tbl = _INV255_TABLE
+    a_norm = [inv255_tbl[v] for v in src_a]
+    pm_r = list(map(mul, src_r, a_norm))
+    pm_g = list(map(mul, src_g, a_norm))
+    pm_b = list(map(mul, src_b, a_norm))
+    a_f_in = list(map(float, src_a))
 
     r_res = _resample_float_plane_stdlib(pm_r, src_w, src_h, dst_w, dst_h)
     g_res = _resample_float_plane_stdlib(pm_g, src_w, src_h, dst_w, dst_h)
     b_res = _resample_float_plane_stdlib(pm_b, src_w, src_h, dst_w, dst_h)
     a_res_f = _resample_float_plane_stdlib(a_f_in, src_w, src_h, dst_w, dst_h)
 
-    out_r = bytearray(n_dst)
-    out_g = bytearray(n_dst)
-    out_b = bytearray(n_dst)
-    out_a = bytearray(n_dst)
-    for i in range(n_dst):
-        af = a_res_f[i]
-        ai = int(round(af))
-        if ai <= 0:
-            continue
-        if ai > 255:
-            ai = 255
-        out_a[i] = ai
-        inv_a = 255.0 / af if af > 1e-12 else 0.0
-        rv = int(round(r_res[i] * inv_a))
-        gv = int(round(g_res[i] * inv_a))
-        bv = int(round(b_res[i] * inv_a))
-        out_r[i] = 0 if rv < 0 else (255 if rv > 255 else rv)
-        out_g[i] = 0 if gv < 0 else (255 if gv > 255 else gv)
-        out_b[i] = 0 if bv < 0 else (255 if bv > 255 else bv)
-
-    out = bytearray(n_dst * 4)
-    out[0::4] = out_r
-    out[1::4] = out_g
-    out[2::4] = out_b
-    out[3::4] = out_a
-    return RgbaImage(width=dst_w, height=dst_h, pixels=bytes(out))
+    out = _unpremultiply_rgba_planes_stdlib(r_res, g_res, b_res, a_res_f, n_dst)
+    return RgbaImage(width=dst_w, height=dst_h, pixels=out)
 
 
 # ---------------------------------------------------------------------------
@@ -1470,12 +1548,21 @@ def _resample_rgba_image(
 
 
 def _slice_rgba_crop(image: RgbaImage, roi: CropRoiPlan) -> RgbaImage:
+    return _slice_rgba_crop_from_pixels(image.pixels, image.width, image.height, roi)
+
+
+def _slice_rgba_crop_from_pixels(
+    pixels: bytes | bytearray | memoryview,
+    canvas_width: int,
+    canvas_height: int,
+    roi: CropRoiPlan,
+) -> RgbaImage:
     crop_w = roi.crop_w
     crop_h = roi.crop_h
-    if roi.crop_x0 == 0 and roi.crop_y0 == 0 and crop_w == image.width and crop_h == image.height:
-        return image
-    src = memoryview(image.pixels)
-    src_row_bytes = image.width * 4
+    if roi.crop_x0 == 0 and roi.crop_y0 == 0 and crop_w == canvas_width and crop_h == canvas_height:
+        return RgbaImage(width=crop_w, height=crop_h, pixels=_as_bytes(pixels))
+    src = memoryview(pixels)
+    src_row_bytes = canvas_width * 4
     dst_row_bytes = crop_w * 4
     x0_bytes = roi.crop_x0 * 4
     out = bytearray(crop_h * dst_row_bytes)
@@ -1767,8 +1854,10 @@ def _compute_inward_feather_weights_stdlib(
     return bytes(out)
 
 
-def _extract_border_outside_seeds(
-    base_image: RgbaImage,
+def _extract_border_outside_seeds_from_pixels(
+    px: bytes | bytearray | memoryview,
+    w: int,
+    h: int,
     roi: CropRoiPlan,
 ) -> tuple[bytes | None, bytes | None, bytes | None, bytes | None]:
     """Check 1-pixel exterior ring along interior crop edges (handles `min_pad_px == 0`).
@@ -1778,9 +1867,7 @@ def _extract_border_outside_seeds(
     Canvas borders (`crop_x0 == 0`, etc.) return `None` so canvas-edge bands retain full
     generated detail right up to the canvas edge.
     """
-    w, h = base_image.width, base_image.height
-    px = base_image.pixels
-
+    mv = memoryview(px)
     top_s: bytes | None = None
     bot_s: bytes | None = None
     left_s: bytes | None = None
@@ -1788,30 +1875,35 @@ def _extract_border_outside_seeds(
 
     if roi.crop_y0 > 0:
         y = roi.crop_y0 - 1
-        top_s = bytes(
-            255 if px[(y * w + x) * 4 + 3] > 0 else 0
-            for x in range(roi.crop_x0, roi.crop_x1)
+        top_s = bytes(mv[(y * w + roi.crop_x0) * 4 + 3 : (y * w + roi.crop_x1) * 4 + 3 : 4]).translate(
+            _NONZERO_TO_FF
         )
     if roi.crop_y1 < h:
         y = roi.crop_y1
-        bot_s = bytes(
-            255 if px[(y * w + x) * 4 + 3] > 0 else 0
-            for x in range(roi.crop_x0, roi.crop_x1)
+        bot_s = bytes(mv[(y * w + roi.crop_x0) * 4 + 3 : (y * w + roi.crop_x1) * 4 + 3 : 4]).translate(
+            _NONZERO_TO_FF
         )
     if roi.crop_x0 > 0:
         x = roi.crop_x0 - 1
         left_s = bytes(
-            255 if px[(y * w + x) * 4 + 3] > 0 else 0
-            for y in range(roi.crop_y0, roi.crop_y1)
-        )
+            mv[(roi.crop_y0 * w + x) * 4 + 3 : (roi.crop_y1 * w + x) * 4 + 3 : w * 4]
+        ).translate(_NONZERO_TO_FF)
     if roi.crop_x1 < w:
         x = roi.crop_x1
         right_s = bytes(
-            255 if px[(y * w + x) * 4 + 3] > 0 else 0
-            for y in range(roi.crop_y0, roi.crop_y1)
-        )
+            mv[(roi.crop_y0 * w + x) * 4 + 3 : (roi.crop_y1 * w + x) * 4 + 3 : w * 4]
+        ).translate(_NONZERO_TO_FF)
 
     return (top_s, bot_s, left_s, right_s)
+
+
+def _extract_border_outside_seeds(
+    base_image: RgbaImage,
+    roi: CropRoiPlan,
+) -> tuple[bytes | None, bytes | None, bytes | None, bytes | None]:
+    return _extract_border_outside_seeds_from_pixels(
+        base_image.pixels, base_image.width, base_image.height, roi
+    )
 
 
 def _compute_inward_feather_weights(
@@ -1850,8 +1942,11 @@ def _compute_inward_feather_weights(
     )
 
 
-def composite_crop_back(
-    base_image: RgbaImage,
+def _composite_crop_into_buffer(
+    src_pixels: bytes | bytearray | memoryview,
+    out_canvas: bytearray,
+    canvas_width: int,
+    canvas_height: int,
     generated_crop_rgb: bytes | RgbaImage,
     roi: CropRoiPlan,
     *,
@@ -1862,35 +1957,8 @@ def composite_crop_back(
     resample: str = "auto",
     pil_module: Any | None = None,
     use_numpy: bool = True,
-) -> RgbaImage:
-    """Downscale generated crop to exact `(roi.crop_w, roi.crop_h)` and composite onto `base_image`.
-
-    Guarantees:
-    - Never mutates `base_image` in place (returns a new `RgbaImage`).
-    - Exact `(base_image.width, base_image.height)` output dimensions & zero coordinate shift.
-    - 0 changed pixels outside the material mask (`roi.crop_mask_weights` / `mask_weights`).
-    - 0 changed pixels outside `region_mask_weights` (when provided).
-    - 0 changed transparent background pixels (`A == 0`).
-    - Exact straight-alpha preservation across every pixel (opaque and semi-transparent).
-    """
-    if resample not in VALID_RESAMPLE_MODES:
-        raise ValueError(f"Unsupported resample mode '{resample}', expected one of {VALID_RESAMPLE_MODES}")
-    if feather_px < 0:
-        raise ValueError(f"feather_px must be >= 0, got {feather_px}")
-    _validate_roi_for_image(base_image, roi)
-
-    total_canvas = base_image.width * base_image.height
-    if region_mask_weights is not None and len(region_mask_weights) != total_canvas:
-        raise ValueError(
-            f"region_mask_weights length {len(region_mask_weights)} does not match "
-            f"{base_image.width}x{base_image.height} ({total_canvas})"
-        )
-    if mask_weights is not None and len(mask_weights) != total_canvas:
-        raise ValueError(
-            f"mask_weights length {len(mask_weights)} does not match "
-            f"{base_image.width}x{base_image.height} ({total_canvas})"
-        )
-
+) -> None:
+    """Downscale generated crop and composite strictly into `out_canvas` in-place."""
     # Step 1: Extract and downscale generated RGB back to exact (roi.crop_w, roi.crop_h)
     if isinstance(generated_crop_rgb, RgbaImage):
         src_w, src_h = generated_crop_rgb.width, generated_crop_rgb.height
@@ -1960,7 +2028,7 @@ def composite_crop_back(
     # Step 2: Build strict local effective mask inside crop
     crop_w, crop_h = roi.crop_w, roi.crop_h
     crop_n = crop_w * crop_h
-    base_crop = _slice_rgba_crop(base_image, roi)
+    base_crop = _slice_rgba_crop_from_pixels(src_pixels, canvas_width, canvas_height, roi)
     base_crop_alpha = base_crop.pixels[3::4]
 
     eff_mask: bytes | None = None
@@ -1969,7 +2037,7 @@ def composite_crop_back(
             raise ValueError("roi.crop_mask_weights length does not match roi.crop_w * roi.crop_h")
         eff_mask = _as_bytes(roi.crop_mask_weights)
     if mask_weights is not None:
-        sliced_m = _slice_mask_crop(mask_weights, base_image.width, roi)
+        sliced_m = _slice_mask_crop(mask_weights, canvas_width, roi)
         eff_mask = (
             sliced_m
             if eff_mask is None
@@ -1979,22 +2047,19 @@ def composite_crop_back(
         eff_mask = b"\xff" * crop_n
 
     if region_mask_weights is not None:
-        sliced_r = _slice_mask_crop(region_mask_weights, base_image.width, roi)
+        sliced_r = _slice_mask_crop(region_mask_weights, canvas_width, roi)
         eff_mask = _intersect_mask_bytes(eff_mask, sliced_r, use_numpy=use_numpy)
 
     # Strict zero on transparent background pixels (A == 0)
     eff_mask = _zero_where_alpha_zero(eff_mask, base_crop.pixels, use_numpy=use_numpy)
 
     if b"\x00" * crop_n == eff_mask:
-        # Nothing active to composite -> exact untouched copy of base_image
-        return RgbaImage(
-            width=base_image.width,
-            height=base_image.height,
-            pixels=bytes(base_image.pixels),
-        )
+        return
 
     # Step 3: Compute inward-only seam feather weights (strictly 0 where eff_mask == 0)
-    border_seeds = _extract_border_outside_seeds(base_image, roi)
+    border_seeds = _extract_border_outside_seeds_from_pixels(
+        src_pixels, canvas_width, canvas_height, roi
+    )
     blend_w = _compute_inward_feather_weights(
         eff_mask,
         base_crop_alpha,
@@ -2047,9 +2112,8 @@ def composite_crop_back(
             pos = bw_nz.find(255, pos + 1)
         crop_out_bytes = bytes(crop_buf)
 
-    # Paste crop back into an independent copy of base_image
-    out_canvas = bytearray(base_image.pixels)
-    canvas_row_bytes = base_image.width * 4
+    # Paste crop back into out_canvas
+    canvas_row_bytes = canvas_width * 4
     crop_row_bytes = crop_w * 4
     x0_bytes = roi.crop_x0 * 4
     crop_mv = memoryview(crop_out_bytes)
@@ -2058,6 +2122,64 @@ def composite_crop_back(
         s_off = dy * crop_row_bytes
         out_canvas[d_off : d_off + crop_row_bytes] = crop_mv[s_off : s_off + crop_row_bytes]
 
+
+def composite_crop_back(
+    base_image: RgbaImage,
+    generated_crop_rgb: bytes | RgbaImage,
+    roi: CropRoiPlan,
+    *,
+    feather_px: int = 3,
+    region_mask_weights: bytes | None = None,
+    mask_weights: bytes | None = None,
+    generated_size: tuple[int, int] | None = None,
+    resample: str = "auto",
+    pil_module: Any | None = None,
+    use_numpy: bool = True,
+) -> RgbaImage:
+    """Downscale generated crop to exact `(roi.crop_w, roi.crop_h)` and composite onto `base_image`.
+
+    Guarantees:
+    - Never mutates `base_image` in place (returns a new `RgbaImage`).
+    - Exact `(base_image.width, base_image.height)` output dimensions & zero coordinate shift.
+    - 0 changed pixels outside the material mask (`roi.crop_mask_weights` / `mask_weights`).
+    - 0 changed pixels outside `region_mask_weights` (when provided).
+    - 0 changed transparent background pixels (`A == 0`).
+    - Exact straight-alpha preservation across every pixel (opaque and semi-transparent).
+    """
+    if resample not in VALID_RESAMPLE_MODES:
+        raise ValueError(f"Unsupported resample mode '{resample}', expected one of {VALID_RESAMPLE_MODES}")
+    if feather_px < 0:
+        raise ValueError(f"feather_px must be >= 0, got {feather_px}")
+    _validate_roi_for_image(base_image, roi)
+
+    total_canvas = base_image.width * base_image.height
+    if region_mask_weights is not None and len(region_mask_weights) != total_canvas:
+        raise ValueError(
+            f"region_mask_weights length {len(region_mask_weights)} does not match "
+            f"{base_image.width}x{base_image.height} ({total_canvas})"
+        )
+    if mask_weights is not None and len(mask_weights) != total_canvas:
+        raise ValueError(
+            f"mask_weights length {len(mask_weights)} does not match "
+            f"{base_image.width}x{base_image.height} ({total_canvas})"
+        )
+
+    out_canvas = bytearray(base_image.pixels)
+    _composite_crop_into_buffer(
+        base_image.pixels,
+        out_canvas,
+        base_image.width,
+        base_image.height,
+        generated_crop_rgb,
+        roi,
+        feather_px=feather_px,
+        region_mask_weights=region_mask_weights,
+        mask_weights=mask_weights,
+        generated_size=generated_size,
+        resample=resample,
+        pil_module=pil_module,
+        use_numpy=use_numpy,
+    )
     return RgbaImage(
         width=base_image.width,
         height=base_image.height,
@@ -2167,7 +2289,16 @@ def run_crop_detail_refinement(
     skipped_reasons: dict[str, str] = {}
     planned_work: list[tuple[CropDetailMaterial, CropRoiPlan]] = []
 
+    if resample not in VALID_RESAMPLE_MODES:
+        raise ValueError(f"Unsupported resample mode '{resample}', expected one of {VALID_RESAMPLE_MODES}")
+    if feather_px < 0:
+        raise ValueError(f"feather_px must be >= 0, got {feather_px}")
+
     t_plan_0 = time.perf_counter()
+    alpha_nz_cache: bytes | None = None
+    if norm_materials and not (use_numpy and _NP is not None):
+        alpha_nz_cache = base_image.pixels[3::4].translate(_NONZERO_TO_FF)
+
     for mat in norm_materials:
         all_rois = plan_material_crop_rois(
             base_image.width,
@@ -2186,6 +2317,7 @@ def run_crop_detail_refinement(
             min_upscale_factor=min_upscale_factor,
             include_skipped=True,
             use_numpy=use_numpy,
+            _alpha_nz_cache=alpha_nz_cache,
         )
         if not all_rois:
             skipped_reasons[mat.material_id] = "empty_mask"
@@ -2198,11 +2330,7 @@ def run_crop_detail_refinement(
                 skipped_reasons[key] = roi.skip_reason or "skipped"
     plan_ms = (time.perf_counter() - t_plan_0) * 1000.0
 
-    current_image = RgbaImage(
-        width=base_image.width,
-        height=base_image.height,
-        pixels=bytes(base_image.pixels),
-    )
+    out_canvas = bytearray(base_image.pixels)
 
     extract_ms_total = 0.0
     generate_ms_total = 0.0
@@ -2241,8 +2369,12 @@ def run_crop_detail_refinement(
         generate_ms_total += gen_ms
 
         t_comp_0 = time.perf_counter()
-        current_image = composite_crop_back(
-            current_image,
+        _validate_roi_for_image(base_image, roi)
+        _composite_crop_into_buffer(
+            out_canvas,
+            out_canvas,
+            base_image.width,
+            base_image.height,
             gen_crop,
             roi,
             feather_px=feather_px,
@@ -2262,6 +2394,12 @@ def run_crop_detail_refinement(
         rec["generate_ms"] = round(gen_ms, 3)
         rec["composite_ms"] = round(comp_ms, 3)
         roi_records.append(rec)
+
+    current_image = RgbaImage(
+        width=base_image.width,
+        height=base_image.height,
+        pixels=bytes(out_canvas),
+    )
 
     total_ms = (time.perf_counter() - t_total_0) * 1000.0
     telemetry = CropDetailTelemetry(

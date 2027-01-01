@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -1021,6 +1022,176 @@ class TestCompareCropDetailCli(unittest.TestCase):
     def test_validation_error_exit_code(self) -> None:
         rc = compare_cli_main(["--dry-run", "--size", "16"])
         self.assertEqual(rc, EXIT_VALIDATION_ERROR)
+
+
+class TestFastpathSpeedAndEdgeCases(unittest.TestCase):
+    def test_1024x1024_sparse_crop_speed_and_isolation(self) -> None:
+        w, h = 1024, 1024
+        buf = bytearray(w * h * 4)
+        row_opaque = bytearray(w * 4)
+        for x in range(16, w - 16):
+            o = x * 4
+            a = 128 if (x == 16 or x == w - 17) else 255
+            row_opaque[o : o + 4] = bytes((90, 110, 130, a))
+        row_rim = bytes((90, 110, 130, 128))
+        for y in range(16, h - 16):
+            if y == 16 or y == h - 17:
+                for x in range(16, w - 16):
+                    o = (y * w + x) * 4
+                    buf[o : o + 4] = row_rim
+            else:
+                buf[y * w * 4 : (y + 1) * w * 4] = row_opaque
+        base = RgbaImage(width=w, height=h, pixels=bytes(buf))
+        base_snapshot = bytes(base.pixels)
+
+        m_fit = _make_rect_mask(w, h, [(20, 20, 56, 56), (w - 70, h - 70, w - 20, h - 20)])
+        m_band = _make_rect_mask(w, h, [(w // 4, h // 2 - 12, 3 * w // 4, h // 2 + 12)])
+        m_wide = _make_rect_mask(w, h, [(40, 40, w - 40, h - 40)])
+        lasso = _make_rect_mask(w, h, [(10, 10, w - 10, h - 10)])
+        mats = [
+            CropDetailMaterial("metal_fit", m_fit),
+            CropDetailMaterial("lace_trim", m_band),
+            CropDetailMaterial("wide_cloth", m_wide),
+        ]
+
+        def _gen(crop_img: RgbaImage, _mask: bytes, _roi: CropRoiPlan, _mat: CropDetailMaterial) -> bytes:
+            # Deterministic RGB edit (brighten slightly) without modifying alpha
+            px = crop_img.pixels
+            n = crop_img.width * crop_img.height
+            out = bytearray(n * 3)
+            out[0::3] = bytes(min(255, v + 25) for v in px[0::4])
+            out[1::3] = bytes(min(255, v + 15) for v in px[1::4])
+            out[2::3] = bytes(max(0, v - 10) for v in px[2::4])
+            return bytes(out)
+
+        t0 = time.perf_counter()
+        res = run_crop_detail_refinement(
+            base,
+            mats,
+            _gen,
+            region_mask_weights=lasso,
+            target_crop_size=512,
+            feather_px=3,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        self.assertEqual(base.pixels, base_snapshot)
+        self.assertEqual(res.rois_processed, 3)
+        self.assertEqual(res.skipped_reasons.get("wide_cloth#c0"), "area_above_max")
+        self.assertLess(elapsed_ms, 5000.0)
+
+        allowed = bytearray(w * h)
+        for i in range(w * h):
+            allowed[i] = max(m_fit[i], m_band[i]) if lasso[i] > 0 else 0
+        inv = compute_invariance_metrics(
+            base,
+            res.image,
+            allowed_change_mask=bytes(allowed),
+            region_mask_weights=lasso,
+        )
+        self.assertEqual(inv["outside_material_changed_pixels"], 0)
+        self.assertEqual(inv["outside_lasso_changed_pixels"], 0)
+        self.assertEqual(inv["transparent_bg_changed_pixels"], 0)
+        self.assertEqual(inv["alpha_mismatched_pixels"], 0)
+        self.assertGreater(inv["inside_allowed_changed_pixels"], 0)
+
+    def test_odd_tiny_and_edge_bboxes_0px_outside_isolation(self) -> None:
+        w, h = 137, 113
+        base = _make_solid_rgba(w, h, (85, 100, 120, 255))
+        # Tiny 1x1, odd 3x2 at top-left, odd 3x3 at bottom-right
+        rects = [(0, 0, 3, 2), (67, 55, 68, 56), (134, 110, 137, 113)]
+        mask = _make_rect_mask(w, h, rects)
+        rois = plan_material_crop_rois(w, h, mask, target_crop_size=128, min_pad_px=8)
+        self.assertEqual(len(rois), 3)
+
+        for feather_px in (0, 1, 3):
+            with self.subTest(feather_px=feather_px):
+                res = run_crop_detail_refinement(
+                    base,
+                    [CropDetailMaterial("tiny_odd", mask)],
+                    lambda c, _m, _r: RgbaImage(
+                        width=c.width,
+                        height=c.height,
+                        pixels=bytes((220, 180, 90, 255)) * (c.width * c.height),
+                    ),
+                    target_crop_size=128,
+                    min_pad_px=8,
+                    feather_px=feather_px,
+                )
+                self.assertEqual((res.image.width, res.image.height), (w, h))
+                inv = compute_invariance_metrics(base, res.image, allowed_change_mask=mask)
+                self.assertEqual(inv["outside_material_changed_pixels"], 0)
+                self.assertEqual(inv["alpha_mismatched_pixels"], 0)
+                self.assertGreater(inv["inside_allowed_changed_pixels"], 0)
+
+    def test_0lsb_numpy_stdlib_parity_on_semitransparent_and_odd_crops(self) -> None:
+        w, h = 99, 87
+        base = _make_canvas_with_transparent_border(w, h, border=7, fill_rgb=(210, 195, 175))
+        # Soft-weight mask + lasso on odd coordinates touching semi-transparent rim
+        mask = _make_rect_mask(w, h, [(7, 7, 29, 27)], value=200)
+        lasso = _make_rect_mask(w, h, [(5, 5, 25, 24)], value=180)
+
+        with mock.patch.object(cd, "_NP", None), mock.patch.object(cd, "_PIL_IMAGE", None):
+            rois_std = plan_material_crop_rois(
+                w, h, mask, region_mask_weights=lasso, target_crop_size=136, min_pad_px=9
+            )
+            self.assertEqual(len(rois_std), 1)
+            crop_std, cmask_std = extract_upscaled_crop(
+                base, mask, rois_std[0], region_mask_weights=lasso, resample="stdlib", use_numpy=False
+            )
+            out_std = composite_crop_back(
+                base, crop_std, rois_std[0], feather_px=2, region_mask_weights=lasso, mask_weights=mask, resample="stdlib", use_numpy=False
+            )
+
+        if crop_detail_backends()["numpy"]:
+            with mock.patch.object(cd, "_PIL_IMAGE", None):
+                rois_np = plan_material_crop_rois(
+                    w, h, mask, region_mask_weights=lasso, target_crop_size=136, min_pad_px=9, use_numpy=True
+                )
+                self.assertEqual(rois_np[0].crop_bbox, rois_std[0].crop_bbox)
+                self.assertEqual(rois_np[0].crop_mask_weights, rois_std[0].crop_mask_weights)
+                crop_np, cmask_np = extract_upscaled_crop(
+                    base, mask, rois_np[0], region_mask_weights=lasso, resample="auto", use_numpy=True
+                )
+                out_np = composite_crop_back(
+                    base, crop_np, rois_np[0], feather_px=2, region_mask_weights=lasso, mask_weights=mask, resample="auto", use_numpy=True
+                )
+            self.assertEqual(crop_np.pixels, crop_std.pixels)
+            self.assertEqual(cmask_np, cmask_std)
+            self.assertEqual(out_np.pixels, out_std.pixels)
+
+    def test_unpremultiply_rgba_stdlib_zero_halo_and_zero_ghost_alpha(self) -> None:
+        w, h = 48, 48
+        ivory = (250, 245, 235)
+        buf = bytearray(w * h * 4)
+        for y in range(12, 36):
+            for x in range(12, 36):
+                o = (y * w + x) * 4
+                # Low-alpha 1px rim (A=8), mid-alpha (A=128), opaque interior (A=255)
+                if x in (12, 35) or y in (12, 35):
+                    a = 8
+                elif x in (13, 34) or y in (13, 34):
+                    a = 128
+                else:
+                    a = 255
+                buf[o : o + 4] = bytes((ivory[0], ivory[1], ivory[2], a))
+        src = RgbaImage(width=w, height=h, pixels=bytes(buf))
+
+        up = cd._resample_rgba_image(src, 128, 128, resample="stdlib", use_numpy=False)
+        dn = cd._resample_rgba_image(up, w, h, resample="stdlib", use_numpy=False)
+
+        for img in (up, dn):
+            px = img.pixels
+            for i in range(img.width * img.height):
+                o = i * 4
+                r, g, b, a = px[o], px[o + 1], px[o + 2], px[o + 3]
+                if a == 0:
+                    self.assertEqual((r, g, b), (0, 0, 0))
+                else:
+                    # Zero dark halo: straight RGB stays bright ivory
+                    self.assertGreaterEqual(r, 235)
+                    self.assertGreaterEqual(g, 230)
+                    self.assertGreaterEqual(b, 220)
 
 
 if __name__ == "__main__":
