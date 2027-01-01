@@ -3402,6 +3402,351 @@ class TestIssue86A100VisualFailureFixes(unittest.TestCase):
             self.assertEqual(ext_m.pixels, ext_m_std.pixels)
             self.assertEqual((prot_m, holes_m), (prot_m_std, holes_m_std))
 
+    def test_wave7_mug_specular_canyon_and_bright_left_face_fully_protected_while_handle_carves(self) -> None:
+        # Wave 7 Defect 1 + Defect 3 (Issue #86): reproduces Wave 6 real-A100 `preview seed=42`
+        # `MUG HOLE` where a bright pale-cyan lit left face + pure-white vertical specular band
+        # reaching the top rim were bitten vertically while the handle cavity failed to carve.
+        w, h = 160, 160
+        img_m, mask_m = render_rough_circle_blob(w, h, 72.0, 96.0, 26.0, LIGHT_BLUE_RGB)
+        mat_m = make_material_spec("mat_mug_w7", "マグカップ", JP_MUG_PROMPT, LIGHT_BLUE_HEX, mask_m, w, h)
+        lay_m = extract_object_layouts(img_m, (mat_m,))[0]
+        mw, mh = lay_m.generation_width, lay_m.generation_height
+        mx0, my0, _, _ = lay_m.generation_box
+        mcx, mcy = lay_m.centroid[0] - mx0, lay_m.centroid[1] - my0
+
+        for label, bg_rgb in (("bright_bg_248", (248, 248, 250)), ("shaded_bg_225", (225, 225, 227))):
+            buf = bytearray(bytes(bg_rgb) * (mw * mh))
+            for y in range(mh):
+                for x in range(mw):
+                    dx, dy = (x + 0.5) - mcx, (y + 0.5) - mcy
+                    o3 = (y * mw + x) * 3
+                    in_body = (-20.0 <= dx <= 16.0) and (-18.0 <= dy <= 18.0)
+                    hd = math.hypot(dx - 23.0, dy + 1.0)
+                    in_handle = (dx >= 15.0) and (6.5 <= hd <= 12.0)
+                    in_cav = (dx > 16.0) and (hd < 6.5)
+                    if in_body:
+                        if -20.0 <= dx < -10.0:
+                            # Bright lit pale-cyan left front face (inside seed_alpha > 0)
+                            buf[o3 : o3 + 3] = bytes((205, 240, 250))
+                        elif -10.0 <= dx < -2.0 and dy < 14.0:
+                            # Pure-white vertical specular reflection reaching the top rim!
+                            buf[o3 : o3 + 3] = bytes((252, 253, 255))
+                        else:
+                            # Shaded ceramic blue right body face & lower base
+                            buf[o3 : o3 + 3] = bytes((82, 168, 206))
+                    elif in_handle:
+                        buf[o3 : o3 + 3] = bytes((58, 134, 174))
+                    elif in_cav:
+                        # 2-px soft AA transition along inner handle rim + tinted bounce cavity
+                        if hd >= 5.2:
+                            buf[o3 : o3 + 3] = bytes((116, 172, 204))
+                        else:
+                            buf[o3 : o3 + 3] = bytes((156, 198, 224))
+
+            ext, _, holes = extract_object_foreground_rgba(lay_m, bytes(buf), backdrop_rgb=bg_rgb)
+            self.assertEqual(count_invalid_transparent_pixels(ext), 0, label)
+
+            # ZERO pixels eaten on the bright lit left face!
+            for dy_s in (-12.0, -4.0, 4.0, 12.0):
+                for dx_s in (-18.0, -14.0, -11.5):
+                    px_a = ext.get_pixel(int(round(mcx + dx_s)), int(round(mcy + dy_s)))[3]
+                    self.assertEqual(px_a, 255, f"{label}: lit left face eaten at ({dx_s},{dy_s}) a={px_a}")
+
+            # ZERO pixels eaten in the pure-white vertical specular canyon!
+            for dy_s in (-12.0, -4.0, 4.0, 10.0):
+                for dx_s in (-8.0, -6.0, -4.0):
+                    px_a = ext.get_pixel(int(round(mcx + dx_s)), int(round(mcy + dy_s)))[3]
+                    self.assertEqual(px_a, 255, f"{label}: specular canyon eaten at ({dx_s},{dy_s}) a={px_a}")
+
+            # Handle cavity cleanly carved while outer handle arch + body stay intact!
+            self.assertGreaterEqual(holes, 60, f"{label}: handle cavity failed to carve (holes={holes})")
+            self.assertEqual(ext.get_pixel(int(round(mcx + 23.0)), int(round(mcy - 1.0))), (0, 0, 0, 0), label)
+            self.assertEqual(ext.get_pixel(int(round(mcx + 32.0)), int(round(mcy - 1.0)))[3], 255, label)
+            self.assertEqual(ext.get_pixel(int(round(mcx + 6.0)), int(round(mcy)))[3], 255, label)
+
+            if ls_mod._NP is not None:
+                saved_np = ls_mod._NP
+                try:
+                    ls_mod._NP = None
+                    ext_std, _, holes_std = extract_object_foreground_rgba(lay_m, bytes(buf), backdrop_rgb=bg_rgb)
+                finally:
+                    ls_mod._NP = saved_np
+                self.assertEqual(ext.pixels, ext_std.pixels, label)
+                self.assertEqual(holes, holes_std, label)
+
+        # Negative specular-recovery guard: slender crystal next to a lower shadow bar inside
+        # seed_alpha > 0 must NOT get fake white background filled into its open L-corner!
+        img_c, mask_c = render_rough_circle_blob(w, h, 72.0, 96.0, 26.0, LIGHT_BLUE_RGB)
+        mat_c = make_material_spec("mat_crys_lcorner", "水晶", JP_CRYSTAL_PROMPT, LIGHT_BLUE_HEX, mask_c, w, h)
+        lay_c = extract_object_layouts(img_c, (mat_c,))[0]
+        cw, ch = lay_c.generation_width, lay_c.generation_height
+        cx0, cy0, _, _ = lay_c.generation_box
+        ccx, ccy = lay_c.centroid[0] - cx0, lay_c.centroid[1] - cy0
+        bg_c = (248, 248, 250)
+        buf_c = bytearray(bytes(bg_c) * (cw * ch))
+        for y in range(ch):
+            for x in range(cw):
+                dx, dy = (x + 0.5) - ccx, (y + 0.5) - ccy
+                o3 = (y * cw + x) * 3
+                if -4.0 <= dx <= 12.0 and -26.0 <= dy <= 24.0:
+                    buf_c[o3 : o3 + 3] = bytes((95, 206, 252))  # slender crystal shaft
+                elif -36.0 <= dx < -4.0 and 20.0 <= dy <= 24.0:
+                    buf_c[o3 : o3 + 3] = bytes((88, 178, 232))  # horizontal cast shadow bar
+        ext_c, _, holes_c = extract_object_foreground_rgba(lay_c, bytes(buf_c), backdrop_rgb=bg_c)
+        self.assertEqual(holes_c, 0)
+        self.assertEqual(ext_c.get_pixel(int(round(ccx - 14.0)), int(round(ccy + 6.0))), (0, 0, 0, 0))
+        self.assertEqual(ext_c.get_pixel(int(round(ccx + 4.0)), int(round(ccy)))[3], 255)
+
+    def test_wave7_shaded_backdrop_bottle_aura_low_luma_magenta_and_border_corner_wash(self) -> None:
+        # Wave 7 Defect 2 (Issue #86): verifies outer aura/halo peeling across all 3 Wave 6 A100
+        # residual-halo failure modes:
+        # 1) Shaded studio backdrops (`lum_bg = 200..225`) with glowing white inner backlight
+        #    (`lum_px = 250 > lum_bg + 12`) + outer blue aura,
+        # 2) `MOVE PINK` low-luma magenta outer aura (`L ~ 125, C ~ 126`) + 1-px AA step,
+        # 3) `REDREF BLUE` preview cyan border corner wash + bright white circular spotlight,
+        # plus negative guard for objects legitimately touching canvas borders.
+        w, h = 160, 160
+
+        # 1) Shaded studio backdrops (`bg=225` and `bg=200`) with bright inner backlight > lum_bg + 12
+        img_b, mask_b = render_rough_circle_blob(w, h, 80.0, 96.0, 20.0, LIGHT_BLUE_RGB)
+        mat_b = make_material_spec("mat_shaded_bot", "薬瓶", JP_POTION_PROMPT, LIGHT_BLUE_HEX, mask_b, w, h)
+        lay_b = extract_object_layouts(img_b, (mat_b,))[0]
+        bw, bh = lay_b.generation_width, lay_b.generation_height
+        bx0, by0, _, _ = lay_b.generation_box
+        bcx, bcy = lay_b.centroid[0] - bx0, lay_b.centroid[1] - by0
+
+        for bg_v in (225, 200):
+            bg_s = (bg_v, bg_v, bg_v + 2)
+            buf_s = bytearray(bytes(bg_s) * (bw * bh))
+            for y in range(bh):
+                for x in range(bw):
+                    dx, dy = (x + 0.5) - bcx, (y + 0.5) - bcy
+                    d = math.hypot(dx, dy)
+                    o3 = (y * bw + x) * 3
+                    if abs(dx) <= 5.0 and -33.0 <= dy <= -24.0:
+                        buf_s[o3 : o3 + 3] = bytes((248, 232, 196) if dy <= -30.0 else (122, 82, 58))
+                    elif abs(dx) <= 4.5 and -24.0 < dy <= -16.0:
+                        buf_s[o3 : o3 + 3] = bytes((24, 56, 92) if abs(dx) >= 3.0 else (98, 214, 254))
+                    elif d <= 16.0:
+                        buf_s[o3 : o3 + 3] = bytes((98, 214, 254))
+                    elif d <= 18.0:
+                        buf_s[o3 : o3 + 3] = bytes((20, 52, 88))
+                    elif d <= 34.0 and dy > -30.0:
+                        # Bright glowing white inner ring (`L=250 > lum_bg+12`) -> outer blue aura
+                        t = (d - 18.0) / 16.0
+                        buf_s[o3] = int(round(249 - 92 * t))
+                        buf_s[o3 + 1] = int(round(252 - 30 * t))
+                        buf_s[o3 + 2] = int(round(255 - 12 * t))
+
+            ext_s, _, holes_s = extract_object_foreground_rgba(lay_b, bytes(buf_s), backdrop_rgb=bg_s)
+            self.assertEqual(holes_s, 0, f"bg={bg_v}")
+            self.assertEqual(count_invalid_transparent_pixels(ext_s), 0, f"bg={bg_v}")
+            for r_chk in (20.5, 26.0, 31.5):
+                self.assertEqual(
+                    ext_s.get_pixel(int(round(bcx + r_chk)), int(round(bcy))),
+                    (0, 0, 0, 0),
+                    f"Shaded bg={bg_v}: bottle halo survived at r={r_chk}",
+                )
+                self.assertEqual(
+                    ext_s.get_pixel(int(round(bcx - r_chk)), int(round(bcy))),
+                    (0, 0, 0, 0),
+                    f"Shaded bg={bg_v}: left bottle halo survived at r={r_chk}",
+                )
+            self.assertEqual(ext_s.get_pixel(int(round(bcx)), int(round(bcy - 28.0)))[3], 255, f"bg={bg_v}")
+            self.assertEqual(ext_s.get_pixel(int(round(bcx)), int(round(bcy - 31.5)))[3], 255, f"bg={bg_v}")
+            self.assertGreaterEqual(ext_s.get_pixel(int(round(bcx + 17.0)), int(round(bcy)))[3], 240, f"bg={bg_v}")
+            self.assertEqual(ext_s.get_pixel(int(round(bcx)), int(round(bcy)))[3], 255, f"bg={bg_v}")
+
+            if ls_mod._NP is not None:
+                saved_np = ls_mod._NP
+                try:
+                    ls_mod._NP = None
+                    ext_s_std, _, holes_s_std = extract_object_foreground_rgba(lay_b, bytes(buf_s), backdrop_rgb=bg_s)
+                finally:
+                    ls_mod._NP = saved_np
+                self.assertEqual(ext_s.pixels, ext_s_std.pixels, f"bg={bg_v}")
+                self.assertEqual(holes_s, holes_s_std, f"bg={bg_v}")
+
+        # 2) `MOVE PINK` low-luma magenta outer aura (`L ~ 125, C ~ 126`) + 1-px AA rim
+        img_p, mask_p = render_rough_circle_blob(w, h, 108.0, 66.0, 18.0, PINK_RGB)
+        mat_p = make_material_spec("mat_mpink_w7", "薬瓶", JP_POTION_PROMPT, PINK_HEX, mask_p, w, h)
+        lay_p = extract_object_layouts(img_p, (mat_p,))[0]
+        pw, ph = lay_p.generation_width, lay_p.generation_height
+        px0, py0, _, _ = lay_p.generation_box
+        pcx, pcy = lay_p.centroid[0] - px0, lay_p.centroid[1] - py0
+
+        for bg_p in ((248, 248, 250), (215, 215, 217)):
+            buf_p = bytearray(bytes(bg_p) * (pw * ph))
+            for y in range(ph):
+                for x in range(pw):
+                    dx, dy = (x + 0.5) - pcx, (y + 0.5) - pcy
+                    d = math.hypot(dx, dy)
+                    o3 = (y * pw + x) * 3
+                    if abs(dx) <= 4.5 and -29.0 <= dy <= -21.0:
+                        buf_p[o3 : o3 + 3] = bytes((128, 82, 56))
+                    elif abs(dx) <= 4.0 and -21.0 < dy <= -15.0:
+                        buf_p[o3 : o3 + 3] = bytes((68, 16, 52) if abs(dx) >= 2.8 else (228, 44, 198))
+                    elif d <= 14.5:
+                        buf_p[o3 : o3 + 3] = bytes((228, 44, 198))  # core_lum=116, C=184
+                    elif d <= 16.5:
+                        buf_p[o3 : o3 + 3] = bytes((64, 12, 48))
+                    elif d <= 29.0 and dy > -26.0:
+                        # Bright inner glow fading to low-luma magenta outer aura (`L=127 < 132`, `C=128`)
+                        t = (d - 16.5) / 12.5
+                        buf_p[o3] = int(round(248 - 42 * (t ** 1.3)))
+                        buf_p[o3 + 1] = int(round(186 - 108 * (t ** 1.3)))
+                        buf_p[o3 + 2] = int(round(238 - 60 * (t ** 1.3)))
+                    elif d <= 30.2 and dy > -26.0:
+                        # 1-px AA edge jump (`|dg| = 60 <= 64`) to backdrop (exercises d_cur==1 bridge)
+                        buf_p[o3 : o3 + 3] = bytes((228, 138, 212))
+
+            ext_p, _, holes_p = extract_object_foreground_rgba(lay_p, bytes(buf_p), backdrop_rgb=bg_p)
+            self.assertEqual(holes_p, 0, f"bg_p={bg_p}")
+            self.assertEqual(count_invalid_transparent_pixels(ext_p), 0, f"bg_p={bg_p}")
+            self.assertEqual(ext_p.get_pixel(int(round(pcx + 24.0)), int(round(pcy))), (0, 0, 0, 0), f"bg_p={bg_p}")
+            self.assertEqual(ext_p.get_pixel(int(round(pcx - 24.0)), int(round(pcy))), (0, 0, 0, 0), f"bg_p={bg_p}")
+            self.assertEqual(ext_p.get_pixel(int(round(pcx)), int(round(pcy - 25.0)))[3], 255, f"bg_p={bg_p}")
+            self.assertEqual(ext_p.get_pixel(int(round(pcx)), int(round(pcy)))[3], 255, f"bg_p={bg_p}")
+
+        # 3) `REDREF BLUE` preview cyan border corner wash + bright white circular spotlight +
+        #    bottle body protruding slightly outside `seed_alpha` (must suffer ZERO nicks!)
+        bg_r = (248, 248, 250)
+        buf_r = bytearray(bytes(bg_r) * (bw * bh))
+        for y in range(bh):
+            for x in range(bw):
+                dx, dy = (x + 0.5) - bcx, (y + 0.5) - bcy
+                d = math.hypot(dx, dy)
+                d_bot = math.hypot(dx, dy - 3.0)  # shifted +3 px down so lower crescent protrudes outside seed!
+                o3 = (y * bw + x) * 3
+                if abs(dx) <= 5.0 and -31.0 <= dy <= -22.0:
+                    buf_r[o3 : o3 + 3] = bytes((132, 88, 60))  # wooden cork
+                elif abs(dx) <= 4.5 and -22.0 < dy <= -15.0:
+                    buf_r[o3 : o3 + 3] = bytes((22, 54, 90) if abs(dx) >= 3.0 else (88, 219, 255))
+                elif d_bot <= 18.0:
+                    buf_r[o3 : o3 + 3] = bytes((88, 219, 255))  # bottle interior (C=167)
+                elif d_bot <= 20.0:
+                    buf_r[o3 : o3 + 3] = bytes((18, 48, 86))  # crisp dark glass outline
+                elif d <= 31.0 and dy > -32.0:
+                    # Bright white circular spotlight around bottle
+                    buf_r[o3 : o3 + 3] = bytes((251, 252, 254))
+                elif y >= int(round(bcy - 34.0)) and y <= int(round(bcy + 26.0)):
+                    # Smooth cyan backdrop corner wash flush with left & right padded crop borders!
+                    buf_r[o3 : o3 + 3] = bytes((102, 192, 224))  # C=122 < core_chroma-4, core_l1=72 > 36
+
+        ext_r, _, holes_r = extract_object_foreground_rgba(lay_b, bytes(buf_r), backdrop_rgb=bg_r)
+        self.assertEqual(holes_r, 0)
+        self.assertEqual(count_invalid_transparent_pixels(ext_r), 0)
+        # Left & right cyan corner washes AND white spotlight are cleanly stripped!
+        for sx, sy in (
+            (2, int(round(bcy - 10.0))),
+            (bw - 3, int(round(bcy - 10.0))),
+            (int(round(bcx - 26.0)), int(round(bcy - 8.0))),
+            (int(round(bcx + 26.0)), int(round(bcy - 8.0))),
+        ):
+            self.assertEqual(ext_r.get_pixel(sx, sy), (0, 0, 0, 0), f"REDREF wash/spotlight survived at ({sx},{sy})")
+        # Bottle body (including protruding lower crescent), dark rim, and wooden cork stay 100% intact!
+        self.assertEqual(ext_r.get_pixel(int(round(bcx)), int(round(bcy - 26.0)))[3], 255)
+        self.assertEqual(ext_r.get_pixel(int(round(bcx)), int(round(bcy + 18.0)))[3], 255)
+        self.assertEqual(ext_r.get_pixel(int(round(bcx - 10.0)), int(round(bcy + 15.0)))[3], 255)
+        self.assertEqual(ext_r.get_pixel(int(round(bcx)), int(round(bcy)))[3], 255)
+
+        if ls_mod._NP is not None:
+            saved_np = ls_mod._NP
+            try:
+                ls_mod._NP = None
+                ext_r_std, _, holes_r_std = extract_object_foreground_rgba(lay_b, bytes(buf_r), backdrop_rgb=bg_r)
+            finally:
+                ls_mod._NP = saved_np
+            self.assertEqual(ext_r.pixels, ext_r_std.pixels)
+            self.assertEqual(holes_r, holes_r_std)
+
+        # 4) Negative guard: outline-free crystal legitimately clamped to left canvas edge (< 8 px margin)
+        img_edge, mask_edge = render_rough_circle_blob(w, h, 18.0, 80.0, 18.0, LIGHT_BLUE_RGB)
+        mat_edge = make_material_spec("mat_crys_edge", "水晶", JP_CRYSTAL_PROMPT, LIGHT_BLUE_HEX, mask_edge, w, h)
+        lay_edge = extract_object_layouts(img_edge, (mat_edge,))[0]
+        ew, eh = lay_edge.generation_width, lay_edge.generation_height
+        ex0, ey0, _, _ = lay_edge.generation_box
+        ecx, ecy = lay_edge.centroid[0] - ex0, lay_edge.centroid[1] - ey0
+        buf_edge = bytearray(bytes(bg_r) * (ew * eh))
+        for y in range(eh):
+            for x in range(ew):
+                if x <= int(round(ecx + 14.0)) and abs((y + 0.5) - ecy) <= 18.0:
+                    o3 = (y * ew + x) * 3
+                    buf_edge[o3 : o3 + 3] = bytes((110, 200, 236))
+        ext_edge, _, holes_edge = extract_object_foreground_rgba(lay_edge, bytes(buf_edge), backdrop_rgb=bg_r)
+        self.assertEqual(holes_edge, 0)
+        self.assertEqual(ext_edge.get_pixel(2, int(round(ecy)))[3], 255)
+        self.assertEqual(ext_edge.get_pixel(int(round(ecx)), int(round(ecy)))[3], 255)
+
+    def test_wave7_handle_carving_p75_chroma_shaded_backlit_deep_ao_and_pinhole_arch(self) -> None:
+        # Wave 7 Defect 3 (Issue #86): validates p75 chroma resilience (immune to bright specular +
+        # gray shadow lowering mean chroma), shaded-backdrop backlit handles, deeper AO (`-112` lum),
+        # and thin protruding handle arches with a 1-px pinhole — with strict specular & parity safety.
+        w, h = 160, 160
+        img_m, mask_m = render_rough_circle_blob(w, h, 76.0, 88.0, 22.0, LIGHT_BLUE_RGB)
+        mat_m = make_material_spec("mat_mug_w7_h", "マグカップ", JP_MUG_PROMPT, LIGHT_BLUE_HEX, mask_m, w, h)
+        lay_m = extract_object_layouts(img_m, (mat_m,))[0]
+        mw, mh = lay_m.generation_width, lay_m.generation_height
+        mx0, my0, _, _ = lay_m.generation_box
+        mcx, mcy = lay_m.centroid[0] - mx0, lay_m.centroid[1] - my0
+
+        cases = [
+            # (label, bg_rgb, h_cx, cav_rgb, body_rgb, handle_rgb, add_shadow_spec, pinhole)
+            ("p75_chroma_with_specular_and_shadow", (248, 248, 250), 26.0, (148, 194, 222), (72, 164, 204), (48, 122, 162), True, False),
+            ("shaded_backdrop_backlit_cavity", (210, 210, 212), 26.0, (228, 228, 232), (76, 152, 188), (50, 118, 156), True, False),
+            ("seed202_deep_ao_minus_112_inside_seed", (248, 248, 250), 12.0, (134, 138, 144), (40, 102, 142), (30, 82, 122), False, False),
+            ("protruding_handle_1px_pinhole", (248, 248, 250), 26.0, (158, 158, 158), (76, 154, 192), (50, 118, 156), False, True),
+        ]
+        for label, cur_bg, h_cx, cav_rgb, body_rgb, handle_rgb, add_shadow_spec, pinhole in cases:
+            buf = bytearray(bytes(cur_bg) * (mw * mh))
+            for y in range(mh):
+                for x in range(mw):
+                    dx, dy = (x + 0.5) - mcx, (y + 0.5) - mcy
+                    o3 = (y * mw + x) * 3
+                    in_body = (-20.0 <= dx <= (h_cx - 6.0)) and (-18.0 <= dy <= 18.0)
+                    hd = math.hypot(dx - h_cx, dy)
+                    in_handle = (dx >= h_cx - 7.0) and (6.0 <= hd <= 11.5)
+                    in_cav = (dx > h_cx - 6.0) and (hd < 6.0)
+                    if in_body:
+                        if add_shadow_spec and (-16.0 <= dx <= -8.0) and (-10.0 <= dy <= 10.0):
+                            # Bright glossy ceramic specular highlight core (low chroma, pulling mean_c down)
+                            buf[o3 : o3 + 3] = bytes((253, 254, 255))
+                        elif add_shadow_spec and (-19.0 <= dx <= -5.0) and (-13.0 <= dy <= 13.0):
+                            # Soft glossy reflection halo around specular band
+                            buf[o3 : o3 + 3] = bytes((208, 236, 250))
+                        else:
+                            buf[o3 : o3 + 3] = bytes(body_rgb)
+                    elif add_shadow_spec and (-16.0 <= dx <= 28.0) and (18.0 < dy <= 24.0):
+                        # Low-chroma neutral cast shadow under mug base
+                        buf[o3 : o3 + 3] = bytes((110, 114, 122))
+                    elif in_handle:
+                        if pinhole and abs(dy) < 0.6 and dx > h_cx:
+                            # Single 1-px pinhole in the thin outer handle arch
+                            buf[o3 : o3 + 3] = bytes(cur_bg)
+                        else:
+                            buf[o3 : o3 + 3] = bytes(handle_rgb)
+                    elif in_cav:
+                        buf[o3 : o3 + 3] = bytes(cav_rgb)
+
+            ext, _, holes = extract_object_foreground_rgba(lay_m, bytes(buf), backdrop_rgb=cur_bg)
+            self.assertEqual(count_invalid_transparent_pixels(ext), 0, label)
+            self.assertGreaterEqual(holes, 60, f"{label}: failed to carve handle cavity (holes={holes})")
+            self.assertEqual(ext.get_pixel(int(round(mcx + h_cx)), int(round(mcy))), (0, 0, 0, 0), label)
+            self.assertEqual(ext.get_pixel(int(round(mcx + 2.0)), int(round(mcy)))[3], 255, label)
+            if add_shadow_spec:
+                # Specular reflection on mug body must stay 100% opaque (never false-carved!)
+                self.assertEqual(ext.get_pixel(int(round(mcx - 12.0)), int(round(mcy)))[3], 255, label)
+
+            if ls_mod._NP is not None:
+                saved_np = ls_mod._NP
+                try:
+                    ls_mod._NP = None
+                    ext_std, _, holes_std = extract_object_foreground_rgba(lay_m, bytes(buf), backdrop_rgb=cur_bg)
+                finally:
+                    ls_mod._NP = saved_np
+                self.assertEqual(ext.pixels, ext_std.pixels, label)
+                self.assertEqual(holes, holes_std, label)
+
 
 if __name__ == "__main__":
     unittest.main()
