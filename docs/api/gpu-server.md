@@ -38,6 +38,9 @@ python3 -m venv .venv-gpu
 - `--preview-no-cfg`: `preview` を `guidance_scale=1.0` の高速設定で動かし、`GET /capabilities` の `modes.preview.supports_negative_prompt` を `false` に設定する。
 - `--reference-image-mode {instantstyle,ip_adapter,disabled}`: 参考画像の反映方式を切り替える。`disabled` を選ぶと文章のみ生成へ固定し、参考画像付きリクエストを `422` で拒否する。
 - `--regional-feather-radius 1`: 隣り合う素材領域の境界を滑らかに合成するフェザー幅（0〜4 px、既定 1 px）。
+- `--preload-ip-adapter {off,background,sync}`: 常駐 IP-Adapter 重みの起動時プリロード方式を選ぶ（CLI 既定は `off`、Studio A100 の `server/studio/prepare.sh` では `background` を指定して起動遅延なしで初回参照待ち時間を短縮する）。
+- `--preview-preset {lcm_default,nonlcm_karras_fast,nonlcm_karras_detail}`: プレビュー推論プリセットを切り替える（CLI 既定は `lcm_default`、Studio A100 の `server/studio/prepare.sh` では `nonlcm_karras_fast` を指定）。
+- `--enable-texture-prior`: 推論時のテクスチャ事前条件付けを有効化する（CLI 既定は無効、Studio A100 の `server/studio/prepare.sh` では有効化）。
 
 Issue #158 のローカルプロンプト提案（`POST /suggest-prompts`）を有効にする場合は、次の起動オプションを指定する。既定では無効であり、`GET /capabilities` は `features.prompt_suggestions: false`、`POST /suggest-prompts` は HTTP `422`（`UNSUPPORTED_FEATURE`）を返す。
 

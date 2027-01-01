@@ -1700,12 +1700,23 @@ class TestSecretAndLogHygiene(_StudioTestCase):
             self.assertNotIn(".ssh", member.name)
             self.assertNotIn("credential", member.name.lower())
 
-        # Verify remote prepare.sh enforces loopback-only GPU server, telemetry off, and flock.
+        # Verify remote prepare.sh enforces loopback-only GPU server, telemetry off, flock,
+        # Studio safety invariants, and Wave 6 performance/quality defaults (#66/#149/#75).
         prepare_text = (ROOT / "server/studio/prepare.sh").read_text(encoding="utf-8")
         self.assertIn("--host 127.0.0.1 --port 8000", prepare_text)
+        self.assertIn("--backend diffusers", prepare_text)
+        self.assertIn("--dtype bf16", prepare_text)
+        self.assertIn("--presets-path experiments/presets/mvp_inference_presets.json", prepare_text)
+        self.assertIn("--preload-ip-adapter background", prepare_text)
+        self.assertIn("--preview-preset nonlcm_karras_fast", prepare_text)
+        self.assertIn("--enable-texture-prior", prepare_text)
+        self.assertIn('"$@"', prepare_text)
         self.assertIn("HF_HUB_DISABLE_TELEMETRY=1", prepare_text)
         self.assertIn("flock -n 9", prepare_text)
         self.assertIn("NVIDIA A100", prepare_text)
+        self.assertIn("sha256sum experiments/requirements-gpu.txt server/studio/prepare.sh | sha256sum", prepare_text)
+        for ph in ("driver", "reboot", "packages", "model", "failed"):
+            self.assertIn(ph, prepare_text)
 
 
 # ---------------------------------------------------------------------------

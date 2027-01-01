@@ -34,6 +34,7 @@ phase model
 export HF_HUB_DISABLE_TELEMETRY=1 HF_HUB_DOWNLOAD_TIMEOUT=100 HF_HUB_ETAG_TIMEOUT=30
 serve() {
   .venv-gpu/bin/python -u -m server.gpu_server --host 127.0.0.1 --port 8000 \
-    --backend diffusers --dtype bf16 --presets-path experiments/presets/mvp_inference_presets.json "$@"
+    --backend diffusers --dtype bf16 --presets-path experiments/presets/mvp_inference_presets.json \
+    --preload-ip-adapter background --preview-preset nonlcm_karras_fast --enable-texture-prior "$@"
 }
 serve
