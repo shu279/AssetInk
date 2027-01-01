@@ -630,3 +630,38 @@
     width: 28px;
   }
 }
+
+/* Local Studio controls stay above the manual server settings in the AI tab. */
+.studio-session {
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  padding: 12px;
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.studio-session :is([hidden]) { display: none; }
+.studio-session-heading, .studio-session-meter, .studio-session-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.studio-session-heading strong { color: var(--text); flex-shrink: 0; font-size: 12px; }
+.studio-session [data-state] { text-align: right; font-weight: 600; }
+.studio-session[data-phase="ready"] [data-state] { color: #06744e; }
+.studio-session:is([data-phase="error"],[data-phase="unconfirmed"]) [data-note] { color: var(--danger); }
+.studio-session-meter {
+  margin: 10px 0 6px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--bg-surface-2);
+  font: 13px var(--font-mono);
+  color: var(--text);
+}
+.studio-session [data-note] { margin-top: 4px; }
+.studio-session-controls { margin-top: 10px; }
+.studio-session-controls button { flex: 1; min-height: 32px; }
+.studio-session-controls #studio-stop { color: var(--danger); }

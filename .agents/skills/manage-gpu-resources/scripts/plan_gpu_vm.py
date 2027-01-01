@@ -2,6 +2,7 @@
 
 import argparse
 import re
+from pathlib import Path
 import shlex
 
 MACHINES = {"a100": "a2-highgpu-1g", "h100": "a3-highgpu-1g"}
@@ -18,7 +19,14 @@ def main():
     parser.add_argument("--disk-gb", type=int, default=100)
     parser.add_argument("--subnet", default="default")
     parser.add_argument("--no-address", action="store_true", help="Use private networking only")
+    parser.add_argument("--studio-owner", help="Opt in to a reusable, auto-stopping Studio A100")
     args = parser.parse_args()
+    if args.studio_owner is not None and (
+        not re.fullmatch("[0-9a-f]{24}", args.studio_owner)
+        or args.gpu != "a100" or args.provisioning != "standard"
+        or args.name != "assetink-gpu-studio-a100" or not 1 <= args.minutes <= 720
+    ):
+        parser.error("Studio requires a fixed name, owner ID and a standard A100 limited to 12 hours.")
 
     if not re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", args.project):
         parser.error("Use a Google Cloud project ID (6–30 characters).")
@@ -47,9 +55,18 @@ def main():
         "--boot-disk-auto-delete", "--no-service-account", "--no-scopes",
         "--maintenance-policy=TERMINATE", "--no-restart-on-failure",
         f"--provisioning-model={args.provisioning.upper().replace('-', '_')}",
-        f"--max-run-duration={args.minutes}m", "--instance-termination-action=DELETE",
-        "--labels=app=assetink,role=diffusion,temporary=true",
+        f"--max-run-duration={args.minutes}m",
     ]
+    if args.studio_owner:
+        watchdog = Path(__file__).resolve().parents[4] / "server/studio/watchdog.sh"
+        command.extend([
+            "--instance-termination-action=STOP",
+            f"--labels=app=assetink,role=diffusion,temporary=false,studio={args.studio_owner}",
+            f"--metadata-from-file=startup-script={watchdog}",
+        ])
+    else:
+        command.extend(["--instance-termination-action=DELETE",
+                        "--labels=app=assetink,role=diffusion,temporary=true"])
     if args.provisioning == "flex-start":
         command.extend(["--request-valid-for-duration=90s", "--reservation-affinity=none"])
     if args.gpu == "h100":

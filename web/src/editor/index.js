@@ -7,6 +7,7 @@ import { ConnectionManager } from './connectionManager.js';
 import { AutoPreviewScheduler } from './autoPreviewScheduler.js';
 import { LassoTool, mountLassoToolButton } from './lassoTool.js';
 import { ManualFinishController } from './manualFinishController.js';
+import { mountStudio } from './studioSession.js';
 import { mountEditorPanels } from './connectionPanel.js';
 
 export {
@@ -91,6 +92,10 @@ export function initEditorConnection(app, options = {}) {
     root,
   });
 
+  const unmountStudio = mountStudio({
+    panel: panels.panelEl, manager, autoPreview, layerStore: app.layerStore,
+  });
+
   const handle = {
     manager,
     autoPreview,
@@ -99,6 +104,7 @@ export function initEditorConnection(app, options = {}) {
     lassoButton,
     panels,
     destroy() {
+      unmountStudio();
       manualFinish.destroy();
       lassoButton.destroy();
       lassoTool.destroy();
