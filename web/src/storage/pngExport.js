@@ -153,7 +153,7 @@ export async function encodeLayerTransparentPng(
   }
   const layer = layerStore.getLayer(layerId);
   if (!layer) {
-    throw new Error(`対象レイヤーが見つかりません (${layerId})。`);
+    throw new Error(`Target layer not found (${layerId}).`);
   }
 
   const width = layerStore.width;
@@ -164,14 +164,14 @@ export async function encodeLayerTransparentPng(
   inspectPngBase64(pngBase64, {
     expectedWidth: width,
     expectedHeight: height,
-    fieldLabel: `書き出し PNG (${layer.id})`,
+    fieldLabel: `Export PNG (${layer.id})`,
   });
 
   let blob;
   try {
     blob = await layerStore.exportLayerPngBlob(layer.id);
   } catch {
-    const bytes = decodeStrictBase64ToBytes(pngBase64, `書き出し PNG (${layer.id})`);
+    const bytes = decodeStrictBase64ToBytes(pngBase64, `Export PNG (${layer.id})`);
     blob = new Blob([bytes], { type: 'image/png' });
   }
 
@@ -263,7 +263,7 @@ export async function exportAllLayersDirect(
     return {
       ok: false,
       code: 'NO_LAYERS_TO_EXPORT',
-      message: '書き出し対象のレイヤーがありません。',
+      message: 'No layers available to export.',
       items: [],
     };
   }
@@ -599,13 +599,13 @@ export class RegenerateExportController {
             if (!this._confirmingInternally) {
               this.pending = null;
               this.lastStatusMessage =
-                '仕上げ候補が破棄されたため書き出しを中止しました。元の描画とファイルは変更されていません。';
+                'Finish candidate was discarded; export aborted. Original artwork and files are unchanged.';
             }
           } else if (cand.stale) {
             this.pending.stale = true;
             this.pending.staleReason = cand.staleReason || 'stale_revision';
             this.lastStatusMessage =
-              '候補の生成後に元絵が編集されたため確定・書き出しできません。再生成してください。';
+              'Artwork changed after generation; cannot commit or export. Please regenerate.';
           }
           this._emitState();
         })
@@ -635,11 +635,11 @@ export class RegenerateExportController {
       });
       this.lastExported = exported;
       this.lastError = null;
-      this.lastStatusMessage = `確定結果の透過 PNG を作成しました（${exported.width}×${exported.height}）`;
+      this.lastStatusMessage = `Prepared confirmed transparent PNG (${exported.width}×${exported.height}).`;
       this._emitState();
       return exported;
     } catch (err) {
-      const msg = err && err.message ? err.message : '透過 PNG の書き出しに失敗しました。';
+      const msg = err && err.message ? err.message : 'Failed to export transparent PNG.';
       this.lastError = { code: 'EXPORT_FAILED', message: msg };
       this.lastStatusMessage = '';
       this._emitState();
@@ -676,12 +676,12 @@ export class RegenerateExportController {
     downloadImpl = null,
   } = {}) {
     if (this._destroyed) {
-      return { ok: false, status: 'destroyed', exported: null, message: 'コントローラは終了しています。' };
+      return { ok: false, status: 'destroyed', exported: null, message: 'Controller has been destroyed.' };
     }
 
     const { layerStore, manualFinish, connectionManager } = this._app;
     if (!manualFinish || typeof manualFinish.runFinishForLayer !== 'function') {
-      const msg = '手動仕上げコントローラが利用できないため再生成して書き出せません。';
+      const msg = 'Manual finish controller is unavailable for regenerate-and-export.';
       this.lastError = { code: 'MANUAL_FINISH_UNAVAILABLE', message: msg };
       this._emitState();
       return { ok: false, status: 'error', code: 'MANUAL_FINISH_UNAVAILABLE', exported: null, message: msg };
@@ -689,7 +689,7 @@ export class RegenerateExportController {
 
     if (!connectionManager || !connectionManager.isGeneratable()) {
       const msg =
-        'GPUサーバーに未接続のため再生成して書き出せません。サーバーへ接続するか、「そのまま書き出す」をご利用ください。';
+        'Not connected to a GPU server. Connect to a server or use Direct Export offline.';
       this.lastError = { code: 'NOT_CONNECTED', message: msg };
       this.lastStatusMessage = '';
       this._emitState();
@@ -699,7 +699,7 @@ export class RegenerateExportController {
     const targetLayerId = layerId || layerStore.activeLayerId;
     const layer = layerStore.getLayer(targetLayerId);
     if (!layer) {
-      const msg = `対象レイヤーが見つかりません (${String(targetLayerId)})。`;
+      const msg = `Target layer not found (${String(targetLayerId)}).`;
       this.lastError = { code: 'LAYER_NOT_FOUND', message: msg };
       this._emitState();
       return { ok: false, status: 'error', code: 'LAYER_NOT_FOUND', exported: null, message: msg };
@@ -713,7 +713,7 @@ export class RegenerateExportController {
     this.isGenerating = true;
     this.lastExported = null;
     this.lastError = null;
-    this.lastStatusMessage = `仕上げ候補を生成中（${layer.id} · ${resolvedScope === FINISH_SCOPES.LASSO ? '投げ縄の内側' : 'キャンバス全体'}）... 確定するまで元絵とファイルは変わりません。`;
+    this.lastStatusMessage = `Generating finish candidate (${layer.id} · ${resolvedScope === FINISH_SCOPES.LASSO ? 'Inside Lasso' : 'Whole Canvas'})... Artwork and files remain unchanged until confirmed.`;
     this._emitState();
 
     const finishHandle = await manualFinish.runFinishForLayer(layer.id, {
@@ -726,7 +726,7 @@ export class RegenerateExportController {
     if (this._destroyed || mySeq !== this._sessionSeq) {
       this.isGenerating = false;
       this._emitState();
-      return { ok: false, status: 'superseded', exported: null, message: '新しい操作により中断されました。' };
+      return { ok: false, status: 'superseded', exported: null, message: 'Superseded by a newer operation.' };
     }
 
     this.isGenerating = false;
@@ -735,12 +735,12 @@ export class RegenerateExportController {
       const isCancelled = finishHandle.status === 'cancelled';
       const isStale = finishHandle.status === 'stale' || finishHandle.status === 'stale_candidate';
       const msg = isCancelled
-        ? '再生成を停止・キャンセルしました。元の描画とファイルは変更されていません。'
+        ? 'Regeneration cancelled. Original artwork and files are unchanged.'
         : isStale
-          ? '生成中に元絵が編集または変更されたため、この候補は確定・書き出しできません。再生成してください。'
+          ? 'Artwork changed during generation; cannot commit or export. Please regenerate.'
           : (finishHandle.error && finishHandle.error.userMessage) ||
             finishHandle.message ||
-            '仕上げ生成に失敗しました。元の描画とファイルは変更されていません。';
+            'Finish generation failed. Original artwork and files are unchanged.';
 
       if (isCancelled) {
         this.lastError = null;
@@ -782,7 +782,7 @@ export class RegenerateExportController {
 
     this.lastError = null;
     this.lastStatusMessage =
-      '仕上げ候補が届きました。元絵と見比べて「確定して PNG を書き出す」を押すと、レイヤーに反映してから透過 PNG を保存します。';
+      'Finish candidate ready. Compare with original, then click "Confirm & Export PNG" to apply and download.';
     this._emitState();
 
     return {
@@ -802,7 +802,7 @@ export class RegenerateExportController {
    */
   async confirmAndExport() {
     if (!this.pending) {
-      const msg = '確定待ちの仕上げ候補がありません。';
+      const msg = 'No pending finish candidate to confirm.';
       this.lastError = { code: 'NO_PENDING_CANDIDATE', message: msg };
       this._emitState();
       return { ok: false, status: 'no_candidate', exported: null, message: msg };
@@ -815,7 +815,7 @@ export class RegenerateExportController {
       target.stale = true;
       target.staleReason = check.reason;
       const msg =
-        '元の絵が変更されているため確定・書き出しできません。再生成してください（ファイルは書き出されていません）。';
+        'Artwork changed since generation; cannot commit or export. Please regenerate (no file was written).';
       this.lastError = { code: check.reason || 'STALE_CANDIDATE', message: msg };
       this.lastStatusMessage = '';
       this._emitState();
@@ -832,7 +832,7 @@ export class RegenerateExportController {
 
     if (!commitRes || !commitRes.ok) {
       const reason = commitRes ? commitRes.reason : 'confirm_failed';
-      const msg = `確定できなかったため PNG は書き出していません（理由: ${reason}）。`;
+      const msg = `Commit failed; PNG was not exported (reason: ${reason}).`;
       this.lastError = { code: reason, message: msg };
       this.lastStatusMessage = '';
       this._emitState();
@@ -847,7 +847,7 @@ export class RegenerateExportController {
         status: 'export_failed',
         commit: commitRes,
         exported: null,
-        message: this.lastError ? this.lastError.message : '透過 PNG の書き出しに失敗しました。',
+        message: this.lastError ? this.lastError.message : 'Failed to export transparent PNG.',
       };
     }
 
@@ -876,7 +876,7 @@ export class RegenerateExportController {
     }
 
     this.lastError = null;
-    this.lastStatusMessage = 'キャンセルしました。元の描画とファイルは変更されていません。';
+    this.lastStatusMessage = 'Cancelled. Original artwork and files are unchanged.';
     this._emitState();
     return { ok: true, status: 'cancelled', exported: null };
   }

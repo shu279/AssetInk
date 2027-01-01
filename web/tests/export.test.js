@@ -887,7 +887,7 @@ const exportTests = [
         });
         const links = ep.statusEl.querySelectorAll('a');
         assertEqual(links.length, 2, 'each PNG is independently retrievable');
-        assert(ep.statusEl.textContent.includes('ダウンロード履歴'), 'ask user to verify browser downloads');
+        assert(ep.statusEl.textContent.includes('Downloads history'), 'ask user to verify browser downloads');
         for (const [i, item] of all.items.entries()) {
           assertEqual(links[i].download, item.filename, 'per-layer filename');
           assert(links[i].href.startsWith('blob:'), 'link uses the original local PNG blob');

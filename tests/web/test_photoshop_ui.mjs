@@ -672,7 +672,7 @@ test('Undo and Redo icon buttons preserve their SVG arrows while updating numeri
     assert.equal(undoCount.textContent, '1');
     assert.equal(undoCount.classList.contains('is-hidden'), false);
     assert.ok(btnUndo.querySelector('svg'), 'Undo arrow SVG survives state update');
-    assert.equal(btnUndo.getAttribute('data-tooltip-title'), '元に戻す (1)');
+    assert.equal(btnUndo.getAttribute('data-tooltip-title'), 'Undo (1)');
 
     btnUndo.click();
     assert.equal(btnUndo.disabled, true);
@@ -681,7 +681,7 @@ test('Undo and Redo icon buttons preserve their SVG arrows while updating numeri
     assert.equal(redoCount.textContent, '1');
     assert.equal(redoCount.classList.contains('is-hidden'), false);
     assert.ok(btnRedo.querySelector('svg'), 'Redo arrow SVG survives state update');
-    assert.equal(btnRedo.getAttribute('data-tooltip-title'), 'やり直す (1)');
+    assert.equal(btnRedo.getAttribute('data-tooltip-title'), 'Redo (1)');
   });
 });
 
@@ -706,10 +706,10 @@ test('Hovering and focusing icons displays #ui-tooltip with title, desc, shortcu
     assert.equal(app.tooltip.isVisible(), true);
     assert.equal(tipEl.classList.contains('is-hidden'), false);
     assert.equal(tipEl.getAttribute('aria-hidden'), 'false');
-    assert.equal(tipTitle.textContent, 'ブラシ');
+    assert.equal(tipTitle.textContent, 'Brush');
     assert.equal(tipShortcut.textContent, 'B');
     assert.equal(tipShortcut.classList.contains('is-hidden'), false);
-    assert.match(tipDesc.textContent, /キャンバス/);
+    assert.match(tipDesc.textContent, /layer|strokes/i);
 
     // 2. Focus Fit-to-View icon near top-right -> verify clamping inside 768x600
     const fitBtn = doc.getElementById('btn-zoom-fit');
@@ -717,7 +717,7 @@ test('Hovering and focusing icons displays #ui-tooltip with title, desc, shortcu
     tipEl._rect = { left: 0, top: 0, width: 220, height: 56, right: 220, bottom: 56 };
     fitBtn.focus();
 
-    assert.equal(tipTitle.textContent, '画面に合わせる');
+    assert.equal(tipTitle.textContent, 'Fit to Screen');
     assert.equal(tipShortcut.textContent, '0');
     const clampedLeft = parseInt(tipEl.style.left, 10);
     const clampedTop = parseInt(tipEl.style.top, 10);
@@ -737,9 +737,9 @@ test('Hovering and focusing icons displays #ui-tooltip with title, desc, shortcu
       bubbles: true,
     });
     assert.equal(app.tooltip.isVisible(), true);
-    assert.equal(tipTitle.textContent, '元に戻す');
+    assert.equal(tipTitle.textContent, 'Undo');
     assert.equal(tipShortcut.textContent, '⌘Z');
-    assert.match(tipDesc.textContent, /無効/);
+    assert.match(tipDesc.textContent, /No undo history/i);
 
     // 4. Escape hides tooltip cleanly
     win.dispatchKeyDown({ key: 'Escape' });
@@ -867,13 +867,13 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
     // Starts on essentials tab
     assert.equal(app.getStudioTab(), 'essentials');
     assert.equal(sidebarEl.getAttribute('data-studio-tab'), 'essentials');
-    assert.equal(headerTitle.textContent, '描画・パレット');
+    assert.equal(headerTitle.textContent, 'Paint & Palette');
 
     // Switching tabs updates attribute, header title, and keeps all slots mounted
     dockLayers.click();
     assert.equal(app.getStudioTab(), 'layers');
     assert.equal(sidebarEl.getAttribute('data-studio-tab'), 'layers');
-    assert.equal(headerTitle.textContent, 'レイヤー');
+    assert.equal(headerTitle.textContent, 'Layers');
 
     // Clicking active dock tab again collapses sidebar (Photoshop behavior), clicking another re-opens it
     dockLayers.click();
@@ -881,18 +881,18 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
     dockStorage.click();
     assert.equal(app.isSidebarOpen(), true);
     assert.equal(app.getStudioTab(), 'storage');
-    assert.equal(headerTitle.textContent, '保存・PNG 書き出し');
+    assert.equal(headerTitle.textContent, 'Save & Export');
 
     // Clicking topbar GPU status pill jumps directly to AI tab
     topbarStatus.click();
     assert.equal(app.isSidebarOpen(), true);
     assert.equal(app.getStudioTab(), 'ai');
     assert.equal(dockAi.classList.contains('is-active'), true);
-    assert.equal(headerTitle.textContent, 'AI 生成・サーバー接続');
+    assert.equal(headerTitle.textContent, 'AI Generate & Server');
 
     dockAll.click();
     assert.equal(app.getStudioTab(), 'all');
-    assert.equal(headerTitle.textContent, 'すべてのパネル');
+    assert.equal(headerTitle.textContent, 'All Panels');
 
     // All extension mount slots remain mounted in DOM
     for (const slotId of ['layers-panel-slot', 'palette-panel-slot', 'generation-panel-slot', 'storage-panel-slot']) {
@@ -909,12 +909,12 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
     // Activating Lasso tool syncs topbar contextual tool indicator
     win.dispatchKeyDown({ key: 'l' });
     assert.equal(app.lassoTool.isActive(), true);
-    assert.equal(topbarToolName.textContent, '投げ縄');
+    assert.equal(topbarToolName.textContent, 'Lasso');
     assert.equal(topbarSwatch.classList.contains('is-lasso'), true);
 
     win.dispatchKeyDown({ key: 'b' });
     assert.equal(app.lassoTool.isActive(), false);
-    assert.equal(topbarToolName.textContent, 'ブラシ');
+    assert.equal(topbarToolName.textContent, 'Brush');
     assert.equal(topbarSwatch.classList.contains('is-lasso'), false);
   });
 });
@@ -939,4 +939,39 @@ test('CSS defines Tab canvas focus mode, studio tab filtering, and proper overla
   const zRestore = Number((css.match(/\.restore-ui-pill\s*\{[\s\S]*?z-index:\s*(\d+)/) || [])[1]);
   const zTooltip = Number((css.match(/\.ui-tooltip\s*\{[\s\S]*?z-index:\s*(\d+)/) || [])[1]);
   assert.ok(zDiag > 0 && zRestore > zDiag && zTooltip > zRestore, `Expected z-index order diag(${zDiag}) < restore(${zRestore}) < tooltip(${zTooltip})`);
+});
+
+test('White studio theme, Antigravity font stack (Google Sans Flex / Code), and 100% English UI', async () => {
+  const html = readText(INDEX_HTML_PATH);
+  const css = readText(STYLES_CSS_PATH);
+  const engineJs = readText(path.join(REPO_ROOT, 'web', 'src', 'canvas', 'engine.js'));
+
+  // 1. HTML language & Google Sans Flex + Google Sans Code font links
+  assert.match(html, /<html\s+lang="en"/);
+  assert.match(html, /Google\+Sans\+Flex/);
+  assert.match(html, /Google\+Sans\+Code/);
+
+  // 2. White studio theme CSS tokens & light canvas surround
+  assert.match(css, /--bg-surface:\s*#ffffff\b/i);
+  assert.match(css, /--bg-app:\s*#f6f7f9\b/i);
+  assert.match(css, /--text:\s*#111827\b/i);
+  assert.match(css, /--font-sans:\s*"Google Sans Flex"/);
+  assert.match(css, /--font-mono:\s*"Google Sans Code"/);
+  assert.match(engineJs, /ctx\.fillStyle\s*=\s*'#eceef2'/);
+
+  // 3. Zero Japanese characters in HTML or rendered DOM UI text/tooltips
+  const jpRe = /[\u3040-\u30ff\u4e00-\u9fff]/;
+  assert.equal(jpRe.test(html), false, 'web/index.html must be 100% English');
+
+  await withMockStudioApp({ width: 1440, height: 900 }, async ({ doc }) => {
+    const allWithTooltips = doc.querySelectorAll('[data-tooltip-title]');
+    assert.ok(allWithTooltips.length >= 25, 'Expected >= 25 tooltip controls');
+    for (const el of allWithTooltips) {
+      const t = el.getAttribute('data-tooltip-title') || '';
+      const d = el.getAttribute('data-tooltip-desc') || '';
+      assert.equal(jpRe.test(t), false, `Non-English tooltip title on #${el.id}: ${t}`);
+      assert.equal(jpRe.test(d), false, `Non-English tooltip desc on #${el.id}: ${d}`);
+    }
+    assert.equal(jpRe.test(doc.body.textContent), false, 'Rendered UI DOM must contain zero Japanese characters');
+  });
 });

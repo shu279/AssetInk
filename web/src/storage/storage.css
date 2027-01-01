@@ -1,5 +1,5 @@
-/* AssetInk Project Storage & Export UI (Issues #14 & #15)
- * Scoped cleanly with .storage-* classes to avoid modifying web/styles.css.
+/* AssetInk Project Storage & Export UI (Light Studio Theme)
+ * Scoped cleanly with .storage-* classes harmonized with web/styles.css.
  */
 
 .storage-panel {
@@ -26,11 +26,11 @@
   max-width: 100%;
   padding: 5px 8px;
   border-radius: 6px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-strong);
   background: var(--bg-surface);
   color: var(--text);
   font: inherit;
-  font-size: 11.5px;
+  font-size: 12px;
   user-select: text;
   -webkit-user-select: text;
 }
@@ -63,7 +63,7 @@
   flex-direction: column;
   gap: 4px;
   padding: 8px 9px;
-  border-radius: 6px;
+  border-radius: 7px;
   border: 1px solid var(--border);
   font-size: 11px;
   line-height: 1.45;
@@ -71,23 +71,24 @@
 }
 
 .storage-banner-info {
-  background: rgba(34, 197, 94, 0.12);
-  border-color: rgba(34, 197, 94, 0.45);
-  border-left: 4px solid #22c55e;
-  color: #dcfce7;
+  background: #f0fdf4;
+  border-color: #bbf7d0;
+  border-left: 4px solid #16a34a;
+  color: #166534;
 }
 
 .export-save-link {
-  color: inherit;
-  padding: 6px 0;
+  color: var(--accent-hover);
+  padding: 5px 0;
   overflow-wrap: anywhere;
   text-decoration: underline;
+  font-weight: 500;
 }
 
 .storage-banner-error {
-  background: rgba(239, 68, 68, 0.12);
-  border-color: rgba(239, 68, 68, 0.6);
-  border-left: 4px solid #ef4444;
+  background: #fef2f2;
+  border-color: #fecaca;
+  border-left: 4px solid #dc2626;
 }
 
 .storage-banner-head {
@@ -98,9 +99,9 @@
 }
 
 .storage-banner-tag {
-  font-weight: 700;
+  font-weight: 600;
   font-size: 11px;
-  color: #fca5a5;
+  color: #b91c1c;
 }
 
 .storage-banner-code {
@@ -143,11 +144,11 @@
   max-width: 100%;
   padding: 5px 8px;
   border-radius: 6px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-strong);
   background: var(--bg-surface);
   color: var(--text);
   font: inherit;
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .storage-select:focus {
@@ -198,9 +199,9 @@
   flex-direction: column;
   gap: 6px;
   padding: 8px;
-  border-radius: 6px;
+  border-radius: 7px;
   background: var(--bg-surface);
-  border: 1px solid rgba(59, 130, 246, 0.55);
+  border: 1px solid rgba(37, 99, 235, 0.45);
 }
 
 .storage-pending-meta {
@@ -213,10 +214,10 @@
 .storage-inline-warn {
   margin: 0;
   padding: 5px 7px;
-  border-radius: 5px;
-  background: rgba(245, 158, 11, 0.12);
-  border: 1px solid rgba(245, 158, 11, 0.45);
-  color: #fde68a;
+  border-radius: 6px;
+  background: #fffbeb;
+  border: 1px solid #fcd34d;
+  color: #92400e;
   font-size: 11px;
 }
 

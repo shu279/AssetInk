@@ -139,7 +139,7 @@ export class ManualFinishController {
             ) {
               this.activeRequest.invalidatedReason = 'stale_revision';
               this.lastStatusMessage =
-                '仕上げ生成中に元絵が編集されました。完了した候補は確定できません（再生成が必要です）。';
+                'Layer was edited during finish generation. This candidate cannot be committed (please regenerate).';
               changed = true;
             }
             if (
@@ -151,7 +151,7 @@ export class ManualFinishController {
               this.candidate.stale = true;
               this.candidate.staleReason = 'stale_revision';
               this.lastStatusMessage =
-                '候補の生成後にレイヤーが編集されたため、この候補は確定できません。再生成してください。';
+                'Layer was edited after generation, so this candidate cannot be committed. Please regenerate.';
               changed = true;
               this._engine.scheduleRender();
             }
@@ -170,7 +170,7 @@ export class ManualFinishController {
             if (this.candidate && this.candidate.layerId === detail.layerId && !this.candidate.stale) {
               this.candidate.stale = true;
               this.candidate.staleReason = 'layer_deleted';
-              this.lastStatusMessage = '対象レイヤーが削除されたため、この候補は確定できません。';
+              this.lastStatusMessage = 'Target layer was deleted; this candidate cannot be committed.';
               changed = true;
               this._engine.scheduleRender();
             }
@@ -188,7 +188,7 @@ export class ManualFinishController {
           if (stopAll || requestIds.includes(this.activeRequest.requestId)) {
             this._candidateEpoch += 1;
             this.activeRequest = null;
-            this.lastStatusMessage = '仕上げ生成を停止しました。元の描画はそのまま保持されています。';
+            this.lastStatusMessage = 'Finish generation stopped. Original artwork is preserved.';
             this._emitState();
           }
         })
@@ -200,7 +200,7 @@ export class ManualFinishController {
           if (this.activeRequest) {
             this._candidateEpoch += 1;
             this.activeRequest = null;
-            this.lastStatusMessage = '接続が切断されたため仕上げ生成を中断しました。元の描画は保持されています。';
+            this.lastStatusMessage = 'Finish generation interrupted due to disconnect. Original artwork is preserved.';
             this._emitState();
           }
         })
@@ -311,7 +311,7 @@ export class ManualFinishController {
     const targetLayerId = layerId || this._layerStore.activeLayerId;
     const layer = this._layerStore.getLayer(targetLayerId);
     if (!layer) {
-      this.lastStatusMessage = '対象レイヤーが見つかりません。';
+      this.lastStatusMessage = 'Target layer not found.';
       this._emitState();
       return { status: 'error', reason: 'layer_not_found' };
     }
@@ -321,7 +321,7 @@ export class ManualFinishController {
       const sourceMask =
         regionMaskCanvas || (this._lasso ? this._lasso.getRegionMaskCanvas() : null);
       if (!sourceMask) {
-        this.lastStatusMessage = '投げ縄で範囲を囲んでから部分仕上げを実行してください。';
+        this.lastStatusMessage = 'Draw a lasso selection before running regional finish.';
         this._emitState();
         return {
           status: 'error',
@@ -330,7 +330,7 @@ export class ManualFinishController {
         };
       }
       if (sourceMask.width !== this._layerStore.width || sourceMask.height !== this._layerStore.height) {
-        this.lastStatusMessage = '投げ縄マスクの寸法がキャンバスと一致しません。';
+        this.lastStatusMessage = 'Lasso mask dimensions do not match the canvas.';
         this._emitState();
         return {
           status: 'error',
@@ -409,8 +409,8 @@ export class ManualFinishController {
     this.lastError = null;
     this.lastStatusMessage =
       resolvedScope === FINISH_SCOPES.LASSO
-        ? `投げ縄範囲の仕上げを生成中 (${layer.id} · rev ${apiInput.edit_revision})...`
-        : `キャンバス全体の仕上げを生成中 (${layer.id} · rev ${apiInput.edit_revision})...`;
+        ? `Generating lasso finish (${layer.id} · rev ${apiInput.edit_revision})...`
+        : `Generating whole-canvas finish (${layer.id} · rev ${apiInput.edit_revision})...`;
     this._emitState();
 
     const res = await this._conn.submitGeneration(payload, {
@@ -435,7 +435,7 @@ export class ManualFinishController {
     }
 
     if (res.status === 'cancelled') {
-      this.lastStatusMessage = '仕上げ生成を停止しました。元の描画はそのまま保持されています。';
+      this.lastStatusMessage = 'Finish generation stopped. Original artwork is preserved.';
       this._emitState();
       return { status: 'cancelled', requestId };
     }
@@ -449,7 +449,7 @@ export class ManualFinishController {
       this.lastError = res.error || null;
       this.lastStatusMessage =
         (res.error && res.error.userMessage) ||
-        '仕上げ生成に失敗しました。元の描画はそのまま保持されています。';
+        'Finish generation failed. Original artwork is preserved.';
       this._emitState();
       return { status: 'error', requestId, error: res.error };
     }
@@ -460,7 +460,7 @@ export class ManualFinishController {
       img = await this._decodePng(res.data.image_png_base64);
     } catch (decodeErr) {
       if (!isStillMine()) return { status: 'stale', requestId };
-      this.lastStatusMessage = '生成されたPNGの読み込みに失敗しました。元の描画は保持されています。';
+      this.lastStatusMessage = 'Failed to decode generated PNG. Original artwork is preserved.';
       this._emitState();
       return { status: 'error', requestId, error: decodeErr };
     }
@@ -516,8 +516,8 @@ export class ManualFinishController {
     if (isStale) {
       this.lastStatusMessage =
         staleReason === 'layer_deleted'
-          ? '生成中に対象レイヤーが削除されたため、この候補は確定できません。'
-          : '生成中に元絵が編集されたため、この候補は確定できません。もう一度仕上げを実行してください。';
+          ? 'Target layer was deleted during generation; candidate cannot be committed.'
+          : 'Layer was edited during generation; candidate cannot be committed. Please regenerate.';
       this._emitState();
       this._engine.render();
       return { status: 'stale_candidate', requestId: this.candidate.requestId, reason: staleReason, candidate: this.candidate };
@@ -526,8 +526,8 @@ export class ManualFinishController {
     this.compareMode = COMPARE_MODES.CANDIDATE;
     this.lastStatusMessage =
       resolvedScope === FINISH_SCOPES.LASSO
-        ? '投げ縄範囲の候補が届きました。元絵と見比べて確定または破棄してください。'
-        : '全体の仕上げ候補が届きました。元絵と見比べて確定または破棄してください。';
+        ? 'Lasso finish candidate ready. Compare with original, then confirm or discard.'
+        : 'Whole-canvas finish candidate ready. Compare with original, then confirm or discard.';
 
     this._emitState();
     this._engine.render();
@@ -547,8 +547,8 @@ export class ManualFinishController {
       }
       this.lastStatusMessage =
         check.reason === 'no_candidate'
-          ? '確定できる仕上げ候補がありません。'
-          : '元の絵が変更されているため、この候補は確定できません。再生成してください。';
+          ? 'No finish candidate available to confirm.'
+          : 'Artwork has changed since generation; please regenerate before confirming.';
       this._emitState();
       this._engine.scheduleRender();
       return { ok: false, reason: check.reason };
@@ -557,8 +557,8 @@ export class ManualFinishController {
     const cand = this.candidate;
     const label =
       cand.scope === FINISH_SCOPES.LASSO
-        ? '部分仕上げを確定（投げ縄）'
-        : '全体仕上げを確定';
+        ? 'Commit Partial Finish (Lasso)'
+        : 'Commit Whole Finish';
 
     const commitRes = this._engine.commitLayerGeneration(cand.layerId, cand.candidateCanvas, {
       regionMaskCanvas: cand.scope === FINISH_SCOPES.LASSO ? cand.regionMaskCanvas : null,
@@ -566,7 +566,7 @@ export class ManualFinishController {
     });
 
     if (!commitRes.ok) {
-      this.lastStatusMessage = `確定に失敗しました (${commitRes.reason})。`;
+      this.lastStatusMessage = `Commit failed (${commitRes.reason}).`;
       this._emitState();
       return commitRes;
     }
@@ -574,7 +574,7 @@ export class ManualFinishController {
     this._candidateEpoch += 1;
     this.candidate = null;
     this.compareMode = COMPARE_MODES.CANDIDATE;
-    this.lastStatusMessage = `仕上げ結果を ${cand.layerId} (rev ${commitRes.editRevision}) に確定しました。`;
+    this.lastStatusMessage = `Committed finish to ${cand.layerId} (rev ${commitRes.editRevision}).`;
     this._emitState();
     this._engine.render();
     return {
@@ -600,7 +600,7 @@ export class ManualFinishController {
       await this._conn.stopGeneration(running.requestId);
     }
 
-    this.lastStatusMessage = '候補を破棄しました。元の描画はそのまま保持されています。';
+    this.lastStatusMessage = 'Candidate discarded. Original artwork is preserved.';
     this._emitState();
     this._engine.render();
     return { ok: true };
@@ -721,7 +721,7 @@ export function createBeforeAfterCommitSample(
   const beforeCommitPngBase64 = engine.layerStore.exportLayerPngBase64(l1.id);
 
   // Add independent layer_02
-  const add2 = engine.addLayer({ name: '別レイヤー' });
+  const add2 = engine.addLayer({ name: 'Other Layer' });
   const l2 = add2.layer;
   l2.drawingCtx.fillStyle = '#65BBE9';
   l2.drawingCtx.fillRect(10, 4, 44, 8);
@@ -752,7 +752,7 @@ export function createBeforeAfterCommitSample(
 
   const commitRes = engine.commitLayerGeneration(l1.id, finishCanvas, {
     regionMaskCanvas: lassoMaskCanvas,
-    label: '金属飾りの部分仕上げ確定',
+    label: 'Commit Metal Ornament Partial Finish',
   });
 
   // Add a hand-drawn highlight stroke on top of committed layer_01

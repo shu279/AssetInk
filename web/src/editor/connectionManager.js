@@ -43,7 +43,7 @@ export function isTestServer(health) {
 export const DEFAULT_SERVERS = Object.freeze([
   Object.freeze({
     id: 'default-local-mock',
-    name: 'ローカル テスト用 / SSH転送先 (mock)',
+    name: 'Local Test / SSH Tunnel (mock)',
     url: 'http://127.0.0.1:18000',
     kindHint: 'mock',
   }),
@@ -141,7 +141,7 @@ function serializeErrorRecord(err, fallbackUrl = null) {
     errorCode: isApi ? err.errorCode : 'UNKNOWN_ERROR',
     httpStatus: isApi ? err.httpStatus : null,
     message: err && err.message ? err.message : String(err),
-    userMessage: isApi ? err.userMessage : (err && err.message ? err.message : '通信に失敗しました。'),
+    userMessage: isApi ? err.userMessage : (err && err.message ? err.message : 'Connection failed.'),
     retryable: isApi ? err.retryable : true,
     requestId: isApi ? err.requestId : null,
     details: isApi ? { ...err.details } : {},
@@ -451,8 +451,8 @@ export class ConnectionManager {
       throw new ApiClientError({
         kind: ERROR_KINDS.CONNECTION,
         errorCode: 'DUPLICATE_SERVER_URL',
-        message: `このURLはすでに登録されています（${duplicate.name}）。`,
-        userMessage: `このURLはすでに登録されています（${duplicate.name}）。`,
+        message: `This URL is already registered (${duplicate.name}).`,
+        userMessage: `This URL is already registered (${duplicate.name}).`,
         retryable: false,
         serverUrl: normalizedUrl,
       });
@@ -503,8 +503,8 @@ export class ConnectionManager {
       throw new ApiClientError({
         kind: ERROR_KINDS.CONNECTION,
         errorCode: 'DUPLICATE_SERVER_URL',
-        message: `このURLはすでに別の接続先（${duplicate.name}）で登録されています。`,
-        userMessage: `このURLはすでに別の接続先（${duplicate.name}）で登録されています。`,
+        message: `This URL is already registered under another server (${duplicate.name}).`,
+        userMessage: `This URL is already registered under another server (${duplicate.name}).`,
         retryable: false,
         serverUrl: nextUrl,
       });
@@ -606,8 +606,8 @@ export class ConnectionManager {
       const err = new ApiClientError({
         kind: ERROR_KINDS.CONNECTION,
         errorCode: 'NO_SERVER_SELECTED',
-        message: '接続先サーバーが登録されていません。',
-        userMessage: '接続先サーバーを登録して選択してください。',
+        message: 'No server URL is registered.',
+        userMessage: 'Register and select a server URL first.',
         retryable: false,
       });
       this.connectionState = CONNECTION_STATES.ERROR;
@@ -921,8 +921,8 @@ export class ConnectionManager {
       const err = new ApiClientError({
         kind: ERROR_KINDS.CONNECTION,
         errorCode: 'NOT_CONNECTED',
-        message: 'GPUサーバーに接続されていません。',
-        userMessage: 'サーバーに接続してから生成を実行してください。描画はオフラインのまま続けられます。',
+        message: 'Not connected to a GPU server.',
+        userMessage: 'Connect to a server before running generation. You can keep drawing offline.',
         retryable: true,
         serverUrl: server ? server.url : null,
       });

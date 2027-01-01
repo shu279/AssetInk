@@ -482,8 +482,8 @@ export function registerMaterialTests(test) {
         'photorealistic, blurry, watermark, text, lowres',
         'negativePrompt restored'
       );
-      assertEqual(engine.paletteStore.getMaterial('mat_wood').name, '木の柄');
-      assertEqual(engine.paletteStore.getMaterial('mat_metal').name, '金属の飾り');
+      assertEqual(engine.paletteStore.getMaterial('mat_wood').name, 'Wood Handle');
+      assertEqual(engine.paletteStore.getMaterial('mat_metal').name, 'Metal Ornament');
       assertEqual(engine.paletteStore.getMaterial('mat_metal').color, '#8B5A2B');
       assertUint16Equal(
         engine.layerStore.getLayerSemanticMask('layer_01').data,

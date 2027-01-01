@@ -42,7 +42,7 @@ function formatRange(stat, digits = 3) {
   if (!stat || stat.samples === 0 || stat.min === null || stat.max === null) {
     return '-';
   }
-  return `${stat.min.toFixed(digits)}..${stat.max.toFixed(digits)} (${stat.varies ? '変化あり' : '一定'})`;
+  return `${stat.min.toFixed(digits)}..${stat.max.toFixed(digits)} (${stat.varies ? 'varies' : 'fixed'})`;
 }
 
 function formatPressureSummary(stat) {
@@ -53,13 +53,13 @@ function formatPressureSummary(stat) {
   const pos = stat.positivePressure;
   if (stat.analogPressure) {
     return stat.zeroPressureSamples > 0 && pos && pos.samples > 0
-      ? `${raw} (アナログ変化あり / 正:${pos.min.toFixed(3)}..${pos.max.toFixed(3)}, 0混在:${stat.zeroPressureSamples})`
-      : `${raw} (アナログ変化あり)`;
+      ? `${raw} (analog varies / pos:${pos.min.toFixed(3)}..${pos.max.toFixed(3)}, zeros:${stat.zeroPressureSamples})`
+      : `${raw} (analog varies)`;
   }
   if (pos && pos.samples > 0 && stat.zeroPressureSamples > 0) {
-    return `${raw} (正のみ: ${pos.min.toFixed(3)}..${pos.max.toFixed(3)} 一定 / 0混在:${stat.zeroPressureSamples})`;
+    return `${raw} (positive only: ${pos.min.toFixed(3)}..${pos.max.toFixed(3)} fixed / zeros:${stat.zeroPressureSamples})`;
   }
-  return `${raw} (一定)`;
+  return `${raw} (fixed)`;
 }
 
 /**
@@ -69,7 +69,7 @@ export function formatPointerStatSummary(s) {
   const fmtBasicRange = (r, digits) =>
     !r || r.samples === 0
       ? '-'
-      : `${r.min.toFixed(digits)}..${r.max.toFixed(digits)} [${r.varies ? '変化あり' : '一定'}]`;
+      : `${r.min.toFixed(digits)}..${r.max.toFixed(digits)} [${r.varies ? 'varies' : 'fixed'}]`;
 
   const strokes = s.strokes || {
     started: 0,
@@ -82,7 +82,7 @@ export function formatPointerStatSummary(s) {
     ([reason, count]) => `${reason}:${count}`
   );
   if (s.upAfterInterruptCount > 0) {
-    reasonParts.push(`中断後up:${s.upAfterInterruptCount}`);
+    reasonParts.push(`postInterruptUp:${s.upAfterInterruptCount}`);
   }
   const reasonSuffix = reasonParts.length > 0 ? ` (${reasonParts.join(', ')})` : '';
   const extraCounts = [];
@@ -96,7 +96,7 @@ export function formatPointerStatSummary(s) {
 
   return [
     `type: ${s.pointerType}  (down:${s.downCount} move:${s.moveCount} up:${s.upCount} cancel:${s.cancelCount} lostCap:${s.lostCaptureCount})${extraSuffix}`,
-    `strokes: 開始:${strokes.started} 通常終了:${strokes.endedNormal} 中断:${strokes.endedInterrupted}${strokes.active > 0 ? ` 描画中:${strokes.active}` : ''}${reasonSuffix}`,
+    `strokes: started:${strokes.started} normal:${strokes.endedNormal} interrupted:${strokes.endedInterrupted}${strokes.active > 0 ? ` active:${strokes.active}` : ''}${reasonSuffix}`,
     `pressure: ${formatPressureSummary(s)}`,
     `tiltX: ${fmtBasicRange(s.tiltX, 1)}  tiltY: ${fmtBasicRange(s.tiltY, 1)}  coalescedMax: ${s.maxCoalesced}`,
   ].join('\n');
@@ -536,7 +536,7 @@ export class PointerDiagnosticsTracker {
   formatMarkdownReport(viewport = null) {
     const snap = this.getSnapshot();
     const lines = [];
-    lines.push(`### Pointer / Sidecar 実測ログ (${snap.browserInfo.browserName})`);
+    lines.push(`### Pointer / Sidecar Log (${snap.browserInfo.browserName})`);
     lines.push(`- UA: \`${snap.browserInfo.userAgent || 'N/A'}\``);
     if (viewport) {
       lines.push(
@@ -545,13 +545,13 @@ export class PointerDiagnosticsTracker {
     }
     lines.push('');
     lines.push(
-      '| pointerType | down / move / up / cancel / lostCapture | strokes (開始 / 通常 / 中断) | pressure (全体 / 正の範囲) | tiltX (min..max / varies) | tiltY (min..max / varies) | maxCoalesced |'
+      '| pointerType | down / move / up / cancel / lostCapture | strokes (started / normal / interrupted) | pressure (all / positive) | tiltX (min..max / varies) | tiltY (min..max / varies) | maxCoalesced |'
     );
     lines.push('| --- | --- | --- | --- | --- | --- | --- |');
 
     const entries = Object.values(snap.pointerStats);
     if (entries.length === 0) {
-      lines.push('| (未計測) | - | - | - | - | - | - |');
+      lines.push('| (unmeasured) | - | - | - | - | - | - |');
     } else {
       for (const s of entries) {
         const st = s.strokes;
@@ -567,18 +567,18 @@ export class PointerDiagnosticsTracker {
 
     if (snap.recentStrokes.length > 0) {
       lines.push('');
-      lines.push('#### ストローク別ログ（直近最大10本）');
-      lines.push('| # | pointerType | pointerId | 終了理由 | 点数 / move | 筆圧(正の範囲) | 中断後pointerup |');
+      lines.push('#### Per-stroke log (last 10)');
+      lines.push('| # | pointerType | pointerId | endReason | points / move | pressure (positive) | trailing pointerup |');
       lines.push('| --- | --- | --- | --- | --- | --- | --- |');
       for (const st of snap.recentStrokes.slice(-10)) {
         const posRange =
           st.positivePressure.samples > 0
-            ? `${st.positivePressure.min.toFixed(3)}..${st.positivePressure.max.toFixed(3)}${st.analogPressure ? ' (変化)' : ' (一定)'}`
+            ? `${st.positivePressure.min.toFixed(3)}..${st.positivePressure.max.toFixed(3)}${st.analogPressure ? ' (varies)' : ' (fixed)'}`
             : st.pressure.samples > 0
-              ? `${st.pressure.min.toFixed(3)}..${st.pressure.max.toFixed(3)} (0のみ)`
+              ? `${st.pressure.min.toFixed(3)}..${st.pressure.max.toFixed(3)} (zero only)`
               : '-';
         lines.push(
-          `| ${st.strokeId ?? '-'} | \`${st.pointerType}\` | ${st.pointerId} | ${st.endReason || 'active'}${st.interrupted ? ' [中断]' : ''} | ${st.pointCount} / ${st.moveEvents} | ${posRange} | ${st.trailingPointerUp ? 'あり' : '-'} |`
+          `| ${st.strokeId ?? '-'} | \`${st.pointerType}\` | ${st.pointerId} | ${st.endReason || 'active'}${st.interrupted ? ' [interrupted]' : ''} | ${st.pointCount} / ${st.moveEvents} | ${posRange} | ${st.trailingPointerUp ? 'yes' : '-'} |`
         );
       }
     }
@@ -586,17 +586,17 @@ export class PointerDiagnosticsTracker {
     if (snap.dprHistory.length > 0) {
       lines.push('');
       lines.push(
-        `- DPR履歴: ${snap.dprHistory.map((d) => `${d.dpr} (${d.viewportWidth}x${d.viewportHeight}, ${d.reason})`).join(' -> ')}`
+        `- DPR history: ${snap.dprHistory.map((d) => `${d.dpr} (${d.viewportWidth}x${d.viewportHeight}, ${d.reason})`).join(' -> ')}`
       );
     }
     if (snap.interruptions.length > 0) {
       lines.push(
-        `- 入力中断イベント (${snap.interruptions.length}件): ${snap.interruptions.map((i) => i.reason).join(', ')}`
+        `- Interruption events (${snap.interruptions.length}): ${snap.interruptions.map((i) => i.reason).join(', ')}`
       );
     }
     if (snap.ignoredDowns.length > 0) {
       lines.push(
-        `- 無視したpointerdown (${snap.ignoredDowns.length}件): ${snap.ignoredDowns.map((d) => `${d.pointerType}:${d.reason}`).join(', ')}`
+        `- Ignored pointerdown (${snap.ignoredDowns.length}): ${snap.ignoredDowns.map((d) => `${d.pointerType}:${d.reason}`).join(', ')}`
       );
     }
     return lines.join('\n');

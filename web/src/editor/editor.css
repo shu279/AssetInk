@@ -1,4 +1,4 @@
-/* AssetInk Editor Connection & Generation UI (Issue #10 + Studio UI #59/#61)
+/* AssetInk Editor Connection & Generation UI (Light Studio Theme)
  * Scoped cleanly with .editor-* classes harmonized with web/styles.css tokens.
  */
 
@@ -25,7 +25,7 @@
   color: var(--text);
   font: inherit;
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 500;
   white-space: nowrap;
   overflow: hidden;
   cursor: pointer;
@@ -63,65 +63,75 @@
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: #64748b;
+  background: #94a3b8;
   flex-shrink: 0;
 }
 
 .editor-status-pill.is-disconnected .editor-status-dot {
-  background: #64748b;
+  background: #94a3b8;
 }
 
 .editor-status-pill.is-connecting {
-  border-color: rgba(59, 130, 246, 0.55);
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1d4ed8;
 }
 
 .editor-status-pill.is-connecting .editor-status-dot {
-  background: #60a5fa;
+  background: #2563eb;
   animation: editor-pulse 1.1s ease-in-out infinite;
 }
 
 .editor-status-pill.is-starting {
-  border-color: rgba(245, 158, 11, 0.55);
+  background: #fffbeb;
+  border-color: #fcd34d;
+  color: #92400e;
 }
 
 .editor-status-pill.is-starting .editor-status-dot {
-  background: #fbbf24;
+  background: #d97706;
   animation: editor-pulse 1.1s ease-in-out infinite;
 }
 
 .editor-status-pill.is-ready {
-  border-color: rgba(34, 197, 94, 0.5);
+  background: #f0fdf4;
+  border-color: #86efac;
+  color: #166534;
 }
 
 .editor-status-pill.is-ready .editor-status-dot {
-  background: #22c55e;
+  background: #16a34a;
 }
 
 .editor-status-pill.is-busy {
-  border-color: rgba(245, 158, 11, 0.65);
+  background: #fffbeb;
+  border-color: #fbbf24;
+  color: #92400e;
 }
 
 .editor-status-pill.is-busy .editor-status-dot {
-  background: #f59e0b;
+  background: #d97706;
   animation: editor-pulse 0.8s ease-in-out infinite;
 }
 
 .editor-status-pill.is-test {
-  color: #fde68a;
-  border-color: rgba(245, 158, 11, 0.55);
+  background: #fffbeb;
+  color: #92400e;
+  border-color: #f59e0b;
 }
 
 .editor-status-pill.is-test .editor-status-dot {
-  background: #fbbf24;
+  background: #d97706;
 }
 
 .editor-status-pill.is-error {
-  border-color: rgba(248, 113, 113, 0.65);
-  color: #fecaca;
+  background: #fef2f2;
+  border-color: #fca5a5;
+  color: #b91c1c;
 }
 
 .editor-status-pill.is-error .editor-status-dot {
-  background: #ef4444;
+  background: #dc2626;
 }
 
 @keyframes editor-pulse {
@@ -158,11 +168,11 @@
   max-width: 100%;
   padding: 5px 8px;
   border-radius: 6px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-strong);
   background: var(--bg-surface);
   color: var(--text);
   font: inherit;
-  font-size: 11.5px;
+  font-size: 12px;
   user-select: text;
   -webkit-user-select: text;
 }
@@ -192,43 +202,43 @@
 }
 
 .btn.is-paused {
-  background: rgba(245, 158, 11, 0.22);
-  border-color: rgba(245, 158, 11, 0.65);
-  color: #fde68a;
+  background: #fffbeb;
+  border-color: #f59e0b;
+  color: #92400e;
 }
 
 .editor-btn-danger:not(:disabled) {
-  background: rgba(220, 38, 38, 0.85);
-  border-color: #ef4444;
+  background: #dc2626;
+  border-color: #dc2626;
   color: #ffffff;
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .editor-btn-danger:hover:not(:disabled) {
   background: #b91c1c;
-  border-color: #dc2626;
+  border-color: #b91c1c;
 }
 
 .editor-btn-danger-outline:not(:disabled) {
-  border-color: rgba(248, 113, 113, 0.5);
-  color: #fca5a5;
+  border-color: #fca5a5;
+  color: #b91c1c;
 }
 
 .editor-btn-danger-outline:hover:not(:disabled) {
-  background: rgba(239, 68, 68, 0.16);
-  border-color: #f87171;
+  background: #fef2f2;
+  border-color: #ef4444;
 }
 
 .editor-details {
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: 7px;
   background: var(--bg-surface);
   padding: 6px 8px;
 }
 
 .editor-details-summary {
   cursor: pointer;
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   color: var(--text-muted);
 }
@@ -250,7 +260,7 @@
   flex-direction: column;
   gap: 6px;
   padding: 7px 8px;
-  border-radius: 6px;
+  border-radius: 7px;
   background: var(--bg-surface);
   border: 1px solid var(--border);
 }
@@ -287,28 +297,29 @@
   padding: 1px 6px;
   border-radius: 4px;
   font-size: 10px;
+  font-weight: 500;
   border: 1px solid var(--border);
 }
 
 .editor-cap-chip.is-supported {
-  background: rgba(34, 197, 94, 0.14);
-  border-color: rgba(34, 197, 94, 0.45);
-  color: #bbf7d0;
+  background: #f0fdf4;
+  border-color: #86efac;
+  color: #166534;
 }
 
 .editor-cap-chip.is-unsupported {
-  background: rgba(245, 158, 11, 0.14);
-  border-color: rgba(245, 158, 11, 0.45);
-  color: #fde68a;
+  background: #fffbeb;
+  border-color: #fcd34d;
+  color: #92400e;
 }
 
 .editor-inline-note {
   margin: 0;
   padding: 5px 7px;
-  border-radius: 5px;
-  background: rgba(245, 158, 11, 0.12);
-  border: 1px solid rgba(245, 158, 11, 0.4);
-  color: #fde68a;
+  border-radius: 6px;
+  background: #fffbeb;
+  border: 1px solid #fcd34d;
+  color: #92400e;
   font-size: 11px;
 }
 
@@ -318,27 +329,27 @@
   flex-direction: column;
   gap: 5px;
   padding: 8px 9px;
-  border-radius: 6px;
+  border-radius: 7px;
   border: 1px solid var(--border);
   font-size: 11px;
 }
 
 .editor-banner-connection {
-  background: rgba(239, 68, 68, 0.12);
-  border-color: rgba(239, 68, 68, 0.6);
-  border-left: 4px solid #ef4444;
+  background: #fef2f2;
+  border-color: #fecaca;
+  border-left: 4px solid #dc2626;
 }
 
 .editor-banner-generation {
-  background: rgba(168, 85, 247, 0.13);
-  border-color: rgba(192, 132, 252, 0.6);
-  border-left: 4px solid #c084fc;
+  background: #faf5ff;
+  border-color: #e9d5ff;
+  border-left: 4px solid #9333ea;
 }
 
 .editor-banner-cancel {
-  background: rgba(59, 130, 246, 0.12);
-  border-color: rgba(96, 165, 250, 0.45);
-  border-left: 4px solid #60a5fa;
+  background: #eff6ff;
+  border-color: #bfdbfe;
+  border-left: 4px solid #2563eb;
 }
 
 .editor-banner-head {
@@ -349,16 +360,16 @@
 }
 
 .editor-banner-tag {
-  font-weight: 700;
+  font-weight: 600;
   font-size: 11px;
 }
 
 .editor-banner-connection .editor-banner-tag {
-  color: #fca5a5;
+  color: #b91c1c;
 }
 
 .editor-banner-generation .editor-banner-tag {
-  color: #e9d5ff;
+  color: #7e22ce;
 }
 
 .editor-banner-code {
@@ -405,7 +416,7 @@
   justify-content: space-between;
   gap: 6px;
   padding: 4px 6px;
-  border-radius: 5px;
+  border-radius: 6px;
   background: var(--bg-surface);
   border: 1px solid var(--border);
 }
@@ -422,7 +433,7 @@
   flex-direction: column;
   gap: 6px;
   padding: 8px;
-  border-radius: 6px;
+  border-radius: 7px;
   background: var(--bg-surface);
   border: 1px solid var(--border);
 }
@@ -432,13 +443,13 @@
   align-items: center;
   justify-content: center;
   padding: 6px;
-  border-radius: 5px;
-  background-color: #eef1f5;
+  border-radius: 6px;
+  background-color: #ffffff;
   background-image:
-    linear-gradient(45deg, #d3dae3 25%, transparent 25%),
-    linear-gradient(-45deg, #d3dae3 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, #d3dae3 75%),
-    linear-gradient(-45deg, transparent 75%, #d3dae3 75%);
+    linear-gradient(45deg, #e5e8ef 25%, transparent 25%),
+    linear-gradient(-45deg, #e5e8ef 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #e5e8ef 75%),
+    linear-gradient(-45deg, transparent 75%, #e5e8ef 75%);
   background-size: 14px 14px;
   background-position: 0 0, 0 7px, 7px -7px, -7px 0;
   border: 1px solid var(--border);
@@ -481,7 +492,7 @@
 
 .editor-autopreview-status {
   padding: 5px 7px;
-  border-radius: 5px;
+  border-radius: 6px;
   background: var(--bg-surface);
   border: 1px solid var(--border);
   color: var(--text-muted);
@@ -501,10 +512,10 @@
   max-height: 120px;
   overflow-y: auto;
   padding: 6px 7px;
-  border-radius: 5px;
-  background: #0d0f14;
+  border-radius: 6px;
+  background: #f3f5f8;
   border: 1px solid var(--border);
-  color: #cbd5e1;
+  color: #1f2937;
   font-family: var(--font-mono);
   font-size: 10px;
   white-space: pre-wrap;

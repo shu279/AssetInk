@@ -35,23 +35,23 @@ export function createLayersPanel(engine) {
   const section = document.createElement('section');
   section.className = 'panel layers-panel';
   section.id = 'layers-panel';
-  section.setAttribute('aria-label', 'レイヤー一覧');
+  section.setAttribute('aria-label', 'Layers');
 
   const header = document.createElement('div');
   header.className = 'panel-header-row';
 
   const title = document.createElement('h2');
   title.className = 'panel-title';
-  title.textContent = 'レイヤー (1 / 10)';
+  title.textContent = 'Layers (1 / 10)';
 
   const addBtn = document.createElement('button');
   addBtn.type = 'button';
   addBtn.className = 'btn btn-xs btn-primary';
   addBtn.id = 'btn-layer-add';
-  addBtn.textContent = '+ 追加';
+  addBtn.textContent = '+ Add';
   setTooltipAttrs(addBtn, {
-    title: '新規レイヤーを追加',
-    desc: '現在のレイヤーの上に新しい透明レイヤーを作成します（最大10枚）',
+    title: 'Add Layer',
+    desc: 'Create a new transparent layer above the active layer (up to 10)',
     placement: 'left',
   });
 
@@ -69,7 +69,7 @@ export function createLayersPanel(engine) {
   previewToggle.id = 'input-show-previews';
   previewToggle.checked = engine.showPreviews;
   const previewToggleText = document.createElement('span');
-  previewToggleText.textContent = '仮プレビュー表示';
+  previewToggleText.textContent = 'Show previews';
   previewToggleLabel.appendChild(previewToggle);
   previewToggleLabel.appendChild(previewToggleText);
 
@@ -77,10 +77,10 @@ export function createLayersPanel(engine) {
   clearPreviewBtn.type = 'button';
   clearPreviewBtn.className = 'btn btn-xs btn-subtle';
   clearPreviewBtn.id = 'btn-clear-previews';
-  clearPreviewBtn.textContent = 'プレビュー消去';
+  clearPreviewBtn.textContent = 'Clear Previews';
   setTooltipAttrs(clearPreviewBtn, {
-    title: '仮プレビューを消去',
-    desc: '未確定の仮プレビュー表示だけを取り除きます（手描きは消えません）',
+    title: 'Clear Previews',
+    desc: 'Remove uncommitted preview overlays without affecting artwork',
     placement: 'left',
   });
 
@@ -118,7 +118,7 @@ export function createLayersPanel(engine) {
   addBtn.addEventListener('click', () => {
     const res = engine.addLayer();
     if (!res.ok && res.reason === 'max_layers_reached') {
-      showFeedback(`レイヤーは最大 ${res.maxLayers} 枚までです。既存の描画はそのまま保持されます。`, true);
+      showFeedback(`Maximum of ${res.maxLayers} layers reached. Existing artwork is preserved.`, true);
     } else if (res.ok) {
       showFeedback('');
     }
@@ -130,13 +130,17 @@ export function createLayersPanel(engine) {
 
   clearPreviewBtn.addEventListener('click', () => {
     const count = engine.clearAllPreviews();
-    showFeedback(count > 0 ? `${count} 枚の仮プレビューを消去しました。` : '表示中の仮プレビューはありません。');
+    showFeedback(
+      count > 0
+        ? `Cleared ${count} preview overlay${count === 1 ? '' : 's'}.`
+        : 'No preview overlays active.'
+    );
   });
 
   function renderList(state) {
     const count = state.layerCount;
     const max = state.maxLayers;
-    title.textContent = `レイヤー (${count} / ${max})`;
+    title.textContent = `Layers (${count} / ${max})`;
     previewToggle.checked = state.showPreviews;
 
     const anyPreview = state.layers.some((l) => l.hasPreview);
@@ -171,11 +175,11 @@ export function createLayersPanel(engine) {
       );
       const visSr = document.createElement('span');
       visSr.className = 'sr-only';
-      visSr.textContent = layer.visible ? '表示' : '非表示';
+      visSr.textContent = layer.visible ? 'Visible' : 'Hidden';
       visBtn.appendChild(visSr);
       setTooltipAttrs(visBtn, {
-        title: layer.visible ? 'レイヤーを非表示にする' : 'レイヤーを表示する',
-        desc: layer.visible ? 'このレイヤーのキャンバス表示を隠します' : '非表示のレイヤーを再び表示します',
+        title: layer.visible ? 'Hide Layer' : 'Show Layer',
+        desc: layer.visible ? 'Hide this layer on the canvas' : 'Show this hidden layer on the canvas',
         placement: 'left',
       });
       visBtn.addEventListener('click', (e) => {
@@ -194,13 +198,13 @@ export function createLayersPanel(engine) {
       nameSpan.textContent = layer.name;
       setTooltipAttrs(nameSpan, {
         title: layer.name,
-        desc: 'ダブルクリックでレイヤー名を変更できます',
+        desc: 'Double-click to rename this layer',
         placement: 'top',
       });
       nameSpan.addEventListener('dblclick', (e) => {
         e.stopPropagation();
         if (typeof window !== 'undefined' && typeof window.prompt === 'function') {
-          const next = window.prompt('レイヤー名を入力', layer.name);
+          const next = window.prompt('Enter layer name', layer.name);
           if (next && next.trim()) {
             engine.renameLayer(layer.id, next.trim());
           }
@@ -211,10 +215,10 @@ export function createLayersPanel(engine) {
       if (layer.hasPreview) {
         const pvBadge = document.createElement('span');
         pvBadge.className = 'layer-pv-badge';
-        pvBadge.textContent = '仮';
+        pvBadge.textContent = 'PV';
         setTooltipAttrs(pvBadge, {
-          title: '仮プレビュー表示中',
-          desc: '未確定の自動プレビューが重ね表示されています',
+          title: 'Preview Active',
+          desc: 'Showing an uncommitted auto-preview overlay',
           placement: 'top',
         });
         nameRow.appendChild(pvBadge);
@@ -233,8 +237,8 @@ export function createLayersPanel(engine) {
       const autoLabel = document.createElement('label');
       autoLabel.className = 'layer-auto-toggle';
       setTooltipAttrs(autoLabel, {
-        title: 'レイヤー自動プレビュー',
-        desc: 'このレイヤーを5秒ごとの自動プレビュー対象にするか切り替えます',
+        title: 'Layer Auto-Preview',
+        desc: 'Include this layer in 5-second automatic preview updates',
         placement: 'left',
       });
       autoLabel.addEventListener('click', (e) => e.stopPropagation());
@@ -246,7 +250,7 @@ export function createLayersPanel(engine) {
         engine.setLayerAutoPreview(layer.id, autoCb.checked);
       });
       const autoText = document.createElement('span');
-      autoText.textContent = '自動';
+      autoText.textContent = 'Auto';
       autoLabel.appendChild(autoCb);
       autoLabel.appendChild(autoText);
 
@@ -255,8 +259,8 @@ export function createLayersPanel(engine) {
       upBtn.className = 'btn btn-icon btn-xs layer-order-btn';
       upBtn.appendChild(makeSvg(['M12 19V5', 'M5 12l7-7 7 7'], 12));
       setTooltipAttrs(upBtn, {
-        title: '前面（上）へ移動',
-        desc: 'このレイヤーの重ね順を1つ手前に上げます',
+        title: 'Move Up',
+        desc: 'Move this layer one step forward',
         placement: 'left',
       });
       upBtn.disabled = layer.index >= count - 1;
@@ -270,8 +274,8 @@ export function createLayersPanel(engine) {
       downBtn.className = 'btn btn-icon btn-xs layer-order-btn';
       downBtn.appendChild(makeSvg(['M12 5v14', 'M19 12l-7 7-7-7'], 12));
       setTooltipAttrs(downBtn, {
-        title: '背面（下）へ移動',
-        desc: 'このレイヤーの重ね順を1つ奥へ下げます',
+        title: 'Move Down',
+        desc: 'Move this layer one step backward',
         placement: 'left',
       });
       downBtn.disabled = layer.index <= 0;
@@ -285,8 +289,8 @@ export function createLayersPanel(engine) {
       delBtn.className = 'btn btn-icon btn-xs layer-del-btn';
       delBtn.appendChild(makeSvg(['M18 6L6 18', 'M6 6l12 12'], 12));
       setTooltipAttrs(delBtn, {
-        title: count <= 1 ? '削除できません' : 'レイヤーを削除',
-        desc: count <= 1 ? 'レイヤーは最低1枚必要です' : 'このレイヤーと描画内容を削除します',
+        title: count <= 1 ? 'Cannot Delete' : 'Delete Layer',
+        desc: count <= 1 ? 'At least 1 layer is required' : 'Delete this layer and its artwork',
         placement: 'left',
       });
       delBtn.disabled = count <= 1;
@@ -294,7 +298,7 @@ export function createLayersPanel(engine) {
         e.stopPropagation();
         const res = engine.deleteLayer(layer.id);
         if (!res.ok && res.reason === 'min_layers_reached') {
-          showFeedback('レイヤーは最低 1 枚必要です。', true);
+          showFeedback('At least 1 layer is required.', true);
         }
       });
 

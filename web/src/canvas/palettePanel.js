@@ -20,33 +20,33 @@ export function createPalettePanel(engine) {
   const globalSection = document.createElement('section');
   globalSection.className = 'panel palette-global-panel';
   globalSection.id = 'global-prompt-panel';
-  globalSection.setAttribute('aria-label', '全体の画風設定');
+  globalSection.setAttribute('aria-label', 'Global style prompts');
 
   const globalTitle = document.createElement('h2');
   globalTitle.className = 'panel-title';
-  globalTitle.textContent = '全体の画風・共通プロンプト';
+  globalTitle.textContent = 'Global Style Prompts';
 
   const globalPromptWrap = document.createElement('label');
   globalPromptWrap.className = 'palette-field';
   const globalPromptLabel = document.createElement('span');
-  globalPromptLabel.textContent = '全体プロンプト（全レイヤー共通）';
+  globalPromptLabel.textContent = 'Global Prompt (shared across all layers)';
   const globalPromptInput = document.createElement('textarea');
   globalPromptInput.id = 'input-global-prompt';
   globalPromptInput.className = 'palette-textarea';
   globalPromptInput.rows = 2;
-  globalPromptInput.placeholder = '例: ポップでダークな雰囲気。ベクターイラスト風のシンプルな質感';
+  globalPromptInput.placeholder = 'e.g. Clean stylized game prop, vector shading, crisp silhouette';
   globalPromptWrap.appendChild(globalPromptLabel);
   globalPromptWrap.appendChild(globalPromptInput);
 
   const negPromptWrap = document.createElement('label');
   negPromptWrap.className = 'palette-field';
   const negPromptLabel = document.createElement('span');
-  negPromptLabel.textContent = '全体ネガティブプロンプト（避けたい要素）';
+  negPromptLabel.textContent = 'Negative Prompt (elements to avoid)';
   const negPromptInput = document.createElement('textarea');
   negPromptInput.id = 'input-negative-prompt';
   negPromptInput.className = 'palette-textarea';
   negPromptInput.rows = 2;
-  negPromptInput.placeholder = '例: blurry, watermark, text, photorealistic';
+  negPromptInput.placeholder = 'e.g. blurry, watermark, text, photorealistic';
   negPromptWrap.appendChild(negPromptLabel);
   negPromptWrap.appendChild(negPromptInput);
 
@@ -58,14 +58,14 @@ export function createPalettePanel(engine) {
   const section = document.createElement('section');
   section.className = 'panel palette-panel';
   section.id = 'object-palette-panel';
-  section.setAttribute('aria-label', 'オブジェクトパレット');
+  section.setAttribute('aria-label', 'Object palette');
 
   const header = document.createElement('div');
   header.className = 'panel-header-row';
 
   const title = document.createElement('h2');
   title.className = 'panel-title';
-  title.textContent = 'オブジェクトパレット (2 / 16)';
+  title.textContent = 'Object Palette (2 / 16)';
 
   const headerActions = document.createElement('div');
   headerActions.className = 'palette-header-actions';
@@ -73,8 +73,8 @@ export function createPalettePanel(engine) {
   const overlayLabel = document.createElement('label');
   overlayLabel.className = 'palette-overlay-toggle';
   setTooltipAttrs(overlayLabel, {
-    title: '素材マスクを重ね表示',
-    desc: '現在レイヤーの各素材領域を色分けして確認します',
+    title: 'Show Material Masks',
+    desc: 'Overlay color-coded semantic material masks on the active layer',
     placement: 'left',
   });
   const overlayCb = document.createElement('input');
@@ -82,7 +82,7 @@ export function createPalettePanel(engine) {
   overlayCb.id = 'input-show-semantic-overlay';
   overlayCb.checked = engine.showSemanticOverlay;
   const overlayText = document.createElement('span');
-  overlayText.textContent = 'マスク表示';
+  overlayText.textContent = 'Masks';
   overlayLabel.appendChild(overlayCb);
   overlayLabel.appendChild(overlayText);
 
@@ -90,10 +90,10 @@ export function createPalettePanel(engine) {
   addBtn.type = 'button';
   addBtn.className = 'btn btn-xs btn-primary';
   addBtn.id = 'btn-material-add';
-  addBtn.textContent = '+ 素材追加';
+  addBtn.textContent = '+ Material';
   setTooltipAttrs(addBtn, {
-    title: '新しい素材を追加',
-    desc: '現在の色を基準にオブジェクト素材を新規登録します（最大16件）',
+    title: 'Add Material',
+    desc: 'Create a new object material using the current color (up to 16)',
     placement: 'left',
   });
 
@@ -118,7 +118,7 @@ export function createPalettePanel(engine) {
   const nameField = document.createElement('label');
   nameField.className = 'palette-field';
   const nameLabel = document.createElement('span');
-  nameLabel.textContent = '選択中の素材名（名前変更しても他領域のマスクは維持）';
+  nameLabel.textContent = 'Selected Material Name (renaming keeps masks intact)';
   const nameInput = document.createElement('input');
   nameInput.type = 'text';
   nameInput.id = 'input-material-name';
@@ -129,7 +129,7 @@ export function createPalettePanel(engine) {
   const promptField = document.createElement('label');
   promptField.className = 'palette-field';
   const promptLabel = document.createElement('span');
-  promptLabel.textContent = '素材の説明（オブジェクトプロンプト）';
+  promptLabel.textContent = 'Material Description (Object Prompt)';
   const promptInput = document.createElement('textarea');
   promptInput.id = 'input-material-prompt';
   promptInput.className = 'palette-textarea';
@@ -154,7 +154,7 @@ export function createPalettePanel(engine) {
   hueRow.className = 'hue-row';
   const hueLabel = document.createElement('label');
   hueLabel.htmlFor = 'input-hue-slider';
-  hueLabel.textContent = '色相';
+  hueLabel.textContent = 'Hue';
   const hueSlider = document.createElement('input');
   hueSlider.type = 'range';
   hueSlider.id = 'input-hue-slider';
@@ -177,7 +177,7 @@ export function createPalettePanel(engine) {
   addSwatchBtn.type = 'button';
   addSwatchBtn.id = 'btn-add-material-color';
   addSwatchBtn.className = 'btn btn-xs';
-  addSwatchBtn.textContent = '+ 色を保存';
+  addSwatchBtn.textContent = '+ Save Swatch';
   colorInfoRow.appendChild(colorChip);
   colorInfoRow.appendChild(hsvReadout);
   colorInfoRow.appendChild(addSwatchBtn);
@@ -198,7 +198,7 @@ export function createPalettePanel(engine) {
   opacityHead.className = 'control-header';
   const opacityLabel = document.createElement('label');
   opacityLabel.htmlFor = 'input-material-opacity';
-  opacityLabel.textContent = '素材の不透明度 (%)';
+  opacityLabel.textContent = 'Material Opacity (%)';
   const opacityNum = document.createElement('input');
   opacityNum.type = 'number';
   opacityNum.id = 'input-material-opacity-num';
@@ -400,13 +400,13 @@ export function createPalettePanel(engine) {
   addBtn.addEventListener('click', () => {
     const hex = hsvToHex(currentHsv.h, currentHsv.s, currentHsv.v);
     const res = engine.addMaterial({
-      name: `素材 ${paletteStore.getMaterials().length + 1}`,
+      name: `Material ${paletteStore.getMaterials().length + 1}`,
       prompt: '',
       color: hex,
       opacity: 1.0,
     });
     if (!res.ok && res.reason === 'max_materials_reached') {
-      showFeedback(`素材は最大 ${res.maxMaterials} 個まで登録できます。`, true);
+      showFeedback(`Maximum of ${res.maxMaterials} materials reached.`, true);
     } else if (res.ok) {
       showFeedback('');
     }
@@ -414,7 +414,7 @@ export function createPalettePanel(engine) {
 
   function render() {
     const state = paletteStore.getState();
-    title.textContent = `オブジェクトパレット (${state.materials.length} / ${state.maxMaterials})`;
+    title.textContent = `Object Palette (${state.materials.length} / ${state.maxMaterials})`;
     overlayCb.checked = engine.showSemanticOverlay;
 
     if (globalPromptInput.value !== state.globalPrompt) {
@@ -453,8 +453,8 @@ export function createPalettePanel(engine) {
       delBtn.className = 'btn btn-xs layer-del-btn';
       delBtn.textContent = '×';
       setTooltipAttrs(delBtn, {
-        title: state.materials.length <= 1 ? '削除できません' : '素材を削除',
-        desc: state.materials.length <= 1 ? '素材は最低1件必要です' : 'この素材をパレットから削除します',
+        title: state.materials.length <= 1 ? 'Cannot Delete' : 'Delete Material',
+        desc: state.materials.length <= 1 ? 'At least 1 material is required' : 'Remove this material from the palette',
         placement: 'left',
       });
       delBtn.disabled = state.materials.length <= 1;
@@ -512,8 +512,8 @@ export function createPalettePanel(engine) {
       if (hex === active.color) btn.classList.add('is-selected');
       btn.style.backgroundColor = hex;
       setTooltipAttrs(btn, {
-        title: `保存カラー ${hex}`,
-        desc: 'クリックで選択、右クリックでこの色を削除します',
+        title: `Saved Swatch ${hex}`,
+        desc: 'Click to select, right-click to remove',
         placement: 'top',
       });
       btn.addEventListener('click', () => {

@@ -1,9 +1,12 @@
 <!doctype html>
-<html lang="ja">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
-  <title>AssetInk — スタジオキャンバス</title>
+  <title>AssetInk — Studio Canvas</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Google+Sans+Code:wght@400..600&family=Google+Sans+Flex:opsz,wght@6..144,400..700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="./styles.css">
   <link rel="stylesheet" href="./src/editor/editor.css">
   <link rel="stylesheet" href="./src/storage/storage.css">
@@ -11,7 +14,7 @@
 <body>
   <div id="app" class="app-shell">
     <!-- Photoshop-inspired Top Action & Options Bar -->
-    <header class="topbar" aria-label="ツールバー">
+    <header class="topbar" aria-label="Toolbar">
       <div class="topbar-group topbar-brand">
         <span class="brand-mark" aria-hidden="true">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -22,12 +25,12 @@
           </svg>
         </span>
         <span class="brand-name">AssetInk</span>
-        <span id="doc-badge" class="badge badge-interactive" data-tooltip-title="キャンバス寸法" data-tooltip-desc="クリックして新しい透明キャンバスのサイズを設定します" data-tooltip-placement="bottom">512 × 512 px</span>
-        <span id="layer-badge" class="badge badge-muted" data-tooltip-title="選択中のレイヤー" data-tooltip-desc="現在描画対象となっているレイヤー名・ID・編集版です" data-tooltip-placement="bottom">layer_01 · rev 0</span>
+        <span id="doc-badge" class="badge badge-interactive" data-tooltip-title="Canvas Size" data-tooltip-desc="Click to create a new transparent canvas with custom dimensions" data-tooltip-placement="bottom">512 × 512 px</span>
+        <span id="layer-badge" class="badge badge-muted" data-tooltip-title="Active Layer" data-tooltip-desc="Currently selected layer name, ID, and edit revision" data-tooltip-placement="bottom">layer_01 · rev 0</span>
       </div>
 
-      <div class="topbar-group topbar-actions" role="toolbar" aria-label="主要操作">
-        <button id="btn-new-canvas" class="btn btn-icon" type="button" aria-label="新規キャンバス" data-tooltip-title="新規キャンバス" data-tooltip-desc="幅と高さを指定して新しい透明キャンバスを作成します" data-tooltip-placement="bottom">
+      <div class="topbar-group topbar-actions" role="toolbar" aria-label="Primary actions">
+        <button id="btn-new-canvas" class="btn btn-icon" type="button" aria-label="New Canvas" data-tooltip-title="New Canvas" data-tooltip-desc="Create a new transparent canvas with custom width and height" data-tooltip-placement="bottom">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
             <polyline points="14 2 14 8 20 8" />
@@ -38,7 +41,7 @@
 
         <div class="btn-divider" aria-hidden="true"></div>
 
-        <button id="btn-undo" class="btn btn-icon btn-icon-counted" type="button" disabled aria-label="元に戻す (⌘Z)" data-tooltip-title="元に戻す" data-tooltip-desc="直前の描画や生成確定を1ステップ取り消します" data-tooltip-disabled-desc="取り消せる履歴がないため現在は無効です" data-tooltip-shortcut="⌘Z" data-tooltip-placement="bottom">
+        <button id="btn-undo" class="btn btn-icon btn-icon-counted" type="button" disabled aria-label="Undo (⌘Z)" data-tooltip-title="Undo" data-tooltip-desc="Revert the last stroke or committed generation" data-tooltip-disabled-desc="No undo history available" data-tooltip-shortcut="⌘Z" data-tooltip-placement="bottom">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polyline points="9 14 4 9 9 4" />
             <path d="M20 20v-7a4 4 0 0 0-4-4H4" />
@@ -46,7 +49,7 @@
           <span id="undo-count" class="icon-count-badge is-hidden" aria-hidden="true">0</span>
         </button>
 
-        <button id="btn-redo" class="btn btn-icon btn-icon-counted" type="button" disabled aria-label="やり直す (⇧⌘Z)" data-tooltip-title="やり直す" data-tooltip-desc="取り消した操作をもう一度やり直します" data-tooltip-disabled-desc="やり直せる履歴がないため現在は無効です" data-tooltip-shortcut="⇧⌘Z" data-tooltip-placement="bottom">
+        <button id="btn-redo" class="btn btn-icon btn-icon-counted" type="button" disabled aria-label="Redo (⇧⌘Z)" data-tooltip-title="Redo" data-tooltip-desc="Re-apply the last undone action" data-tooltip-disabled-desc="No redo history available" data-tooltip-shortcut="⇧⌘Z" data-tooltip-placement="bottom">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polyline points="15 14 20 9 15 4" />
             <path d="M4 20v-7a4 4 0 0 1 4-4h12" />
@@ -54,7 +57,7 @@
           <span id="redo-count" class="icon-count-badge is-hidden" aria-hidden="true">0</span>
         </button>
 
-        <button id="btn-clear" class="btn btn-icon btn-subtle" type="button" aria-label="レイヤーをクリア" data-tooltip-title="レイヤーをクリア" data-tooltip-desc="現在選択中のレイヤーの描画をすべて透明に戻します" data-tooltip-placement="bottom">
+        <button id="btn-clear" class="btn btn-icon btn-subtle" type="button" aria-label="Clear Layer" data-tooltip-title="Clear Layer" data-tooltip-desc="Erase all pixels on the active layer to transparent" data-tooltip-placement="bottom">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polyline points="3 6 5 6 21 6" />
             <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
@@ -66,38 +69,38 @@
       </div>
 
       <!-- Contextual Active Tool Quick Options Strip (Photoshop Options Bar style) -->
-      <div class="topbar-group topbar-tool-options" aria-label="ツール簡易設定">
-        <button id="topbar-color-btn" class="topbar-chip topbar-color-chip" type="button" aria-label="描画色を開く" data-tooltip-title="描画色を変更" data-tooltip-desc="右のブラシ・パレットパネルを開いて色を選びます" data-tooltip-placement="bottom">
+      <div class="topbar-group topbar-tool-options" aria-label="Tool quick options">
+        <button id="topbar-color-btn" class="topbar-chip topbar-color-chip" type="button" aria-label="Open brush color settings" data-tooltip-title="Brush Color" data-tooltip-desc="Open the Paint & Palette panel to pick a color" data-tooltip-placement="bottom">
           <span id="topbar-color-swatch" class="topbar-swatch-dot" aria-hidden="true"></span>
-          <span id="topbar-tool-name" class="topbar-tool-name">ブラシ</span>
+          <span id="topbar-tool-name" class="topbar-tool-name">Brush</span>
         </button>
-        <div class="topbar-stepper" aria-label="ブラシサイズ調整">
-          <button id="btn-size-dec" class="btn btn-icon btn-stepper" type="button" aria-label="太さを細くする ([)" data-tooltip-title="太さを細くする" data-tooltip-desc="ブラシ・消しゴムのサイズを 2px 小さくします" data-tooltip-shortcut="[" data-tooltip-placement="bottom">
+        <div class="topbar-stepper" aria-label="Brush size adjustment">
+          <button id="btn-size-dec" class="btn btn-icon btn-stepper" type="button" aria-label="Decrease brush size ([)" data-tooltip-title="Decrease Size" data-tooltip-desc="Shrink brush or eraser size by 2 px" data-tooltip-shortcut="[" data-tooltip-placement="bottom">
             <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" aria-hidden="true">
               <line x1="5" y1="12" x2="19" y2="12" />
             </svg>
           </button>
-          <span id="topbar-size-readout" class="topbar-readout" data-tooltip-title="現在のブラシ太さ" data-tooltip-desc="[ / ] キーまたは右パネルのスライダーで太さを調整できます" data-tooltip-shortcut="[ / ]" data-tooltip-placement="bottom">12px</span>
-          <button id="btn-size-inc" class="btn btn-icon btn-stepper" type="button" aria-label="太さを太くする (])" data-tooltip-title="太さを太くする" data-tooltip-desc="ブラシ・消しゴムのサイズを 2px 大きくします" data-tooltip-shortcut="]" data-tooltip-placement="bottom">
+          <span id="topbar-size-readout" class="topbar-readout" data-tooltip-title="Brush Size" data-tooltip-desc="Use [ / ] keys or the Brush panel slider to resize" data-tooltip-shortcut="[ / ]" data-tooltip-placement="bottom">12px</span>
+          <button id="btn-size-inc" class="btn btn-icon btn-stepper" type="button" aria-label="Increase brush size (])" data-tooltip-title="Increase Size" data-tooltip-desc="Expand brush or eraser size by 2 px" data-tooltip-shortcut="]" data-tooltip-placement="bottom">
             <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" aria-hidden="true">
               <line x1="12" y1="5" x2="12" y2="19" />
               <line x1="5" y1="12" x2="19" y2="12" />
             </svg>
           </button>
         </div>
-        <span id="topbar-opacity-readout" class="topbar-chip topbar-opacity-chip" data-tooltip-title="ブラシ不透明度" data-tooltip-desc="現在設定されているブラシの不透明度です" data-tooltip-placement="bottom">100%</span>
+        <span id="topbar-opacity-readout" class="topbar-chip topbar-opacity-chip" data-tooltip-title="Brush Opacity" data-tooltip-desc="Current brush stroke opacity percentage" data-tooltip-placement="bottom">100%</span>
       </div>
 
-      <div class="topbar-group topbar-view" role="toolbar" aria-label="表示操作">
-        <button id="btn-zoom-out" class="btn btn-icon" type="button" aria-label="縮小 (-)" data-tooltip-title="縮小" data-tooltip-desc="キャンバスの表示倍率を下げます" data-tooltip-shortcut="-" data-tooltip-placement="bottom">
+      <div class="topbar-group topbar-view" role="toolbar" aria-label="View controls">
+        <button id="btn-zoom-out" class="btn btn-icon" type="button" aria-label="Zoom Out (-)" data-tooltip-title="Zoom Out" data-tooltip-desc="Decrease canvas zoom level" data-tooltip-shortcut="-" data-tooltip-placement="bottom">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="11" cy="11" r="7" />
             <line x1="21" y1="21" x2="16.65" y2="16.65" />
             <line x1="8" y1="11" x2="14" y2="11" />
           </svg>
         </button>
-        <button id="btn-zoom-reset" class="btn btn-zoom-label" type="button" aria-label="100%表示に戻す (1)" data-tooltip-title="100% 表示" data-tooltip-desc="キャンバスの表示倍率を等倍（100%）に戻します" data-tooltip-shortcut="1" data-tooltip-placement="bottom">100%</button>
-        <button id="btn-zoom-in" class="btn btn-icon" type="button" aria-label="拡大 (+)" data-tooltip-title="拡大" data-tooltip-desc="キャンバスの表示倍率を上げます" data-tooltip-shortcut="+" data-tooltip-placement="bottom">
+        <button id="btn-zoom-reset" class="btn btn-zoom-label" type="button" aria-label="Reset zoom to 100% (1)" data-tooltip-title="100% Zoom" data-tooltip-desc="Reset canvas zoom to actual pixel size (100%)" data-tooltip-shortcut="1" data-tooltip-placement="bottom">100%</button>
+        <button id="btn-zoom-in" class="btn btn-icon" type="button" aria-label="Zoom In (+)" data-tooltip-title="Zoom In" data-tooltip-desc="Increase canvas zoom level" data-tooltip-shortcut="+" data-tooltip-placement="bottom">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="11" cy="11" r="7" />
             <line x1="21" y1="21" x2="16.65" y2="16.65" />
@@ -105,7 +108,7 @@
             <line x1="8" y1="11" x2="14" y2="11" />
           </svg>
         </button>
-        <button id="btn-zoom-fit" class="btn btn-icon btn-subtle" type="button" aria-label="画面に合わせる (0)" data-tooltip-title="画面に合わせる" data-tooltip-desc="キャンバス全体が画面内に収まるよう位置と倍率を合わせます" data-tooltip-shortcut="0" data-tooltip-placement="bottom">
+        <button id="btn-zoom-fit" class="btn btn-icon btn-subtle" type="button" aria-label="Fit to Screen (0)" data-tooltip-title="Fit to Screen" data-tooltip-desc="Center and scale the canvas to fit the viewport" data-tooltip-shortcut="0" data-tooltip-placement="bottom">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polyline points="15 3 21 3 21 9" />
             <polyline points="9 21 3 21 3 15" />
@@ -116,7 +119,7 @@
 
         <div class="btn-divider" aria-hidden="true"></div>
 
-        <button id="btn-toggle-diagnostics" class="btn btn-icon btn-subtle" type="button" aria-expanded="false" aria-controls="diagnostics-panel" aria-label="ペン / Sidecar 診断" data-tooltip-title="ペン / Sidecar 診断" data-tooltip-desc="筆圧・傾き・DPR・ストローク統計の診断オーバーレイを開閉します" data-tooltip-placement="bottom">
+        <button id="btn-toggle-diagnostics" class="btn btn-icon btn-subtle" type="button" aria-expanded="false" aria-controls="diagnostics-panel" aria-label="Pen / Sidecar Diagnostics" data-tooltip-title="Pen Diagnostics" data-tooltip-desc="Toggle live pressure, tilt, DPR, and stroke telemetry overlay" data-tooltip-placement="bottom">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
           </svg>
@@ -129,7 +132,7 @@
 
         <div class="btn-divider" aria-hidden="true"></div>
 
-        <button id="btn-toggle-chrome" class="btn btn-icon btn-subtle" type="button" aria-pressed="false" aria-label="操作パネルを一括非表示・表示 (Tab)" data-tooltip-title="パネルを一括非表示" data-tooltip-desc="ツールバーと全パネルを隠してキャンバスに集中します（再表示も Tab）" data-tooltip-shortcut="Tab" data-tooltip-placement="bottom">
+        <button id="btn-toggle-chrome" class="btn btn-icon btn-subtle" type="button" aria-pressed="false" aria-label="Toggle All Panels (Tab)" data-tooltip-title="Hide All Panels" data-tooltip-desc="Hide toolbars and studio panels for distraction-free drawing" data-tooltip-shortcut="Tab" data-tooltip-placement="bottom">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M8 3H5a2 2 0 0 0-2 2v3" />
             <path d="M21 8V5a2 2 0 0 0-2-2h-3" />
@@ -138,7 +141,7 @@
           </svg>
         </button>
 
-        <button id="btn-toggle-sidebar" class="btn btn-icon btn-subtle is-active" type="button" aria-expanded="true" aria-controls="inspector-sidebar" aria-label="右スタジオパネルを開閉 (⇧Tab)" data-tooltip-title="右スタジオパネルを開閉" data-tooltip-desc="ブラシ・レイヤー・AI生成・保存パネルの表示を切り替えます" data-tooltip-shortcut="⇧Tab" data-tooltip-placement="bottom">
+        <button id="btn-toggle-sidebar" class="btn btn-icon btn-subtle is-active" type="button" aria-expanded="true" aria-controls="inspector-sidebar" aria-label="Toggle Studio Panels (⇧Tab)" data-tooltip-title="Toggle Studio Panels" data-tooltip-desc="Show or hide the right studio inspector panels" data-tooltip-shortcut="⇧Tab" data-tooltip-placement="bottom">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="3" y="3" width="18" height="18" rx="2" />
             <line x1="15" y1="3" x2="15" y2="21" />
@@ -149,8 +152,8 @@
 
     <main class="workspace">
       <!-- Photoshop-inspired Narrow Left Vertical Tool Rail -->
-      <aside class="tool-rail" aria-label="描画ツール">
-        <button id="tool-brush" class="tool-btn is-active" type="button" data-tool="brush" aria-label="ブラシ (B)" data-tooltip-title="ブラシ" data-tooltip-desc="選択中の色と素材マスクでキャンバスに線を描きます" data-tooltip-shortcut="B" data-tooltip-placement="right">
+      <aside class="tool-rail" aria-label="Drawing tools">
+        <button id="tool-brush" class="tool-btn is-active" type="button" data-tool="brush" aria-label="Brush (B)" data-tooltip-title="Brush" data-tooltip-desc="Paint strokes onto the active layer with the selected color and material" data-tooltip-shortcut="B" data-tooltip-placement="right">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M18.37 2.63L14 7l-1.59-1.59a2 2 0 0 0-2.82 0L8 7l9 9 1.59-1.59a2 2 0 0 0 0-2.82L17 10l4.37-4.37a2.12 2.12 0 1 0-3-3z" />
             <path d="M9 8c-2 3-4 3.5-7 4l8 10c2-1 6-5 6-7" />
@@ -158,7 +161,7 @@
           </svg>
         </button>
 
-        <button id="tool-eraser" class="tool-btn" type="button" data-tool="eraser" aria-label="消しゴム (E)" data-tooltip-title="消しゴム" data-tooltip-desc="手描きと確定済みの生成結果を同時に透明へ消去します" data-tooltip-shortcut="E" data-tooltip-placement="right">
+        <button id="tool-eraser" class="tool-btn" type="button" data-tool="eraser" aria-label="Eraser (E)" data-tooltip-title="Eraser" data-tooltip-desc="Erase both hand-drawn strokes and committed AI pixels to transparent" data-tooltip-shortcut="E" data-tooltip-placement="right">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M7 21h10" />
             <path d="M5.4 13.6L14.8 4.2a2 2 0 0 1 2.83 0l2.17 2.17a2 2 0 0 1 0 2.83L10.4 18.6a2 2 0 0 1-1.41.59H6.2a2 2 0 0 1-1.41-.59l-.8-.8a2 2 0 0 1 0-2.83z" />
@@ -166,7 +169,7 @@
           </svg>
         </button>
 
-        <button id="tool-pan" class="tool-btn" type="button" data-tool="pan" aria-label="表示移動 / 手のひら (H)" data-tooltip-title="表示移動（パン）" data-tooltip-desc="キャンバスをドラッグして表示位置を動かします（Space+ドラッグでも可）" data-tooltip-shortcut="H" data-tooltip-placement="right">
+        <button id="tool-pan" class="tool-btn" type="button" data-tool="pan" aria-label="Pan / Hand (H)" data-tooltip-title="Hand / Pan" data-tooltip-desc="Drag to pan the canvas viewport (or hold Space + drag)" data-tooltip-shortcut="H" data-tooltip-placement="right">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polyline points="5 9 2 12 5 15" />
             <polyline points="9 5 12 2 15 5" />
@@ -183,26 +186,26 @@
         <!-- Photoshop-style Foreground Color & Brush Size Indicator at Bottom of Tool Rail -->
         <div class="tool-rail-spacer" aria-hidden="true"></div>
         <div id="rail-swatch-widget" class="rail-swatch-widget">
-          <button id="rail-swatch-btn" class="rail-swatch-btn" type="button" aria-label="選択中の描画色" data-tooltip-title="現在の描画色" data-tooltip-desc="クリックして描画・パレットパネルの色設定を開きます" data-tooltip-placement="right">
+          <button id="rail-swatch-btn" class="rail-swatch-btn" type="button" aria-label="Active foreground color" data-tooltip-title="Foreground Color" data-tooltip-desc="Click to open color settings in the Paint & Palette panel" data-tooltip-placement="right">
             <span id="rail-fg-color" class="rail-fg-color" aria-hidden="true"></span>
             <span class="rail-bg-color" aria-hidden="true"></span>
           </button>
-          <span id="rail-size-indicator" class="rail-size-indicator" data-tooltip-title="ブラシ太さ" data-tooltip-desc="[ / ] キーで太さを素早く変えられます" data-tooltip-shortcut="[ / ]" data-tooltip-placement="right">12</span>
+          <span id="rail-size-indicator" class="rail-size-indicator" data-tooltip-title="Brush Size" data-tooltip-desc="Press [ or ] to quickly adjust brush size" data-tooltip-shortcut="[ / ]" data-tooltip-placement="right">12</span>
         </div>
       </aside>
 
-      <!-- Center Dark Neutral Artboard Stage + Photoshop Bottom Status Bar -->
-      <section class="stage" aria-label="キャンバス領域">
+      <!-- Center Light Neutral Artboard Stage + Photoshop Bottom Status Bar -->
+      <section class="stage" aria-label="Canvas workspace">
         <div id="canvas-viewport" class="canvas-viewport">
           <canvas id="display-canvas" class="display-canvas"></canvas>
         </div>
-        <div class="stage-statusbar" aria-label="ステータスバー">
+        <div class="stage-statusbar" aria-label="Status bar">
           <div id="canvas-status-chip" class="status-chip" aria-live="polite">
-            座標: (- , -) · 入力: - · DPR: 1 · Space+ドラッグで移動
+            Pos: (- , -) · Input: - · DPR: 1 · Space+Drag to pan
           </div>
-          <button id="btn-status-tab-hint" class="status-tab-hint" type="button" aria-label="Tabキーで操作パネルを隠す" data-tooltip-title="キャンバス集中モード" data-tooltip-desc="Tab キーまたはこのボタンで全パネルを隠して広く描けます（Shift+Tab は右パネルのみ）" data-tooltip-shortcut="Tab" data-tooltip-placement="top">
+          <button id="btn-status-tab-hint" class="status-tab-hint" type="button" aria-label="Press Tab to toggle UI panels" data-tooltip-title="Canvas Focus Mode" data-tooltip-desc="Press Tab or click here to hide all panels (Shift+Tab toggles right panels only)" data-tooltip-shortcut="Tab" data-tooltip-placement="top">
             <kbd>Tab</kbd>
-            <span>UI切替</span>
+            <span>Toggle UI</span>
           </button>
         </div>
       </section>
@@ -210,10 +213,10 @@
       <div id="sidebar-backdrop" class="sidebar-backdrop is-hidden" aria-hidden="true"></div>
 
       <!-- Docked Right Studio Inspector Sidebar -->
-      <aside id="inspector-sidebar" class="sidebar" data-studio-tab="essentials" aria-label="設定パネル">
+      <aside id="inspector-sidebar" class="sidebar" data-studio-tab="essentials" aria-label="Studio panels">
         <div class="studio-sidebar-header">
-          <span id="studio-panel-header-title" class="studio-sidebar-title">描画・パレット</span>
-          <button id="btn-studio-collapse" class="btn btn-icon btn-xs btn-subtle studio-collapse-btn" type="button" aria-label="設定パネルを折りたたむ (⇧Tab)" data-tooltip-title="パネルを折りたたむ" data-tooltip-desc="右側の設定パネルを閉じてキャンバスを広げます" data-tooltip-shortcut="⇧Tab" data-tooltip-placement="left">
+          <span id="studio-panel-header-title" class="studio-sidebar-title">Paint &amp; Palette</span>
+          <button id="btn-studio-collapse" class="btn btn-icon btn-xs btn-subtle studio-collapse-btn" type="button" aria-label="Collapse studio panel (⇧Tab)" data-tooltip-title="Collapse Panel" data-tooltip-desc="Hide the right studio panel to widen the canvas" data-tooltip-shortcut="⇧Tab" data-tooltip-placement="left">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polyline points="13 17 18 12 13 7" />
               <polyline points="6 17 11 12 6 7" />
@@ -222,21 +225,21 @@
         </div>
 
         <section class="panel" id="brush-panel">
-          <h2 class="panel-title">ブラシ / 消しゴム設定</h2>
+          <h2 class="panel-title">Brush / Eraser</h2>
 
           <div class="control-row">
-            <label for="input-color">色</label>
+            <label for="input-color">Color</label>
             <div class="color-picker-wrap">
               <input id="input-color" type="color" value="#2B6CB0">
               <code id="color-hex-label">#2B6CB0</code>
             </div>
           </div>
 
-          <div id="color-swatches" class="swatch-grid" aria-label="クイックカラー"></div>
+          <div id="color-swatches" class="swatch-grid" aria-label="Quick swatches"></div>
 
           <div class="control-block">
             <div class="control-header">
-              <label for="input-size">太さ (px)</label>
+              <label for="input-size">Size (px)</label>
               <div class="size-inline">
                 <span id="size-preview-dot" class="size-preview-dot" aria-hidden="true"></span>
                 <input id="input-size-num" class="num-input" type="number" min="1" max="128" value="12">
@@ -247,16 +250,16 @@
 
           <div class="control-block">
             <div class="control-header">
-              <label for="input-opacity">ブラシ不透明度 (%)</label>
+              <label for="input-opacity">Brush Opacity (%)</label>
               <input id="input-opacity-num" class="num-input" type="number" min="1" max="100" value="100">
             </div>
             <input id="input-opacity" type="range" min="1" max="100" step="1" value="100">
-            <p class="hint-text">消しゴムは不透明度にかかわらず通過部分を透明にします。</p>
+            <p class="hint-text">Eraser always clears pixels to full transparency regardless of opacity.</p>
           </div>
 
           <label class="checkbox-row">
             <input id="input-pressure-size" type="checkbox">
-            <span>筆圧で太さを変える（任意・ペンのみ）</span>
+            <span>Vary size with pen pressure (stylus only)</span>
           </label>
         </section>
 
@@ -268,8 +271,8 @@
       </aside>
 
       <!-- Photoshop-inspired Far-Right Vertical Studio Panel Icon Dock -->
-      <nav id="studio-dock-rail" class="studio-dock-rail" aria-label="スタジオパネル切替">
-        <button id="dock-tab-essentials" class="studio-dock-btn is-active" type="button" data-studio-tab="essentials" aria-pressed="true" aria-label="描画・パレット" data-tooltip-title="描画・パレット" data-tooltip-desc="ブラシ設定、オブジェクトパレット、レイヤーをまとめて表示します" data-tooltip-placement="left">
+      <nav id="studio-dock-rail" class="studio-dock-rail" aria-label="Studio panel switcher">
+        <button id="dock-tab-essentials" class="studio-dock-btn is-active" type="button" data-studio-tab="essentials" aria-pressed="true" aria-label="Paint & Palette" data-tooltip-title="Paint & Palette" data-tooltip-desc="Show Brush settings, Object Palette, and Layers together" data-tooltip-placement="left">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="13.5" cy="6.5" r="0.8" fill="currentColor" />
             <circle cx="17.5" cy="10.5" r="0.8" fill="currentColor" />
@@ -279,7 +282,7 @@
           </svg>
         </button>
 
-        <button id="dock-tab-layers" class="studio-dock-btn" type="button" data-studio-tab="layers" aria-pressed="false" aria-label="レイヤー" data-tooltip-title="レイヤー" data-tooltip-desc="最大10枚のレイヤー追加・表示切替・順序変更・仮プレビューを操作します" data-tooltip-placement="left">
+        <button id="dock-tab-layers" class="studio-dock-btn" type="button" data-studio-tab="layers" aria-pressed="false" aria-label="Layers" data-tooltip-title="Layers" data-tooltip-desc="Manage up to 10 layers, visibility, stacking order, and previews" data-tooltip-placement="left">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polygon points="12 2 2 7 12 12 22 7 12 2" />
             <polyline points="2 12 12 17 22 12" />
@@ -288,14 +291,14 @@
           <span id="dock-layers-badge" class="dock-mini-badge is-hidden" aria-hidden="true">1</span>
         </button>
 
-        <button id="dock-tab-ai" class="studio-dock-btn" type="button" data-studio-tab="ai" aria-pressed="false" aria-label="AI生成・サーバー接続" data-tooltip-title="AI 生成・接続" data-tooltip-desc="GPUサーバー接続、5秒自動プレビュー、手動仕上げと参考画像を設定します" data-tooltip-placement="left">
+        <button id="dock-tab-ai" class="studio-dock-btn" type="button" data-studio-tab="ai" aria-pressed="false" aria-label="AI Generate & Server" data-tooltip-title="AI Generate & Server" data-tooltip-desc="GPU server connection, 5s auto-preview, manual finish, and style reference" data-tooltip-placement="left">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M12 3l1.9 5.8L20 10.7l-5.1 3.7 1.9 5.9L12 16.7l-4.8 3.6 1.9-5.9L4 10.7l6.1-1.9L12 3z" />
           </svg>
           <span id="dock-ai-dot" class="dock-status-dot is-disconnected" aria-hidden="true"></span>
         </button>
 
-        <button id="dock-tab-storage" class="studio-dock-btn" type="button" data-studio-tab="storage" aria-pressed="false" aria-label="保存・PNG書き出し" data-tooltip-title="保存・書き出し" data-tooltip-desc="プロジェクト(.assetink.json)の保存・読込とレイヤー別透過PNG書き出しを行います" data-tooltip-placement="left">
+        <button id="dock-tab-storage" class="studio-dock-btn" type="button" data-studio-tab="storage" aria-pressed="false" aria-label="Save & Export" data-tooltip-title="Save & Export" data-tooltip-desc="Save/load .assetink.json projects and export per-layer transparent PNGs" data-tooltip-placement="left">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
             <polyline points="17 21 17 13 7 13 7 21" />
@@ -305,7 +308,7 @@
 
         <div class="dock-divider" aria-hidden="true"></div>
 
-        <button id="dock-tab-all" class="studio-dock-btn" type="button" data-studio-tab="all" aria-pressed="false" aria-label="すべてのパネルを表示" data-tooltip-title="すべて表示" data-tooltip-desc="ブラシ・レイヤー・パレット・AI生成・保存の全パネルを縦に並べて表示します" data-tooltip-placement="left">
+        <button id="dock-tab-all" class="studio-dock-btn" type="button" data-studio-tab="all" aria-pressed="false" aria-label="All Panels" data-tooltip-title="All Panels" data-tooltip-desc="Stack Brush, Layers, Palette, AI Generate, and Save panels vertically" data-tooltip-placement="left">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="3" y="3" width="7" height="7" rx="1" />
             <rect x="14" y="3" width="7" height="7" rx="1" />
@@ -317,44 +320,44 @@
     </main>
 
     <!-- Minimal Floating Restore Button when Tab hides UI (touch / iPad Sidecar friendly) -->
-    <button id="btn-restore-ui" class="btn restore-ui-pill is-hidden" type="button" aria-hidden="true" aria-label="パネルを再表示 (Tab)" data-tooltip-title="パネルを再表示" data-tooltip-desc="非表示にしているツールバーと設定パネルを元に戻します" data-tooltip-shortcut="Tab" data-tooltip-placement="left">
+    <button id="btn-restore-ui" class="btn restore-ui-pill is-hidden" type="button" aria-hidden="true" aria-label="Show Panels (Tab)" data-tooltip-title="Show Panels" data-tooltip-desc="Restore hidden toolbars and studio panels" data-tooltip-shortcut="Tab" data-tooltip-placement="left">
       <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <rect x="3" y="3" width="18" height="18" rx="2" />
         <line x1="9" y1="3" x2="9" y2="21" />
         <line x1="15" y1="3" x2="15" y2="21" />
       </svg>
-      <span>UIを表示</span>
+      <span>Show UI</span>
       <kbd>Tab</kbd>
     </button>
 
-    <section class="panel diagnostics-panel is-hidden" id="diagnostics-panel" aria-label="ペン・Sidecar診断">
+    <section class="panel diagnostics-panel is-hidden" id="diagnostics-panel" aria-label="Pen and Sidecar Diagnostics">
       <div class="panel-header-row">
-        <h2 class="panel-title">ペン / Sidecar 診断</h2>
+        <h2 class="panel-title">Pen / Sidecar Diagnostics</h2>
         <div class="diag-actions">
-          <button id="btn-diag-copy-md" class="btn btn-xs" type="button">MDコピー</button>
+          <button id="btn-diag-copy-md" class="btn btn-xs" type="button">Copy MD</button>
           <button id="btn-diag-copy-json" class="btn btn-xs" type="button">JSON</button>
-          <button id="btn-diag-reset" class="btn btn-xs btn-subtle" type="button">リセット</button>
-          <button id="btn-diag-close" class="btn btn-xs btn-subtle" type="button" aria-label="ペン診断を閉じる" data-tooltip-title="ペン診断を閉じる" data-tooltip-desc="診断オーバーレイを非表示にします" data-tooltip-placement="left">×</button>
+          <button id="btn-diag-reset" class="btn btn-xs btn-subtle" type="button">Reset</button>
+          <button id="btn-diag-close" class="btn btn-xs btn-subtle" type="button" aria-label="Close diagnostics" data-tooltip-title="Close Diagnostics" data-tooltip-desc="Hide the pen diagnostics overlay" data-tooltip-placement="left">×</button>
         </div>
       </div>
 
       <dl class="diag-grid" id="diag-live-grid">
-        <dt>ブラウザ</dt><dd id="diag-browser">-</dd>
-        <dt>DPR / 表示</dt><dd id="diag-dpr">-</dd>
-        <dt>入力種別</dt><dd id="diag-pointer-type">-</dd>
-        <dt>筆圧 (pressure)</dt><dd id="diag-pressure">-</dd>
-        <dt>傾き (tiltX/Y)</dt><dd id="diag-tilt">-</dd>
-        <dt>結合イベント数</dt><dd id="diag-coalesced">-</dd>
-        <dt>キャンバス座標</dt><dd id="diag-coords">-</dd>
+        <dt>Browser</dt><dd id="diag-browser">-</dd>
+        <dt>DPR / Viewport</dt><dd id="diag-dpr">-</dd>
+        <dt>Pointer Type</dt><dd id="diag-pointer-type">-</dd>
+        <dt>Pressure</dt><dd id="diag-pressure">-</dd>
+        <dt>Tilt (X/Y)</dt><dd id="diag-tilt">-</dd>
+        <dt>Coalesced Events</dt><dd id="diag-coalesced">-</dd>
+        <dt>Canvas Coords</dt><dd id="diag-coords">-</dd>
       </dl>
 
-      <div class="diag-subhead">pointerType 別の実測集計</div>
+      <div class="diag-subhead">Summary by pointerType</div>
       <div id="diag-stats-table" class="diag-stats-list">
-        <div class="diag-empty">キャンバスに線を描くと記録されます。</div>
+        <div class="diag-empty">Draw a stroke on the canvas to record metrics.</div>
       </div>
 
-      <div class="diag-subhead">DPR 変化・中断イベント履歴</div>
-      <pre id="diag-log" class="diag-log">(まだイベントはありません)</pre>
+      <div class="diag-subhead">DPR &amp; Interruption Log</div>
+      <pre id="diag-log" class="diag-log">(No events recorded yet)</pre>
       <div id="diag-copy-feedback" class="copy-feedback" aria-live="polite"></div>
     </section>
   </div>
@@ -362,8 +365,8 @@
   <!-- New Transparent Canvas Modal -->
   <dialog id="new-canvas-dialog" class="modal-dialog">
     <form id="new-canvas-form" method="dialog" class="modal-form">
-      <h2 class="modal-title">新しい透明キャンバスを作成</h2>
-      <p class="modal-desc">縦横のピクセル数（64〜4096）を指定します。現在の描画と取り消し履歴は初期化されます。</p>
+      <h2 class="modal-title">New Transparent Canvas</h2>
+      <p class="modal-desc">Specify pixel dimensions (64–4096). Current artwork and undo history will be cleared.</p>
 
       <div class="preset-row" id="canvas-presets">
         <button type="button" class="btn btn-xs preset-btn" data-w="512" data-h="512">512 × 512</button>
@@ -374,11 +377,11 @@
 
       <div class="modal-fields">
         <label class="field">
-          <span>幅 (px)</span>
+          <span>Width (px)</span>
           <input id="input-canvas-width" type="number" min="64" max="4096" step="1" value="512" required>
         </label>
         <label class="field">
-          <span>高さ (px)</span>
+          <span>Height (px)</span>
           <input id="input-canvas-height" type="number" min="64" max="4096" step="1" value="512" required>
         </label>
       </div>
@@ -386,8 +389,8 @@
       <p id="new-canvas-error" class="form-error" role="alert"></p>
 
       <div class="modal-actions">
-        <button id="btn-cancel-new-canvas" class="btn btn-subtle" type="button">キャンセル</button>
-        <button id="btn-confirm-new-canvas" class="btn btn-primary" type="submit">作成する</button>
+        <button id="btn-cancel-new-canvas" class="btn btn-subtle" type="button">Cancel</button>
+        <button id="btn-confirm-new-canvas" class="btn btn-primary" type="submit">Create</button>
       </div>
     </form>
   </dialog>

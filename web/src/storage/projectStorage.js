@@ -115,16 +115,16 @@ export function triggerJsonDownload(
  */
 export async function readFileAsText(file, { maxBytes = MAX_PROJECT_BYTES } = {}) {
   if (!file || typeof file !== 'object') {
-    throw new ProjectValidationError('INVALID_FILE', '読み込むファイルが指定されていません。');
+    throw new ProjectValidationError('INVALID_FILE', 'No file specified to load.');
   }
   if (typeof file.size === 'number') {
     if (file.size === 0) {
-      throw new ProjectValidationError('EMPTY_FILE', '選択されたファイルが空です。');
+      throw new ProjectValidationError('EMPTY_FILE', 'Selected file is empty.');
     }
     if (file.size > maxBytes) {
       throw new ProjectValidationError(
         'FILE_TOO_LARGE',
-        `ファイルサイズ（${(file.size / (1024 * 1024)).toFixed(1)} MB）が上限を超えています。`
+        `File size (${(file.size / (1024 * 1024)).toFixed(1)} MB) exceeds the maximum limit.`
       );
     }
   }
@@ -133,7 +133,7 @@ export async function readFileAsText(file, { maxBytes = MAX_PROJECT_BYTES } = {}
     try {
       return await file.text();
     } catch {
-      throw new ProjectValidationError('FILE_READ_FAILED', 'ファイルの読み込みに失敗しました。');
+      throw new ProjectValidationError('FILE_READ_FAILED', 'Failed to read project file.');
     }
   }
 
@@ -142,12 +142,12 @@ export async function readFileAsText(file, { maxBytes = MAX_PROJECT_BYTES } = {}
       const reader = new FileReader();
       reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
       reader.onerror = () =>
-        reject(new ProjectValidationError('FILE_READ_FAILED', 'ファイルの読み込みに失敗しました。'));
+        reject(new ProjectValidationError('FILE_READ_FAILED', 'Failed to read project file.'));
       reader.readAsText(file, 'utf-8');
     });
   }
 
-  throw new ProjectValidationError('FILE_READ_FAILED', 'この環境ではファイルを読み込めません。');
+  throw new ProjectValidationError('FILE_READ_FAILED', 'File reading is not supported in this environment.');
 }
 
 function drawDecodedImageLossless(ctx, image, width, height) {
@@ -279,7 +279,7 @@ export async function loadProjectIntoApp(
     return {
       ok: false,
       code: 'INVALID_APP',
-      message: 'アプリ本体が初期化されていないため読み込みできません。',
+      message: 'App is not initialized and cannot load the project.',
       details: null,
     };
   }
@@ -300,7 +300,7 @@ export async function loadProjectIntoApp(
       return {
         ok: false,
         code: err instanceof ProjectValidationError ? err.code : 'FILE_READ_FAILED',
-        message: err && err.message ? err.message : 'ファイルの読み込みに失敗しました。',
+        message: err && err.message ? err.message : 'Failed to read project file.',
         details: err instanceof ProjectValidationError ? err.details : null,
       };
     }
@@ -318,7 +318,7 @@ export async function loadProjectIntoApp(
     return {
       ok: false,
       code: err instanceof ProjectValidationError ? err.code : 'PNG_DECODE_FAILED',
-      message: err && err.message ? err.message : 'プロジェクト内の PNG 画像を復元できませんでした。',
+      message: err && err.message ? err.message : 'Failed to restore PNG images from the project.',
       details: err instanceof ProjectValidationError ? err.details : null,
     };
   }
