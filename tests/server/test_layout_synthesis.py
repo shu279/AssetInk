@@ -82,6 +82,7 @@ from server.inference.layout_synthesis import (
     diff_object_layout_changes,
     extract_object_foreground_rgba,
     extract_object_layouts,
+    object_allows_interior_holes,
     resolve_object_prompt,
     run_layout_guided_synthesis,
 )
@@ -2273,6 +2274,320 @@ class TestIssue86A100VisualFailureFixes(unittest.TestCase):
             finally:
                 ls_mod._NP = saved_np
             self.assertEqual(ext_g.pixels, ext_g_std.pixels)
+
+    def test_object_allows_interior_holes_gating_and_false_positive_guards(self) -> None:
+        # Loop/ring/handle/arch/frame/openwork objects explicitly enable interior hole carving
+        positive_cases = [
+            ("マグカップ", "", ""),
+            ("ティーカップ", "", ""),
+            ("アイテム1", "取っ手付きの陶器マグカップ", ""),
+            ("obj", "ceramic mug", ""),
+            ("obj", "porcelain teacup", ""),
+            ("obj", "", "curved side handle with open interior loop"),
+            ("obj", "ornate golden ring", ""),
+            ("obj", "holiday wreath", ""),
+            ("obj", "stone arch", ""),
+            ("obj", "glazed donut", ""),
+            ("obj", "wooden picture frame", ""),
+            ("obj", "floral lace openwork", ""),
+            ("ホイール", "", ""),
+            ("金属の輪", "", ""),
+            ("指輪", "", ""),
+            ("車輪", "", ""),
+            ("額縁", "", ""),
+            ("レース", "", ""),
+        ]
+        for mat_name, raw_p, pos_p in positive_cases:
+            self.assertTrue(
+                object_allows_interior_holes(
+                    material_name=mat_name,
+                    raw_prompt=raw_p,
+                    positive_prompt=pos_p,
+                ),
+                f"Expected interior holes enabled for ({mat_name!r}, {raw_p!r}, {pos_p!r})",
+            )
+
+        # Solid/glass vessels & substring/compound false positives MUST stay strictly False
+        negative_cases = [
+            ("薬瓶", JP_POTION_PROMPT, "round glass potion bottle with narrow bottle neck and wooden cork stopper"),
+            ("水晶", JP_CRYSTAL_PROMPT, "hexagonal prism crystal pillar with sharp flat facets and crisp ridges"),
+            ("potion bottle", "pink glass potion bottle", "glass potion bottle"),
+            ("crystal", "blue crystal orb", "shimmering glittering crystal sphere"),
+            ("巻物", "巻物", "rolled parchment scroll"),
+            ("木", "年輪のある丸太", "concentric wood growth rings"),
+            ("花瓶", "一輪挿しのガラス花瓶", "glass flower vase"),
+            ("輪郭", "くっきりした輪郭の宝石", "gemstone"),
+            ("輪切り", "輪切りのオレンジ", "orange slice"),
+            ("ケーキ", "カップケーキ", "frosted cupcake"),
+            ("瓶", "取っ手のないガラス瓶", "handleless glass bottle"),
+            ("", "", ""),
+        ]
+        for mat_name, raw_p, pos_p in negative_cases:
+            self.assertFalse(
+                object_allows_interior_holes(
+                    material_name=mat_name,
+                    raw_prompt=raw_p,
+                    positive_prompt=pos_p,
+                ),
+                f"Expected interior holes disabled for ({mat_name!r}, {raw_p!r}, {pos_p!r})",
+            )
+
+    def test_solid_glass_bottle_and_crystal_never_over_carved_even_with_backdrop_center(self) -> None:
+        # Reproduces Wave 3 real-A100 `finish MOVE PINK`: bright translucent pink bottle center
+        # matching the shaded studio backdrop MUST NOT be carved transparent.
+        w, h = 160, 160
+        img_pk, mask_pk = render_rough_circle_blob(w, h, 96.0, 68.0, 22.0, PINK_RGB)
+        mat_pk = make_material_spec("mat_pink", "薬瓶", JP_POTION_PROMPT, PINK_HEX, mask_pk, w, h)
+        img_cr, mask_cr = render_rough_circle_blob(w, h, 48.0, 96.0, 20.0, LIGHT_BLUE_RGB)
+        mat_cr = make_material_spec("mat_crystal", "水晶", JP_CRYSTAL_PROMPT, LIGHT_BLUE_HEX, mask_cr, w, h)
+        canvas = merge_rgba_layers(w, h, (img_pk, img_cr))
+
+        plan = build_object_synthesis_plan(canvas, (mat_pk, mat_cr), mode="finish")
+        item_pk = plan.get_item("mat_pink")
+        item_cr = plan.get_item("mat_crystal")
+        assert item_pk is not None and item_cr is not None
+
+        def _render_hollow_looking_vessel(layout: Any, fg_rgb: tuple[int, int, int]) -> bytes:
+            gw, gh = layout.generation_width, layout.generation_height
+            gx0, gy0, _, _ = layout.generation_box
+            cx, cy = layout.centroid[0] - gx0, layout.centroid[1] - gy0
+            bg = (238, 232, 236)
+            buf = bytearray(bytes(bg) * (gw * gh))
+            for y in range(gh):
+                for x in range(gw):
+                    d = math.hypot((x + 0.5) - cx, (y + 0.5) - cy)
+                    o3 = (y * gw + x) * 3
+                    if d <= 9.0:
+                        # Bright backlit glass core identical to studio backdrop (~254 px area!)
+                        buf[o3 : o3 + 3] = bytes(bg)
+                    elif d <= 20.0:
+                        buf[o3 : o3 + 3] = bytes(fg_rgb)
+            return bytes(buf)
+
+        pk_rgb = _render_hollow_looking_vessel(item_pk.layout, PINK_RGB)
+        cr_rgb = _render_hollow_looking_vessel(item_cr.layout, LIGHT_BLUE_RGB)
+
+        # 1. Direct low-level extractor default (`allow_interior_holes=None`) gates by `material_name`
+        ext_pk, _, holes_pk = extract_object_foreground_rgba(item_pk.layout, pk_rgb)
+        ext_cr, _, holes_cr = extract_object_foreground_rgba(item_cr.layout, cr_rgb)
+        self.assertEqual(holes_pk, 0, "Pink glass potion bottle center must NEVER be carved")
+        self.assertEqual(holes_cr, 0, "Crystal center must NEVER be carved")
+        pk_cx = int(round(item_pk.layout.centroid[0] - item_pk.layout.generation_box[0]))
+        pk_cy = int(round(item_pk.layout.centroid[1] - item_pk.layout.generation_box[1]))
+        cr_cx = int(round(item_cr.layout.centroid[0] - item_cr.layout.generation_box[0]))
+        cr_cy = int(round(item_cr.layout.centroid[1] - item_cr.layout.generation_box[1]))
+        self.assertEqual(ext_pk.get_pixel(pk_cx, pk_cy)[3], 255)
+        self.assertEqual(ext_cr.get_pixel(cr_cx, cr_cy)[3], 255)
+
+        # 2. Full `compose_object_synthesis_results` keeps both centers 100% opaque
+        composed = compose_object_synthesis_results(
+            canvas,
+            plan,
+            {
+                "mat_pink": ObjectSynthesisResult("mat_pink", generated_rgb=pk_rgb, backdrop_rgb=(238, 232, 236)),
+                "mat_crystal": ObjectSynthesisResult("mat_crystal", generated_rgb=cr_rgb, backdrop_rgb=(238, 232, 236)),
+            },
+        )
+        self.assertEqual(composed.carved_hole_pixel_counts["mat_pink"], 0)
+        self.assertEqual(composed.carved_hole_pixel_counts["mat_crystal"], 0)
+        self.assertEqual(composed.image.get_pixel(96, 68)[3], 255)
+        self.assertEqual(composed.image.get_pixel(48, 96)[3], 255)
+
+        # 3. Explicit `allow_interior_holes=True` overrides gate when caller requests low-level carving
+        ext_opt_in, _, holes_opt_in = extract_object_foreground_rgba(
+            item_pk.layout, pk_rgb, allow_interior_holes=True
+        )
+        self.assertGreater(holes_opt_in, 100)
+        self.assertEqual(ext_opt_in.get_pixel(pk_cx, pk_cy), (0, 0, 0, 0))
+
+        # 4. Generic material_name ("アイテム1") with handle/mug raw_prompt still enables holes in compose!
+        mat_generic_mug = make_material_spec("mat_gen", "アイテム1", JP_MUG_PROMPT, LIGHT_BLUE_HEX, mask_cr, w, h)
+        plan_gm = build_object_synthesis_plan(img_cr, (mat_generic_mug,), mode="finish")
+        item_gm = plan_gm.items[0]
+        gm_rgb = _render_hollow_looking_vessel(item_gm.layout, LIGHT_BLUE_RGB)
+        comp_gm = compose_object_synthesis_results(
+            img_cr,
+            plan_gm,
+            {"mat_gen": ObjectSynthesisResult("mat_gen", generated_rgb=gm_rgb, backdrop_rgb=(238, 232, 236))},
+        )
+        self.assertGreater(comp_gm.carved_hole_pixel_counts["mat_gen"], 100)
+
+    def test_studio_glow_decontamination_and_low_alpha_halo_suppression(self) -> None:
+        # Reproduces Wave 3 studio-glow halo around bottle shoulders (`BOTTLE`, `MOVE PINK`, `REDREF BLUE`).
+        w, h = 160, 160
+        for label, fg_rgb, fg_hex, bg_rgb, pink_cast in (
+            ("blue_redref_glow", LIGHT_BLUE_RGB, LIGHT_BLUE_HEX, (244, 236, 240), True),
+            ("pink_bottle_glow", PINK_RGB, PINK_HEX, (238, 230, 234), False),
+        ):
+            img, mask = render_rough_circle_blob(w, h, 80.0, 88.0, 22.0, fg_rgb)
+            mat = make_material_spec(f"mat_{label}", "薬瓶", JP_POTION_PROMPT, fg_hex, mask, w, h)
+            lay = extract_object_layouts(img, (mat,))[0]
+            gw, gh = lay.generation_width, lay.generation_height
+            gx0, gy0, _, _ = lay.generation_box
+            cx, cy = lay.centroid[0] - gx0, lay.centroid[1] - gy0
+
+            buf = bytearray(bytes(bg_rgb) * (gw * gh))
+            for y in range(gh):
+                for x in range(gw):
+                    d = math.hypot((x + 0.5) - cx, (y + 0.5) - cy)
+                    o3 = (y * gw + x) * 3
+                    if d <= 19.0:
+                        buf[o3 : o3 + 3] = bytes(fg_rgb)
+                    elif d <= 23.0:
+                        # Soft 4-px studio glow including very low-alpha outer fringe (< 0.07)
+                        t = max(0.0, min(1.0, (23.0 - d) / 4.0))
+                        r_v = fg_rgb[0] * t + bg_rgb[0] * (1.0 - t)
+                        g_v = fg_rgb[1] * t + bg_rgb[1] * (1.0 - t)
+                        b_v = fg_rgb[2] * t + bg_rgb[2] * (1.0 - t)
+                        if pink_cast:
+                            r_v += 10.0 * t * (1.0 - t)
+                            g_v -= 8.0 * t * (1.0 - t)
+                        buf[o3] = max(0, min(255, int(round(r_v))))
+                        buf[o3 + 1] = max(0, min(255, int(round(g_v))))
+                        buf[o3 + 2] = max(0, min(255, int(round(b_v))))
+
+            ext, _, holes = extract_object_foreground_rgba(lay, bytes(buf))
+            self.assertEqual(holes, 0, label)
+            self.assertEqual(count_invalid_transparent_pixels(ext), 0, label)
+
+            px = ext.pixels
+            nz_alphas = [px[o + 3] for o in range(0, len(px), 4) if px[o + 3] > 0]
+            self.assertGreater(len(nz_alphas), 200, label)
+            # Low-alpha halo suppression (`a < 18 -> 0`) guarantees zero faint glow wisps
+            self.assertGreaterEqual(min(nz_alphas), 18, f"{label}: faint alpha < 18 survived")
+
+            semi_px = [
+                (px[o], px[o + 1], px[o + 2], px[o + 3])
+                for o in range(0, len(px), 4)
+                if 0 < px[o + 3] < 255
+            ]
+            self.assertGreater(len(semi_px), 30, label)
+            mean_r = sum(p[0] for p in semi_px) / float(len(semi_px))
+            mean_g = sum(p[1] for p in semi_px) / float(len(semi_px))
+            mean_b = sum(p[2] for p in semi_px) / float(len(semi_px))
+            if fg_rgb == LIGHT_BLUE_RGB:
+                # Decontaminated semi-alpha rim strips pale/pinkish BG glow and stays distinctly blue
+                self.assertGreater(mean_b - mean_r, 95.0, f"{label}: studio glow lingered (R={mean_r:.1f}, B={mean_b:.1f})")
+            else:
+                # Decontaminated pink rim strips pale BG glow (green stays close to 114, not pale ~185)
+                self.assertGreater(mean_r - mean_g, 95.0, f"{label}: studio glow lingered (R={mean_r:.1f}, G={mean_g:.1f})")
+
+            # Zero dark halo on semi-alpha boundary pixels
+            semi_lums = [(77 * p[0] + 150 * p[1] + 29 * p[2]) >> 8 for p in semi_px]
+            self.assertGreater(min(semi_lums), 90, f"{label}: dark halo min lum={min(semi_lums)}")
+
+            if ls_mod._NP is not None:
+                saved_np = ls_mod._NP
+                try:
+                    ls_mod._NP = None
+                    ext_std, _, holes_std = extract_object_foreground_rgba(lay, bytes(buf))
+                finally:
+                    ls_mod._NP = saved_np
+                self.assertEqual(ext.pixels, ext_std.pixels, f"{label}: NumPy/stdlib parity mismatch")
+                self.assertEqual(holes, holes_std, label)
+
+    def test_mug_handle_hole_seed202_interior_ao_cavity_and_specular_wall_protection(self) -> None:
+        # Reproduces Wave 3 `seed=202` mug handle hole (entirely inside `seed_alpha > 0` +
+        # ambient-occluded backdrop) while protecting glossy specular highlights and mug walls.
+        w, h = 160, 160
+        img_m, mask_m = render_rough_circle_blob(w, h, 80.0, 88.0, 28.0, LIGHT_BLUE_RGB)
+        mat_m = make_material_spec("mat_mug", "マグカップ", JP_MUG_PROMPT, LIGHT_BLUE_HEX, mask_m, w, h)
+        lay_m = extract_object_layouts(img_m, (mat_m,))[0]
+        mw, mh = lay_m.generation_width, lay_m.generation_height
+        mgx0, mgy0, _, _ = lay_m.generation_box
+        mcx, mcy = lay_m.centroid[0] - mgx0, lay_m.centroid[1] - mgy0
+
+        def _render_interior_mug(
+            bg_rgb: tuple[int, int, int],
+            cavity_rgb: tuple[int, int, int],
+            body_rgb: tuple[int, int, int] = LIGHT_BLUE_RGB,
+            handle_rgb: tuple[int, int, int] = (95, 185, 225),
+            add_hard_dot: bool = False,
+        ) -> bytes:
+            buf = bytearray(bytes(bg_rgb) * (mw * mh))
+            for y in range(mh):
+                for x in range(mw):
+                    dx, dy = (x + 0.5) - mcx, (y + 0.5) - mcy
+                    o3 = (y * mw + x) * 3
+                    # Both mug body AND handle cavity sit strictly inside radius-28 `seed_alpha > 0`!
+                    in_body = (-20.0 <= dx <= 8.0) and (abs(dy) <= 18.0)
+                    h_d = math.hypot(dx - 13.0, dy)
+                    in_handle = (dx >= 7.0) and (6.0 <= h_d <= 12.0)
+                    in_cavity = (dx > 8.0) and (h_d < 6.0)
+                    if in_body:
+                        hl_d = math.hypot(dx + 10.0, dy + 6.0)
+                        dot_d = math.hypot(dx + 10.0, dy - 8.0)
+                        if hl_d <= 2.5:
+                            buf[o3 : o3 + 3] = bytes((253, 254, 255))
+                        elif hl_d <= 5.5:
+                            t = (5.5 - hl_d) / 3.0
+                            buf[o3] = int(round(253 * t + body_rgb[0] * (1.0 - t)))
+                            buf[o3 + 1] = int(round(254 * t + body_rgb[1] * (1.0 - t)))
+                            buf[o3 + 2] = int(round(255 * t + body_rgb[2] * (1.0 - t)))
+                        elif add_hard_dot and dot_d <= 2.2:
+                            buf[o3 : o3 + 3] = bytes((254, 254, 255))
+                        else:
+                            buf[o3 : o3 + 3] = bytes(body_rgb)
+                    elif in_handle:
+                        buf[o3 : o3 + 3] = bytes(handle_rgb)
+                    elif in_cavity:
+                        buf[o3 : o3 + 3] = bytes(cavity_rgb)
+            return bytes(buf)
+
+        # 1) Off-white studio backdrop with ambient-occluded neutral gray handle cavity (-28 levels)
+        # 2) Pure-white studio backdrop with interior handle cavity + glossy skirt + hard white glint
+        # 3) Ambient-occluded + mild blue bounce-light inside handle cavity
+        # 4) Dark slate backdrop with white ceramic mug
+        mug_cases = [
+            ("ao_offwhite", (244, 243, 245), (216, 215, 219), LIGHT_BLUE_RGB, (95, 185, 225), False),
+            ("pure_white_with_specular", (255, 255, 255), (254, 254, 255), LIGHT_BLUE_RGB, (95, 185, 225), True),
+            ("ao_blue_bounce", (250, 249, 252), (222, 232, 240), LIGHT_BLUE_RGB, (95, 185, 225), False),
+            ("dark_slate_white_mug", (38, 44, 56), (44, 50, 62), (245, 244, 242), (228, 226, 224), False),
+        ]
+        for label, bg_c, cav_c, b_c, h_c, hard_dot in mug_cases:
+            rgb = _render_interior_mug(bg_c, cav_c, b_c, h_c, add_hard_dot=hard_dot)
+            ext, _, holes = extract_object_foreground_rgba(lay_m, rgb, backdrop_rgb=bg_c)
+            self.assertGreaterEqual(holes, 75, f"{label}: handle cavity failed to carve (holes={holes})")
+            self.assertEqual(ext.get_pixel(int(round(mcx + 13.0)), int(round(mcy))), (0, 0, 0, 0), label)
+            # Glossy specular highlight, optional hard glint, and mug body stay strictly opaque 255!
+            self.assertEqual(ext.get_pixel(int(round(mcx - 10.0)), int(round(mcy - 6.0)))[3], 255, label)
+            if hard_dot:
+                self.assertEqual(ext.get_pixel(int(round(mcx - 10.0)), int(round(mcy + 8.0)))[3], 255, label)
+            self.assertEqual(ext.get_pixel(int(round(mcx - 4.0)), int(round(mcy)))[3], 255, label)
+            self.assertEqual(count_invalid_transparent_pixels(ext), 0, label)
+
+            if ls_mod._NP is not None:
+                saved_np = ls_mod._NP
+                try:
+                    ls_mod._NP = None
+                    ext_std, _, holes_std = extract_object_foreground_rgba(lay_m, rgb, backdrop_rgb=bg_c)
+                finally:
+                    ls_mod._NP = saved_np
+                self.assertEqual(ext.pixels, ext_std.pixels, f"{label}: NumPy/stdlib parity mismatch")
+                self.assertEqual(holes, holes_std, label)
+
+        # 5) Low-contrast pale-gray ceramic wall patch must NOT be eaten into a hole
+        wall_buf = bytearray(bytes((248, 248, 250)) * (mw * mh))
+        for y in range(mh):
+            for x in range(mw):
+                dx, dy = (x + 0.5) - mcx, (y + 0.5) - mcy
+                if (-18.0 <= dx <= 16.0) and (abs(dy) <= 18.0):
+                    o3 = (y * mw + x) * 3
+                    if math.hypot(dx, dy) <= 5.0:
+                        wall_buf[o3 : o3 + 3] = bytes((232, 232, 234))
+                    else:
+                        wall_buf[o3 : o3 + 3] = bytes((216, 216, 220))
+        ext_wall, _, holes_wall = extract_object_foreground_rgba(lay_m, bytes(wall_buf))
+        self.assertEqual(holes_wall, 0, "Low-contrast ceramic mug wall must not be eaten")
+        self.assertEqual(ext_wall.get_pixel(int(round(mcx)), int(round(mcy)))[3], 255)
+
+        # 6) Explicit `allow_interior_holes=False` disables carving even on a mug
+        ao_rgb = _render_interior_mug((244, 243, 245), (216, 215, 219))
+        ext_no_holes, _, holes_off = extract_object_foreground_rgba(
+            lay_m, ao_rgb, allow_interior_holes=False
+        )
+        self.assertEqual(holes_off, 0)
+        self.assertEqual(ext_no_holes.get_pixel(int(round(mcx + 13.0)), int(round(mcy)))[3], 255)
 
 
 if __name__ == "__main__":

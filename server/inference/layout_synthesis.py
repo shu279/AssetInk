@@ -2937,6 +2937,64 @@ def _compute_field_bg_candidates_01(
     return bytes(out)
 
 
+_MIN_BOUNDARY_ALPHA = 18
+_DECONTAM_MIN_ALPHA_U8 = 51  # exact 0.20 * 255 for 0-LSB fixed-point decontamination
+
+_INTERIOR_HOLE_FALSE_POSITIVE_RE = re.compile(
+    r"(?:"
+    r"\b(?:growth\s+rings?|tree\s+rings?|no\s+handles?|without\s+(?:a\s+)?handles?|handleless|cupcakes?)\b"
+    r"|輪郭|年輪|一輪挿し|輪切り|カップケーキ|取っ手のない|取っ手なし|持ち手のない|持ち手なし"
+    r")",
+    re.IGNORECASE,
+)
+
+_INTERIOR_HOLE_EN_RE = re.compile(
+    r"\b(?:"
+    r"handle|handles|handled|"
+    r"mug|mugs|cup|cups|teacup|teacups|"
+    r"ring|rings|wreath|wreaths|"
+    r"arch|arches|archway|archways|"
+    r"donut|donuts|doughnut|doughnuts|"
+    r"frame|frames|framed|"
+    r"openwork|lace|lacy|lacework|filigree|"
+    r"hoop|hoops|loop|loops|wheel|wheels|torus|pretzel"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_INTERIOR_HOLE_JP_RE = re.compile(
+    r"(?:"
+    r"取っ手|持ち手|ハンドル|"
+    r"マグカップ|ティーカップ|コーヒーカップ|カップ|マグ|"
+    r"リング|指輪|花輪|リース|浮き輪|首輪|腕輪|耳輪|輪っか|車輪|ホイール|"
+    r"アーチ|ドーナツ|ドーナッツ|フレーム|額縁|透かし|レース|網目|メッシュ|輪"
+    r")"
+)
+
+
+def object_allows_interior_holes(
+    *,
+    material_name: str = "",
+    raw_prompt: str = "",
+    positive_prompt: str = "",
+) -> bool:
+    """Return True only when object cues explicitly indicate a loop/ring/handle/arch/frame/openwork form.
+
+    Prevents interior hole carving from punching transparent holes through bright translucent
+    centers of solid/glass vessels such as `薬瓶`, `potion bottle`, `crystal`, or `水晶`.
+    """
+    combined = " ".join(
+        part.strip()
+        for part in (material_name, raw_prompt, positive_prompt)
+        if part and part.strip()
+    )
+    if not combined:
+        return False
+    normalized = unicodedata.normalize("NFKC", combined)
+    cleaned = _INTERIOR_HOLE_FALSE_POSITIVE_RE.sub(" ", normalized)
+    return bool(_INTERIOR_HOLE_EN_RE.search(cleaned) or _INTERIOR_HOLE_JP_RE.search(cleaned))
+
+
 def _carve_interior_openings(
     fg_kept_01: bytes,
     generated_rgb: bytes,
@@ -2948,24 +3006,22 @@ def _carve_interior_openings(
     *,
     min_hole_area: int = 9,
 ) -> tuple[bytes, int]:
-    """Carve enclosed backdrop-matching interior openings (e.g. mug handle loops).
+    """Carve enclosed backdrop-matching interior openings for loop/handle/openwork objects.
 
-    Distinguishes genuine hollow interior openings from bright white glass highlights:
-    - Enclosed 4-connected backdrop-matching regions outside the painted body (`seed_alpha == 0`)
-      with area >= `min_hole_area` are carved cleanly.
-    - When a strong perimeter backdrop peak is detected (`backdrop_peak_strength >= 0.55`),
-      enclosed openings straddling the rough blob edge (>= 50% outside `seed_alpha`) or
-      larger uniform backdrop pockets on non-specular-white backdrops (`lum <= 242`) are
-      also carved, while interior bright specular highlights inside glass stay 100% opaque.
+    Uses a two-tier backdrop-cavity detector (strict local backdrop match + slightly relaxed
+    ambient-occluded neutral cavity match inside the outer foreground contour) paired with
+    2-pixel local surrounding ring contrast and specular-highlight guards so mug handle loops
+    carve reliably without eating ceramic walls or bright specular highlights.
+    Produces strict 0-LSB identical results across NumPy and pure-stdlib backends.
     """
     n = width * height
     if n == 0:
         return fg_kept_01, 0
 
-    hole_thresh = max(14.0, min(38.0, 14.0 + 1.8 * model.bg_spread + 1.5 * model.bg_local_var))
-    max_hole_chroma = max(20.0, min(42.0, 20.0 + 1.5 * model.bg_chroma_spread))
-    er, eg, eb = model.bg_rgb
-    bg_lum = (77 * er + 150 * eg + 29 * eb) >> 8
+    strict_hole_thresh = max(18.0, min(46.0, 18.0 + 2.0 * model.bg_spread + 1.8 * model.bg_local_var))
+    relaxed_hole_thresh = max(58.0, min(72.0, strict_hole_thresh * 1.85 + 22.0))
+    max_hole_chroma = max(22.0, min(44.0, 22.0 + 1.5 * model.bg_chroma_spread))
+    relaxed_max_chroma = max(20.0, min(32.0, 20.0 + 1.2 * model.bg_chroma_spread))
 
     if _NP is not None:
         fg_arr = _NP.frombuffer(fg_kept_01, dtype=_NP.uint8) > 0
@@ -2986,16 +3042,55 @@ def _carve_interior_openings(
         c_lo = _NP.minimum(_NP.minimum(gen_u8[:, 0], gen_u8[:, 1]), gen_u8[:, 2]).astype(_NP.int32)
         b_hi = _NP.maximum(_NP.maximum(bg_u8[:, 0], bg_u8[:, 1]), bg_u8[:, 2]).astype(_NP.int32)
         b_lo = _NP.minimum(_NP.minimum(bg_u8[:, 0], bg_u8[:, 1]), bg_u8[:, 2]).astype(_NP.int32)
-        chroma_excess = (c_hi - c_lo) - (b_hi - b_lo)
+        chroma_px = c_hi - c_lo
+        chroma_bg = b_hi - b_lo
+        chroma_excess = chroma_px - chroma_bg
         chroma_bonus = _NP.where(chroma_excess > 0, chroma_excess.astype(_NP.float64) * 0.35, 0.0)
         d_field = rgb_d + chroma_bonus
-        cand_m = fg_arr & (d_field <= hole_thresh) & (chroma_excess.astype(_NP.float64) <= max_hole_chroma)
+
+        gen_i = gen_u8.astype(_NP.int32)
+        bg_i = bg_u8.astype(_NP.int32)
+        lum_px = (77 * gen_i[:, 0] + 150 * gen_i[:, 1] + 29 * gen_i[:, 2]) >> 8
+        lum_bg = (77 * bg_i[:, 0] + 150 * bg_i[:, 1] + 29 * bg_i[:, 2]) >> 8
+        lum_diff = lum_px - lum_bg
+        is_light_bg = lum_bg >= 140
+        lum_ok_strict = _NP.where(is_light_bg, lum_diff <= 6, (lum_diff <= 36) & (lum_px < 190))
+        lum_ok_relax = _NP.where(
+            is_light_bg,
+            (lum_diff >= -54) & (lum_diff <= 5),
+            (lum_diff >= -20) & (lum_diff <= 30),
+        )
+        strict_m = (
+            fg_arr
+            & lum_ok_strict
+            & (d_field <= strict_hole_thresh)
+            & (chroma_excess.astype(_NP.float64) <= max_hole_chroma)
+        )
+        relax_chroma_cap = _NP.maximum(_NP.int32(32), chroma_bg + _NP.int32(22))
+        relax_m = (
+            fg_arr
+            & (~strict_m)
+            & lum_ok_relax
+            & (d_field <= relaxed_hole_thresh)
+            & (chroma_excess.astype(_NP.float64) <= relaxed_max_chroma)
+            & (chroma_px <= relax_chroma_cap)
+        )
+        cand_m = strict_m | relax_m
         if int(_NP.count_nonzero(cand_m)) < min_hole_area:
             return fg_kept_01, 0
+        body_m = fg_arr & (~cand_m)
+        body_cnt = int(_NP.count_nonzero(body_m))
+        body_lum_sum = int(lum_px[body_m].astype(_NP.int64).sum()) if body_cnt > 0 else 0
+        body_chroma_sum = int(chroma_px[body_m].astype(_NP.int64).sum()) if body_cnt > 0 else 0
         cand_01 = _NP.where(cand_m, _NP.uint8(1), _NP.uint8(0)).tobytes()
+        strict_01 = _NP.where(strict_m, _NP.uint8(1), _NP.uint8(0)).tobytes()
     else:
         cand_buf = bytearray(n)
+        strict_buf = bytearray(n)
         cand_cnt = 0
+        body_cnt = 0
+        body_lum_sum = 0
+        body_chroma_sum = 0
         p = fg_kept_01.find(1, 0)
         while p != -1:
             o = p * 3
@@ -3008,28 +3103,55 @@ def _carve_interior_openings(
             if bb_v < b_lo:
                 b_lo = bb_v
             c_bg = b_hi - b_lo
-            d = _perceptual_distance(rv, gv, bv, br_v, bg_v, bb_v, c_bg)
-            if d <= hole_thresh:
-                c_hi = rv if rv >= gv else gv
-                if bv > c_hi:
-                    c_hi = bv
-                c_lo = rv if rv <= gv else gv
-                if bv < c_lo:
-                    c_lo = bv
-                if float((c_hi - c_lo) - c_bg) <= max_hole_chroma:
+            c_hi = rv if rv >= gv else gv
+            if bv > c_hi:
+                c_hi = bv
+            c_lo = rv if rv <= gv else gv
+            if bv < c_lo:
+                c_lo = bv
+            chroma_px = c_hi - c_lo
+            chroma_excess = chroma_px - c_bg
+            lum_px = (77 * rv + 150 * gv + 29 * bv) >> 8
+            lum_bg = (77 * br_v + 150 * bg_v + 29 * bb_v) >> 8
+            lum_diff = lum_px - lum_bg
+            if lum_bg >= 140:
+                lum_ok_strict = lum_diff <= 6
+                lum_ok_relax = -54 <= lum_diff <= 5
+            else:
+                lum_ok_strict = (lum_diff <= 36) and (lum_px < 190)
+                lum_ok_relax = -20 <= lum_diff <= 30
+
+            matched = False
+            if lum_ok_strict or lum_ok_relax:
+                d = _perceptual_distance(rv, gv, bv, br_v, bg_v, bb_v, c_bg)
+                if lum_ok_strict and (d <= strict_hole_thresh) and (float(chroma_excess) <= max_hole_chroma):
+                    strict_buf[p] = 1
                     cand_buf[p] = 1
                     cand_cnt += 1
+                    matched = True
+                elif lum_ok_relax and (d <= relaxed_hole_thresh) and (float(chroma_excess) <= relaxed_max_chroma):
+                    relax_chroma_cap = 32 if (c_bg + 22) < 32 else (c_bg + 22)
+                    if chroma_px <= relax_chroma_cap:
+                        cand_buf[p] = 1
+                        cand_cnt += 1
+                        matched = True
+            if not matched:
+                body_cnt += 1
+                body_lum_sum += lum_px
+                body_chroma_sum += chroma_px
             p = fg_kept_01.find(1, p + 1)
         if cand_cnt < min_hole_area:
             return fg_kept_01, 0
         cand_01 = bytes(cand_buf)
+        strict_01 = bytes(strict_buf)
 
+    fg_body_mean_lum = (body_lum_sum / float(body_cnt)) if body_cnt > 0 else 128.0
+    fg_body_mean_chroma = (body_chroma_sum / float(body_cnt)) if body_cnt > 0 else 0.0
     visited = bytearray(n)
     out_fg = bytearray(fg_kept_01)
     carved_count = 0
-    strong_peak = model.backdrop_peak_strength >= 0.55
-    tight_interior_thresh = max(10.0, 1.15 * model.bg_spread + 4.0)
-    min_interior_area = max(min_hole_area * 3, 36)
+    min_white_interior_area = max(min_hole_area * 3, 28)
+    interior_mean_d_cap = relaxed_hole_thresh * 0.96
 
     pos = cand_01.find(1, 0)
     while pos != -1:
@@ -3037,6 +3159,7 @@ def _carve_interior_openings(
             comp: list[int] = []
             touches_border = False
             outside_seed = 0
+            strict_cnt = 0
             stack = [pos]
             visited[pos] = 1
             while stack:
@@ -3044,6 +3167,8 @@ def _carve_interior_openings(
                 comp.append(cur)
                 if seed_alpha[cur] == 0:
                     outside_seed += 1
+                if strict_01[cur]:
+                    strict_cnt += 1
                 cy = cur // width
                 cx = cur - cy * width
                 if cx == 0 or cy == 0 or cx == width - 1 or cy == height - 1:
@@ -3072,26 +3197,153 @@ def _carve_interior_openings(
             comp_len = len(comp)
             should_carve = False
             if (not touches_border) and comp_len >= min_hole_area:
-                if outside_seed == comp_len:
-                    should_carve = True
-                elif strong_peak and (outside_seed * 2 >= comp_len):
-                    should_carve = True
-                elif strong_peak and bg_lum <= 242 and comp_len >= min_interior_area:
-                    dist_sum = 0.0
-                    for idx_p in comp:
-                        o = idx_p * 3
+                comp_set = set(comp)
+                comp_d_sum = 0.0
+                comp_lum_sum = 0
+                comp_max_lum = 0
+                comp_bg_lum_sum = 0
+                comp_chroma_sum = 0
+                ring_list: list[int] = []
+                ring_seen: set[int] = set()
+
+                for idx_p in comp:
+                    o = idx_p * 3
+                    rv, gv, bv = generated_rgb[o], generated_rgb[o + 1], generated_rgb[o + 2]
+                    br_v, bg_v, bb_v = bg_field_rgb[o], bg_field_rgb[o + 1], bg_field_rgb[o + 2]
+                    c_bg = br_v if br_v >= bg_v else bg_v
+                    if bb_v > c_bg:
+                        c_bg = bb_v
+                    b_lo = br_v if br_v <= bg_v else bg_v
+                    if bb_v < b_lo:
+                        b_lo = bb_v
+                    c_bg -= b_lo
+                    c_hi = rv if rv >= gv else gv
+                    if bv > c_hi:
+                        c_hi = bv
+                    c_lo = rv if rv <= gv else gv
+                    if bv < c_lo:
+                        c_lo = bv
+                    comp_chroma_sum += c_hi - c_lo
+                    lum_v = (77 * rv + 150 * gv + 29 * bv) >> 8
+                    comp_lum_sum += lum_v
+                    if lum_v > comp_max_lum:
+                        comp_max_lum = lum_v
+                    comp_bg_lum_sum += (77 * br_v + 150 * bg_v + 29 * bb_v) >> 8
+                    comp_d_sum += _perceptual_distance(rv, gv, bv, br_v, bg_v, bb_v, c_bg)
+
+                    py = idx_p // width
+                    px = idx_p - py * width
+                    # Only inspect the 2-px local surrounding ring from boundary pixels of `comp`
+                    if (
+                        (px > 0 and (idx_p - 1) not in comp_set)
+                        or (px + 1 < width and (idx_p + 1) not in comp_set)
+                        or (py > 0 and (idx_p - width) not in comp_set)
+                        or (py + 1 < height and (idx_p + width) not in comp_set)
+                    ):
+                        y_lo = 0 if py < 2 else py - 2
+                        y_hi = height - 1 if py + 2 >= height else py + 2
+                        x_lo = 0 if px < 2 else px - 2
+                        x_hi = width - 1 if px + 2 >= width else px + 2
+                        for ny in range(y_lo, y_hi + 1):
+                            row_n = ny * width
+                            for nx in range(x_lo, x_hi + 1):
+                                ni = row_n + nx
+                                if fg_kept_01[ni] and (not cand_01[ni]) and (ni not in ring_seen):
+                                    ring_seen.add(ni)
+                                    ring_list.append(ni)
+
+                inv_c = 1.0 / float(comp_len)
+                comp_mean_d = comp_d_sum * inv_c
+                comp_mean_lum = comp_lum_sum * inv_c
+                comp_mean_bg_lum = comp_bg_lum_sum * inv_c
+                comp_mean_chroma = comp_chroma_sum * inv_c
+
+                ring_len = len(ring_list)
+                if ring_len > 0:
+                    ring_d_sum = 0.0
+                    ring_lum_sum = 0
+                    ring_chroma_sum = 0
+                    for ni in ring_list:
+                        o = ni * 3
+                        rv, gv, bv = generated_rgb[o], generated_rgb[o + 1], generated_rgb[o + 2]
                         br_v, bg_v, bb_v = bg_field_rgb[o], bg_field_rgb[o + 1], bg_field_rgb[o + 2]
-                        c_bg = max(br_v, bg_v, bb_v) - min(br_v, bg_v, bb_v)
-                        dist_sum += _perceptual_distance(
-                            generated_rgb[o],
-                            generated_rgb[o + 1],
-                            generated_rgb[o + 2],
-                            br_v,
-                            bg_v,
-                            bb_v,
-                            c_bg,
-                        )
-                    if (dist_sum / float(comp_len)) <= tight_interior_thresh:
+                        b_hi = br_v if br_v >= bg_v else bg_v
+                        if bb_v > b_hi:
+                            b_hi = bb_v
+                        b_lo = br_v if br_v <= bg_v else bg_v
+                        if bb_v < b_lo:
+                            b_lo = bb_v
+                        c_bg = b_hi - b_lo
+                        c_hi = rv if rv >= gv else gv
+                        if bv > c_hi:
+                            c_hi = bv
+                        c_lo = rv if rv <= gv else gv
+                        if bv < c_lo:
+                            c_lo = bv
+                        ring_chroma_sum += c_hi - c_lo
+                        ring_lum_sum += (77 * rv + 150 * gv + 29 * bv) >> 8
+                        ring_d_sum += _perceptual_distance(rv, gv, bv, br_v, bg_v, bb_v, c_bg)
+                    inv_r = 1.0 / float(ring_len)
+                    ring_mean_d = ring_d_sum * inv_r
+                    ring_mean_lum = ring_lum_sum * inv_r
+                    ring_mean_chroma = ring_chroma_sum * inv_r
+                else:
+                    ring_mean_d = 0.0
+                    ring_mean_lum = 0.0
+                    ring_mean_chroma = 0.0
+
+                d_contrast = ring_mean_d - comp_mean_d
+                sat_contrast = ring_mean_chroma - comp_mean_chroma
+
+                # Protect bright glossy specular highlights on ceramic walls using luminance &
+                # local saturation / backdrop-proximity contrast against the surrounding ring.
+                is_specular = False
+                if comp_mean_bg_lum >= 140.0 and (
+                    comp_mean_lum > comp_mean_bg_lum + 5.0
+                    or (outside_seed * 4 < comp_len and float(comp_max_lum) > comp_mean_bg_lum + 6.0)
+                ):
+                    is_specular = True
+                elif (
+                    outside_seed * 4 < comp_len
+                    and comp_max_lum >= 242
+                    and ring_len > 0
+                    and ring_mean_lum > fg_body_mean_lum + 10.0
+                    and ring_mean_lum >= 195.0
+                    and (
+                        (fg_body_mean_chroma >= 28.0 and ring_mean_chroma < fg_body_mean_chroma * 0.80)
+                        or d_contrast < 48.0
+                    )
+                ):
+                    is_specular = True
+                elif (
+                    outside_seed == 0
+                    and comp_mean_bg_lum >= 244.0
+                    and comp_mean_lum >= 248.0
+                    and comp_len < min_white_interior_area
+                ):
+                    is_specular = True
+
+                if not is_specular:
+                    if outside_seed == comp_len:
+                        if (strict_cnt * 2 >= comp_len) or (
+                            ring_len > 0
+                            and d_contrast >= 22.0
+                            and (sat_contrast >= 12.0 or ring_mean_d >= 42.0)
+                        ):
+                            should_carve = True
+                    elif outside_seed * 4 >= comp_len:
+                        if (strict_cnt * 2 >= comp_len and (ring_len == 0 or d_contrast >= 18.0)) or (
+                            ring_len > 0
+                            and d_contrast >= 26.0
+                            and (sat_contrast >= 14.0 or ring_mean_d >= 48.0)
+                        ):
+                            should_carve = True
+                    elif (
+                        ring_len > 0
+                        and comp_mean_d <= interior_mean_d_cap
+                        and d_contrast >= 28.0
+                        and (sat_contrast >= 16.0 or ring_mean_d >= 56.0)
+                    ):
                         should_carve = True
 
             if should_carve:
@@ -3109,15 +3361,18 @@ def extract_object_foreground_rgba(
     *,
     backdrop_rgb: tuple[int, int, int] | None = None,
     min_hole_area: int = 9,
+    allow_interior_holes: bool | None = None,
 ) -> tuple[RgbaImage, int, int]:
     """Extract straight-alpha foreground crop via robust border-seed flood-fill matting.
 
     Models perimeter border backdrop color, local variance, and smooth studio lighting
     gradients (Coons patch), floods background cleanly from all 4 edges (preventing
     rectangular square cutouts on shaded/tinted SDXL renders), preserves protruding parts
-    (cork/neck/handle), carves enclosed backdrop-matching interior openings (e.g. mug
-    handle loops) without causing Swiss-cheese holes on interior white glass highlights,
-    and applies anti-dark-halo color decontamination + edge-aware alpha feathering.
+    (cork/neck/handle), gates enclosed interior hole carving to loop/ring/handle/arch/frame/
+    openwork objects (`allow_interior_holes`, defaulting to `object_allows_interior_holes(
+    material_name=layout.material_name)`), suppresses low-alpha halo wisps (`a < 18 -> 0`),
+    and applies exact fixed-point background-color decontamination on all semi-transparent
+    boundary pixels (`0 < a < 255`) with strict 0-LSB NumPy/stdlib parity.
 
     Returns `(extracted_rgba, protruding_pixel_count, carved_hole_pixel_count)`.
     """
@@ -3261,17 +3516,26 @@ def extract_object_foreground_rgba(
         else:
             fg_kept_01 = b"\x00" * n
 
-    # 4. Carve enclosed backdrop-matching interior openings (e.g. mug handle holes) without Swiss-cheese
-    fg_final_01, carved_holes = _carve_interior_openings(
-        fg_kept_01,
-        generated_rgb,
-        bg_field_rgb,
-        seed_alpha,
-        gw,
-        gh,
-        model,
-        min_hole_area=min_hole_area,
+    # 4. Gate interior hole carving to loop/ring/handle/arch/frame/openwork objects so solid/glass
+    #    vessels (e.g. potion bottles, crystals) never get their bright translucent centers carved.
+    allow_holes = (
+        bool(allow_interior_holes)
+        if allow_interior_holes is not None
+        else object_allows_interior_holes(material_name=layout.material_name)
     )
+    if allow_holes:
+        fg_final_01, carved_holes = _carve_interior_openings(
+            fg_kept_01,
+            generated_rgb,
+            bg_field_rgb,
+            seed_alpha,
+            gw,
+            gh,
+            model,
+            min_hole_area=min_hole_area,
+        )
+    else:
+        fg_final_01, carved_holes = fg_kept_01, 0
     fg_final_ff = fg_final_01.translate(_NONZERO_TO_FF)
 
     # 5. Partition into solid interior foreground (>= 2 px inside) and smooth anti-aliased edge band
@@ -3281,7 +3545,15 @@ def extract_object_foreground_rgba(
     if _NP is not None:
         solid_arr = _NP.frombuffer(solid_fg_ff, dtype=_NP.uint8) > 0
         dil1_arr = _NP.frombuffer(fg_dil1_ff, dtype=_NP.uint8) > 0
-        edge_band_ff = _NP.where(dil1_arr & (~solid_arr), _NP.uint8(255), _NP.uint8(0)).tobytes()
+        if carved_holes > 0:
+            carved_arr = (_NP.frombuffer(fg_kept_01, dtype=_NP.uint8) > 0) & (
+                _NP.frombuffer(fg_final_01, dtype=_NP.uint8) == 0
+            )
+            edge_band_ff = _NP.where(
+                dil1_arr & (~solid_arr) & (~carved_arr), _NP.uint8(255), _NP.uint8(0)
+            ).tobytes()
+        else:
+            edge_band_ff = _NP.where(dil1_arr & (~solid_arr), _NP.uint8(255), _NP.uint8(0)).tobytes()
         gen_arr = _NP.frombuffer(generated_rgb, dtype=_NP.uint8).reshape(n, 3)
         ref_r = bytearray(_NP.where(solid_arr, gen_arr[:, 0], _NP.uint8(0)).tobytes())
         ref_g = bytearray(_NP.where(solid_arr, gen_arr[:, 1], _NP.uint8(0)).tobytes())
@@ -3290,7 +3562,13 @@ def extract_object_foreground_rgba(
     else:
         all_m = int.from_bytes(b"\xff" * n, "little")
         solid_i = int.from_bytes(solid_fg_ff, "little")
-        edge_band_ff = (int.from_bytes(fg_dil1_ff, "little") & (all_m ^ solid_i)).to_bytes(n, "little")
+        edge_i = int.from_bytes(fg_dil1_ff, "little") & (all_m ^ solid_i)
+        if carved_holes > 0:
+            carved_i = int.from_bytes(fg_kept_01.translate(_NONZERO_TO_FF), "little") & (
+                all_m ^ int.from_bytes(fg_final_ff, "little")
+            )
+            edge_i &= all_m ^ carved_i
+        edge_band_ff = edge_i.to_bytes(n, "little")
         ref_r = bytearray((int.from_bytes(generated_rgb[0::3], "little") & solid_i).to_bytes(n, "little"))
         ref_g = bytearray((int.from_bytes(generated_rgb[1::3], "little") & solid_i).to_bytes(n, "little"))
         ref_b = bytearray((int.from_bytes(generated_rgb[2::3], "little") & solid_i).to_bytes(n, "little"))
@@ -3409,15 +3687,7 @@ def extract_object_foreground_rgba(
                 elif p_dist > bg_low:
                     a_lin = (p_dist - bg_low) / (bg_high - bg_low)
                     av = max(1, min(255, int(round(a_lin * 255.0))))
-                    inv_a = 1.0 - a_lin
-                    denom = max(a_lin, 0.15)
-                    cr = int(round((pr - inv_a * er) / denom))
-                    cg = int(round((pg - inv_a * eg) / denom))
-                    cb = int(round((pb - inv_a * eb) / denom))
-                    ref_r[pos] = 0 if cr < 0 else (255 if cr > 255 else cr)
-                    ref_g[pos] = 0 if cg < 0 else (255 if cg > 255 else cg)
-                    ref_b[pos] = 0 if cb < 0 else (255 if cb > 255 else cb)
-                    ref_a[pos] = av
+                    ref_r[pos], ref_g[pos], ref_b[pos], ref_a[pos] = pr, pg, pb, av
             pos = edge_band_ff.find(255, pos + 1)
             continue
 
@@ -3446,43 +3716,12 @@ def extract_object_foreground_rgba(
                 ref_r[pos], ref_g[pos], ref_b[pos], ref_a[pos] = pr, pg, pb, 255
             else:
                 av = max(1, min(254, int(round(a_proj * 255.0))))
-                inv_a = 1.0 - a_proj
-                denom = max(a_proj, 0.04)
-                ur = (pr - inv_a * er) / denom
-                ug = (pg - inv_a * eg) / denom
-                ub = (pb - inv_a * eb) / denom
-                ur = 0.0 if ur < 0.0 else (255.0 if ur > 255.0 else ur)
-                ug = 0.0 if ug < 0.0 else (255.0 if ug > 255.0 else ug)
-                ub = 0.0 if ub < 0.0 else (255.0 if ub > 255.0 else ub)
-                # Pull low-alpha rim colors smoothly toward unmixed foreground F to eliminate fringe
-                if a_proj < 0.35:
-                    pull = (0.35 - a_proj) / 0.35
-                    keep = 1.0 - pull
-                    ur = keep * ur + pull * fr
-                    ug = keep * ug + pull * fg_c
-                    ub = keep * ub + pull * fb
-                # Anti-dark-halo / anti-ringing guard: prevent luminance undershoot or overshoot
-                lum_u = (77.0 * ur + 150.0 * ug + 29.0 * ub) / 256.0
-                lum_f = (77.0 * fr + 150.0 * fg_c + 29.0 * fb) / 256.0
-                lum_b = (77.0 * er + 150.0 * eg + 29.0 * eb) / 256.0
-                lo_lum = lum_f if lum_f <= lum_b else lum_b
-                hi_lum = lum_f if lum_f >= lum_b else lum_b
-                if lum_u < lo_lum - 18.0 or lum_u > hi_lum + 18.0:
-                    ur = 0.25 * ur + 0.75 * fr
-                    ug = 0.25 * ug + 0.75 * fg_c
-                    ub = 0.25 * ub + 0.75 * fb
-                ref_r[pos] = max(0, min(255, int(round(ur))))
-                ref_g[pos] = max(0, min(255, int(round(ug))))
-                ref_b[pos] = max(0, min(255, int(round(ub))))
-                ref_a[pos] = av
+                ref_r[pos], ref_g[pos], ref_b[pos], ref_a[pos] = pr, pg, pb, av
         else:
             if p_dist > bg_low:
                 a_lin = min(1.0, (p_dist - bg_low) / max(1.0, bg_high - bg_low))
                 av = max(1, min(255, int(round(a_lin * 255.0))))
-                if av >= 250:
-                    ref_r[pos], ref_g[pos], ref_b[pos], ref_a[pos] = pr, pg, pb, 255
-                else:
-                    ref_r[pos], ref_g[pos], ref_b[pos], ref_a[pos] = fr, fg_c, fb, av
+                ref_r[pos], ref_g[pos], ref_b[pos], ref_a[pos] = pr, pg, pb, (255 if av >= 250 else av)
 
         pos = edge_band_ff.find(255, pos + 1)
 
@@ -3519,10 +3758,72 @@ def extract_object_foreground_rgba(
             if not has_sub:
                 continue
             fa = (a_sum + (w_sum >> 1)) // w_sum
-            if fa < 4:
+            if fa < _MIN_BOUNDARY_ALPHA:
                 ref_r[p] = ref_g[p] = ref_b[p] = ref_a[p] = 0
             else:
                 ref_a[p] = 255 if fa > 255 else fa
+
+        # 7b. Low-alpha halo suppression (`a < 18 -> 0`) + exact fixed-point background-color
+        #     decontamination `F = clamp((C - (1 - a) * BG) / max(a, 0.20))` on all semi-transparent
+        #     boundary pixels (`0 < a < 255`) using final post-feathering alpha (0-LSB NumPy/stdlib parity).
+        min_dec_a = _DECONTAM_MIN_ALPHA_U8  # 51 == exact 0.20 * 255
+        max_num_floor = 255 * min_dec_a
+        half_floor = min_dec_a >> 1
+        inv_floor = 255 - min_dec_a
+        for p in edge_positions:
+            av = ref_a[p]
+            if av == 0:
+                continue
+            if av < _MIN_BOUNDARY_ALPHA:
+                ref_r[p] = ref_g[p] = ref_b[p] = ref_a[p] = 0
+                continue
+            if av >= 255:
+                continue
+            cr, cg, cb = gen_r[p], gen_g[p], gen_b[p]
+            o3 = p * 3
+            er, eg, eb = bg_field_rgb[o3], bg_field_rgb[o3 + 1], bg_field_rgb[o3 + 2]
+            inv_a = 255 - av
+            has_nf = nf_valid[p] != 0
+            if av >= min_dec_a:
+                max_num = 255 * av
+                half_d = av >> 1
+                nr = 255 * cr - inv_a * er
+                ng = 255 * cg - inv_a * eg
+                nb = 255 * cb - inv_a * eb
+                ur = 0 if nr <= 0 else (255 if nr >= max_num else (nr + half_d) // av)
+                ug = 0 if ng <= 0 else (255 if ng >= max_num else (ng + half_d) // av)
+                ub = 0 if nb <= 0 else (255 if nb >= max_num else (nb + half_d) // av)
+            elif has_nf:
+                rem_a = min_dec_a - av
+                nr = 255 * cr - inv_a * er + rem_a * nf_r[p]
+                ng = 255 * cg - inv_a * eg + rem_a * nf_g[p]
+                nb = 255 * cb - inv_a * eb + rem_a * nf_b[p]
+                ur = 0 if nr <= 0 else (255 if nr >= max_num_floor else (nr + half_floor) // min_dec_a)
+                ug = 0 if ng <= 0 else (255 if ng >= max_num_floor else (ng + half_floor) // min_dec_a)
+                ub = 0 if nb <= 0 else (255 if nb >= max_num_floor else (nb + half_floor) // min_dec_a)
+            else:
+                nr = 255 * cr - inv_floor * er
+                ng = 255 * cg - inv_floor * eg
+                nb = 255 * cb - inv_floor * eb
+                ur = 0 if nr <= 0 else (255 if nr >= max_num_floor else (nr + half_floor) // min_dec_a)
+                ug = 0 if ng <= 0 else (255 if ng >= max_num_floor else (ng + half_floor) // min_dec_a)
+                ub = 0 if nb <= 0 else (255 if nb >= max_num_floor else (nb + half_floor) // min_dec_a)
+
+            if has_nf:
+                fr, fg_c, fb = nf_r[p], nf_g[p], nf_b[p]
+                lum_u = (77 * ur + 150 * ug + 29 * ub) >> 8
+                lum_f = (77 * fr + 150 * fg_c + 29 * fb) >> 8
+                lum_b = (77 * er + 150 * eg + 29 * eb) >> 8
+                lo_lum = lum_f if lum_f <= lum_b else lum_b
+                hi_lum = lum_f if lum_f >= lum_b else lum_b
+                if lum_u < lo_lum - 18 or lum_u > hi_lum + 18:
+                    ur = (ur + 3 * fr + 2) >> 2
+                    ug = (ug + 3 * fg_c + 2) >> 2
+                    ub = (ub + 3 * fb + 2) >> 2
+
+            ref_r[p] = ur
+            ref_g[p] = ug
+            ref_b[p] = ub
 
     # 8. Assemble canonical straight-alpha RGBA (strictly (0,0,0,0) wherever alpha == 0)
     if _NP is not None:
@@ -4056,6 +4357,11 @@ def compose_object_synthesis_results(
                 item.layout,
                 res.generated_rgb,
                 backdrop_rgb=res.backdrop_rgb or item.layout.backdrop_rgb,
+                allow_interior_holes=object_allows_interior_holes(
+                    material_name=item.material_name,
+                    raw_prompt=item.raw_prompt,
+                    positive_prompt=item.positive_prompt,
+                ),
             )
             if (
                 item.has_reference_color_conflict
