@@ -26,7 +26,10 @@ export {
 } from './autoPreviewScheduler.js';
 export {
   LassoTool,
+  SELECTION_MODES,
   mountLassoToolButton,
+  computeMarqueeRect,
+  rasterizeRectToBinaryMask,
   rasterizePolygonToBinaryMask,
   canonicalizeBinaryMaskCanvas,
   cloneMaskCanvas,
