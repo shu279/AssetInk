@@ -19,6 +19,10 @@ Single-factor sweeps on identical 3-material sketch, masks, prompts, and seed:
   5. Opt-in `--include-strength-sweep` (or named conditions via `--conditions`):
      full SDXL VAE combined with higher preview denoising strength
      (`0.65`, `0.70`, `0.75`) to test sculpted lace ruffles under sub-2.5s latency.
+  6. Opt-in `--include-nonlcm-preview-sweep` (or named conditions via `--conditions`):
+     fast non-LCM high-CFG preview (`DPMSolverMultistepScheduler` Karras, `CFG=5.0`,
+     `8..10 steps`, `strength=0.65..0.75`, Full SDXL VAE, LCM-LoRA disabled)
+     to recover crisp floral embroidery and wood grain within the `< 5s` SLA.
 
 Plus for every condition:
   - Contrast control: floral lace (`#FFD4D4`) vs plain cloth (`#FFD4D4`) on
@@ -157,14 +161,14 @@ class DetailSweepCondition:
 
     condition_id: str
     short_label: str
-    sweep_groups: tuple[str, ...]  # subset of ("steps_cfg", "vae", "resolution", "preview_vs_finish", "strength_vae")
+    sweep_groups: tuple[str, ...]  # subset of ("steps_cfg", "vae", "resolution", "preview_vs_finish", "strength_vae", "nonlcm_preview")
     role: str  # "preview" | "finish"
     size_tier: str  # "base" (512) | "high" (1024)
     num_inference_steps: int
     guidance_scale: float
     vae_kind: str  # "taesdxl" | "full"
     use_lcm_lora: bool
-    scheduler: str  # "lcm" | "euler"
+    scheduler: str  # "lcm" | "euler" | "dpmpp_2m_karras"
     description: str
     strength_override: float | None = None
 
@@ -263,10 +267,83 @@ STRENGTH_SWEEP_CONDITION_IDS: tuple[str, ...] = tuple(
 )
 
 
+def _build_nonlcm_preview_conditions() -> tuple[DetailSweepCondition, ...]:
+    """Build opt-in fast non-LCM high-CFG preview conditions (DPM++ 2M Karras + Full VAE).
+
+    Wave 3 real-A100 sweeps showed LCM-LoRA (`CFG=1.5`) turns narrow floral lace strips
+    into glossy smooth bars even with Full VAE at `str=0.75`. Disabling LCM-LoRA and
+    running `DPMSolverMultistepScheduler` with Karras sigmas at `CFG=5.0`, `8..10` total
+    steps (`strength=0.65..0.75` -> 5–7 effective steps) keeps `512x512` latency well
+    inside the `< 5s` preview SLA while restoring full CFG detail guidance:
+      - `nonlcm_dpmpp_s8_cfg5_str065_512`:  8 steps, str=0.65 (eff 5), CFG=5.0, Full VAE
+      - `nonlcm_dpmpp_s10_cfg5_str070_512`: 10 steps, str=0.70 (eff 7), CFG=5.0, Full VAE
+      - `nonlcm_dpmpp_s10_cfg5_str075_512`: 10 steps, str=0.75 (eff 7), CFG=5.0, Full VAE
+    """
+    return (
+        DetailSweepCondition(
+            condition_id="nonlcm_dpmpp_s8_cfg5_str065_512",
+            short_label="512 DPMK S8 .65",
+            sweep_groups=("nonlcm_preview",),
+            role="preview",
+            size_tier="base",
+            num_inference_steps=8,
+            guidance_scale=5.0,
+            vae_kind="full",
+            use_lcm_lora=False,
+            scheduler="dpmpp_2m_karras",
+            strength_override=0.65,
+            description=(
+                "Fast non-LCM high-CFG preview: DPM++ 2M Karras, Full SDXL VAE, "
+                "512x512, 8 steps (eff 5), strength=0.65, CFG 5.0, LCM-LoRA disabled"
+            ),
+        ),
+        DetailSweepCondition(
+            condition_id="nonlcm_dpmpp_s10_cfg5_str070_512",
+            short_label="512 DPMK S10 .70",
+            sweep_groups=("nonlcm_preview",),
+            role="preview",
+            size_tier="base",
+            num_inference_steps=10,
+            guidance_scale=5.0,
+            vae_kind="full",
+            use_lcm_lora=False,
+            scheduler="dpmpp_2m_karras",
+            strength_override=0.70,
+            description=(
+                "Fast non-LCM high-CFG preview: DPM++ 2M Karras, Full SDXL VAE, "
+                "512x512, 10 steps (eff 7), strength=0.70, CFG 5.0, LCM-LoRA disabled"
+            ),
+        ),
+        DetailSweepCondition(
+            condition_id="nonlcm_dpmpp_s10_cfg5_str075_512",
+            short_label="512 DPMK S10 .75",
+            sweep_groups=("nonlcm_preview",),
+            role="preview",
+            size_tier="base",
+            num_inference_steps=10,
+            guidance_scale=5.0,
+            vae_kind="full",
+            use_lcm_lora=False,
+            scheduler="dpmpp_2m_karras",
+            strength_override=0.75,
+            description=(
+                "Fast non-LCM high-CFG preview: DPM++ 2M Karras, Full SDXL VAE, "
+                "512x512, 10 steps (eff 7), strength=0.75, CFG 5.0, LCM-LoRA disabled"
+            ),
+        ),
+    )
+
+
+NONLCM_PREVIEW_CONDITION_IDS: tuple[str, ...] = tuple(
+    c.condition_id for c in _build_nonlcm_preview_conditions()
+)
+
+
 def build_detail_sweep_conditions(
     *,
     full_steps_cfg_grid: bool = False,
     include_strength_sweep: bool = False,
+    include_nonlcm_preview_sweep: bool = False,
 ) -> tuple[DetailSweepCondition, ...]:
     """Construct the ordered Issue #75 single-factor sweep matrix."""
     conds: list[DetailSweepCondition] = [
@@ -450,6 +527,8 @@ def build_detail_sweep_conditions(
     )
     if include_strength_sweep:
         conds.extend(_build_strength_sweep_conditions())
+    if include_nonlcm_preview_sweep:
+        conds.extend(_build_nonlcm_preview_conditions())
     return tuple(conds)
 
 
@@ -486,6 +565,7 @@ class PreviewDetailConfig:
     background_rgb: tuple[int, int, int] = (255, 255, 255)
     full_steps_cfg_grid: bool = False
     include_strength_sweep: bool = False
+    include_nonlcm_preview_sweep: bool = False
     conditions: tuple[str, ...] | None = None
     tile_size: int = 160
     json_summary: bool = False
@@ -788,6 +868,9 @@ def _stub_detail_gain(condition: DetailSweepCondition, strength: float) -> float
     if condition.role == "finish":
         step_factor = 1.28
         cfg_factor = 1.12
+    elif not condition.use_lcm_lora:
+        step_factor = 0.70 + 0.065 * min(eff_steps, 10)
+        cfg_factor = 0.96 + 0.035 * max(0.0, condition.guidance_scale - 1.0)
     else:
         step_factor = 0.50 + 0.14 * min(eff_steps, 6)
         cfg_factor = 0.88 + 0.18 * (condition.guidance_scale - 1.0)
@@ -1027,6 +1110,7 @@ class DiffusersPreviewDetailBackend:
         self._pil_image = pil_image_module
         self._pipe: Any | None = None
         self._schedulers: dict[str, Any] = {}
+        self._base_scheduler_config: Any | None = None
         self._vae_manager: TinyVaePreviewManager | None = None
         self._torch_dtype: Any | None = None
         self._device: str = "cuda"
@@ -1064,6 +1148,33 @@ class DiffusersPreviewDetailBackend:
                 ),
             )
         return torch_mod, diffusers_mod, pil_mod
+
+    def _build_scheduler(self, scheduler_name: str) -> Any:
+        assert self._diffusers is not None and self._base_scheduler_config is not None
+        if scheduler_name == "euler":
+            return self._diffusers.EulerDiscreteScheduler.from_config(
+                self._base_scheduler_config
+            )
+        if scheduler_name == "lcm":
+            return self._diffusers.LCMScheduler.from_config(self._base_scheduler_config)
+        if scheduler_name == "dpmpp_2m_karras":
+            dpmpp_cls = getattr(self._diffusers, "DPMSolverMultistepScheduler", None)
+            if dpmpp_cls is None:
+                raise InferenceRuntimeError(
+                    "Diffusers DPMSolverMultistepScheduler is unavailable for "
+                    "scheduler 'dpmpp_2m_karras'.",
+                    stage="configure_scheduler",
+                    details={"scheduler": scheduler_name},
+                )
+            return dpmpp_cls.from_config(
+                self._base_scheduler_config,
+                use_karras_sigmas=True,
+            )
+        raise ValidationError(
+            f"Unsupported scheduler '{scheduler_name}'.",
+            stage="configure_scheduler",
+            details={"scheduler": scheduler_name},
+        )
 
     @staticmethod
     def _is_oom(torch_mod: Any, exc: BaseException) -> bool:
@@ -1168,10 +1279,15 @@ class DiffusersPreviewDetailBackend:
                 config.model_id, **load_kwargs
             )
             base_sched_cfg = pipe.scheduler.config
+            self._base_scheduler_config = base_sched_cfg
             self._schedulers = {
-                "euler": diffusers_mod.EulerDiscreteScheduler.from_config(base_sched_cfg),
-                "lcm": diffusers_mod.LCMScheduler.from_config(base_sched_cfg),
+                "euler": self._build_scheduler("euler"),
+                "lcm": self._build_scheduler("lcm"),
             }
+            if getattr(diffusers_mod, "DPMSolverMultistepScheduler", None) is not None:
+                self._schedulers["dpmpp_2m_karras"] = self._build_scheduler(
+                    "dpmpp_2m_karras"
+                )
             pipe.scheduler = self._schedulers["euler"]
             # Explicitly cast all components (including fp16 variant text_encoder_2) to target dtype
             pipe = pipe.to(device=config.device, dtype=torch_dtype)
@@ -1336,9 +1452,13 @@ class DiffusersPreviewDetailBackend:
             pipe.disable_lora()
             self._lora_enabled = False
 
-        # Swap scheduler
-        if condition.scheduler != self._active_scheduler:
-            pipe.scheduler = self._schedulers[condition.scheduler]
+        # Swap scheduler cleanly without reloading base SDXL weights
+        scheduler_obj = self._schedulers.get(condition.scheduler)
+        if scheduler_obj is None:
+            scheduler_obj = self._build_scheduler(condition.scheduler)
+            self._schedulers[condition.scheduler] = scheduler_obj
+        if condition.scheduler != self._active_scheduler or pipe.scheduler is not scheduler_obj:
+            pipe.scheduler = scheduler_obj
             self._active_scheduler = condition.scheduler
 
         # Swap VAE (zero weight reload via TinyVaePreviewManager)
@@ -1457,10 +1577,12 @@ def validate_preview_detail_config(
     all_conds = build_detail_sweep_conditions(
         full_steps_cfg_grid=config.full_steps_cfg_grid,
         include_strength_sweep=config.include_strength_sweep,
+        include_nonlcm_preview_sweep=config.include_nonlcm_preview_sweep,
     )
     known_conds = build_detail_sweep_conditions(
         full_steps_cfg_grid=config.full_steps_cfg_grid,
         include_strength_sweep=True,
+        include_nonlcm_preview_sweep=True,
     )
     by_id = {c.condition_id: c for c in known_conds}
 
@@ -1651,6 +1773,10 @@ def _build_summary_markdown(manifest: dict[str, Any]) -> str:
     _emit_sweep_table(
         f"Sweep 5: Full SDXL VAE + Higher Preview Strength ({bsz}x{bsz})",
         sweeps.get("strength_vae", []),
+    )
+    _emit_sweep_table(
+        f"Sweep 6: Fast Non-LCM High-CFG Preview (DPM++ 2M Karras, Full VAE, {bsz}x{bsz})",
+        sweeps.get("nonlcm_preview", []),
     )
 
     lines.append("")
@@ -1924,6 +2050,8 @@ def run_preview_detail_benchmark(
                     "strength": cond_strength,
                     "guidance_scale": cond.guidance_scale,
                     "vae": cond.vae_kind,
+                    "use_lcm_lora": cond.use_lcm_lora,
+                    "scheduler": cond.scheduler,
                 },
             )
             # Also evaluate strict adjacent-material bleed between floral-lace and plain-cloth runs
@@ -1995,6 +2123,7 @@ def run_preview_detail_benchmark(
                     "use_lcm_lora": cond.use_lcm_lora,
                     "lora_active": floral_out.lora_active,
                     "scheduler": cond.scheduler,
+                    "scheduler_active": floral_out.scheduler_active,
                     "timings": {
                         "timing_method": timing_method,
                         "cold_gpu_ms": cold_gpu_ms,
@@ -2140,6 +2269,19 @@ def run_preview_detail_benchmark(
         if anchor_id in selected_id_set and anchor_id not in strength_vae_ids:
             strength_vae_ids = [anchor_id, *strength_vae_ids]
 
+    nonlcm_preview_ids = [
+        c.condition_id for c in selected_conditions if "nonlcm_preview" in c.sweep_groups
+    ]
+    if nonlcm_preview_ids:
+        selected_id_set = {c.condition_id for c in selected_conditions}
+        anchors = [
+            aid
+            for aid in (BASELINE_CONDITION_ID, "vae_full_lcm_s6_cfg1p5_512")
+            if aid in selected_id_set and aid not in nonlcm_preview_ids
+        ]
+        if anchors:
+            nonlcm_preview_ids = [*anchors, *nonlcm_preview_ids]
+
     sweeps_map: dict[str, list[str]] = {
         "steps_cfg": [c.condition_id for c in selected_conditions if "steps_cfg" in c.sweep_groups],
         "vae": [c.condition_id for c in selected_conditions if "vae" in c.sweep_groups],
@@ -2148,6 +2290,7 @@ def run_preview_detail_benchmark(
             c.condition_id for c in selected_conditions if "preview_vs_finish" in c.sweep_groups
         ],
         "strength_vae": strength_vae_ids,
+        "nonlcm_preview": nonlcm_preview_ids,
     }
 
     succeeded = sum(1 for r in condition_records if r["status"] == "ok")
@@ -2215,6 +2358,7 @@ def run_preview_detail_benchmark(
             "warmup": config.warmup,
             "latent_feather_px": config.latent_feather_px,
             "include_strength_sweep": config.include_strength_sweep,
+            "include_nonlcm_preview_sweep": config.include_nonlcm_preview_sweep,
             "model_id": config.model_id,
             "lcm_lora_repo": config.lcm_lora_repo,
             "taesdxl_repo": config.taesdxl_repo,
@@ -2327,6 +2471,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument(
+        "--include-nonlcm-preview-sweep",
+        action="store_true",
+        help=(
+            "Append opt-in fast non-LCM high-CFG preview conditions using "
+            "DPMSolverMultistepScheduler (Karras sigmas), CFG=5.0, Full SDXL VAE "
+            "(nonlcm_dpmpp_s8_cfg5_str065_512, nonlcm_dpmpp_s10_cfg5_str070_512, "
+            "nonlcm_dpmpp_s10_cfg5_str075_512)."
+        ),
+    )
+    p.add_argument(
         "--conditions",
         type=str,
         default=None,
@@ -2379,6 +2533,7 @@ def main(argv: list[str] | None = None) -> int:
         latent_feather_px=int(args.latent_feather_px),
         full_steps_cfg_grid=bool(args.full_steps_cfg_grid),
         include_strength_sweep=bool(args.include_strength_sweep),
+        include_nonlcm_preview_sweep=bool(args.include_nonlcm_preview_sweep),
         conditions=cond_tuple,
         tile_size=int(args.tile_size),
         json_summary=bool(args.json_summary),
