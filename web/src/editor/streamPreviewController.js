@@ -129,6 +129,10 @@ export function evaluateStreamDiffusionCompatibility(capabilities, conditioning 
     caps && caps.stream_diffusion && typeof caps.stream_diffusion === 'object'
       ? caps.stream_diffusion
       : null;
+  const streamPreviewCap =
+    caps && caps.stream_preview && typeof caps.stream_preview === 'object'
+      ? caps.stream_preview
+      : null;
   const modeStreamCap =
     caps &&
     caps.modes &&
@@ -140,6 +144,7 @@ export function evaluateStreamDiffusionCompatibility(capabilities, conditioning 
 
   const featureSupported = Boolean(
     (sdCap && sdCap.supported === true) ||
+      (streamPreviewCap && streamPreviewCap.supported === true) ||
       (caps && caps.features && caps.features.stream_diffusion === true) ||
       (modeStreamCap && modeStreamCap.supported === true)
   );
@@ -155,7 +160,7 @@ export function evaluateStreamDiffusionCompatibility(capabilities, conditioning 
     };
   }
 
-  const capObj = sdCap || modeStreamCap || {};
+  const capObj = sdCap || streamPreviewCap || modeStreamCap || {};
   const reasons = [];
 
   const materialCount = Number.isFinite(Number(conditioning.materialCount))
@@ -222,6 +227,7 @@ export class StreamPreviewController {
     allowProgressiveDuringStroke = true,
     dispatchDiscreteEditsAsFinal = true,
     serializeSingleGpu = true,
+    bindEngineStrokeEvents = true,
     nowMs = defaultNowMs,
     scheduleInterval = (fn, ms) => setInterval(fn, ms),
     clearIntervalFn = (id) => clearInterval(id),
@@ -265,6 +271,7 @@ export class StreamPreviewController {
     this._allowProgressiveDuringStroke = Boolean(allowProgressiveDuringStroke);
     this._dispatchDiscreteEditsAsFinal = Boolean(dispatchDiscreteEditsAsFinal);
     this._serializeSingleGpu = Boolean(serializeSingleGpu);
+    this._bindEngineStrokeEvents = Boolean(bindEngineStrokeEvents);
 
     this._nowMs = nowMs;
     this._scheduleInterval = scheduleInterval;
@@ -328,6 +335,7 @@ export class StreamPreviewController {
   _createZeroCounters() {
     return {
       ticks: 0,
+      stroke_move_events: 0,
       dispatched: 0,
       applied: 0,
       applied_during_stroke: 0,
@@ -407,13 +415,21 @@ export class StreamPreviewController {
     const ps = this._paletteStore;
     let materialCount = 0;
 
+    const semanticMask =
+      layer &&
+      this._engine &&
+      typeof this._engine.getLiveLayerSemanticMask === 'function'
+        ? this._engine.getLiveLayerSemanticMask(layer.id)
+        : layer
+          ? layer.semanticMask
+          : null;
+
     if (
       ps &&
-      layer &&
-      layer.semanticMask &&
-      typeof layer.semanticMask.getPresentMaskIndices === 'function'
+      semanticMask &&
+      typeof semanticMask.getPresentMaskIndices === 'function'
     ) {
-      const present = layer.semanticMask.getPresentMaskIndices();
+      const present = semanticMask.getPresentMaskIndices();
       if (present.size > 0) {
         const presentMats = ps.getMaterials().filter((m) => present.has(m.maskIndex));
         materialCount = presentMats.length;
@@ -484,6 +500,11 @@ export class StreamPreviewController {
       isStrokeActive: false,
       activeStrokeId: null,
       activeStrokeTool: 'brush',
+      activeStrokeBaseRevision: null,
+      liveMoveSeq: 0,
+      lastDisplayedLiveStrokeId: null,
+      lastDisplayedLiveSeq: 0,
+      lastSentWireRevision: 0,
       lastEditAtMs: null,
       lastEditRevision: 0,
       lastEditTool: 'brush',
@@ -564,6 +585,16 @@ export class StreamPreviewController {
     return prev;
   }
 
+  _resetTrackerLiveStroke(tracker) {
+    if (!tracker) return;
+    tracker.isStrokeActive = false;
+    tracker.activeStrokeId = null;
+    tracker.activeStrokeBaseRevision = null;
+    tracker.liveMoveSeq = 0;
+    tracker.lastDisplayedLiveStrokeId = null;
+    tracker.lastDisplayedLiveSeq = 0;
+  }
+
   _cancelAllInFlight({ internal = true, bumpGuard = true, clearExpectedFinal = true } = {}) {
     const cancelled = [];
     for (const tracker of this._layerTrackers.values()) {
@@ -571,8 +602,7 @@ export class StreamPreviewController {
         tracker.guardEpoch += 1;
       }
       tracker.streamEpoch += 1;
-      tracker.isStrokeActive = false;
-      tracker.activeStrokeId = null;
+      this._resetTrackerLiveStroke(tracker);
       tracker.pendingDispatch = null;
       tracker.needsLatestDispatch = false;
       tracker.unsentRevision = null;
@@ -601,8 +631,8 @@ export class StreamPreviewController {
       const tracker = this._getOrCreateTracker(layer);
       tracker.guardEpoch += 1;
       tracker.streamEpoch += 1;
-      tracker.isStrokeActive = false;
-      tracker.activeStrokeId = null;
+      this._resetTrackerLiveStroke(tracker);
+      tracker.lastSentWireRevision = layer.editRevision;
       tracker.inFlight = null;
       tracker.pendingDispatch = null;
       tracker.needsLatestDispatch = false;
@@ -655,7 +685,7 @@ export class StreamPreviewController {
       if (tracker) {
         tracker.guardEpoch += 1;
         tracker.streamEpoch += 1;
-        tracker.isStrokeActive = false;
+        this._resetTrackerLiveStroke(tracker);
         tracker.pendingDispatch = null;
         tracker.needsLatestDispatch = false;
         tracker.unsentRevision = null;
@@ -706,7 +736,10 @@ export class StreamPreviewController {
                 ? STREAM_PHASES.PEN_UP_FINAL
                 : STREAM_PHASES.STROKE_STREAM;
 
-            if (this._suppressNextRevisionAutoDispatch) {
+            if (
+              this._suppressNextRevisionAutoDispatch ||
+              (this._engine && this._engine._isCommittingStroke)
+            ) {
               this._recordLayerEditMetadata(layer, tracker, {
                 editRevision: layer.editRevision,
                 tool: tracker.activeStrokeTool || 'brush',
@@ -805,6 +838,60 @@ export class StreamPreviewController {
     }
 
     if (typeof this._engine.on === 'function') {
+      if (this._bindEngineStrokeEvents) {
+        this._unsubs.push(
+          this._engine.on('stroke:start', (ev = {}) => {
+            if (this._destroyed || !this._running) return;
+            this.notifyStrokeStart({
+              layerId: ev.layerId || null,
+              strokeId: ev.strokeId ?? null,
+              tool: ev.tool || 'brush',
+              pointerType: ev.pointerType || null,
+            });
+          })
+        );
+
+        this._unsubs.push(
+          this._engine.on('stroke:move', (ev = {}) => {
+            if (this._destroyed || !this._running) return;
+            this.notifyStrokeMove({
+              layerId: ev.layerId || null,
+              editRevision: Number.isInteger(ev.revision) ? ev.revision : null,
+              strokeId: ev.strokeId ?? null,
+              tool: ev.tool || null,
+              pointerType: ev.pointerType || null,
+              strokeActive: ev.strokeActive !== false,
+              pointCount: Number.isInteger(ev.pointCount) ? ev.pointCount : null,
+              moveSeq: Number.isInteger(ev.moveSeq) ? ev.moveSeq : null,
+            });
+          })
+        );
+
+        this._unsubs.push(
+          this._engine.on('stroke:commit', (ev = {}) => {
+            if (this._destroyed || !this._running) return;
+            this.notifyStrokeEnd({
+              layerId: ev.layerId || null,
+              editRevision: Number.isInteger(ev.editRevision) ? ev.editRevision : null,
+              strokeId: ev.strokeId ?? null,
+              tool: ev.tool || null,
+              pointerType: ev.pointerType || null,
+            });
+          })
+        );
+
+        this._unsubs.push(
+          this._engine.on('stroke:cancel', (ev = {}) => {
+            if (this._destroyed) return;
+            this.notifyStrokeCancel({
+              layerId: ev.layerId || null,
+              strokeId: ev.strokeId ?? null,
+              reason: ev.reason || 'stroke_cancel',
+            });
+          })
+        );
+      }
+
       this._unsubs.push(
         this._engine.on('layer:commit', ({ layerId, editRevision }) => {
           if (this._destroyed || !layerId) return;
@@ -814,8 +901,7 @@ export class StreamPreviewController {
           this._generationEpoch += 1;
           tracker.guardEpoch += 1;
           tracker.streamEpoch += 1;
-          tracker.isStrokeActive = false;
-          tracker.activeStrokeId = null;
+          this._resetTrackerLiveStroke(tracker);
           tracker.pendingDispatch = null;
           tracker.needsLatestDispatch = false;
           tracker.unsentRevision = null;
@@ -867,8 +953,7 @@ export class StreamPreviewController {
               if (matched) {
                 tracker.guardEpoch += 1;
                 tracker.streamEpoch += 1;
-                tracker.isStrokeActive = false;
-                tracker.activeStrokeId = null;
+                this._resetTrackerLiveStroke(tracker);
                 tracker.pendingDispatch = null;
                 tracker.needsLatestDispatch = false;
                 tracker.unsentRevision = null;
@@ -918,8 +1003,7 @@ export class StreamPreviewController {
           for (const tracker of this._layerTrackers.values()) {
             tracker.guardEpoch += 1;
             tracker.streamEpoch += 1;
-            tracker.isStrokeActive = false;
-            tracker.activeStrokeId = null;
+            this._resetTrackerLiveStroke(tracker);
             tracker.inFlight = null;
             tracker.pendingDispatch = null;
             tracker.needsLatestDispatch = false;
@@ -1001,8 +1085,7 @@ export class StreamPreviewController {
       if (prevTracker) {
         prevTracker.guardEpoch += 1;
         prevTracker.streamEpoch += 1;
-        prevTracker.isStrokeActive = false;
-        prevTracker.activeStrokeId = null;
+        this._resetTrackerLiveStroke(prevTracker);
         prevTracker.pendingDispatch = null;
         prevTracker.needsLatestDispatch = false;
         prevTracker.unsentRevision = null;
@@ -1020,7 +1103,7 @@ export class StreamPreviewController {
     if (tracker) {
       tracker.guardEpoch += 1;
       tracker.streamEpoch += 1;
-      tracker.isStrokeActive = false;
+      this._resetTrackerLiveStroke(tracker);
       tracker.pendingDispatch = null;
       tracker.needsLatestDispatch = false;
       tracker.unsentRevision = null;
@@ -1193,7 +1276,13 @@ export class StreamPreviewController {
   /**
    * Signal that the user started an active drawing or erasing stroke (`pointerdown`).
    */
-  notifyStrokeStart({ layerId = null, strokeId = null, tool = 'brush', atMs = null } = {}) {
+  notifyStrokeStart({
+    layerId = null,
+    strokeId = null,
+    tool = 'brush',
+    pointerType = null,
+    atMs = null,
+  } = {}) {
     if (this._destroyed) return { ok: false, reason: 'destroyed' };
     const layer = this._layerStore.getLayer(layerId || this._layerStore.activeLayerId);
     if (!layer) return { ok: false, reason: 'layer_not_found' };
@@ -1202,13 +1291,24 @@ export class StreamPreviewController {
     tracker.isStrokeActive = true;
     tracker.activeStrokeId = strokeId;
     tracker.activeStrokeTool = tool || 'brush';
+    tracker.activeStrokeBaseRevision = layer.editRevision;
+    tracker.liveMoveSeq = 0;
+    tracker.lastDisplayedLiveStrokeId = strokeId;
+    tracker.lastDisplayedLiveSeq = 0;
     tracker.expectedFinalRevision = null;
     tracker.pendingPenUpAtMs = null;
     if (this._duringStrokeFirstAtMs === null) {
       this._duringStrokeFirstAtMs = now;
     }
     this._emitState();
-    return { ok: true, layerId: layer.id, strokeId, tool: tracker.activeStrokeTool, atMs: now };
+    return {
+      ok: true,
+      layerId: layer.id,
+      strokeId,
+      tool: tracker.activeStrokeTool,
+      pointerType,
+      atMs: now,
+    };
   }
 
   /**
@@ -1221,6 +1321,10 @@ export class StreamPreviewController {
     editRevision = null,
     strokeId = null,
     tool = null,
+    pointerType = null,
+    strokeActive = undefined,
+    pointCount = null,
+    moveSeq = null,
     cosineSimilarity = null,
     changedPixelRatio = null,
     atMs = null,
@@ -1229,19 +1333,72 @@ export class StreamPreviewController {
     const layer = this._layerStore.getLayer(layerId || this._layerStore.activeLayerId);
     if (!layer) return { dispatched: false, reason: 'layer_not_found', promise: null };
     const tracker = this._getOrCreateTracker(layer);
+    this._counters.stroke_move_events += 1;
+
+    const isLiveStroke = Boolean(
+      strokeActive === true ||
+        Number.isInteger(moveSeq) ||
+        (typeof this._engine.hasActiveStroke === 'function' &&
+          this._engine.hasActiveStroke(layer.id))
+    );
+
     tracker.isStrokeActive = true;
     if (strokeId !== null) tracker.activeStrokeId = strokeId;
     if (tool) tracker.activeStrokeTool = tool;
+
+    let resolvedLiveMoveSeq = null;
+    if (isLiveStroke) {
+      if (tracker.activeStrokeBaseRevision === null) {
+        tracker.activeStrokeBaseRevision = layer.editRevision;
+      }
+      const nextSeq =
+        Number.isInteger(moveSeq) && moveSeq > tracker.liveMoveSeq
+          ? moveSeq
+          : tracker.liveMoveSeq + 1;
+      tracker.liveMoveSeq = nextSeq;
+      resolvedLiveMoveSeq = nextSeq;
+    }
 
     return this._handleLayerEdit(layer, tracker, {
       editRevision: Number.isInteger(editRevision) ? editRevision : layer.editRevision,
       phase: STREAM_PHASES.STROKE_STREAM,
       tool: tool || tracker.activeStrokeTool || 'brush',
+      pointerType,
+      isLiveStroke,
+      liveStrokeId: isLiveStroke ? tracker.activeStrokeId : null,
+      liveMoveSeq: resolvedLiveMoveSeq,
+      pointCount,
       cosineSimilarity,
       changedPixelRatio,
       atMs,
       reason: 'stroke_move',
     });
+  }
+
+  /**
+   * Signal that an active stroke ended without committing pixels (e.g. off-canvas drag or cancel).
+   */
+  notifyStrokeCancel({ layerId = null, strokeId = null, reason = 'stroke_cancel' } = {}) {
+    if (this._destroyed) return { ok: false, reason: 'destroyed' };
+    const targetId = layerId || this._layerStore.activeLayerId;
+    const tracker = targetId ? this._layerTrackers.get(targetId) : null;
+    if (!tracker) return { ok: false, reason: 'layer_not_found' };
+    if (
+      strokeId !== null &&
+      tracker.activeStrokeId !== null &&
+      tracker.activeStrokeId !== strokeId
+    ) {
+      return { ok: false, reason: 'stroke_id_mismatch' };
+    }
+    this._resetTrackerLiveStroke(tracker);
+    tracker.pendingDispatch = null;
+    tracker.unsentRevision = null;
+    tracker.streamEpoch += 1;
+    if (tracker.inFlight && tracker.inFlight.phase === STREAM_PHASES.STROKE_STREAM) {
+      this._cancelTrackerInFlight(tracker, { internal: true });
+    }
+    this._emitState();
+    return { ok: true, layerId: targetId, strokeId, reason };
   }
 
   /**
@@ -1258,6 +1415,7 @@ export class StreamPreviewController {
     editRevision = null,
     strokeId = null,
     tool = null,
+    pointerType = null,
     cosineSimilarity = null,
     changedPixelRatio = null,
     atMs = null,
@@ -1270,8 +1428,7 @@ export class StreamPreviewController {
     const penUpAtMs = atMs !== null && Number.isFinite(atMs) ? atMs : this._nowMs();
     const rev = Number.isInteger(editRevision) ? editRevision : layer.editRevision;
 
-    tracker.isStrokeActive = false;
-    tracker.activeStrokeId = null;
+    this._resetTrackerLiveStroke(tracker);
     tracker.lastEditTool = resolvedTool;
     if (rev !== tracker.lastEditRevision || tracker.lastEditAtMs === null) {
       this._recordLayerEditMetadata(layer, tracker, {
@@ -1279,6 +1436,8 @@ export class StreamPreviewController {
         tool: resolvedTool,
         atMs: penUpAtMs,
       });
+    } else if (penUpAtMs > tracker.lastEditAtMs) {
+      tracker.lastEditAtMs = penUpAtMs;
     }
 
     if (rev <= 0) {
@@ -1305,6 +1464,7 @@ export class StreamPreviewController {
         editRevision: rev,
         penUpAtMs,
         strokeId,
+        pointerType,
         promise: null,
       };
     }
@@ -1484,19 +1644,53 @@ export class StreamPreviewController {
       editRevision,
       phase = STREAM_PHASES.STROKE_STREAM,
       tool = 'brush',
+      pointerType = null,
+      isLiveStroke = false,
+      liveStrokeId = null,
+      liveMoveSeq = null,
+      pointCount = null,
       cosineSimilarity = null,
       changedPixelRatio = null,
       atMs = null,
       reason = 'edit',
     }
   ) {
-    const now = this._recordLayerEditMetadata(layer, tracker, { editRevision, tool, atMs });
-    const fp = tracker.lastSettingsFingerprint;
-    const currentKey = makeLayerVersionKey(layer.editRevision, fp);
+    let now;
+    let fp;
+    let currentKey;
+
+    if (isLiveStroke) {
+      now = atMs !== null && Number.isFinite(atMs) ? atMs : this._nowMs();
+      if (this._sessionFirstEditAtMs === null) {
+        this._sessionFirstEditAtMs = now;
+      }
+      if (this._duringStrokeFirstAtMs === null) {
+        this._duringStrokeFirstAtMs = now;
+      }
+      if (
+        tracker.pendingDispatch &&
+        tracker.pendingDispatch.isLiveStroke &&
+        Number.isInteger(liveMoveSeq) &&
+        Number.isInteger(tracker.pendingDispatch.liveMoveSeq) &&
+        tracker.pendingDispatch.liveMoveSeq < liveMoveSeq
+      ) {
+        this._counters.dropped_frames += 1;
+      }
+      tracker.lastEditAtMs = now;
+      tracker.lastEditTool = tool || tracker.activeStrokeTool || 'brush';
+      fp = this._computeFingerprint(layer);
+      tracker.lastSettingsFingerprint = fp;
+      tracker.lastFailedNonRetryableKey = null;
+      currentKey = `${layer.editRevision}|live:${liveStrokeId ?? 0}:${liveMoveSeq ?? 0}|${fp}`;
+    } else {
+      now = this._recordLayerEditMetadata(layer, tracker, { editRevision, tool, atMs });
+      fp = tracker.lastSettingsFingerprint;
+      currentKey = makeLayerVersionKey(layer.editRevision, fp);
+    }
 
     // Mode A waits for the 5-second interval poll
     if (this._mode === STREAM_PREVIEW_MODES.POLL_5S) {
-      if (tracker.inFlight && tracker.inFlight.key !== currentKey) {
+      if (!isLiveStroke && tracker.inFlight && tracker.inFlight.key !== currentKey) {
         tracker.needsLatestDispatch = true;
       }
       this._emitState();
@@ -1521,7 +1715,7 @@ export class StreamPreviewController {
       return { dispatched: false, skipped: true, reason: 'layer_auto_preview_off', promise: null };
     }
 
-    if (layer.editRevision === 0) {
+    if (!isLiveStroke && layer.editRevision === 0) {
       this._counters.skipped_unchanged += 1;
       return { dispatched: false, skipped: true, reason: 'untouched_layer', promise: null };
     }
@@ -1549,10 +1743,15 @@ export class StreamPreviewController {
     // Single latest-frame pending slot (never queues intermediate frames)
     tracker.pendingDispatch = {
       phase,
-      editAtMs: tracker.lastEditAtMs !== null ? tracker.lastEditAtMs : now,
+      editAtMs: isLiveStroke ? now : tracker.lastEditAtMs !== null ? tracker.lastEditAtMs : now,
       penUpAtMs: null,
       tool,
+      pointerType,
       reason,
+      isLiveStroke: Boolean(isLiveStroke),
+      liveStrokeId: isLiveStroke ? liveStrokeId : null,
+      liveMoveSeq: isLiveStroke ? liveMoveSeq : null,
+      pointCount: isLiveStroke ? pointCount : null,
       cosineSimilarity,
       changedPixelRatio,
     };
@@ -1687,8 +1886,18 @@ export class StreamPreviewController {
   _dispatchPendingForTracker(layer, tracker) {
     const pending = tracker.pendingDispatch;
     if (!pending) return { dispatched: false, promise: null };
+    const isLiveStroke = Boolean(pending.isLiveStroke);
+    if (isLiveStroke && !tracker.isStrokeActive) {
+      tracker.pendingDispatch = null;
+      return { dispatched: false, skipped: true, reason: 'stroke_ended', promise: null };
+    }
+
     const fp = this._computeFingerprint(layer);
-    const currentKey = makeLayerVersionKey(layer.editRevision, fp);
+    const liveStrokeId = isLiveStroke ? (pending.liveStrokeId ?? tracker.activeStrokeId) : null;
+    const liveMoveSeq = isLiveStroke ? (pending.liveMoveSeq ?? tracker.liveMoveSeq) : null;
+    const currentKey = isLiveStroke
+      ? `${layer.editRevision}|live:${liveStrokeId ?? 0}:${liveMoveSeq ?? 0}|${fp}`
+      : makeLayerVersionKey(layer.editRevision, fp);
 
     if (
       pending.phase !== STREAM_PHASES.PEN_UP_FINAL &&
@@ -1705,7 +1914,11 @@ export class StreamPreviewController {
       currentKey,
       phase: pending.phase,
       tool: pending.tool,
+      editAtMsOverride: pending.editAtMs,
       penUpAtMs: pending.penUpAtMs,
+      isLiveStroke,
+      liveStrokeId,
+      liveMoveSeq,
       cosineSimilarity: pending.cosineSimilarity,
       changedPixelRatio: pending.changedPixelRatio,
       reason: pending.reason,
@@ -1731,7 +1944,12 @@ export class StreamPreviewController {
     for (const layer of this._layerStore.getLayers()) {
       const tracker = this._layerTrackers.get(layer.id);
       if (!tracker || !tracker.pendingDispatch || tracker.inFlight) continue;
-      if (!layer.autoPreviewEnabled || layer.editRevision === 0) {
+      const isLivePending = Boolean(tracker.pendingDispatch.isLiveStroke);
+      if (
+        !layer.autoPreviewEnabled ||
+        (isLivePending && !tracker.isStrokeActive) ||
+        (!isLivePending && layer.editRevision === 0)
+      ) {
         tracker.pendingDispatch = null;
         continue;
       }
@@ -1794,16 +2012,34 @@ export class StreamPreviewController {
       currentKey,
       phase,
       tool = 'brush',
+      editAtMsOverride = null,
       penUpAtMs = null,
+      isLiveStroke = false,
+      liveStrokeId = null,
+      liveMoveSeq = null,
       cosineSimilarity = null,
       changedPixelRatio = null,
       reason = 'stream',
       finalRetryCount = 0,
     }
   ) {
-    const apiInput = this._layerStore.exportLayerApiInput(layer.id);
+    const apiInput =
+      isLiveStroke && typeof this._engine.exportLayerApiInput === 'function'
+        ? this._engine.exportLayerApiInput(layer.id)
+        : this._layerStore.exportLayerApiInput(layer.id);
     const sentAtMs = this._nowMs();
-    const editAtMs = tracker.lastEditAtMs !== null ? tracker.lastEditAtMs : sentAtMs;
+    const editAtMs =
+      editAtMsOverride !== null && Number.isFinite(editAtMsOverride)
+        ? editAtMsOverride
+        : tracker.lastEditAtMs !== null
+          ? tracker.lastEditAtMs
+          : sentAtMs;
+    const baseEditRevision = apiInput.edit_revision;
+    const wireEditRevision = isLiveStroke
+      ? Math.max(baseEditRevision, tracker.lastSentWireRevision) + 1
+      : baseEditRevision;
+    tracker.lastSentWireRevision = Math.max(tracker.lastSentWireRevision, wireEditRevision);
+
     const settingsVersion = this.settingsVersion;
     const connEpoch = this._conn.getConnectionEpoch();
     const docEpoch = this._getDocumentEpoch();
@@ -1834,7 +2070,7 @@ export class StreamPreviewController {
           this._counters.fallback_to_b += 1;
           this._emit('stream:fallback', {
             layerId: layer.id,
-            editRevision: apiInput.edit_revision,
+            editRevision: wireEditRevision,
             requestedMode: STREAM_PREVIEW_MODES.STREAM_DIFFUSION,
             effectiveMode,
             fallbackReason,
@@ -1861,7 +2097,7 @@ export class StreamPreviewController {
     const payload = {
       request_id: requestId,
       layer_id: apiInput.layer_id,
-      edit_revision: apiInput.edit_revision,
+      edit_revision: wireEditRevision,
       mode: 'preview',
       image_png_base64: apiInput.image_png_base64,
       global_prompt: apiInput.global_prompt || '',
@@ -1902,7 +2138,7 @@ export class StreamPreviewController {
         effectiveMode,
         streamMode,
         phase,
-        editRevision: apiInput.edit_revision,
+        editRevision: wireEditRevision,
       });
       if (provided && typeof provided === 'object') {
         reqSettings = { ...(reqSettings || {}), ...provided };
@@ -1920,7 +2156,7 @@ export class StreamPreviewController {
         effectiveMode,
         streamMode,
         phase,
-        editRevision: apiInput.edit_revision,
+        editRevision: wireEditRevision,
         settingsVersion,
         requestId,
         reason,
@@ -1938,7 +2174,11 @@ export class StreamPreviewController {
       layerId: layer.id,
       projectId: projCtx.projectId,
       projectSwitchEpoch: projCtx.projectSwitchEpoch,
-      editRevision: apiInput.edit_revision,
+      editRevision: wireEditRevision,
+      baseEditRevision,
+      isLiveStroke: Boolean(isLiveStroke),
+      liveStrokeId: isLiveStroke ? liveStrokeId : null,
+      liveMoveSeq: isLiveStroke ? liveMoveSeq : null,
       settingsVersion,
       requestedMode: this._mode,
       effectiveMode,
@@ -1954,7 +2194,11 @@ export class StreamPreviewController {
       requestId,
       layerId: layer.id,
       key: currentKey,
-      editRevision: apiInput.edit_revision,
+      editRevision: wireEditRevision,
+      baseEditRevision,
+      isLiveStroke: Boolean(isLiveStroke),
+      liveStrokeId: isLiveStroke ? liveStrokeId : null,
+      liveMoveSeq: isLiveStroke ? liveMoveSeq : null,
       settingsVersion,
       settingsFingerprint,
       projectId: projCtx.projectId,
@@ -2050,6 +2294,28 @@ export class StreamPreviewController {
     if (entry.phase === STREAM_PHASES.STROKE_STREAM) {
       if (entry.streamEpoch !== tracker.streamEpoch) {
         return { ok: false, reason: 'superseded_by_pen_up_final', isCrossLeak: false };
+      }
+      if (entry.isLiveStroke) {
+        if (
+          !tracker.isStrokeActive ||
+          (entry.liveStrokeId !== null && tracker.activeStrokeId !== entry.liveStrokeId) ||
+          tracker.expectedFinalRevision !== null
+        ) {
+          return { ok: false, reason: 'superseded_by_pen_up_final', isCrossLeak: false };
+        }
+        if (layer.editRevision !== entry.baseEditRevision) {
+          return { ok: false, reason: 'stale_revision', isCrossLeak: false };
+        }
+        if (
+          tracker.lastDisplayedLiveStrokeId === entry.liveStrokeId &&
+          Number.isInteger(entry.liveMoveSeq) &&
+          entry.liveMoveSeq <= tracker.lastDisplayedLiveSeq
+        ) {
+          return { ok: false, reason: 'out_of_order_revision', isCrossLeak: false };
+        }
+        const progressive =
+          Number.isInteger(entry.liveMoveSeq) && entry.liveMoveSeq < tracker.liveMoveSeq;
+        return { ok: true, layer, progressive };
       }
       if (
         tracker.lastDisplayedPhase === STREAM_PHASES.PEN_UP_FINAL &&
@@ -2381,9 +2647,10 @@ export class StreamPreviewController {
     // Final synchronous cross-project/cross-layer invariant check immediately before apply
     const liveProj = this._getProjectContext();
     const targetLayer = postCheck.layer;
-    const expectedRevForApply = postCheck.progressive
-      ? targetLayer.editRevision
-      : entry.editRevision;
+    const expectedRevForApply =
+      entry.isLiveStroke || postCheck.progressive
+        ? targetLayer.editRevision
+        : entry.editRevision;
 
     if (
       liveProj.projectSwitchEpoch !== entry.projectSwitchEpoch ||
@@ -2444,15 +2711,24 @@ export class StreamPreviewController {
       tracker.lastEditAtMs !== null ? tracker.lastEditAtMs : entry.editAtMs;
     const latestEditRev = Math.max(targetLayer.editRevision, entry.editRevision);
     const frameStalenessMs = Math.max(0, latestEditAtMs - entry.editAtMs);
-    const stalenessRevisions = Math.max(0, latestEditRev - entry.editRevision);
+    const stalenessRevisions = entry.isLiveStroke
+      ? Math.max(0, tracker.liveMoveSeq - (entry.liveMoveSeq || 0))
+      : Math.max(0, latestEditRev - entry.editRevision);
     const imageAgeAtDisplayMs = Math.max(0, displayedAtMs - entry.editAtMs);
 
-    tracker.lastDisplayedRevision = Math.max(tracker.lastDisplayedRevision, entry.editRevision);
+    if (entry.isLiveStroke) {
+      tracker.lastDisplayedLiveStrokeId = entry.liveStrokeId;
+      if (Number.isInteger(entry.liveMoveSeq)) {
+        tracker.lastDisplayedLiveSeq = Math.max(tracker.lastDisplayedLiveSeq, entry.liveMoveSeq);
+      }
+    } else {
+      tracker.lastDisplayedRevision = Math.max(tracker.lastDisplayedRevision, entry.editRevision);
+    }
     tracker.lastDisplayedPhase = entry.phase;
     tracker.lastOutcome = 'applied';
 
-    // Only mark lastCompletedKey for exact non-progressive completion
-    if (!postCheck.progressive) {
+    // Only mark lastCompletedKey for exact committed non-progressive completion
+    if (!entry.isLiveStroke && !postCheck.progressive) {
       tracker.lastCompletedKey = entry.key;
     }
 

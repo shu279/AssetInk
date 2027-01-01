@@ -305,6 +305,8 @@ export class CanvasEngine {
     this._activePointerId = null;
     this._activeStrokeSawButtons = false;
     this._activeStrokeId = 0;
+    this._activeStrokeMoveSeq = 0;
+    this._isCommittingStroke = false;
     this._currentStrokeMeta = null;
     this._shapeDraft = null;
     this._shapeLayerId = null;
@@ -387,6 +389,9 @@ export class CanvasEngine {
     });
     this.scratchCompositeCanvas = createOffscreenCanvas(width, height);
     this.scratchCompositeCtx = this.scratchCompositeCanvas.getContext('2d');
+    this.liveExportCanvas = createOffscreenCanvas(width, height);
+    this.liveExportCtx = this.liveExportCanvas.getContext('2d', { willReadFrequently: true });
+    this._liveExportMask = new SemanticMaskBuffer(width, height);
     this.liveToolCanvas = createOffscreenCanvas(width, height);
     this.liveToolCtx = this.liveToolCanvas.getContext('2d', { willReadFrequently: true });
     this.semanticOverlayCanvas = createOffscreenCanvas(width, height);
@@ -2676,6 +2681,107 @@ export class CanvasEngine {
     return this.layerStore.exportLayerPngBlob();
   }
 
+  hasActiveStroke(layerId = null) {
+    if (!this._activeStroke || !this._currentStrokeMeta) return false;
+    return layerId ? this._currentStrokeMeta.layerId === layerId : true;
+  }
+
+  _buildLiveStrokeSnapshot(layerId = this.layerStore.activeLayerId) {
+    const layer = this.layerStore.getLayer(layerId);
+    if (!layer) {
+      throw new Error(`Unknown layerId: ${layerId}`);
+    }
+    const stroke = this._activeStroke;
+    const meta = this._currentStrokeMeta;
+    if (!stroke || !meta || meta.layerId !== layer.id) {
+      return null;
+    }
+
+    const w = this.layerStore.width;
+    const h = this.layerStore.height;
+    const lctx = this.liveExportCtx;
+    const isEraser = stroke.tool === TOOLS.ERASER;
+
+    // Composite committed + drawing + live in-progress scratch stroke non-destructively.
+    lctx.save();
+    lctx.setTransform(1, 0, 0, 1, 0, 0);
+    lctx.globalCompositeOperation = 'source-over';
+    lctx.globalAlpha = 1.0;
+    lctx.clearRect(0, 0, w, h);
+    lctx.drawImage(layer.committedCanvas, 0, 0);
+    lctx.drawImage(layer.drawingCanvas, 0, 0);
+    if (isEraser) {
+      lctx.globalCompositeOperation = 'destination-out';
+      lctx.globalAlpha = 1.0;
+      lctx.drawImage(this.strokeCanvas, 0, 0);
+    } else {
+      lctx.globalCompositeOperation = 'source-over';
+      lctx.globalAlpha = stroke.opacity;
+      lctx.drawImage(this.strokeCanvas, 0, 0);
+    }
+    lctx.restore();
+
+    // Compute a non-destructive live semanticMask snapshot without mutating layer state or history.
+    const liveMask = this._liveExportMask;
+    liveMask.data.set(layer.semanticMask.data);
+    const pad = Math.ceil(stroke.bounds.maxSize / 2) + 4;
+    const rect = clampBoundsToCanvas(stroke.bounds, w, h, pad);
+    if (rect) {
+      const postCompositeRect = lctx.getImageData(rect.x, rect.y, rect.width, rect.height);
+      if (isEraser) {
+        liveMask.applyEraseComposite(rect, postCompositeRect);
+      } else {
+        const activeMat = this.paletteStore.getActiveMaterial();
+        if (activeMat) {
+          const strokeRectImg = this.strokeCtx.getImageData(
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height
+          );
+          liveMask.applyBrushFootprint(rect, strokeRectImg, activeMat.maskIndex, postCompositeRect);
+        }
+      }
+    }
+
+    return {
+      layer,
+      compositeCanvas: this.liveExportCanvas,
+      semanticMask: liveMask,
+      strokeId: meta.strokeId,
+      moveSeq: this._activeStrokeMoveSeq,
+      pointCount: stroke.points.length,
+    };
+  }
+
+  getLiveLayerSemanticMask(layerId = this.layerStore.activeLayerId) {
+    const targetLayerId = layerId || this.layerStore.activeLayerId;
+    const snap = this._buildLiveStrokeSnapshot(targetLayerId);
+    if (snap) {
+      return snap.semanticMask;
+    }
+    return this.layerStore.getLayerSemanticMask(targetLayerId);
+  }
+
+  /**
+   * Export layer API input including any active mid-stroke pixels and semanticMask
+   * non-destructively (never mutates drawingCanvas, committedCanvas, semanticMask, or undo history).
+   */
+  exportLayerApiInput(layerId = this.layerStore.activeLayerId, options = {}) {
+    const targetLayerId = layerId || this.layerStore.activeLayerId;
+    if (options.includeLiveStroke !== false && !options.compositeCanvas && !options.semanticMask) {
+      const snap = this._buildLiveStrokeSnapshot(targetLayerId);
+      if (snap) {
+        return this.layerStore.exportLayerApiInput(targetLayerId, {
+          ...options,
+          compositeCanvas: snap.compositeCanvas,
+          semanticMask: snap.semanticMask,
+        });
+      }
+    }
+    return this.layerStore.exportLayerApiInput(targetLayerId, options);
+  }
+
   /**
    * Clear both drawing and committed pixels on the active layer as an undoable step.
    */
@@ -4150,6 +4256,7 @@ export class CanvasEngine {
 
     this._activeStrokeId += 1;
     const strokeId = this._activeStrokeId;
+    this._activeStrokeMoveSeq = 0;
     this._activePointerId = e.pointerId;
     this._activeStrokeSawButtons = typeof e.buttons === 'number' && e.buttons > 0;
     this._currentStrokeMeta = {
@@ -4201,7 +4308,10 @@ export class CanvasEngine {
       layerId: layer.id,
       strokeId,
       tool: this.tool,
+      revision: layer.editRevision,
       pointerType: incomingType,
+      strokeActive: true,
+      pointCount: this._activeStroke.points.length,
       point: canvasPos,
     });
     this.scheduleRender();
@@ -4494,6 +4604,24 @@ export class CanvasEngine {
       role: 'stroke',
       strokeId: this._currentStrokeMeta ? this._currentStrokeMeta.strokeId : null,
     });
+    const activeStrokeMeta = this._currentStrokeMeta;
+    const activeLayer = activeStrokeMeta
+      ? this.layerStore.getLayer(activeStrokeMeta.layerId)
+      : this.layerStore.getActiveLayer();
+    if (activeLayer && this._activeStroke) {
+      this._activeStrokeMoveSeq += 1;
+      this._emit('stroke:move', {
+        layerId: activeLayer.id,
+        strokeId: activeStrokeMeta ? activeStrokeMeta.strokeId : this._activeStrokeId,
+        tool: this._activeStroke.tool,
+        revision: activeLayer.editRevision,
+        pointerType: this._activeStroke.pointerType,
+        strokeActive: true,
+        pointCount: this._activeStroke.points.length,
+        moveSeq: this._activeStrokeMoveSeq,
+        point: lastPos,
+      });
+    }
     this.scheduleRender();
   }
 
@@ -4853,6 +4981,7 @@ export class CanvasEngine {
     this._activeStroke = null;
     this._activePointerId = null;
     this._activeStrokeSawButtons = false;
+    this._activeStrokeMoveSeq = 0;
     this._currentStrokeMeta = null;
 
     if (!stroke) return;
@@ -4866,9 +4995,18 @@ export class CanvasEngine {
       pointCount: stroke.points.length,
     });
 
-    const layer = this.layerStore.getActiveLayer();
+    const layer =
+      (meta && meta.layerId ? this.layerStore.getLayer(meta.layerId) : null) ||
+      this.layerStore.getActiveLayer();
     if (!layer) {
       this.strokeCtx.clearRect(0, 0, this.layerStore.width, this.layerStore.height);
+      this._emit('stroke:cancel', {
+        layerId: meta ? meta.layerId : null,
+        strokeId: meta ? meta.strokeId : null,
+        tool: stroke.tool,
+        pointerType: stroke.pointerType,
+        reason,
+      });
       return;
     }
 
@@ -4947,7 +5085,13 @@ export class CanvasEngine {
         if (res && typeof res.redo === 'function') extraRedoFns.push(res.redo);
       }
 
-      const editRevision = this.layerStore.incrementEditRevision(layer.id);
+      this._isCommittingStroke = true;
+      let editRevision;
+      try {
+        editRevision = this.layerStore.incrementEditRevision(layer.id);
+      } finally {
+        this._isCommittingStroke = false;
+      }
 
       const commandMeta = {
         tool: stroke.tool,
@@ -5019,9 +5163,23 @@ export class CanvasEngine {
 
       this._emit('stroke:commit', {
         layerId: layer.id,
+        strokeId: meta ? meta.strokeId : null,
         editRevision,
         tool: stroke.tool,
+        pointerType: stroke.pointerType,
+        pointCount: stroke.points.length,
         rect,
+        reason,
+      });
+    } else {
+      if (layer.previewMeta && layer.previewMeta.phase === 'stroke_stream') {
+        this.layerStore.clearPreview(layer.id);
+      }
+      this._emit('stroke:cancel', {
+        layerId: layer.id,
+        strokeId: meta ? meta.strokeId : null,
+        tool: stroke.tool,
+        pointerType: stroke.pointerType,
         reason,
       });
     }
@@ -5107,6 +5265,10 @@ export class CanvasEngine {
         layer.previewVisible &&
         Boolean(layer.previewCanvas) &&
         layer.previewRevision === layer.editRevision;
+      const hasLiveStrokePreview =
+        hasFreshPreview &&
+        isActiveDrawing &&
+        Boolean(layer.previewMeta && layer.previewMeta.phase === 'stroke_stream');
 
       ctx.save();
       ctx.globalAlpha = layer.opacity;
@@ -5135,14 +5297,21 @@ export class CanvasEngine {
         ctx.globalAlpha = layer.opacity * this._activeStroke.opacity;
         ctx.drawImage(this.strokeCanvas, 0, 0);
         ctx.restore();
+        if (hasLiveStrokePreview) {
+          ctx.drawImage(layer.previewCanvas, 0, 0);
+        }
       } else if (isActiveDrawing && this._activeStroke.tool === TOOLS.ERASER) {
         const sctx = this.scratchCompositeCtx;
         sctx.setTransform(1, 0, 0, 1, 0, 0);
         sctx.globalCompositeOperation = 'source-over';
         sctx.globalAlpha = 1.0;
         sctx.clearRect(0, 0, this.layerStore.width, this.layerStore.height);
-        sctx.drawImage(layer.committedCanvas, 0, 0);
-        sctx.drawImage(layer.drawingCanvas, 0, 0);
+        if (hasLiveStrokePreview) {
+          sctx.drawImage(layer.previewCanvas, 0, 0);
+        } else {
+          sctx.drawImage(layer.committedCanvas, 0, 0);
+          sctx.drawImage(layer.drawingCanvas, 0, 0);
+        }
         sctx.globalCompositeOperation = 'destination-out';
         sctx.drawImage(this.strokeCanvas, 0, 0);
         sctx.globalCompositeOperation = 'source-over';

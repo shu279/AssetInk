@@ -295,6 +295,7 @@ export function initEditorConnection(app, options = {}) {
     generationSettings,
     manualFinishController: manualFinish,
     projectSessionCoordinator: options.projectSessionCoordinator || null,
+    bindEngineStrokeEvents: true,
     getProjectContext: () => {
       const ps = options.projectSessionCoordinator || app.projectSession || null;
       if (!ps) {
@@ -640,6 +641,9 @@ export function initEditorConnection(app, options = {}) {
     }
     if (autoPreview && typeof autoPreview.markLoadedClean === 'function') {
       autoPreview.markLoadedClean();
+    }
+    if (streamPreview && typeof streamPreview.notifyStrokeCancel === 'function') {
+      streamPreview.notifyStrokeCancel({ reason: 'project_switch' });
     }
     if (streamPreview && typeof streamPreview.markLoadedClean === 'function') {
       streamPreview.markLoadedClean();
