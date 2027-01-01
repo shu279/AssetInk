@@ -737,10 +737,6 @@ export function createPalettePanel(engine, { includeGlobalPrompts = true } = {})
 
   return {
     element: wrapper,
-    focusColorPicker() {
-      colorChip.focus();
-      colorInfoRow.scrollIntoView?.({ block: 'center' });
-    },
     destroy() {
       pendingAddFromPicker = null;
       if (feedbackTimer) clearTimeout(feedbackTimer);

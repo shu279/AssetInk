@@ -21,12 +21,18 @@ Key guarantees:
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import gc
 import hashlib
 import inspect
 import threading
 import time
 from typing import Any, Callable
+
+try:
+    import numpy as _NP  # type: ignore[import-not-found]
+except ImportError:
+    _NP = None
 
 from experiments.hf_revision import resolve_hf_commit_hash
 from server.inference.base import (
@@ -72,7 +78,10 @@ from server.inference.layout_synthesis import (
     extract_object_layouts,
 )
 from server.inference.material_reference import (
+    DEFAULT_IP_ADAPTER_EMBED_CACHE_MAX_BYTES,
+    DEFAULT_IP_ADAPTER_EMBED_CACHE_MAX_ENTRIES,
     MaterialReferenceSpec,
+    ResidentIpAdapterManager,
     ResolvedRegionReference,
     prepare_material_reference_isolation_guard,
     resolve_regional_references,
@@ -223,6 +232,64 @@ def _apply_reference_color_tone_blend(
     return bytes(out)
 
 
+@dataclass(frozen=True)
+class DiffusersInferenceOutput(InferenceOutput):
+    """`InferenceOutput` carrying granular per-request stage & IP-Adapter timings."""
+
+    timings: dict[str, Any] = field(default_factory=dict)
+
+
+def _has_genuinely_unassigned_pixels(
+    req: GenerateRequest,
+    plan: RegionalConditioningPlan,
+) -> bool:
+    """Return True iff active painted pixels exist that are not covered by active material masks.
+
+    Anti-aliased or semi-transparent brush strokes painted with a material have `0 < mask == alpha < 255`,
+    which `build_regional_conditioning_plan` counts as `unassigned_pixel_count > 0` because `covered < 255`.
+    Comparing combined material coverage against pixel alpha distinguishes genuine unassigned pixels from
+    anti-aliased stroke edges so 1-material strokes avoid running a redundant 2nd diffusion pass.
+    """
+    if plan.unassigned_mask_weights is None or plan.unassigned_pixel_count <= 0:
+        return False
+    if not plan.regions:
+        return True
+
+    active_ids = {r.material_id for r in plan.regions}
+    active_mats = [m for m in req.materials if m.id in active_ids]
+    if not active_mats:
+        return True
+
+    if _NP is not None:
+        alpha = _NP.frombuffer(req.image.pixels, dtype=_NP.uint8).reshape(-1, 4)[:, 3]
+        active = alpha > 0
+        if req.region_mask_weights is not None:
+            active = active & (_NP.frombuffer(req.region_mask_weights, dtype=_NP.uint8) > 0)
+        if not bool(_NP.any(active)):
+            return False
+        total_cov = _NP.zeros(alpha.shape[0], dtype=_NP.uint16)
+        for mat in active_mats:
+            total_cov += _NP.frombuffer(mat.mask_weights, dtype=_NP.uint8).astype(_NP.uint16)
+        return bool(_NP.any(total_cov[active] < alpha[active].astype(_NP.uint16)))
+
+    alpha_bytes = req.image.pixels[3::4]
+    region_mask = req.region_mask_weights
+    mat_masks = [m.mask_weights for m in active_mats]
+    for idx, a_val in enumerate(alpha_bytes):
+        if a_val == 0:
+            continue
+        if region_mask is not None and region_mask[idx] == 0:
+            continue
+        cov = 0
+        for mw in mat_masks:
+            cov += mw[idx]
+            if cov >= a_val:
+                break
+        if cov < a_val:
+            return True
+    return False
+
+
 class DiffusersInferenceEngine:
     """Resident SDXL img2img backend supporting #8 presets, #11 regional materials & IP-Adapter."""
 
@@ -233,6 +300,9 @@ class DiffusersInferenceEngine:
         torch_module: Any | None = None,
         diffusers_module: Any | None = None,
         pil_image_module: Any | None = None,
+        preload_ip_adapter: bool = False,
+        ip_adapter_embed_cache_max_entries: int = DEFAULT_IP_ADAPTER_EMBED_CACHE_MAX_ENTRIES,
+        ip_adapter_embed_cache_max_bytes: int = DEFAULT_IP_ADAPTER_EMBED_CACHE_MAX_BYTES,
     ) -> None:
         self._config = config or InferenceEngineConfig(backend="diffusers", device="cuda")
         if self._config.scheduler is not None and self._config.scheduler not in VALID_SCHEDULERS:
@@ -287,10 +357,34 @@ class DiffusersInferenceEngine:
         self._stream_lock = threading.RLock()
         self._stream_engine: SdxlStreamBatchEngine | None = None
         self._stream_epoch = 0
+        self._preload_ip_adapter = bool(
+            preload_ip_adapter or getattr(self._config, "preload_ip_adapter", False)
+        )
+        self._ip_adapter_mgr = ResidentIpAdapterManager(
+            max_entries=ip_adapter_embed_cache_max_entries,
+            max_bytes=ip_adapter_embed_cache_max_bytes,
+            torch_module=torch_module,
+        )
 
     @property
     def presets(self) -> LoadedPresets:
         return self._presets
+
+    @property
+    def preload_ip_adapter(self) -> bool:
+        return self._preload_ip_adapter
+
+    @property
+    def ip_adapter_load_count(self) -> int:
+        return self._ip_adapter_mgr.load_count
+
+    @property
+    def ip_adapter_manager(self) -> ResidentIpAdapterManager:
+        return self._ip_adapter_mgr
+
+    def clear_reference_cache(self, *, reset_stats: bool = False) -> int:
+        """Clear cached pre-encoded IP-Adapter image embeddings cleanly (Issue #149)."""
+        return self._ip_adapter_mgr.clear_reference_cache(reset_stats=reset_stats)
 
     @property
     def enable_stream_preview(self) -> bool:
@@ -308,8 +402,18 @@ class DiffusersInferenceEngine:
         reason: str = "manual_reset",
         *,
         clear_prompt_cache: bool = False,
+        clear_reference_cache: bool | None = None,
     ) -> dict[str, Any]:
-        """Clear resident SDXL StreamDiffusion pipeline state cleanly (Issue #108)."""
+        """Clear resident SDXL StreamDiffusion pipeline state cleanly (Issue #108 & #149)."""
+        should_clear_ref = (
+            clear_reference_cache
+            if clear_reference_cache is not None
+            else (
+                reason not in ("fallback_to_condition_b", "pen_up_final")
+                and not str(reason).startswith("mode_switch:")
+            )
+        )
+        cleared_ref_entries = self.clear_reference_cache() if should_clear_ref else 0
         with self._stream_lock:
             if self._stream_engine is not None:
                 rec = self._stream_engine.reset_stream_state(
@@ -322,6 +426,7 @@ class DiffusersInferenceEngine:
                     "cleared_slots": rec.cleared_slots,
                     "reason": rec.reason,
                     "cleared_prompt_cache": rec.cleared_prompt_cache,
+                    "cleared_reference_cache_entries": cleared_ref_entries,
                 }
             self._stream_epoch += 1
             return {
@@ -329,6 +434,7 @@ class DiffusersInferenceEngine:
                 "cleared_slots": 0,
                 "reason": str(reason),
                 "cleared_prompt_cache": bool(clear_prompt_cache),
+                "cleared_reference_cache_entries": cleared_ref_entries,
             }
 
     @property
@@ -610,6 +716,25 @@ class DiffusersInferenceEngine:
                     finally:
                         pipe.scheduler = saved_scheduler
 
+            # Bind resident IP-Adapter manager (O(1) UNet swap + bounded embed LRU cache)
+            self._ip_adapter_mgr.bind_pipeline(pipe, torch_module=torch_mod)
+            ip_preload_ms: float = 0.0
+            if (
+                self._preload_ip_adapter
+                and self._presets.reference_style.method != "disabled"
+                and hasattr(pipe, "load_ip_adapter")
+                and callable(pipe.load_ip_adapter)
+            ):
+                ip_preload_ms = self._ip_adapter_mgr.preload(
+                    pipe,
+                    ip_adapter_repo=self._presets.reference_style.ip_adapter_repo,
+                    ip_adapter_subfolder=self._presets.reference_style.ip_adapter_subfolder,
+                    ip_adapter_weight=self._presets.reference_style.ip_adapter_weight,
+                    device="cuda",
+                    torch_dtype=torch_dtype,
+                    local_files_only=self._config.local_files_only,
+                )
+
             torch_mod.cuda.synchronize(0)
         except BaseException as exc:
             if self._is_oom(torch_mod, exc):
@@ -633,6 +758,13 @@ class DiffusersInferenceEngine:
             pipe,
         )
 
+        extra_meta = self._snapshot_cuda_mb(torch_mod)
+        extra_meta["ip_adapter_preloaded"] = bool(
+            self._preload_ip_adapter and self._ip_adapter_mgr.is_loaded
+        )
+        extra_meta["ip_adapter_preload_ms"] = round(ip_preload_ms, 3)
+        extra_meta["ip_adapter_load_count"] = self._ip_adapter_mgr.load_count
+
         self._metadata = ModelMetadata(
             backend="diffusers",
             model_id=self._config.model_id,
@@ -652,7 +784,7 @@ class DiffusersInferenceEngine:
             lcm_lora_loaded=self._lcm_lora_loaded,
             preset_id=self._presets.preset_id,
             preset_verification_status=self._presets.verification_status,
-            extra=self._snapshot_cuda_mb(torch_mod),
+            extra=extra_meta,
         )
         return self._metadata
 
@@ -906,6 +1038,8 @@ class DiffusersInferenceEngine:
                 mode_switched, switch_ms, active_scheduler, lora_active = self._switch_mode(
                     "stream_preview"
                 )
+                if self._ip_adapter_mgr.is_attached:
+                    self._ip_adapter_mgr.detach(pipe)
                 if cancel_event.is_set():
                     self.reset_stream_state(reason="job_cancelled")
                     raise JobCancelledError("Cancelled before Diffusers stream preview step")
@@ -1020,6 +1154,19 @@ class DiffusersInferenceEngine:
                 any_neg_applied = bool(
                     single_neg and support.negative_prompt_effective_in_c
                 )
+                ip_snap_stream = self._ip_adapter_mgr.telemetry_snapshot()
+                stream_timings: dict[str, Any] = {
+                    "gpu_ms": round(stream_out.gpu_ms, 3),
+                    "ip_adapter_load_ms": 0.0,
+                    "ip_adapter_attach_ms": 0.0,
+                    "ip_adapter_encode_ms": 0.0,
+                    "ip_adapter_detach_ms": 0.0,
+                    "ip_adapter_cache_hit": 0,
+                    "ip_adapter_load_count": ip_snap_stream["ip_adapter_load_count"],
+                    "ip_adapter_embed_cache_entries": ip_snap_stream["ip_adapter_embed_cache_entries"],
+                    "ip_adapter_embed_cache_bytes": ip_snap_stream["ip_adapter_embed_cache_bytes"],
+                    "generation_pass_count": 1,
+                }
                 applied_stream: dict[str, Any] = {
                     "mode": req.mode,
                     "steps": req.settings.steps,
@@ -1040,6 +1187,12 @@ class DiffusersInferenceEngine:
                     "timing_method": stream_out.timing_method,
                     "model_load_count": self._load_count,
                     "lora_load_count": self._lora_load_count,
+                    "ip_adapter_load_count": ip_snap_stream["ip_adapter_load_count"],
+                    "ip_adapter_cache_hit": 0,
+                    "ip_adapter_embed_cache_entries": ip_snap_stream["ip_adapter_embed_cache_entries"],
+                    "ip_adapter_embed_cache_bytes": ip_snap_stream["ip_adapter_embed_cache_bytes"],
+                    "ip_adapter_resident_swap_active": self._ip_adapter_mgr.supports_resident_swap,
+                    "generation_pass_count": 1,
                     "silhouette_mode": self._config.silhouette_mode,
                     "interior_alpha_mode": effective_interior_alpha_mode,
                     "interior_alpha_applied": interior_alpha_applied,
@@ -1086,7 +1239,7 @@ class DiffusersInferenceEngine:
                     "peak_vram_allocated_mb": peak_alloc_mb,
                     "peak_vram_reserved_mb": peak_reserved_mb,
                 }
-                return InferenceOutput(
+                return DiffusersInferenceOutput(
                     image=output_image,
                     gpu_ms=stream_out.gpu_ms,
                     timing_method=stream_out.timing_method,
@@ -1098,6 +1251,7 @@ class DiffusersInferenceEngine:
                     switch_ms=switch_ms,
                     mode_switched=mode_switched,
                     weights_reloaded=False,
+                    timings=stream_timings,
                 )
 
             # Condition C -> Condition B fallback
@@ -1124,7 +1278,10 @@ class DiffusersInferenceEngine:
         pil_input = pil_mod.frombytes("RGB", (pad_w, pad_h), padded_rgb)
 
         supports_step_cb = self._pipe_accepts_kwarg(pipe, "callback_on_step_end")
-        supports_ip_kwarg = self._pipe_accepts_kwarg(pipe, "ip_adapter_image")
+        supports_ip_kwarg = (
+            self._pipe_accepts_kwarg(pipe, "ip_adapter_image")
+            or self._pipe_accepts_kwarg(pipe, "ip_adapter_image_embeds")
+        )
 
         # Resolve per-material & global references with strict priority and unsupported-server guard
         ref_supported = self._presets.reference_style.method != "disabled"
@@ -1140,6 +1297,7 @@ class DiffusersInferenceEngine:
 
         ref_method: str | None = None
         ref_applied = False
+        req_do_cfg = req.settings.guidance_scale > 1.0
         guard = (
             prepare_material_reference_isolation_guard(
                 pipe if supports_ip_kwarg else None,
@@ -1152,10 +1310,17 @@ class DiffusersInferenceEngine:
                 device="cuda",
                 torch_dtype=self._torch_dtype,
                 local_files_only=self._config.local_files_only,
+                resident_manager=self._ip_adapter_mgr,
+                do_cfg=req_do_cfg,
+                num_images_per_prompt=1,
+                dtype_key=self._config.dtype,
+                torch_module=torch_mod,
             )
             if ref_resolution.any_reference_applied
             else None
         )
+        if guard is None and self._ip_adapter_mgr.is_attached:
+            self._ip_adapter_mgr.detach(pipe)
 
         supports_prompt_embeds = (
             self._prompt_cache is not None
@@ -1560,7 +1725,41 @@ class DiffusersInferenceEngine:
                     and all(hasattr(pipe, attr) for attr in ("vae", "unet", "encode_prompt"))
                     and callable(getattr(pipe, "encode_prompt", None))
                 )
-                if can_run_latent_md:
+                has_genuine_unassigned = _has_genuinely_unassigned_pixels(req, plan)
+                collapse_single_material = False
+                if len(plan.regions) == 1:
+                    only_region = plan.regions[0]
+                    only_reg_neg = (
+                        plan.negative_prompt_for_region(only_region) if neg_allowed else None
+                    )
+                    only_reg_ref = ref_resolution.regions[only_region.material_id]
+                    if not has_genuine_unassigned:
+                        # 1 material covers 100% of active painted pixels (unassigned pixels were
+                        # solely anti-aliased/semi-transparent stroke edges where 0 < mask == alpha < 255).
+                        collapse_single_material = True
+                    elif (
+                        only_region.combined_prompt == plan.global_prompt
+                        and only_reg_neg == effective_neg
+                        and only_reg_ref.reference == ref_resolution.unassigned.reference
+                    ):
+                        # Region and unassigned area share identical prompt, negative prompt, and reference.
+                        collapse_single_material = True
+
+                if collapse_single_material:
+                    only_region = plan.regions[0]
+                    only_reg_neg = (
+                        plan.negative_prompt_for_region(only_region) if neg_allowed else None
+                    )
+                    cropped_rgb, pass_ms, pass_steps = _run_pass_with_resolved_ref(
+                        only_region.combined_prompt,
+                        negative_prompt_text=only_reg_neg,
+                        resolved_ref=ref_resolution.regions[only_region.material_id],
+                    )
+                    total_gpu_ms += pass_ms
+                    total_steps_executed += pass_steps
+                    pass_count = 1
+                    applied_regional_strategy = "single_pass"
+                elif can_run_latent_md:
                     latent_regions = build_latent_region_specs(
                         plan,
                         negative_prompt_allowed=neg_allowed,
@@ -1603,7 +1802,7 @@ class DiffusersInferenceEngine:
                         regional_passes.append((region.mask_weights, reg_rgb))
 
                     fallback_rgb = rgb_in
-                    if plan.unassigned_mask_weights is not None and plan.unassigned_pixel_count > 0:
+                    if has_genuine_unassigned and plan.unassigned_mask_weights is not None:
                         base_rgb, pass_ms, pass_steps = _run_pass_with_resolved_ref(
                             plan.global_prompt,
                             negative_prompt_text=effective_neg,
@@ -1633,7 +1832,6 @@ class DiffusersInferenceEngine:
                             self._pipe = pipe
                         if global_ctx.warning and global_ctx.warning not in warnings:
                             warnings.append(global_ctx.warning)
-                        global_ip_kwargs = global_ctx.call_kwargs()
                         for region in plan.regions:
                             reg_neg = (
                                 plan.negative_prompt_for_region(region) if neg_allowed else None
@@ -1641,21 +1839,18 @@ class DiffusersInferenceEngine:
                             reg_rgb, pass_ms, pass_steps = _run_single_pass(
                                 region.combined_prompt,
                                 negative_prompt_text=reg_neg,
-                                ip_adapter_kwargs=global_ip_kwargs,
+                                ip_adapter_kwargs=global_ctx.call_kwargs(),
                             )
                             total_gpu_ms += pass_ms
                             total_steps_executed += pass_steps
                             regional_passes.append((region.mask_weights, reg_rgb))
 
                         fallback_rgb = rgb_in
-                        if (
-                            plan.unassigned_mask_weights is not None
-                            and plan.unassigned_pixel_count > 0
-                        ):
+                        if has_genuine_unassigned and plan.unassigned_mask_weights is not None:
                             base_rgb, pass_ms, pass_steps = _run_single_pass(
                                 plan.global_prompt,
                                 negative_prompt_text=effective_neg,
-                                ip_adapter_kwargs=global_ip_kwargs,
+                                ip_adapter_kwargs=global_ctx.call_kwargs(),
                             )
                             total_gpu_ms += pass_ms
                             total_steps_executed += pass_steps
@@ -1695,7 +1890,7 @@ class DiffusersInferenceEngine:
                         regional_passes.append((region.mask_weights, reg_rgb))
 
                     fallback_rgb = rgb_in
-                    if plan.unassigned_mask_weights is not None and plan.unassigned_pixel_count > 0:
+                    if has_genuine_unassigned and plan.unassigned_mask_weights is not None:
                         base_rgb, pass_ms, pass_steps = _run_single_pass(
                             plan.global_prompt,
                             negative_prompt_text=effective_neg,
@@ -1734,6 +1929,9 @@ class DiffusersInferenceEngine:
         except JobCancelledError:
             if hasattr(pipe, "_interrupt"):
                 pipe._interrupt = False
+            if self._ip_adapter_mgr.is_attached:
+                self._ip_adapter_mgr.detach(pipe)
+            self.clear_reference_cache()
             if self._stream_engine is not None:
                 self.reset_stream_state(reason="job_cancelled")
             try:
@@ -1745,7 +1943,10 @@ class DiffusersInferenceEngine:
         except BaseException as exc:
             if hasattr(pipe, "_interrupt"):
                 pipe._interrupt = False
+            if self._ip_adapter_mgr.is_attached:
+                self._ip_adapter_mgr.detach(pipe)
             if self._is_oom(torch_mod, exc):
+                self.clear_reference_cache()
                 if self._stream_engine is not None:
                     self.reset_stream_state(reason="cuda_oom", clear_prompt_cache=True)
                 details = self._snapshot_cuda_mb(torch_mod)
@@ -1893,6 +2094,9 @@ class DiffusersInferenceEngine:
             except JobCancelledError:
                 if hasattr(pipe, "_interrupt"):
                     pipe._interrupt = False
+                if self._ip_adapter_mgr.is_attached:
+                    self._ip_adapter_mgr.detach(pipe)
+                self.clear_reference_cache()
                 try:
                     torch_mod.cuda.synchronize(0)
                 except Exception:
@@ -1902,7 +2106,10 @@ class DiffusersInferenceEngine:
             except BaseException as exc:
                 if hasattr(pipe, "_interrupt"):
                     pipe._interrupt = False
+                if self._ip_adapter_mgr.is_attached:
+                    self._ip_adapter_mgr.detach(pipe)
                 if self._is_oom(torch_mod, exc):
+                    self.clear_reference_cache()
                     details = self._snapshot_cuda_mb(torch_mod)
                     self._cleanup_cuda(torch_mod)
                     raise GpuOutOfMemoryError(
@@ -1921,6 +2128,25 @@ class DiffusersInferenceEngine:
         any_neg_applied = bool(
             effective_neg or (neg_allowed and plan.has_regional_negative_hints)
         )
+        if guard is not None:
+            ip_tel = guard.telemetry()
+        else:
+            ip_snap = self._ip_adapter_mgr.telemetry_snapshot()
+            ip_tel = {
+                "ip_adapter_load_ms": 0.0,
+                "ip_adapter_attach_ms": 0.0,
+                "ip_adapter_encode_ms": 0.0,
+                "ip_adapter_detach_ms": 0.0,
+                "ip_adapter_cache_hit": 0,
+                "ip_adapter_load_count": ip_snap["ip_adapter_load_count"],
+                "ip_adapter_embed_cache_entries": ip_snap["ip_adapter_embed_cache_entries"],
+                "ip_adapter_embed_cache_bytes": ip_snap["ip_adapter_embed_cache_bytes"],
+            }
+        result_timings: dict[str, Any] = {
+            "gpu_ms": round(total_gpu_ms, 3),
+            **ip_tel,
+            "generation_pass_count": pass_count,
+        }
         applied: dict[str, Any] = {
             "mode": req.mode,
             "steps": req.settings.steps,
@@ -1941,6 +2167,12 @@ class DiffusersInferenceEngine:
             "timing_method": "cuda_event",
             "model_load_count": self._load_count,
             "lora_load_count": self._lora_load_count,
+            "ip_adapter_load_count": ip_tel["ip_adapter_load_count"],
+            "ip_adapter_cache_hit": ip_tel["ip_adapter_cache_hit"],
+            "ip_adapter_embed_cache_entries": ip_tel["ip_adapter_embed_cache_entries"],
+            "ip_adapter_embed_cache_bytes": ip_tel["ip_adapter_embed_cache_bytes"],
+            "ip_adapter_resident_swap_active": self._ip_adapter_mgr.supports_resident_swap,
+            "generation_pass_count": pass_count,
             "silhouette_mode": self._config.silhouette_mode,
             "interior_alpha_mode": effective_interior_alpha_mode,
             "interior_alpha_applied": interior_alpha_applied,
@@ -1977,7 +2209,7 @@ class DiffusersInferenceEngine:
             "peak_vram_allocated_mb": peak_alloc_mb,
             "peak_vram_reserved_mb": peak_reserved_mb,
         }
-        return InferenceOutput(
+        return DiffusersInferenceOutput(
             image=output_image,
             gpu_ms=total_gpu_ms,
             timing_method="cuda_event",
@@ -1989,4 +2221,5 @@ class DiffusersInferenceEngine:
             switch_ms=switch_ms,
             mode_switched=mode_switched,
             weights_reloaded=False,
+            timings=result_timings,
         )

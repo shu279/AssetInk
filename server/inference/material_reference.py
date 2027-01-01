@@ -19,11 +19,16 @@ Core modular foundation for Issue #79 (parent #72):
 
 from __future__ import annotations
 
-import hashlib
-import math
-from contextlib import contextmanager
+from collections import OrderedDict
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
-from typing import Any, Iterator, Literal, Mapping, Sequence
+import hashlib
+import inspect
+import math
+import sys
+import threading
+import time
+from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
 
 try:
     import numpy as _NP  # type: ignore[import-not-found]
@@ -43,6 +48,11 @@ ALLOWED_MATERIAL_REFERENCE_KEYS = frozenset({"image_png_base64", "mode", "weight
 DEFAULT_IP_ADAPTER_REPO = "h94/IP-Adapter"
 DEFAULT_IP_ADAPTER_SUBFOLDER = "sdxl_models"
 DEFAULT_IP_ADAPTER_WEIGHT = "ip-adapter_sdxl.bin"
+
+DEFAULT_IP_ADAPTER_EMBED_CACHE_MAX_ENTRIES = 16
+DEFAULT_IP_ADAPTER_EMBED_CACHE_MAX_BYTES = 64 * 1024 * 1024  # 64 MiB strict cap
+
+IpAdapterEmbedCacheKey = tuple[str, str, bool, int, str, str]
 
 ReferenceSource = Literal["material", "global", "none"]
 _VALID_SOURCES = frozenset({"material", "global", "none"})
@@ -582,6 +592,840 @@ def build_ip_adapter_scale(
     return w
 
 
+def _canonical_dtype_key(dtype: Any) -> str:
+    """Normalize string or torch.dtype representations to a canonical cache key token."""
+    if dtype is None:
+        return "default"
+    raw = str(dtype).strip().lower()
+    if raw in ("bf16", "bfloat16", "torch.bfloat16"):
+        return "bf16"
+    if raw in ("fp16", "float16", "half", "torch.float16"):
+        return "fp16"
+    if raw in ("fp32", "float32", "float", "torch.float32"):
+        return "fp32"
+    return raw
+
+
+def _canonical_device_key(device: Any) -> str:
+    if device is None:
+        return "cpu"
+    return str(device).strip().lower()
+
+
+def _compute_reference_image_sha256(
+    image: RgbaImage,
+    background_rgb: tuple[int, int, int],
+) -> str:
+    """Return full 64-char SHA-256 hex digest of reference image dimensions, backdrop, and pixels."""
+    hasher = hashlib.sha256()
+    hasher.update(
+        f"{image.width}x{image.height}:{background_rgb[0]},{background_rgb[1]},{background_rgb[2]}:".encode(
+            "ascii"
+        )
+    )
+    hasher.update(image.pixels)
+    return hasher.hexdigest()
+
+
+def _estimate_embeds_bytes(obj: Any, *, _seen: set[int] | None = None) -> int:
+    """Estimate memory footprint in bytes for cached `ip_adapter_image_embeds` tensors/containers."""
+    if obj is None:
+        return 0
+    if _seen is None:
+        _seen = set()
+    obj_id = id(obj)
+    if obj_id in _seen:
+        return 0
+    _seen.add(obj_id)
+
+    elem_size_fn = getattr(obj, "element_size", None)
+    nelement_fn = getattr(obj, "nelement", None)
+    if callable(elem_size_fn) and callable(nelement_fn):
+        try:
+            return max(0, int(elem_size_fn()) * int(nelement_fn()))
+        except Exception:
+            pass
+
+    nbytes = getattr(obj, "nbytes", None)
+    if isinstance(nbytes, int) and not isinstance(nbytes, bool) and nbytes >= 0:
+        return nbytes
+
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        return len(obj)
+
+    if isinstance(obj, (list, tuple, set, frozenset)):
+        return sum(_estimate_embeds_bytes(item, _seen=_seen) for item in obj)
+
+    if isinstance(obj, Mapping):
+        return sum(_estimate_embeds_bytes(val, _seen=_seen) for val in obj.values())
+
+    return max(1, int(sys.getsizeof(obj)))
+
+
+def _shallow_copy_embeds(embeds: Any) -> Any:
+    """Return a shallow list copy so Diffusers pipelines cannot mutate cached container lists."""
+    if isinstance(embeds, list):
+        return list(embeds)
+    return embeds
+
+
+def _callable_accepts_explicit_param(fn: Any, param_name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return param_name in sig.parameters
+
+
+def _pipe_accepts_kwarg(pipe: Any, kwarg_name: str) -> bool:
+    call_fn = getattr(pipe, "__call__", None)
+    if not callable(call_fn):
+        return False
+    try:
+        sig = inspect.signature(call_fn)
+    except (TypeError, ValueError):
+        return True
+    return kwarg_name in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def _pipe_supports_resident_unet_swap(pipe: Any) -> bool:
+    """Return True when `pipe` exposes UNet attention processor swap hooks for O(1) attach/detach."""
+    if pipe is None:
+        return False
+    if not (hasattr(pipe, "load_ip_adapter") and callable(pipe.load_ip_adapter)):
+        return False
+    unet = getattr(pipe, "unet", None)
+    if unet is None or not hasattr(unet, "attn_processors"):
+        return False
+    if not (hasattr(unet, "set_attn_processor") and callable(unet.set_attn_processor)):
+        return False
+    try:
+        procs = unet.attn_processors
+    except Exception:
+        return False
+    return isinstance(procs, Mapping) and len(procs) > 0
+
+
+def _pipe_supports_embed_cache(pipe: Any) -> bool:
+    """Return True when `pipe` supports pre-encoding and accepting `ip_adapter_image_embeds`."""
+    if pipe is None:
+        return False
+    prep_fn = getattr(pipe, "prepare_ip_adapter_image_embeds", None)
+    if not callable(prep_fn):
+        return False
+    return _pipe_accepts_kwarg(pipe, "ip_adapter_image_embeds")
+
+
+def _get_encoder_hid_dim_type(unet: Any) -> Any:
+    cfg = getattr(unet, "config", None)
+    if cfg is not None:
+        if isinstance(cfg, Mapping):
+            return cfg.get("encoder_hid_dim_type", getattr(cfg, "encoder_hid_dim_type", None))
+        return getattr(cfg, "encoder_hid_dim_type", None)
+    return getattr(unet, "encoder_hid_dim_type", None)
+
+
+def _set_encoder_hid_dim_type(unet: Any, value: Any) -> None:
+    register_fn = getattr(unet, "register_to_config", None)
+    if callable(register_fn):
+        register_fn(encoder_hid_dim_type=value)
+        if _get_encoder_hid_dim_type(unet) == value:
+            return
+    cfg = getattr(unet, "config", None)
+    if cfg is not None:
+        if isinstance(cfg, dict):
+            try:
+                cfg["encoder_hid_dim_type"] = value
+                return
+            except Exception:
+                try:
+                    dict.__setitem__(cfg, "encoder_hid_dim_type", value)
+                    return
+                except Exception:
+                    pass
+        try:
+            setattr(cfg, "encoder_hid_dim_type", value)
+            return
+        except Exception:
+            pass
+    if hasattr(unet, "encoder_hid_dim_type"):
+        setattr(unet, "encoder_hid_dim_type", value)
+
+
+def _devices_match(actual: Any, target: Any) -> bool:
+    if target is None:
+        return True
+    if actual is None:
+        return False
+    a_str = _canonical_device_key(actual)
+    t_str = _canonical_device_key(target)
+    if a_str == t_str:
+        return True
+    if t_str == "cuda" and a_str == "cuda:0":
+        return True
+    if a_str == "cuda" and t_str == "cuda:0":
+        return True
+    return False
+
+
+def _dtypes_match(actual: Any, target: Any) -> bool:
+    if target is None:
+        return True
+    if actual is None:
+        return False
+    return _canonical_dtype_key(actual) == _canonical_dtype_key(target)
+
+
+def _inspect_module_device_dtype(mod: Any) -> tuple[Any, Any]:
+    actual_dev = getattr(mod, "device", None)
+    actual_dt = getattr(mod, "dtype", None)
+    if actual_dev is not None and actual_dt is not None:
+        return actual_dev, actual_dt
+    params_fn = getattr(mod, "parameters", None)
+    if callable(params_fn):
+        try:
+            first_param = next(iter(params_fn()), None)
+            if first_param is not None:
+                if actual_dev is None:
+                    actual_dev = getattr(first_param, "device", None)
+                if actual_dt is None:
+                    actual_dt = getattr(first_param, "dtype", None)
+        except Exception:
+            pass
+    return actual_dev, actual_dt
+
+
+def _ensure_module_on_device_dtype(
+    mod: Any,
+    *,
+    device: Any | None,
+    torch_dtype: Any | None,
+) -> Any:
+    """Move/cast a module to `(device, torch_dtype)` ONLY when it does not already match."""
+    if mod is None or (device is None and torch_dtype is None):
+        return mod
+    to_fn = getattr(mod, "to", None)
+    if not callable(to_fn):
+        return mod
+    actual_dev, actual_dt = _inspect_module_device_dtype(mod)
+    if _devices_match(actual_dev, device) and _dtypes_match(actual_dt, torch_dtype):
+        return mod
+
+    to_kwargs: dict[str, Any] = {}
+    if device is not None:
+        to_kwargs["device"] = device
+    if torch_dtype is not None:
+        to_kwargs["dtype"] = torch_dtype
+    try:
+        moved = to_fn(**to_kwargs)
+    except TypeError:
+        if device is not None and torch_dtype is not None:
+            try:
+                moved = to_fn(device, torch_dtype)
+            except TypeError:
+                moved = to_fn(device)
+        elif device is not None:
+            moved = to_fn(device)
+        else:
+            moved = to_fn(torch_dtype)
+    return moved if moved is not None else mod
+
+
+def _maybe_cast_embeds(
+    embeds: Any,
+    *,
+    device: Any | None,
+    torch_dtype: Any | None,
+) -> Any:
+    if embeds is None or (device is None and torch_dtype is None):
+        return embeds
+    if isinstance(embeds, list):
+        return [
+            _ensure_module_on_device_dtype(item, device=device, torch_dtype=torch_dtype)
+            for item in embeds
+        ]
+    if isinstance(embeds, tuple):
+        return tuple(
+            _ensure_module_on_device_dtype(item, device=device, torch_dtype=torch_dtype)
+            for item in embeds
+        )
+    return _ensure_module_on_device_dtype(embeds, device=device, torch_dtype=torch_dtype)
+
+
+@dataclass(frozen=True)
+class _EmbedCacheEntry:
+    embeds: Any
+    size_bytes: int
+
+
+class IpAdapterEmbedCache:
+    """Thread-safe bounded-memory LRU cache for pre-encoded `ip_adapter_image_embeds`.
+
+    Cache key:
+        `(image_sha256, adapter_key, do_cfg, num_images_per_prompt, device, dtype)`
+    Enforces BOTH `max_entries` and `max_bytes` caps strictly via LRU eviction.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = DEFAULT_IP_ADAPTER_EMBED_CACHE_MAX_ENTRIES,
+        max_bytes: int = DEFAULT_IP_ADAPTER_EMBED_CACHE_MAX_BYTES,
+        torch_module: Any | None = None,
+    ) -> None:
+        if max_entries < 1:
+            raise ValueError(f"IpAdapterEmbedCache max_entries must be >= 1, got {max_entries}")
+        if max_bytes < 1:
+            raise ValueError(f"IpAdapterEmbedCache max_bytes must be >= 1, got {max_bytes}")
+        self._max_entries = int(max_entries)
+        self._max_bytes = int(max_bytes)
+        self._torch = torch_module
+        self._lock = threading.RLock()
+        self._entries: OrderedDict[IpAdapterEmbedCacheKey, _EmbedCacheEntry] = OrderedDict()
+        self._total_bytes: int = 0
+        self._hits: int = 0
+        self._misses: int = 0
+        self._evictions: int = 0
+        self._oversized_skips: int = 0
+        self._clears: int = 0
+
+    @property
+    def max_entries(self) -> int:
+        return self._max_entries
+
+    @property
+    def max_bytes(self) -> int:
+        return self._max_bytes
+
+    @property
+    def entry_count(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    @property
+    def total_bytes(self) -> int:
+        with self._lock:
+            return self._total_bytes
+
+    def set_torch_module(self, torch_module: Any | None) -> None:
+        with self._lock:
+            if torch_module is not None:
+                self._torch = torch_module
+
+    def make_key(
+        self,
+        *,
+        image_sha256: str,
+        adapter_key: str,
+        do_cfg: bool,
+        num_images_per_prompt: int = 1,
+        device: Any = "cuda",
+        dtype: Any = "bf16",
+    ) -> IpAdapterEmbedCacheKey:
+        return (
+            str(image_sha256),
+            str(adapter_key),
+            bool(do_cfg),
+            int(num_images_per_prompt),
+            _canonical_device_key(device),
+            _canonical_dtype_key(dtype),
+        )
+
+    def _resolve_no_grad_context(self) -> Any:
+        torch_mod = self._torch
+        if torch_mod is None:
+            try:
+                import torch as torch_mod  # type: ignore[import-not-found]
+            except ImportError:
+                return nullcontext()
+        no_grad = getattr(torch_mod, "no_grad", None)
+        if callable(no_grad):
+            return no_grad()
+        inf_mode = getattr(torch_mod, "inference_mode", None)
+        if callable(inf_mode):
+            return inf_mode()
+        return nullcontext()
+
+    def _resolve_device_arg(self, device: Any) -> Any:
+        if not isinstance(device, str):
+            return device
+        torch_mod = self._torch
+        if torch_mod is None:
+            try:
+                import torch as torch_mod  # type: ignore[import-not-found]
+            except ImportError:
+                return device
+        device_ctor = getattr(torch_mod, "device", None)
+        if callable(device_ctor):
+            try:
+                return device_ctor(device)
+            except Exception:
+                return device
+        return device
+
+    @staticmethod
+    def _invoke_prepare_embeds(
+        prep_fn: Any,
+        *,
+        ip_adapter_image: Any,
+        device_arg: Any,
+        num_images_per_prompt: int,
+        do_cfg: bool,
+    ) -> Any:
+        desired: dict[str, Any] = {
+            "ip_adapter_image": ip_adapter_image,
+            "ip_adapter_image_embeds": None,
+            "device": device_arg,
+            "num_images_per_prompt": num_images_per_prompt,
+            "do_classifier_free_guidance": do_cfg,
+        }
+        try:
+            sig = inspect.signature(prep_fn)
+        except (TypeError, ValueError):
+            return prep_fn(**desired)
+        has_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        if has_var_kw:
+            return prep_fn(**desired)
+        filtered = {k: v for k, v in desired.items() if k in sig.parameters}
+        return prep_fn(**filtered)
+
+    def get(self, key: IpAdapterEmbedCacheKey) -> Any | None:
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            self._entries.move_to_end(key)
+            self._hits += 1
+            return _shallow_copy_embeds(entry.embeds)
+
+    def put(self, key: IpAdapterEmbedCacheKey, embeds: Any) -> tuple[bool, int]:
+        size_bytes = _estimate_embeds_bytes(embeds)
+        with self._lock:
+            existing = self._entries.pop(key, None)
+            if existing is not None:
+                self._total_bytes = max(0, self._total_bytes - existing.size_bytes)
+
+            if size_bytes > self._max_bytes:
+                self._oversized_skips += 1
+                return False, size_bytes
+
+            while self._entries and (
+                len(self._entries) >= self._max_entries
+                or (self._total_bytes + size_bytes) > self._max_bytes
+            ):
+                _, evicted = self._entries.popitem(last=False)
+                self._total_bytes = max(0, self._total_bytes - evicted.size_bytes)
+                self._evictions += 1
+
+            self._entries[key] = _EmbedCacheEntry(embeds=embeds, size_bytes=size_bytes)
+            self._entries.move_to_end(key)
+            self._total_bytes += size_bytes
+            return True, size_bytes
+
+    def get_or_encode(
+        self,
+        pipe: Any,
+        *,
+        image_sha256: str,
+        adapter_key: str,
+        build_pil_image: Callable[[], Any],
+        do_cfg: bool,
+        num_images_per_prompt: int = 1,
+        device: Any = "cuda",
+        dtype: Any = "bf16",
+        torch_dtype: Any | None = None,
+    ) -> tuple[Any, bool, float]:
+        """Look up pre-encoded embeds or compute & cache via `pipe.prepare_ip_adapter_image_embeds`."""
+        key = self.make_key(
+            image_sha256=image_sha256,
+            adapter_key=adapter_key,
+            do_cfg=do_cfg,
+            num_images_per_prompt=num_images_per_prompt,
+            device=device,
+            dtype=dtype,
+        )
+        t0 = time.perf_counter()
+        cached = self.get(key)
+        if cached is not None:
+            return cached, True, (time.perf_counter() - t0) * 1000.0
+
+        prep_fn = getattr(pipe, "prepare_ip_adapter_image_embeds", None)
+        if not callable(prep_fn):
+            raise RuntimeError("Pipeline does not expose prepare_ip_adapter_image_embeds")
+
+        pil_img = build_pil_image()
+        device_arg = self._resolve_device_arg(device)
+        with self._resolve_no_grad_context():
+            embeds = self._invoke_prepare_embeds(
+                prep_fn,
+                ip_adapter_image=pil_img,
+                device_arg=device_arg,
+                num_images_per_prompt=num_images_per_prompt,
+                do_cfg=bool(do_cfg),
+            )
+        if torch_dtype is not None:
+            embeds = _maybe_cast_embeds(embeds, device=device_arg, torch_dtype=torch_dtype)
+
+        with self._lock:
+            self._misses += 1
+        self.put(key, embeds)
+        encode_ms = (time.perf_counter() - t0) * 1000.0
+        return _shallow_copy_embeds(embeds), False, encode_ms
+
+    def clear(self, *, reset_stats: bool = False) -> int:
+        """Evict all cached image embeddings immediately and return count cleared."""
+        with self._lock:
+            removed = len(self._entries)
+            self._entries.clear()
+            self._total_bytes = 0
+            self._clears += 1
+            if reset_stats:
+                self._hits = 0
+                self._misses = 0
+                self._evictions = 0
+                self._oversized_skips = 0
+            return removed
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "hits": self._hits,
+                "misses": self._misses,
+                "evictions": self._evictions,
+                "oversized_skips": self._oversized_skips,
+                "clears": self._clears,
+                "entries": len(self._entries),
+                "bytes": self._total_bytes,
+                "max_entries": self._max_entries,
+                "max_bytes": self._max_bytes,
+            }
+
+
+class ResidentIpAdapterManager:
+    """Resident IP-Adapter weight manager with O(1) UNet processor swap and bounded embed cache.
+
+    Loads IP-Adapter weights + image encoder ONCE per pipeline (`load_count <= 1`), snapshots
+    both base and IP-Adapter UNet attention processors / `encoder_hid_proj` /
+    `encoder_hid_dim_type`, and swaps between them in O(1) on attach/detach.
+
+    When detached (including after `preload()`, on reference-free passes, or in `finally:`
+    after exceptions/cancellation/OOM), the pipeline executes the exact original base UNet
+    processor path with 0.000 leak and 0.000 overhead.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = DEFAULT_IP_ADAPTER_EMBED_CACHE_MAX_ENTRIES,
+        max_bytes: int = DEFAULT_IP_ADAPTER_EMBED_CACHE_MAX_BYTES,
+        torch_module: Any | None = None,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._pipe: Any | None = None
+        self._torch = torch_module
+        self._embed_cache = IpAdapterEmbedCache(
+            max_entries=max_entries,
+            max_bytes=max_bytes,
+            torch_module=torch_module,
+        )
+        self._loaded_adapter_key: tuple[str, str, str] | None = None
+        self._load_count: int = 0
+        self._unload_count: int = 0
+        self._attached: bool = False
+        self._supports_resident_swap: bool | None = None
+
+        self._base_attn_processors: dict[str, Any] | None = None
+        self._base_encoder_hid_proj: Any = None
+        self._base_encoder_hid_dim_type: Any = None
+
+        self._ip_attn_processors: dict[str, Any] | None = None
+        self._ip_encoder_hid_proj: Any = None
+        self._ip_encoder_hid_dim_type: Any = None
+
+    @property
+    def load_count(self) -> int:
+        with self._lock:
+            return self._load_count
+
+    @property
+    def unload_count(self) -> int:
+        with self._lock:
+            return self._unload_count
+
+    @property
+    def is_loaded(self) -> bool:
+        with self._lock:
+            return self._loaded_adapter_key is not None
+
+    @property
+    def is_attached(self) -> bool:
+        with self._lock:
+            return self._attached
+
+    @property
+    def supports_resident_swap(self) -> bool:
+        with self._lock:
+            return bool(self._supports_resident_swap)
+
+    @property
+    def embed_cache(self) -> IpAdapterEmbedCache:
+        return self._embed_cache
+
+    def bind_pipeline(self, pipe: Any, *, torch_module: Any | None = None) -> None:
+        with self._lock:
+            if torch_module is not None:
+                self._torch = torch_module
+                self._embed_cache.set_torch_module(torch_module)
+            if self._pipe is not pipe:
+                self._reset_snapshots_locked()
+                self._pipe = pipe
+                self._supports_resident_swap = _pipe_supports_resident_unet_swap(pipe)
+                self._embed_cache.clear()
+
+    def _reset_snapshots_locked(self) -> None:
+        self._loaded_adapter_key = None
+        self._attached = False
+        self._base_attn_processors = None
+        self._base_encoder_hid_proj = None
+        self._base_encoder_hid_dim_type = None
+        self._ip_attn_processors = None
+        self._ip_encoder_hid_proj = None
+        self._ip_encoder_hid_dim_type = None
+
+    def record_fallback_load(self) -> None:
+        """Track load count when running on a mock/custom pipeline using legacy load/unload."""
+        with self._lock:
+            self._load_count += 1
+
+    def record_fallback_unload(self) -> None:
+        with self._lock:
+            self._unload_count += 1
+
+    def _move_new_ip_components(
+        self,
+        pipe: Any,
+        *,
+        base_procs: dict[str, Any],
+        ip_procs: dict[str, Any],
+        device: Any | None,
+        torch_dtype: Any | None,
+    ) -> None:
+        if device is None and torch_dtype is None:
+            return
+        img_enc = getattr(pipe, "image_encoder", None)
+        if img_enc is not None:
+            moved_enc = _ensure_module_on_device_dtype(
+                img_enc, device=device, torch_dtype=torch_dtype
+            )
+            if moved_enc is not img_enc:
+                pipe.image_encoder = moved_enc
+
+        unet = pipe.unet
+        ip_proj = getattr(unet, "encoder_hid_proj", None)
+        if ip_proj is not None:
+            moved_proj = _ensure_module_on_device_dtype(
+                ip_proj, device=device, torch_dtype=torch_dtype
+            )
+            if moved_proj is not ip_proj:
+                unet.encoder_hid_proj = moved_proj
+
+        base_proc_ids = {id(v) for v in base_procs.values()}
+        moved_ids: set[int] = set()
+        for proc in ip_procs.values():
+            pid = id(proc)
+            if pid in base_proc_ids or pid in moved_ids:
+                continue
+            moved_ids.add(pid)
+            _ensure_module_on_device_dtype(proc, device=device, torch_dtype=torch_dtype)
+
+    def ensure_loaded(
+        self,
+        pipe: Any,
+        *,
+        ip_adapter_repo: str = DEFAULT_IP_ADAPTER_REPO,
+        ip_adapter_subfolder: str = DEFAULT_IP_ADAPTER_SUBFOLDER,
+        ip_adapter_weight: str = DEFAULT_IP_ADAPTER_WEIGHT,
+        device: Any | None = "cuda",
+        torch_dtype: Any | None = None,
+        local_files_only: bool = False,
+    ) -> tuple[bool, float]:
+        """Ensure IP-Adapter weights are loaded once on `pipe`; returns `(resident_supported, load_ms)`."""
+        with self._lock:
+            if not _pipe_supports_resident_unet_swap(pipe):
+                self._supports_resident_swap = False
+                return False, 0.0
+
+            if self._pipe is not pipe:
+                self._reset_snapshots_locked()
+                self._pipe = pipe
+                self._embed_cache.clear()
+            self._supports_resident_swap = True
+
+            adapter_key = (ip_adapter_repo, ip_adapter_subfolder, ip_adapter_weight)
+            if self._loaded_adapter_key == adapter_key and self._ip_attn_processors is not None:
+                return True, 0.0
+
+            # If a different adapter weight set was previously loaded, cleanly unload it first.
+            if self._loaded_adapter_key is not None and self._loaded_adapter_key != adapter_key:
+                if not self._attached and self._ip_attn_processors is not None:
+                    pipe.unet.set_attn_processor(dict(self._ip_attn_processors))
+                    pipe.unet.encoder_hid_proj = self._ip_encoder_hid_proj
+                    _set_encoder_hid_dim_type(pipe.unet, self._ip_encoder_hid_dim_type)
+                    self._attached = True
+                if hasattr(pipe, "unload_ip_adapter") and callable(pipe.unload_ip_adapter):
+                    pipe.unload_ip_adapter()
+                    self._unload_count += 1
+                if self._base_attn_processors is not None:
+                    pipe.unet.set_attn_processor(dict(self._base_attn_processors))
+                    pipe.unet.encoder_hid_proj = self._base_encoder_hid_proj
+                    _set_encoder_hid_dim_type(pipe.unet, self._base_encoder_hid_dim_type)
+                self._reset_snapshots_locked()
+                self._embed_cache.clear()
+
+            t0 = time.perf_counter()
+            unet = pipe.unet
+            base_procs = dict(unet.attn_processors)
+            base_proj = getattr(unet, "encoder_hid_proj", None)
+            base_dim_type = _get_encoder_hid_dim_type(unet)
+
+            load_kwargs: dict[str, Any] = {
+                "subfolder": ip_adapter_subfolder,
+                "weight_name": ip_adapter_weight,
+                "local_files_only": local_files_only,
+            }
+            if _callable_accepts_explicit_param(pipe.load_ip_adapter, "low_cpu_mem_usage"):
+                load_kwargs["low_cpu_mem_usage"] = True
+
+            try:
+                pipe.load_ip_adapter(ip_adapter_repo, **load_kwargs)
+                ip_procs = dict(unet.attn_processors)
+                self._move_new_ip_components(
+                    pipe,
+                    base_procs=base_procs,
+                    ip_procs=ip_procs,
+                    device=device,
+                    torch_dtype=torch_dtype,
+                )
+                ip_procs = dict(unet.attn_processors)
+                ip_proj = getattr(unet, "encoder_hid_proj", None)
+                ip_dim_type = _get_encoder_hid_dim_type(unet)
+            except BaseException:
+                # Best-effort restore base UNet state so failed load leaves 0 corruption.
+                try:
+                    unet.set_attn_processor(dict(base_procs))
+                    unet.encoder_hid_proj = base_proj
+                    _set_encoder_hid_dim_type(unet, base_dim_type)
+                except Exception:
+                    pass
+                self._reset_snapshots_locked()
+                raise
+
+            self._base_attn_processors = base_procs
+            self._base_encoder_hid_proj = base_proj
+            self._base_encoder_hid_dim_type = base_dim_type
+            self._ip_attn_processors = ip_procs
+            self._ip_encoder_hid_proj = ip_proj
+            self._ip_encoder_hid_dim_type = ip_dim_type
+            self._loaded_adapter_key = adapter_key
+            self._load_count += 1
+            self._attached = True
+            load_ms = (time.perf_counter() - t0) * 1000.0
+            return True, load_ms
+
+    def attach(self, pipe: Any, scale: float | dict[str, Any]) -> float:
+        """O(1) attach cached IP-Adapter processors & projections and set per-pass scale."""
+        with self._lock:
+            if self._ip_attn_processors is None:
+                raise RuntimeError("ResidentIpAdapterManager.attach() called before ensure_loaded()")
+            t0 = time.perf_counter()
+            if not self._attached:
+                unet = pipe.unet
+                unet.set_attn_processor(dict(self._ip_attn_processors))
+                unet.encoder_hid_proj = self._ip_encoder_hid_proj
+                _set_encoder_hid_dim_type(unet, self._ip_encoder_hid_dim_type)
+                self._attached = True
+            if hasattr(pipe, "set_ip_adapter_scale") and callable(pipe.set_ip_adapter_scale):
+                pipe.set_ip_adapter_scale(scale)
+            return (time.perf_counter() - t0) * 1000.0
+
+    def detach(self, pipe: Any) -> float:
+        """O(1) detach back to exact original base UNet processors & projections (0 leak)."""
+        with self._lock:
+            if self._base_attn_processors is None:
+                self._attached = False
+                return 0.0
+            t0 = time.perf_counter()
+            try:
+                if (
+                    self._attached
+                    and hasattr(pipe, "set_ip_adapter_scale")
+                    and callable(pipe.set_ip_adapter_scale)
+                ):
+                    try:
+                        pipe.set_ip_adapter_scale(0.0)
+                    except Exception:
+                        pass
+            finally:
+                unet = pipe.unet
+                unet.set_attn_processor(dict(self._base_attn_processors))
+                unet.encoder_hid_proj = self._base_encoder_hid_proj
+                _set_encoder_hid_dim_type(unet, self._base_encoder_hid_dim_type)
+                self._attached = False
+            return (time.perf_counter() - t0) * 1000.0
+
+    def preload(
+        self,
+        pipe: Any,
+        *,
+        ip_adapter_repo: str = DEFAULT_IP_ADAPTER_REPO,
+        ip_adapter_subfolder: str = DEFAULT_IP_ADAPTER_SUBFOLDER,
+        ip_adapter_weight: str = DEFAULT_IP_ADAPTER_WEIGHT,
+        device: Any | None = "cuda",
+        torch_dtype: Any | None = None,
+        local_files_only: bool = False,
+    ) -> float:
+        """Opt-in startup preload: loads weights once and immediately detaches back to base UNet."""
+        with self._lock:
+            supported, load_ms = self.ensure_loaded(
+                pipe,
+                ip_adapter_repo=ip_adapter_repo,
+                ip_adapter_subfolder=ip_adapter_subfolder,
+                ip_adapter_weight=ip_adapter_weight,
+                device=device,
+                torch_dtype=torch_dtype,
+                local_files_only=local_files_only,
+            )
+            if supported:
+                self.detach(pipe)
+            return load_ms
+
+    def clear_reference_cache(self, *, reset_stats: bool = False) -> int:
+        return self._embed_cache.clear(reset_stats=reset_stats)
+
+    def telemetry_snapshot(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "ip_adapter_load_count": self._load_count,
+                "ip_adapter_embed_cache_entries": self._embed_cache.entry_count,
+                "ip_adapter_embed_cache_bytes": self._embed_cache.total_bytes,
+            }
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "load_count": self._load_count,
+                "unload_count": self._unload_count,
+                "loaded": self._loaded_adapter_key is not None,
+                "attached": self._attached,
+                "resident_swap_supported": bool(self._supports_resident_swap),
+                "embed_cache": self._embed_cache.stats(),
+            }
+
+
 @dataclass
 class ActiveMaterialReferenceContext:
     """Live per-pass conditioning state yielded by `MaterialReferenceIsolationGuard`."""
@@ -593,15 +1437,25 @@ class ActiveMaterialReferenceContext:
     active: bool
     ip_adapter_loaded: bool = False
     ip_adapter_image: Any | None = None
+    ip_adapter_image_embeds: Any | None = None
     scale: float | dict[str, Any] | None = None
     fallback_rgb: tuple[int, int, int] | None = None
     warning: str | None = None
     cleaned_up: bool = False
+    used_resident_swap: bool = False
+    cache_hit: bool = False
+    load_ms: float = 0.0
+    attach_ms: float = 0.0
+    encode_ms: float = 0.0
+    detach_ms: float = 0.0
 
     def call_kwargs(self) -> dict[str, Any]:
         """Return Diffusers pipeline kwargs for this pass (`{}` when inactive)."""
-        if self.active and self.ip_adapter_loaded and self.ip_adapter_image is not None:
-            return {"ip_adapter_image": self.ip_adapter_image}
+        if self.active and self.ip_adapter_loaded:
+            if self.ip_adapter_image_embeds is not None:
+                return {"ip_adapter_image_embeds": _shallow_copy_embeds(self.ip_adapter_image_embeds)}
+            if self.ip_adapter_image is not None:
+                return {"ip_adapter_image": self.ip_adapter_image}
         return {}
 
     def to_audit_dict(self) -> dict[str, Any]:
@@ -613,7 +1467,14 @@ class ActiveMaterialReferenceContext:
             "weight": self.weight,
             "active": self.active,
             "ip_adapter_loaded": self.ip_adapter_loaded,
+            "has_ip_adapter_image_embeds": self.ip_adapter_image_embeds is not None,
             "has_fallback_rgb": self.fallback_rgb is not None,
+            "used_resident_swap": self.used_resident_swap,
+            "cache_hit": self.cache_hit,
+            "load_ms": round(self.load_ms, 3),
+            "attach_ms": round(self.attach_ms, 3),
+            "encode_ms": round(self.encode_ms, 3),
+            "detach_ms": round(self.detach_ms, 3),
             "cleaned_up": self.cleaned_up,
         }
 
@@ -630,10 +1491,14 @@ class MaterialReferenceIsolationGuard:
             with guard.isolate(resolution.regions[rid]) as ctx:
                 ...
 
-    Guarantees that after every pass (normal return, cancellation, OOM, or any exception),
-    `pipe.unload_ip_adapter()` (or `pipe.set_ip_adapter_scale(0.0)` fallback) runs and the
-    active image reference is cleared so no material's reference can ever bleed into another
-    region or a later request.
+    On real Diffusers pipelines exposing `unet.attn_processors` / `unet.set_attn_processor`,
+    uses `ResidentIpAdapterManager` to load IP-Adapter weights ONCE (`load_count <= 1`),
+    cache pre-encoded `ip_adapter_image_embeds` in a bounded LRU cache, and perform O(1)
+    UNet processor attach/detach in `try/finally` (restoring exact base processors with
+    0.000 leak on exit, exception, cancellation, or OOM).
+
+    On minimal mock/custom pipelines without UNet processor hooks, gracefully falls back
+    to `load_ip_adapter` / `set_ip_adapter_scale(0.0)` / `unload_ip_adapter`.
     """
 
     def __init__(
@@ -650,6 +1515,13 @@ class MaterialReferenceIsolationGuard:
         device: str | None = "cuda",
         torch_dtype: Any | None = None,
         local_files_only: bool = False,
+        resident_manager: ResidentIpAdapterManager | None = None,
+        do_cfg: bool = True,
+        num_images_per_prompt: int = 1,
+        dtype_key: str | None = None,
+        torch_module: Any | None = None,
+        embed_cache_max_entries: int = DEFAULT_IP_ADAPTER_EMBED_CACHE_MAX_ENTRIES,
+        embed_cache_max_bytes: int = DEFAULT_IP_ADAPTER_EMBED_CACHE_MAX_BYTES,
     ) -> None:
         self._pipe = pipe
         self._default_resolved = resolved_ref
@@ -662,10 +1534,63 @@ class MaterialReferenceIsolationGuard:
         self._device = device
         self._torch_dtype = torch_dtype
         self._local_files_only = local_files_only
+        self._do_cfg = bool(do_cfg)
+        self._num_images_per_prompt = max(1, int(num_images_per_prompt))
+        self._dtype_key = dtype_key or _canonical_dtype_key(torch_dtype)
+        self._torch = torch_module
+        self._resident_mgr = resident_manager or ResidentIpAdapterManager(
+            max_entries=embed_cache_max_entries,
+            max_bytes=embed_cache_max_bytes,
+            torch_module=torch_module,
+        )
+        if pipe is not None and resident_manager is None:
+            self._resident_mgr.bind_pipeline(pipe, torch_module=torch_module)
+        elif torch_module is not None:
+            self._resident_mgr.embed_cache.set_torch_module(torch_module)
+
         self._active_ctx: ActiveMaterialReferenceContext | None = None
         self._active_cm: Any | None = None
         self.cleanup_count: int = 0
         self.pass_audit: list[dict[str, Any]] = []
+        self.total_load_ms: float = 0.0
+        self.total_attach_ms: float = 0.0
+        self.total_encode_ms: float = 0.0
+        self.total_detach_ms: float = 0.0
+        self.cache_hits: int = 0
+        self.cache_misses: int = 0
+
+    @property
+    def resident_manager(self) -> ResidentIpAdapterManager:
+        return self._resident_mgr
+
+    def telemetry(self) -> dict[str, Any]:
+        """Return JSON-safe granular IP-Adapter timing & cache telemetry for this guard."""
+        snap = self._resident_mgr.telemetry_snapshot()
+        return {
+            "ip_adapter_load_ms": round(self.total_load_ms, 3),
+            "ip_adapter_attach_ms": round(self.total_attach_ms, 3),
+            "ip_adapter_encode_ms": round(self.total_encode_ms, 3),
+            "ip_adapter_detach_ms": round(self.total_detach_ms, 3),
+            "ip_adapter_cache_hit": 1 if (self.cache_hits > 0 and self.cache_misses == 0) else 0,
+            "ip_adapter_load_count": snap["ip_adapter_load_count"],
+            "ip_adapter_embed_cache_entries": snap["ip_adapter_embed_cache_entries"],
+            "ip_adapter_embed_cache_bytes": snap["ip_adapter_embed_cache_bytes"],
+        }
+
+    def _build_pil_or_rgb_image(self, ref: MaterialReferenceSpec) -> Any:
+        ref_rgb_bytes = composite_rgba_over_rgb(ref.image, self._background_rgb)
+        if self._pil_image_module is not None:
+            return self._pil_image_module.frombytes(
+                "RGB",
+                (ref.image.width, ref.image.height),
+                ref_rgb_bytes,
+            )
+        return {
+            "format": "RGB",
+            "width": ref.image.width,
+            "height": ref.image.height,
+            "rgb_bytes": ref_rgb_bytes,
+        }
 
     def _reset_pipe_ip_adapter(self) -> None:
         pipe = self._pipe
@@ -676,6 +1601,7 @@ class MaterialReferenceIsolationGuard:
             try:
                 pipe.unload_ip_adapter()
                 unloaded = True
+                self._resident_mgr.record_fallback_unload()
             except Exception:
                 # Fall back to zeroing scale if unload fails, then re-raise.
                 if hasattr(pipe, "set_ip_adapter_scale") and callable(pipe.set_ip_adapter_scale):
@@ -705,6 +1631,8 @@ class MaterialReferenceIsolationGuard:
 
         ref = resolved_ref.reference
         if ref is None or resolved_ref.source == "none" or self._method == "disabled":
+            if self._pipe is not None and self._resident_mgr.is_attached:
+                self._resident_mgr.detach(self._pipe)
             ctx = ActiveMaterialReferenceContext(
                 region_id=resolved_ref.region_id,
                 source="none",
@@ -719,6 +1647,7 @@ class MaterialReferenceIsolationGuard:
             finally:
                 ctx.active = False
                 ctx.ip_adapter_image = None
+                ctx.ip_adapter_image_embeds = None
                 ctx.fallback_rgb = None
                 ctx.cleaned_up = True
                 self._active_ctx = None
@@ -734,45 +1663,106 @@ class MaterialReferenceIsolationGuard:
             active=False,
             warning=resolved_ref.warning,
         )
-        loaded_here = False
+        used_resident = False
+        loaded_legacy = False
         self._active_ctx = ctx
         try:
-            ref_rgb_bytes = composite_rgba_over_rgb(ref.image, self._background_rgb)
             if pipe is not None and hasattr(pipe, "load_ip_adapter") and callable(pipe.load_ip_adapter):
-                pipe.load_ip_adapter(
-                    self._ip_adapter_repo,
-                    subfolder=self._ip_adapter_subfolder,
-                    weight_name=self._ip_adapter_weight,
-                    local_files_only=self._local_files_only,
+                adapter_key = (
+                    f"{self._ip_adapter_repo}|{self._ip_adapter_subfolder}|{self._ip_adapter_weight}"
                 )
-                loaded_here = True
-                ctx.ip_adapter_loaded = True
-                if self._device and hasattr(pipe, "to") and callable(pipe.to):
-                    to_kwargs: dict[str, Any] = {"device": self._device}
-                    if self._torch_dtype is not None:
-                        to_kwargs["dtype"] = self._torch_dtype
-                    maybe_pipe = pipe.to(**to_kwargs)
-                    if maybe_pipe is not None:
-                        self._pipe = maybe_pipe
-                        pipe = maybe_pipe
                 scale = build_ip_adapter_scale(ref, method=self._method)
-                if hasattr(pipe, "set_ip_adapter_scale") and callable(pipe.set_ip_adapter_scale):
-                    pipe.set_ip_adapter_scale(scale)
-                ctx.scale = scale
-                if self._pil_image_module is not None:
-                    ctx.ip_adapter_image = self._pil_image_module.frombytes(
-                        "RGB",
-                        (ref.image.width, ref.image.height),
-                        ref_rgb_bytes,
+
+                if _pipe_supports_resident_unet_swap(pipe):
+                    # Fast O(1) resident IP-Adapter path: load ONCE, swap UNet processors, LRU-cache embeds
+                    _, load_ms = self._resident_mgr.ensure_loaded(
+                        pipe,
+                        ip_adapter_repo=self._ip_adapter_repo,
+                        ip_adapter_subfolder=self._ip_adapter_subfolder,
+                        ip_adapter_weight=self._ip_adapter_weight,
+                        device=self._device,
+                        torch_dtype=self._torch_dtype,
+                        local_files_only=self._local_files_only,
                     )
+                    used_resident = True
+                    ctx.used_resident_swap = True
+                    ctx.ip_adapter_loaded = True
+                    ctx.load_ms = load_ms
+                    self.total_load_ms += load_ms
+
+                    attach_ms = self._resident_mgr.attach(pipe, scale)
+                    ctx.attach_ms = attach_ms
+                    self.total_attach_ms += attach_ms
+                    ctx.scale = scale
+
+                    if _pipe_supports_embed_cache(pipe):
+                        img_sha = _compute_reference_image_sha256(ref.image, self._background_rgb)
+                        embeds, hit, encode_ms = self._resident_mgr.embed_cache.get_or_encode(
+                            pipe,
+                            image_sha256=img_sha,
+                            adapter_key=adapter_key,
+                            build_pil_image=lambda: self._build_pil_or_rgb_image(ref),
+                            do_cfg=self._do_cfg,
+                            num_images_per_prompt=self._num_images_per_prompt,
+                            device=self._device or "cuda",
+                            dtype=self._dtype_key,
+                            torch_dtype=self._torch_dtype,
+                        )
+                        ctx.ip_adapter_image_embeds = embeds
+                        ctx.cache_hit = hit
+                        ctx.encode_ms = encode_ms
+                        self.total_encode_ms += encode_ms
+                        if hit:
+                            self.cache_hits += 1
+                        else:
+                            self.cache_misses += 1
+                    else:
+                        t_enc = time.perf_counter()
+                        ctx.ip_adapter_image = self._build_pil_or_rgb_image(ref)
+                        encode_ms = (time.perf_counter() - t_enc) * 1000.0
+                        ctx.encode_ms = encode_ms
+                        self.total_encode_ms += encode_ms
+                        self.cache_misses += 1
+                    ctx.active = True
                 else:
-                    ctx.ip_adapter_image = {
-                        "format": "RGB",
-                        "width": ref.image.width,
-                        "height": ref.image.height,
-                        "rgb_bytes": ref_rgb_bytes,
-                    }
-                ctx.active = True
+                    # Graceful legacy fallback for mock/custom pipelines without UNet processor hooks
+                    t_load = time.perf_counter()
+                    pipe.load_ip_adapter(
+                        self._ip_adapter_repo,
+                        subfolder=self._ip_adapter_subfolder,
+                        weight_name=self._ip_adapter_weight,
+                        local_files_only=self._local_files_only,
+                    )
+                    loaded_legacy = True
+                    ctx.ip_adapter_loaded = True
+                    self._resident_mgr.record_fallback_load()
+                    if self._device and hasattr(pipe, "to") and callable(pipe.to):
+                        to_kwargs: dict[str, Any] = {"device": self._device}
+                        if self._torch_dtype is not None:
+                            to_kwargs["dtype"] = self._torch_dtype
+                        maybe_pipe = pipe.to(**to_kwargs)
+                        if maybe_pipe is not None:
+                            self._pipe = maybe_pipe
+                            pipe = maybe_pipe
+                    load_ms = (time.perf_counter() - t_load) * 1000.0
+                    ctx.load_ms = load_ms
+                    self.total_load_ms += load_ms
+
+                    t_att = time.perf_counter()
+                    if hasattr(pipe, "set_ip_adapter_scale") and callable(pipe.set_ip_adapter_scale):
+                        pipe.set_ip_adapter_scale(scale)
+                    attach_ms = (time.perf_counter() - t_att) * 1000.0
+                    ctx.attach_ms = attach_ms
+                    self.total_attach_ms += attach_ms
+                    ctx.scale = scale
+
+                    t_enc = time.perf_counter()
+                    ctx.ip_adapter_image = self._build_pil_or_rgb_image(ref)
+                    encode_ms = (time.perf_counter() - t_enc) * 1000.0
+                    ctx.encode_ms = encode_ms
+                    self.total_encode_ms += encode_ms
+                    self.cache_misses += 1
+                    ctx.active = True
             else:
                 ctx.fallback_rgb = compute_average_opaque_rgb(ref.image)
                 ctx.active = True
@@ -785,13 +1775,25 @@ class MaterialReferenceIsolationGuard:
             yield ctx
         finally:
             try:
-                if loaded_here:
-                    self._reset_pipe_ip_adapter()
+                if used_resident and pipe is not None:
+                    detach_ms = self._resident_mgr.detach(pipe)
+                    ctx.detach_ms = detach_ms
+                    self.total_detach_ms += detach_ms
+                    self.cleanup_count += 1
+                elif loaded_legacy:
+                    t_det = time.perf_counter()
+                    try:
+                        self._reset_pipe_ip_adapter()
+                    finally:
+                        detach_ms = (time.perf_counter() - t_det) * 1000.0
+                        ctx.detach_ms = detach_ms
+                        self.total_detach_ms += detach_ms
                     self.cleanup_count += 1
             finally:
                 ctx.active = False
                 ctx.ip_adapter_loaded = False
                 ctx.ip_adapter_image = None
+                ctx.ip_adapter_image_embeds = None
                 ctx.scale = None
                 ctx.fallback_rgb = None
                 ctx.cleaned_up = True
@@ -830,6 +1832,13 @@ def prepare_material_reference_isolation_guard(
     device: str | None = "cuda",
     torch_dtype: Any | None = None,
     local_files_only: bool = False,
+    resident_manager: ResidentIpAdapterManager | None = None,
+    do_cfg: bool = True,
+    num_images_per_prompt: int = 1,
+    dtype_key: str | None = None,
+    torch_module: Any | None = None,
+    embed_cache_max_entries: int = DEFAULT_IP_ADAPTER_EMBED_CACHE_MAX_ENTRIES,
+    embed_cache_max_bytes: int = DEFAULT_IP_ADAPTER_EMBED_CACHE_MAX_BYTES,
 ) -> MaterialReferenceIsolationGuard:
     """Create a `try/finally` IP-Adapter isolation guard for per-material reference passes."""
     return MaterialReferenceIsolationGuard(
@@ -844,4 +1853,11 @@ def prepare_material_reference_isolation_guard(
         device=device,
         torch_dtype=torch_dtype,
         local_files_only=local_files_only,
+        resident_manager=resident_manager,
+        do_cfg=do_cfg,
+        num_images_per_prompt=num_images_per_prompt,
+        dtype_key=dtype_key,
+        torch_module=torch_module,
+        embed_cache_max_entries=embed_cache_max_entries,
+        embed_cache_max_bytes=embed_cache_max_bytes,
     )

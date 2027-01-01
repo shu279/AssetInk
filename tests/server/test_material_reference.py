@@ -16,6 +16,7 @@ from __future__ import annotations
 import base64
 import json
 import struct
+import threading
 import types
 import unittest
 import zlib
@@ -26,7 +27,9 @@ from server.inference.base import JobCancelledError
 from server.inference.material_reference import (
     DEFAULT_MATERIAL_REFERENCE_MODE,
     DEFAULT_MATERIAL_REFERENCE_WEIGHT,
+    IpAdapterEmbedCache,
     MaterialReferenceSpec,
+    ResidentIpAdapterManager,
     ResolvedRegionReference,
     _compute_average_opaque_rgb_stdlib,
     build_ip_adapter_scale,
@@ -745,6 +748,277 @@ class TestMaterialReferenceIsolationGuard(unittest.TestCase):
             self.assertEqual(actual, expected)
             if mat_ref_mod._NP is not None:
                 self.assertEqual(mat_ref_mod._compute_average_opaque_rgb_numpy(img), expected)
+
+
+class _FakeResidentTensor:
+    def __init__(self, tag: str, size_bytes: int, device: str = "cuda:0", dtype: str = "bf16") -> None:
+        self.tag = tag
+        self._size_bytes = size_bytes
+        self.device = device
+        self.dtype = dtype
+
+    def element_size(self) -> int:
+        return 1
+
+    def nelement(self) -> int:
+        return self._size_bytes
+
+    def to(self, device: Any = None, dtype: Any = None) -> "_FakeResidentTensor":
+        if device is not None:
+            self.device = str(device)
+        if dtype is not None:
+            self.dtype = str(dtype)
+        return self
+
+
+class _FakeResidentPipe:
+    """Mock Diffusers pipe exposing UNet `attn_processors` / `set_attn_processor` & embeds API."""
+
+    def __init__(self, *, fail_on_load: bool = False, fail_on_scale: bool = False) -> None:
+        self.base_procs = {
+            "down.0.attn2.processor": types.SimpleNamespace(kind="base", idx=0),
+            "up.0.attn2.processor": types.SimpleNamespace(kind="base", idx=1),
+        }
+        self._procs = dict(self.base_procs)
+        self.encoder_hid_proj: Any = None
+        self.config: dict[str, Any] = {"encoder_hid_dim_type": None}
+        self.unet = self
+        self.image_encoder: Any = None
+        self.load_count = 0
+        self.unload_count = 0
+        self.encode_count = 0
+        self.pipe_to_count = 0
+        self.last_load_kwargs: dict[str, Any] = {}
+        self.current_scale: Any = None
+        self.fail_on_load = fail_on_load
+        self.fail_on_scale = fail_on_scale
+
+    @property
+    def attn_processors(self) -> dict[str, Any]:
+        return dict(self._procs)
+
+    def register_to_config(self, **kwargs: Any) -> None:
+        self.config.update(kwargs)
+
+    def set_attn_processor(self, processor: dict[str, Any]) -> None:
+        # Pop keys like real Diffusers UNet2DConditionModel.set_attn_processor
+        new_procs = {}
+        for k in list(self._procs.keys()):
+            new_procs[k] = processor.pop(k)
+        self._procs = new_procs
+
+    def to(self, device: Any = None, dtype: Any = None) -> "_FakeResidentPipe":
+        self.pipe_to_count += 1
+        return self
+
+    def load_ip_adapter(
+        self,
+        repo: str,
+        *,
+        subfolder: str = "",
+        weight_name: str = "",
+        local_files_only: bool = False,
+        low_cpu_mem_usage: bool = False,
+    ) -> None:
+        self.last_load_kwargs = {
+            "repo": repo,
+            "subfolder": subfolder,
+            "weight_name": weight_name,
+            "local_files_only": local_files_only,
+            "low_cpu_mem_usage": low_cpu_mem_usage,
+        }
+        if self.fail_on_load:
+            # Partially mutate UNet before raising to verify rollback
+            self.encoder_hid_proj = types.SimpleNamespace(kind="partial_broken")
+            self.register_to_config(encoder_hid_dim_type="ip_image_proj")
+            raise RuntimeError("Simulated mid-load weight failure")
+        self.load_count += 1
+        self.image_encoder = types.SimpleNamespace(kind="clip", device="cuda:0", dtype="bf16")
+        self.encoder_hid_proj = types.SimpleNamespace(kind="ip_proj", device="cuda:0", dtype="bf16")
+        self.register_to_config(encoder_hid_dim_type="ip_image_proj")
+        self.set_attn_processor(
+            {
+                "down.0.attn2.processor": types.SimpleNamespace(kind="ip", idx=0),
+                "up.0.attn2.processor": types.SimpleNamespace(kind="ip", idx=1),
+            }
+        )
+
+    def unload_ip_adapter(self) -> None:
+        self.unload_count += 1
+        self.image_encoder = None
+        self.encoder_hid_proj = None
+        self.register_to_config(encoder_hid_dim_type=None)
+        self.set_attn_processor(dict(self.base_procs))
+
+    def set_ip_adapter_scale(self, scale: Any) -> None:
+        if self.fail_on_scale and scale != 0.0:
+            raise RuntimeError("Simulated scale failure")
+        self.current_scale = scale
+
+    def prepare_ip_adapter_image_embeds(
+        self,
+        ip_adapter_image: Any,
+        ip_adapter_image_embeds: Any,
+        device: Any,
+        num_images_per_prompt: int,
+        do_classifier_free_guidance: bool,
+    ) -> list[_FakeResidentTensor]:
+        self.encode_count += 1
+        return [_FakeResidentTensor(f"emb-{self.encode_count}", size_bytes=1024)]
+
+    def __call__(self, *, ip_adapter_image_embeds: Any = None, ip_adapter_image: Any = None) -> None:
+        return None
+
+
+class TestResidentIpAdapterAndEmbedCache(unittest.TestCase):
+    def test_embed_cache_lru_bounds_oversized_and_thread_safety(self) -> None:
+        cache = IpAdapterEmbedCache(max_entries=3, max_bytes=2500)
+        k1 = cache.make_key(image_sha256="a" * 64, adapter_key="adp", do_cfg=True)
+        k2 = cache.make_key(image_sha256="b" * 64, adapter_key="adp", do_cfg=True)
+        k3 = cache.make_key(image_sha256="c" * 64, adapter_key="adp", do_cfg=True)
+        k4 = cache.make_key(image_sha256="d" * 64, adapter_key="adp", do_cfg=True)
+
+        # Put k1 (1000B) and k2 (1000B) -> 2000B <= 2500B
+        stored1, _ = cache.put(k1, [_FakeResidentTensor("t1", 1000)])
+        stored2, _ = cache.put(k2, [_FakeResidentTensor("t2", 1000)])
+        self.assertTrue(stored1 and stored2)
+        self.assertEqual(cache.entry_count, 2)
+        self.assertEqual(cache.total_bytes, 2000)
+
+        # Touch k1 so k2 becomes LRU; inserting k3 (1000B) evicts k2 (not k1!)
+        self.assertIsNotNone(cache.get(k1))
+        stored3, _ = cache.put(k3, [_FakeResidentTensor("t3", 1000)])
+        self.assertTrue(stored3)
+        self.assertIsNotNone(cache.get(k1))
+        self.assertIsNone(cache.get(k2))
+        self.assertIsNotNone(cache.get(k3))
+        self.assertLessEqual(cache.total_bytes, 2500)
+
+        # Oversized single entry (> max_bytes) is never stored and never breaches cap
+        stored_big, _ = cache.put(k4, [_FakeResidentTensor("huge", 9999)])
+        self.assertFalse(stored_big)
+        self.assertLessEqual(cache.total_bytes, 2500)
+        self.assertEqual(cache.stats()["oversized_skips"], 1)
+
+        # Key separation across do_cfg / num_images_per_prompt / device / dtype / adapter_key
+        k_nocfg = cache.make_key(image_sha256="a" * 64, adapter_key="adp", do_cfg=False)
+        k_fp16 = cache.make_key(image_sha256="a" * 64, adapter_key="adp", do_cfg=True, dtype="fp16")
+        k_n2 = cache.make_key(image_sha256="a" * 64, adapter_key="adp", do_cfg=True, num_images_per_prompt=2)
+        self.assertEqual(len({k1, k_nocfg, k_fp16, k_n2}), 4)
+
+        # Clear empties cache completely
+        cleared = cache.clear()
+        self.assertEqual(cleared, 2)
+        self.assertEqual(cache.entry_count, 0)
+        self.assertEqual(cache.total_bytes, 0)
+
+        # Multi-threaded put/get/clear stress
+        errors: list[Exception] = []
+
+        def _worker(tid: int) -> None:
+            try:
+                for step in range(40):
+                    kk = cache.make_key(
+                        image_sha256=f"{tid:02d}_{step % 5:02d}",
+                        adapter_key="adp",
+                        do_cfg=True,
+                    )
+                    cache.put(kk, [_FakeResidentTensor(f"{tid}-{step}", 500)])
+                    cache.get(kk)
+                    if step == 20 and tid == 0:
+                        cache.clear()
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+        self.assertEqual(errors, [])
+        self.assertLessEqual(cache.entry_count, 3)
+        self.assertLessEqual(cache.total_bytes, 2500)
+
+    def test_resident_manager_swap_rollback_preload_and_guard_isolation(self) -> None:
+        ref_spec = MaterialReferenceSpec(
+            image=_make_rgba_image(8, 8, (139, 90, 43, 255)),
+            mode="texture",
+            weight=0.7,
+        )
+        resolved = ResolvedRegionReference(region_id="mat_wood", source="material", reference=ref_spec)
+
+        # 1) Normal resident lifecycle across 12 passes: load once, encode once, unload 0 times
+        pipe = _FakeResidentPipe()
+        mgr = ResidentIpAdapterManager()
+        mgr.bind_pipeline(pipe)
+        guard = prepare_material_reference_isolation_guard(
+            pipe,
+            method="instantstyle",
+            resident_manager=mgr,
+            do_cfg=True,
+            dtype_key="bf16",
+        )
+        for _ in range(12):
+            with guard.isolate(resolved) as ctx:
+                self.assertTrue(ctx.used_resident_swap)
+                self.assertIn("ip_adapter_image_embeds", ctx.call_kwargs())
+                self.assertNotIn("ip_adapter_image", ctx.call_kwargs())
+                self.assertIsNotNone(pipe.encoder_hid_proj)
+                self.assertEqual(pipe.config["encoder_hid_dim_type"], "ip_image_proj")
+            # Detached back to exact original base processors after EVERY pass
+            for k, bp in pipe.base_procs.items():
+                self.assertIs(pipe.attn_processors[k], bp)
+            self.assertIsNone(pipe.encoder_hid_proj)
+            self.assertIsNone(pipe.config["encoder_hid_dim_type"])
+            self.assertEqual(pipe.current_scale, 0.0)
+
+        self.assertEqual(pipe.load_count, 1)
+        self.assertEqual(pipe.unload_count, 0)
+        self.assertEqual(pipe.encode_count, 1)
+        self.assertEqual(pipe.pipe_to_count, 0)
+        self.assertTrue(pipe.last_load_kwargs["low_cpu_mem_usage"])
+        self.assertEqual(guard.cache_hits, 11)
+        self.assertEqual(guard.cache_misses, 1)
+
+        # 2) Mid-pass JobCancelledError and set_ip_adapter_scale failure still detach back to base!
+        with self.assertRaises(JobCancelledError):
+            with guard.isolate(resolved):
+                raise JobCancelledError("Cancelled mid-step")
+        for k, bp in pipe.base_procs.items():
+            self.assertIs(pipe.attn_processors[k], bp)
+        self.assertIsNone(pipe.encoder_hid_proj)
+
+        pipe_bad_scale = _FakeResidentPipe(fail_on_scale=True)
+        guard_bad_scale = prepare_material_reference_isolation_guard(pipe_bad_scale)
+        with self.assertRaises(RuntimeError):
+            with guard_bad_scale.isolate(resolved):
+                pass
+        for k, bp in pipe_bad_scale.base_procs.items():
+            self.assertIs(pipe_bad_scale.attn_processors[k], bp)
+        self.assertIsNone(pipe_bad_scale.encoder_hid_proj)
+
+        # 3) Partial load_ip_adapter failure rolls back UNet cleanly and allows later recovery
+        pipe_bad_load = _FakeResidentPipe(fail_on_load=True)
+        mgr_bad = ResidentIpAdapterManager()
+        with self.assertRaises(RuntimeError):
+            mgr_bad.ensure_loaded(pipe_bad_load)
+        self.assertEqual(mgr_bad.load_count, 0)
+        self.assertIsNone(pipe_bad_load.encoder_hid_proj)
+        self.assertIsNone(pipe_bad_load.config["encoder_hid_dim_type"])
+        pipe_bad_load.fail_on_load = False
+        supported, _ = mgr_bad.ensure_loaded(pipe_bad_load)
+        self.assertTrue(supported)
+        self.assertEqual(mgr_bad.load_count, 1)
+
+        # 4) preload() loads once and immediately leaves UNet detached on exact base_procs
+        pipe_pre = _FakeResidentPipe()
+        mgr_pre = ResidentIpAdapterManager()
+        mgr_pre.preload(pipe_pre)
+        self.assertEqual(pipe_pre.load_count, 1)
+        self.assertFalse(mgr_pre.is_attached)
+        for k, bp in pipe_pre.base_procs.items():
+            self.assertIs(pipe_pre.attn_processors[k], bp)
+        self.assertIsNone(pipe_pre.encoder_hid_proj)
 
 
 if __name__ == "__main__":

@@ -16,6 +16,9 @@ Single-factor sweeps on identical 3-material sketch, masks, prompts, and seed:
   3. `512x512` vs `1024x1024` resolution (tested on both TAESDXL and full VAE).
   4. Preview vs Finish (`30 steps`, `EulerDiscreteScheduler`, `CFG=7.5`, full VAE)
      side-by-side at both `512x512` and `1024x1024`.
+  5. Opt-in `--include-strength-sweep` (or named conditions via `--conditions`):
+     full SDXL VAE combined with higher preview denoising strength
+     (`0.65`, `0.70`, `0.75`) to test sculpted lace ruffles under sub-2.5s latency.
 
 Plus for every condition:
   - Contrast control: floral lace (`#FFD4D4`) vs plain cloth (`#FFD4D4`) on
@@ -154,7 +157,7 @@ class DetailSweepCondition:
 
     condition_id: str
     short_label: str
-    sweep_groups: tuple[str, ...]  # subset of ("steps_cfg", "vae", "resolution", "preview_vs_finish")
+    sweep_groups: tuple[str, ...]  # subset of ("steps_cfg", "vae", "resolution", "preview_vs_finish", "strength_vae")
     role: str  # "preview" | "finish"
     size_tier: str  # "base" (512) | "high" (1024)
     num_inference_steps: int
@@ -163,14 +166,107 @@ class DetailSweepCondition:
     use_lcm_lora: bool
     scheduler: str  # "lcm" | "euler"
     description: str
+    strength_override: float | None = None
 
     def resolve_size(self, config: "PreviewDetailConfig") -> int:
         return config.base_size if self.size_tier == "base" else config.high_size
+
+    def resolve_strength(self, config: "PreviewDetailConfig") -> float:
+        return self.strength_override if self.strength_override is not None else config.strength
+
+
+def _build_strength_sweep_conditions() -> tuple[DetailSweepCondition, ...]:
+    """Build opt-in high-detail preview conditions combining full SDXL VAE with higher strength.
+
+    Step counts are chosen so every condition maps to a distinct Diffusers discrete
+    `init_timestep = int(num_inference_steps * strength)` schedule without collapsing
+    onto the `6 * 0.55 = 3` baseline:
+      - `full_vae_str065_lcm8`: 8 steps, strength=0.65 -> eff 5/8 (62.5%)
+      - `full_vae_str070_lcm6`: 6 steps, strength=0.70 -> eff 4/6 (66.7%)
+      - `full_vae_str075_lcm4`: 4 steps, strength=0.75 -> eff 3/4 (75.0%, fast budget)
+      - `full_vae_str075`:      8 steps, strength=0.75 -> eff 6/8 (75.0%, high detail)
+    """
+    return (
+        DetailSweepCondition(
+            condition_id="full_vae_str065_lcm8",
+            short_label="512 FVAE S8 .65",
+            sweep_groups=("strength_vae",),
+            role="preview",
+            size_tier="base",
+            num_inference_steps=8,
+            guidance_scale=1.5,
+            vae_kind="full",
+            use_lcm_lora=True,
+            scheduler="lcm",
+            strength_override=0.65,
+            description=(
+                "High-detail preview sweep: Full SDXL VAE, 512x512, 8 steps (eff 5), "
+                "strength=0.65, CFG 1.5, LCM-LoRA"
+            ),
+        ),
+        DetailSweepCondition(
+            condition_id="full_vae_str070_lcm6",
+            short_label="512 FVAE S6 .70",
+            sweep_groups=("strength_vae",),
+            role="preview",
+            size_tier="base",
+            num_inference_steps=6,
+            guidance_scale=1.5,
+            vae_kind="full",
+            use_lcm_lora=True,
+            scheduler="lcm",
+            strength_override=0.70,
+            description=(
+                "High-detail preview sweep: Full SDXL VAE, 512x512, 6 steps (eff 4), "
+                "strength=0.70, CFG 1.5, LCM-LoRA"
+            ),
+        ),
+        DetailSweepCondition(
+            condition_id="full_vae_str075_lcm4",
+            short_label="512 FVAE S4 .75",
+            sweep_groups=("strength_vae",),
+            role="preview",
+            size_tier="base",
+            num_inference_steps=4,
+            guidance_scale=1.5,
+            vae_kind="full",
+            use_lcm_lora=True,
+            scheduler="lcm",
+            strength_override=0.75,
+            description=(
+                "High-detail preview sweep: Full SDXL VAE, 512x512, 4 steps (eff 3), "
+                "strength=0.75, CFG 1.5, LCM-LoRA"
+            ),
+        ),
+        DetailSweepCondition(
+            condition_id="full_vae_str075",
+            short_label="512 FVAE S8 .75",
+            sweep_groups=("strength_vae",),
+            role="preview",
+            size_tier="base",
+            num_inference_steps=8,
+            guidance_scale=1.5,
+            vae_kind="full",
+            use_lcm_lora=True,
+            scheduler="lcm",
+            strength_override=0.75,
+            description=(
+                "High-detail preview sweep: Full SDXL VAE, 512x512, 8 steps (eff 6), "
+                "strength=0.75, CFG 1.5, LCM-LoRA"
+            ),
+        ),
+    )
+
+
+STRENGTH_SWEEP_CONDITION_IDS: tuple[str, ...] = tuple(
+    c.condition_id for c in _build_strength_sweep_conditions()
+)
 
 
 def build_detail_sweep_conditions(
     *,
     full_steps_cfg_grid: bool = False,
+    include_strength_sweep: bool = False,
 ) -> tuple[DetailSweepCondition, ...]:
     """Construct the ordered Issue #75 single-factor sweep matrix."""
     conds: list[DetailSweepCondition] = [
@@ -352,6 +448,8 @@ def build_detail_sweep_conditions(
             ),
         ]
     )
+    if include_strength_sweep:
+        conds.extend(_build_strength_sweep_conditions())
     return tuple(conds)
 
 
@@ -387,6 +485,7 @@ class PreviewDetailConfig:
     latent_feather_px: int = 1
     background_rgb: tuple[int, int, int] = (255, 255, 255)
     full_steps_cfg_grid: bool = False
+    include_strength_sweep: bool = False
     conditions: tuple[str, ...] | None = None
     tile_size: int = 160
     json_summary: bool = False
@@ -404,6 +503,82 @@ class DetailBaseLoad:
     cold_base_load: dict[str, Any]
     cold_lcm_lora_load: dict[str, Any]
     cold_taesdxl_load: dict[str, Any]
+    auxiliary_model_revisions: dict[str, dict[str, Any]] | None = None
+
+
+def resolve_preview_detail_model_revision(
+    *,
+    backend: str,
+    model_id: str,
+    requested_revision: str | None = None,
+    pipe: Any = None,
+    cache_dir: str | Path | None = None,
+) -> str | None:
+    """Resolve offline HF commit SHA for base SDXL under `diffusers` runs only.
+
+    Stays strictly `None` on CPU `--dry-run` / `--backend stub` so no HF/GPU
+    provenance is fabricated.
+    """
+    if backend != "diffusers":
+        return None
+    rev = resolve_hf_commit_hash(
+        model_id,
+        requested_revision=requested_revision,
+        pipe=pipe,
+        cache_dir=cache_dir,
+    )
+    return str(rev) if rev else None
+
+
+def resolve_preview_detail_auxiliary_revisions(
+    *,
+    backend: str,
+    lcm_lora_repo: str | None,
+    taesdxl_repo: str | None,
+    lcm_lora_revision: str | None = None,
+    taesdxl_revision: str | None = None,
+    lcm_lora_loaded: bool = False,
+    taesdxl_loaded: bool = False,
+    taesdxl_vae: Any = None,
+    cache_dir: str | Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Resolve offline HF commit SHAs for `lcm_lora_sdxl` and `taesdxl` under `diffusers`.
+
+    Stays strictly `None` (with `loaded=False`) on CPU `--dry-run` / `--backend stub`
+    so no HF/GPU provenance is fabricated.
+    """
+    is_diffusers = backend == "diffusers"
+    lcm_rev = (
+        resolve_hf_commit_hash(
+            lcm_lora_repo,
+            requested_revision=lcm_lora_revision,
+            cache_dir=cache_dir,
+        )
+        if (is_diffusers and lcm_lora_repo and lcm_lora_loaded)
+        else None
+    )
+    taesdxl_rev = (
+        resolve_hf_commit_hash(
+            taesdxl_repo,
+            requested_revision=taesdxl_revision,
+            pipe=taesdxl_vae,
+            cache_dir=cache_dir,
+        )
+        if (is_diffusers and taesdxl_repo and taesdxl_loaded)
+        else None
+    )
+    return {
+        "lcm_lora_sdxl": {
+            "repo_id": lcm_lora_repo,
+            "revision": str(lcm_rev) if lcm_rev else None,
+            "loaded": bool(lcm_lora_loaded) if is_diffusers else False,
+        },
+        "taesdxl": {
+            "repo_id": taesdxl_repo,
+            "revision": str(taesdxl_rev) if taesdxl_rev else None,
+            "loaded": bool(taesdxl_loaded) if is_diffusers else False,
+        },
+    }
 
 
 @dataclass(frozen=True)
@@ -618,7 +793,8 @@ def _stub_detail_gain(condition: DetailSweepCondition, strength: float) -> float
         cfg_factor = 0.88 + 0.18 * (condition.guidance_scale - 1.0)
     vae_factor = 0.84 if condition.vae_kind == "taesdxl" else 1.04
     res_factor = 1.0 if condition.size_tier == "base" else 1.16
-    return max(0.25, min(1.85, step_factor * cfg_factor * vae_factor * res_factor))
+    strength_factor = 1.0 + 0.40 * (strength - DEFAULT_STRENGTH)
+    return max(0.25, min(1.85, step_factor * cfg_factor * vae_factor * res_factor * strength_factor))
 
 
 class StubPreviewDetailBackend:
@@ -633,6 +809,15 @@ class StubPreviewDetailBackend:
         t0 = time.perf_counter()
         base_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         self._taesdxl_load_count = 1
+        aux_revs = resolve_preview_detail_auxiliary_revisions(
+            backend="stub",
+            lcm_lora_repo=config.lcm_lora_repo,
+            taesdxl_repo=config.taesdxl_repo,
+            lcm_lora_revision=config.lcm_lora_revision,
+            taesdxl_revision=config.taesdxl_revision,
+            lcm_lora_loaded=False,
+            taesdxl_loaded=False,
+        )
         return DetailBaseLoad(
             execution_mode=self._mode_label,
             real_gpu_verified=False,
@@ -641,7 +826,7 @@ class StubPreviewDetailBackend:
                 "image quality or timing on NVIDIA A100/H100."
             ),
             pipeline_class="StubPreviewDetailPipeline",
-            resolved_model_revision=config.model_revision or "cpu-stub",
+            resolved_model_revision=None,
             tf32_enabled=False,
             gpu={
                 "available": False,
@@ -664,14 +849,17 @@ class StubPreviewDetailBackend:
                 "wall_ms": 0.0,
                 "lcm_lora_repo": config.lcm_lora_repo,
                 "adapter_name": "lcm",
+                "resolved_revision": None,
                 "gpu_memory_allocated_bytes": 0,
             },
             cold_taesdxl_load={
                 "wall_ms": 0.0,
                 "taesdxl_repo": config.taesdxl_repo,
                 "load_count": self._taesdxl_load_count,
+                "resolved_revision": None,
                 "gpu_memory_allocated_bytes": 0,
             },
+            auxiliary_model_revisions=aux_revs,
         )
 
     def vae_manager_stats(self) -> dict[str, Any]:
@@ -698,9 +886,10 @@ class StubPreviewDetailBackend:
         rgb_in = server_composite_rgba_over_rgb(input_image, config.background_rgb)
         out_rgb = bytearray(rgb_in)
 
-        gain = _stub_detail_gain(condition, config.strength)
+        eff_strength = condition.resolve_strength(config)
+        gain = _stub_detail_gain(condition, eff_strength)
         sig = hashlib.sha256(
-            f"{condition.condition_id}|{config.seed}|{config.strength:.4f}".encode("utf-8")
+            f"{condition.condition_id}|{config.seed}|{eff_strength:.4f}".encode("utf-8")
         ).digest()
         phase = (sig[0] / 255.0) * math.tau
         scale_f = max(1.0, float(w) / 128.0)
@@ -802,7 +991,7 @@ class StubPreviewDetailBackend:
         out_rgba = compose_output_rgba(input_image, bytes(out_rgb), region_mask_weights=None)
         preview_rgb = server_composite_rgba_over_rgb(out_rgba, config.background_rgb)
         wall_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-        eff_steps = max(1, int(condition.num_inference_steps * config.strength))
+        eff_steps = max(1, int(condition.num_inference_steps * eff_strength))
         return DetailPassOutput(
             rgba=out_rgba,
             rgb_preview=preview_rgb,
@@ -1080,10 +1269,21 @@ class DiffusersPreviewDetailBackend:
         self._lora_enabled = False
         self._active_scheduler = "euler"
 
-        resolved_rev = resolve_hf_commit_hash(
-            config.model_id,
+        resolved_rev = resolve_preview_detail_model_revision(
+            backend="diffusers",
+            model_id=config.model_id,
             requested_revision=config.model_revision,
             pipe=pipe,
+        )
+        aux_revs = resolve_preview_detail_auxiliary_revisions(
+            backend="diffusers",
+            lcm_lora_repo=config.lcm_lora_repo,
+            taesdxl_repo=config.taesdxl_repo,
+            lcm_lora_revision=config.lcm_lora_revision,
+            taesdxl_revision=config.taesdxl_revision,
+            lcm_lora_loaded=True,
+            taesdxl_loaded=vae_mgr.is_loaded,
+            taesdxl_vae=vae_mgr.tiny_vae,
         )
 
         return DetailBaseLoad(
@@ -1104,14 +1304,17 @@ class DiffusersPreviewDetailBackend:
                 "wall_ms": lora_ms,
                 "lcm_lora_repo": config.lcm_lora_repo,
                 "adapter_name": "lcm",
+                "resolved_revision": aux_revs["lcm_lora_sdxl"]["revision"],
                 "gpu_memory_allocated_bytes": lora_alloc,
             },
             cold_taesdxl_load={
                 "wall_ms": taesdxl_ms,
                 "taesdxl_repo": config.taesdxl_repo,
                 "load_count": vae_mgr.load_count,
+                "resolved_revision": aux_revs["taesdxl"]["revision"],
                 "gpu_memory_allocated_bytes": taesdxl_alloc,
             },
+            auxiliary_model_revisions=aux_revs,
         )
 
     def vae_manager_stats(self) -> dict[str, Any]:
@@ -1155,6 +1358,7 @@ class DiffusersPreviewDetailBackend:
     ) -> DetailPassOutput:
         assert self._pipe is not None and self._torch is not None and self._vae_manager is not None
         self._configure_for_condition(condition)
+        eff_strength = condition.resolve_strength(config)
 
         try:
             out_rgba, md_res = run_latent_multidiffusion_rgba(
@@ -1164,7 +1368,7 @@ class DiffusersPreviewDetailBackend:
                 global_prompt=config.global_prompt,
                 negative_prompt=config.negative_prompt,
                 region_mask_weights=None,
-                strength=config.strength,
+                strength=eff_strength,
                 num_inference_steps=condition.num_inference_steps,
                 guidance_scale=condition.guidance_scale,
                 seed=config.seed,
@@ -1250,8 +1454,15 @@ def validate_preview_detail_config(
     if not (32 <= config.tile_size <= 512):
         raise ValidationError("--tile-size must be in [32, 512].", stage="validate_config")
 
-    all_conds = build_detail_sweep_conditions(full_steps_cfg_grid=config.full_steps_cfg_grid)
-    by_id = {c.condition_id: c for c in all_conds}
+    all_conds = build_detail_sweep_conditions(
+        full_steps_cfg_grid=config.full_steps_cfg_grid,
+        include_strength_sweep=config.include_strength_sweep,
+    )
+    known_conds = build_detail_sweep_conditions(
+        full_steps_cfg_grid=config.full_steps_cfg_grid,
+        include_strength_sweep=True,
+    )
+    by_id = {c.condition_id: c for c in known_conds}
 
     if config.conditions is not None:
         chosen: list[DetailSweepCondition] = []
@@ -1273,9 +1484,15 @@ def validate_preview_detail_config(
         raise ValidationError("At least one sweep condition must be selected.", stage="validate_config")
 
     for cond in selected:
-        if int(cond.num_inference_steps * config.strength) < 1:
+        eff_strength = cond.resolve_strength(config)
+        if not (0.0 < eff_strength <= 1.0):
             raise ValidationError(
-                f"Effective steps int({cond.num_inference_steps} * {config.strength}) < 1 "
+                f"Strength must be in (0.0, 1.0], got {eff_strength} for '{cond.condition_id}'.",
+                stage="validate_config",
+            )
+        if int(cond.num_inference_steps * eff_strength) < 1:
+            raise ValidationError(
+                f"Effective steps int({cond.num_inference_steps} * {eff_strength}) < 1 "
                 f"for '{cond.condition_id}'.",
                 stage="validate_config",
             )
@@ -1346,6 +1563,14 @@ def _build_summary_markdown(manifest: dict[str, Any]) -> str:
     lines.append(f"- **Execution Mode**: `{manifest['execution_mode']}`")
     lines.append(f"- **Real GPU Verified**: `{manifest['real_gpu_verified']}`")
     lines.append(f"- **GPU**: `{manifest['gpu']['device_name']}`")
+    aux_revs = manifest.get("auxiliary_model_revisions") or {}
+    lcm_rev = (aux_revs.get("lcm_lora_sdxl") or {}).get("revision")
+    tae_rev = (aux_revs.get("taesdxl") or {}).get("revision")
+    lines.append(
+        f"- **Model Provenance**: `{manifest['config']['model_id']}` "
+        f"(`revision={manifest.get('model_revision')}`), "
+        f"LCM-LoRA (`revision={lcm_rev}`), TAESDXL (`revision={tae_rev}`)"
+    )
     lines.append(
         f"- **Fixed Controls**: `strength={manifest['config']['strength']}`, "
         f"`seed={manifest['config']['seed']}`, `dtype={manifest['config']['dtype']}`, "
@@ -1378,11 +1603,11 @@ def _build_summary_markdown(manifest: dict[str, Any]) -> str:
         lines.append(f"## {title}")
         lines.append("")
         lines.append(
-            "| Condition | Res | Steps (Eff) | CFG | VAE | Cold ms | Warm Med ms | Warm P95 ms | "
+            "| Condition | Res | Steps (Eff) | Str | CFG | VAE | Cold ms | Warm Med ms | Warm P95 ms | "
             "Peak VRAM MiB | Lace HF | Wood Aniso | Metal Rim | Floral vs Plain Sep | Untouched Stability |"
         )
         lines.append(
-            "| --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+            "| --- | --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
         )
         for cid in cond_ids:
             rec = by_id.get(cid)
@@ -1391,7 +1616,8 @@ def _build_summary_markdown(manifest: dict[str, Any]) -> str:
             if rec["status"] != "ok":
                 lines.append(
                     f"| `{cid}` | {rec['resolution']} | {rec['num_inference_steps']} ({rec['effective_steps']}) | "
-                    f"{rec['guidance_scale']} | {rec['vae_kind']} | FAILED | - | - | - | - | - | - | - | - |"
+                    f"{rec['strength']:.2f} | {rec['guidance_scale']} | {rec['vae_kind']} | "
+                    "FAILED | - | - | - | - | - | - | - | - |"
                 )
                 continue
             tm = rec["timings"]
@@ -1399,7 +1625,7 @@ def _build_summary_markdown(manifest: dict[str, Any]) -> str:
             sm = rec["detail_report"]["summary"]
             lines.append(
                 f"| `{cid}` | {rec['resolution']} | {rec['num_inference_steps']} ({rec['effective_steps']}) | "
-                f"{rec['guidance_scale']:.1f} | {rec['vae_kind']} | "
+                f"{rec['strength']:.2f} | {rec['guidance_scale']:.1f} | {rec['vae_kind']} | "
                 f"{_format_float(tm['cold_gpu_ms'], 2)} | {_format_float(tm['median_warm_gpu_ms'], 2)} | "
                 f"{_format_float(tm['p95_warm_gpu_ms'], 2)} | {_format_float(vr['peak_allocated_mib'], 1)} | "
                 f"{_format_float(sm['lace_high_freq_energy'], 4)} | "
@@ -1422,6 +1648,10 @@ def _build_summary_markdown(manifest: dict[str, Any]) -> str:
         f"Sweep 3: {bsz}x{bsz} vs {hsz}x{hsz} Resolution", sweeps["resolution"]
     )
     _emit_sweep_table("Sweep 4: Preview vs Manual Finish Side-by-Side", sweeps["preview_vs_finish"])
+    _emit_sweep_table(
+        f"Sweep 5: Full SDXL VAE + Higher Preview Strength ({bsz}x{bsz})",
+        sweeps.get("strength_vae", []),
+    )
 
     lines.append("")
     lines.append("## Invariants & Artifacts")
@@ -1433,7 +1663,11 @@ def _build_summary_markdown(manifest: dict[str, Any]) -> str:
     )
     lines.append(f"- Strict alpha & transparent-background invariance (0px changed): `{inv_ok}`")
     for k, v in manifest["artifacts"].items():
+        if k in ("png_files", "sha256"):
+            continue
         lines.append(f"- `{k}`: `{v}`")
+    png_files = manifest["artifacts"].get("png_files") or []
+    lines.append(f"- Recorded PNG artifacts with SHA-256: `{len(png_files)}`")
     lines.append("")
     return "\n".join(lines)
 
@@ -1520,6 +1754,35 @@ def run_preview_detail_benchmark(
     needed_sizes = sorted({cond.resolve_size(config) for cond in selected_conditions})
     fixtures_by_size: dict[int, ThreeMaterialCanvasFixture] = {}
     input_artifacts: dict[str, str] = {}
+    png_artifact_records: list[dict[str, Any]] = []
+    png_sha256_by_relpath: dict[str, str] = {}
+
+    def _write_and_record_png(
+        png_path: Path,
+        width: int,
+        height: int,
+        pixels: bytes,
+        *,
+        color_type: int,
+        kind: str,
+        condition_id: str | None = None,
+    ) -> str:
+        write_png_file(png_path, width, height, pixels, color_type=color_type)
+        digest = sha256_file(png_path)
+        rel_path = png_path.relative_to(run_dir).as_posix()
+        png_artifact_records.append(
+            {
+                "path": str(png_path),
+                "relative_path": rel_path,
+                "kind": kind,
+                "condition_id": condition_id,
+                "width": width,
+                "height": height,
+                "sha256": digest,
+            }
+        )
+        png_sha256_by_relpath[rel_path] = digest
+        return digest
 
     for sz in needed_sizes:
         fx = render_three_material_canvas(
@@ -1534,8 +1797,22 @@ def run_preview_detail_benchmark(
         fixtures_by_size[sz] = fx
         base_png = outputs_dir / f"input_3mat_{sz}_step1.png"
         step2_png = outputs_dir / f"input_3mat_{sz}_step2.png"
-        write_png_file(base_png, fx.width, fx.height, fx.image.pixels, color_type=6)
-        write_png_file(step2_png, fx.width, fx.height, fx.step2_image.pixels, color_type=6)
+        _write_and_record_png(
+            base_png,
+            fx.width,
+            fx.height,
+            fx.image.pixels,
+            color_type=6,
+            kind="input_step1",
+        )
+        _write_and_record_png(
+            step2_png,
+            fx.width,
+            fx.height,
+            fx.step2_image.pixels,
+            color_type=6,
+            kind="input_step2",
+        )
         input_artifacts[f"input_base_{sz}_png"] = str(base_png)
         input_artifacts[f"input_step2_{sz}_png"] = str(step2_png)
 
@@ -1545,6 +1822,8 @@ def run_preview_detail_benchmark(
 
     for cond in selected_conditions:
         sz = cond.resolve_size(config)
+        cond_strength = cond.resolve_strength(config)
+        cond_eff_steps = int(cond.num_inference_steps * cond_strength)
         fx = fixtures_by_size[sz]
         floral_regions = [
             LatentRegionSpec("mat_wood", fx.wood_prompt, fx.mat_wood_mask),
@@ -1642,6 +1921,7 @@ def run_preview_detail_benchmark(
                     "condition_id": cond.condition_id,
                     "resolution": f"{sz}x{sz}",
                     "steps": cond.num_inference_steps,
+                    "strength": cond_strength,
                     "guidance_scale": cond.guidance_scale,
                     "vae": cond.vae_kind,
                 },
@@ -1664,9 +1944,33 @@ def run_preview_detail_benchmark(
             floral_png = outputs_dir / f"{cond.condition_id}_floral.png"
             plain_png = outputs_dir / f"{cond.condition_id}_plain_control.png"
             step2_png = outputs_dir / f"{cond.condition_id}_stroke_step2.png"
-            write_png_file(floral_png, sz, sz, floral_out.rgba.pixels, color_type=6)
-            write_png_file(plain_png, sz, sz, plain_out.rgba.pixels, color_type=6)
-            write_png_file(step2_png, sz, sz, step2_out.rgba.pixels, color_type=6)
+            floral_sha = _write_and_record_png(
+                floral_png,
+                sz,
+                sz,
+                floral_out.rgba.pixels,
+                color_type=6,
+                kind="floral",
+                condition_id=cond.condition_id,
+            )
+            plain_sha = _write_and_record_png(
+                plain_png,
+                sz,
+                sz,
+                plain_out.rgba.pixels,
+                color_type=6,
+                kind="plain_control",
+                condition_id=cond.condition_id,
+            )
+            step2_sha = _write_and_record_png(
+                step2_png,
+                sz,
+                sz,
+                step2_out.rgba.pixels,
+                color_type=6,
+                kind="stroke_step2",
+                condition_id=cond.condition_id,
+            )
 
             med_gpu = round(compute_percentile(warm_gpu_ms, 50.0), 3)
             p95_gpu = round(compute_percentile(warm_gpu_ms, 95.0), 3)
@@ -1683,8 +1987,8 @@ def run_preview_detail_benchmark(
                     "width": sz,
                     "height": sz,
                     "num_inference_steps": cond.num_inference_steps,
-                    "effective_steps": int(cond.num_inference_steps * config.strength),
-                    "strength": config.strength,
+                    "effective_steps": cond_eff_steps,
+                    "strength": cond_strength,
                     "guidance_scale": cond.guidance_scale,
                     "vae_kind": cond.vae_kind,
                     "vae_active": floral_out.vae_active,
@@ -1728,6 +2032,11 @@ def run_preview_detail_benchmark(
                         "plain_control_png": str(plain_png),
                         "stroke_step2_png": str(step2_png),
                     },
+                    "output_sha256": {
+                        "floral_png": floral_sha,
+                        "plain_control_png": plain_sha,
+                        "stroke_step2_png": step2_sha,
+                    },
                 }
             )
             sheet_entries.append((cond, fx, floral_out.rgb_preview, plain_out.rgb_preview))
@@ -1744,8 +2053,8 @@ def run_preview_detail_benchmark(
                     "width": sz,
                     "height": sz,
                     "num_inference_steps": cond.num_inference_steps,
-                    "effective_steps": int(cond.num_inference_steps * config.strength),
-                    "strength": config.strength,
+                    "effective_steps": cond_eff_steps,
+                    "strength": cond_strength,
                     "guidance_scale": cond.guidance_scale,
                     "vae_kind": cond.vae_kind,
                     "use_lcm_lora": cond.use_lcm_lora,
@@ -1813,7 +2122,23 @@ def run_preview_detail_benchmark(
         gap=8,
     )
     contact_sheet_path = run_dir / "contact_sheet.png"
-    write_png_file(contact_sheet_path, sheet_w, sheet_h, sheet_rgb, color_type=2)
+    contact_sheet_sha = _write_and_record_png(
+        contact_sheet_path,
+        sheet_w,
+        sheet_h,
+        sheet_rgb,
+        color_type=2,
+        kind="contact_sheet",
+    )
+
+    strength_vae_ids = [
+        c.condition_id for c in selected_conditions if "strength_vae" in c.sweep_groups
+    ]
+    if strength_vae_ids:
+        anchor_id = "vae_full_lcm_s6_cfg1p5_512"
+        selected_id_set = {c.condition_id for c in selected_conditions}
+        if anchor_id in selected_id_set and anchor_id not in strength_vae_ids:
+            strength_vae_ids = [anchor_id, *strength_vae_ids]
 
     sweeps_map: dict[str, list[str]] = {
         "steps_cfg": [c.condition_id for c in selected_conditions if "steps_cfg" in c.sweep_groups],
@@ -1822,6 +2147,7 @@ def run_preview_detail_benchmark(
         "preview_vs_finish": [
             c.condition_id for c in selected_conditions if "preview_vs_finish" in c.sweep_groups
         ],
+        "strength_vae": strength_vae_ids,
     }
 
     succeeded = sum(1 for r in condition_records if r["status"] == "ok")
@@ -1830,11 +2156,27 @@ def run_preview_detail_benchmark(
     manifest_path = run_dir / "manifest.json"
     summary_path = run_dir / "summary.md"
 
-    artifacts: dict[str, str] = {
+    aux_revisions = (
+        load_info.auxiliary_model_revisions
+        if load_info.auxiliary_model_revisions is not None
+        else resolve_preview_detail_auxiliary_revisions(
+            backend="diffusers" if load_info.real_gpu_verified else "stub",
+            lcm_lora_repo=config.lcm_lora_repo,
+            taesdxl_repo=config.taesdxl_repo,
+            lcm_lora_revision=config.lcm_lora_revision,
+            taesdxl_revision=config.taesdxl_revision,
+            lcm_lora_loaded=bool(load_info.real_gpu_verified),
+            taesdxl_loaded=bool(load_info.real_gpu_verified),
+        )
+    )
+
+    artifacts: dict[str, Any] = {
         **input_artifacts,
         "contact_sheet_png": str(contact_sheet_path),
         "summary_md": str(summary_path),
         "manifest_json": str(manifest_path),
+        "png_files": png_artifact_records,
+        "sha256": png_sha256_by_relpath,
     }
 
     manifest: dict[str, Any] = {
@@ -1851,7 +2193,9 @@ def run_preview_detail_benchmark(
         "environment": _collect_environment_info(),
         "gpu": load_info.gpu,
         "pipeline_class": load_info.pipeline_class,
+        "model_revision": load_info.resolved_model_revision,
         "resolved_model_revision": load_info.resolved_model_revision,
+        "auxiliary_model_revisions": aux_revisions,
         "tf32_enabled": load_info.tf32_enabled,
         "model_load": {
             "cold_base_load": load_info.cold_base_load,
@@ -1870,6 +2214,7 @@ def run_preview_detail_benchmark(
             "repeats": config.repeats,
             "warmup": config.warmup,
             "latent_feather_px": config.latent_feather_px,
+            "include_strength_sweep": config.include_strength_sweep,
             "model_id": config.model_id,
             "lcm_lora_repo": config.lcm_lora_repo,
             "taesdxl_repo": config.taesdxl_repo,
@@ -1901,7 +2246,7 @@ def run_preview_detail_benchmark(
             "width": sheet_w,
             "height": sheet_h,
             "tile_size": config.tile_size,
-            "sha256": sha256_file(contact_sheet_path),
+            "sha256": contact_sheet_sha,
         },
         "conditions": condition_records,
         "artifacts": artifacts,
@@ -1973,6 +2318,15 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Run full 4x3 (steps=4,6,8,10 x cfg=1.2,1.5,1.8) LCM grid instead of 1-factor slices.",
     )
     p.add_argument(
+        "--include-strength-sweep",
+        action="store_true",
+        help=(
+            "Append opt-in high-detail preview conditions combining full SDXL VAE with "
+            "higher denoising strength (0.65, 0.70, 0.75: full_vae_str065_lcm8, "
+            "full_vae_str070_lcm6, full_vae_str075_lcm4, full_vae_str075)."
+        ),
+    )
+    p.add_argument(
         "--conditions",
         type=str,
         default=None,
@@ -2024,6 +2378,7 @@ def main(argv: list[str] | None = None) -> int:
         warmup=not bool(args.no_warmup),
         latent_feather_px=int(args.latent_feather_px),
         full_steps_cfg_grid=bool(args.full_steps_cfg_grid),
+        include_strength_sweep=bool(args.include_strength_sweep),
         conditions=cond_tuple,
         tile_size=int(args.tile_size),
         json_summary=bool(args.json_summary),

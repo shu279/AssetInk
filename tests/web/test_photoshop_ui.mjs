@@ -7,7 +7,7 @@
  * 3. Rich hover & focus tooltip controller (#ui-tooltip): show/hide, disabled-button hover,
  *    shortcut badge, and strict viewport clamping at Sidecar (1069x744) & narrow (768x600).
  * 4. Panel hide/toggle removal verification (Tab / Shift+Tab pass through without hijacking focus).
- * 5. Far-right Studio Dock icon tabs, status-pill AI jump, live layer count badge, Lasso topbar sync,
+ * 5. Far-right Studio Dock icon tabs, status-pill AI jump, live layer count badge, active tool highlighting,
  *    and CSS z-index / tab-filtering invariants.
  */
 
@@ -579,19 +579,12 @@ async function withMockStudioApp({ width = 1069, height = 744, dpr = 2 } = {}, f
 // 1. Compact SVG Icons & Rich Tooltip Metadata Coverage
 // =============================================================================
 
-test('All primary topbar, tool-rail, studio-dock, and extension icon buttons carry SVG icons and rich tooltip metadata', async () => {
+test('Topbar, tool-rail, studio-dock, and extension buttons with hints carry SVG icons and rich tooltip metadata', async () => {
   await withMockStudioApp({ width: 1440, height: 900 }, async ({ doc }) => {
     const iconButtonIds = [
-      'btn-undo',
-      'btn-redo',
-      'btn-size-dec',
-      'btn-size-inc',
       'btn-transform-cancel',
       'btn-transform-apply',
-      'btn-zoom-out',
-      'btn-zoom-in',
       'btn-zoom-fit',
-      'btn-toggle-diagnostics',
       'btn-help',
       'tool-brush',
       'tool-eraser',
@@ -648,15 +641,71 @@ test('All primary topbar, tool-rail, studio-dock, and extension icon buttons car
   });
 });
 
-test('The canvas has no bottom readouts and the toolbar still reflects brush settings', async () => {
-  await withMockStudioApp({ width: 1069, height: 744 }, async ({ app, doc }) => {
-    for (const selector of ['.stage-statusbar', '#canvas-status-chip', '#rail-swatch-widget', '#rail-size-indicator']) {
-      assert.equal(doc.querySelector(selector), null, selector);
+test('Palette ends with a text-only Diagnostics button that toggles the pen panel', async () => {
+  await withMockStudioApp({}, async ({ doc }) => {
+    const button = doc.getElementById('btn-toggle-diagnostics');
+    assert.equal(doc.querySelectorAll('#btn-toggle-diagnostics').length, 1);
+    assert.equal(doc.getElementById('brush-panel').children.at(-1).id, button.id);
+    // The mock HTML parser skips text nodes, so check the visible label in the markup.
+    assert.match(
+      readText(INDEX_HTML_PATH),
+      /<button\b[^>]*\bid="btn-toggle-diagnostics"[^>]*>\s*Diagnostics\s*<\/button>/
+    );
+    assert.equal(button.querySelector('svg'), null);
+
+    button.click();
+    assert.equal(button.getAttribute('aria-expanded'), 'true');
+    button.click();
+    assert.equal(button.getAttribute('aria-expanded'), 'false');
+  });
+});
+
+test('The toolbar keeps the zoom percentage and Fit to Screen without magnifier buttons', async () => {
+  await withMockStudioApp({ width: 1069, height: 744 }, async ({ doc, win }) => {
+    assert.ok(!doc.getElementById('btn-zoom-out'));
+    assert.ok(!doc.getElementById('btn-zoom-in'));
+
+    const zoom = doc.getElementById('btn-zoom-reset');
+    zoom.click();
+    assert.equal(zoom.textContent, '100%');
+    win.dispatchKeyDown({ key: '+' });
+    assert.equal(zoom.textContent, '125%');
+    win.dispatchKeyDown({ key: '-' });
+    assert.equal(zoom.textContent, '100%');
+
+    doc.getElementById('btn-zoom-fit').click();
+    const fitted = zoom.textContent;
+    win.dispatchKeyDown({ key: '1' });
+    assert.equal(zoom.textContent, '100%');
+    win.dispatchKeyDown({ key: '0' });
+    assert.equal(zoom.textContent, fitted);
+  });
+});
+
+test('Brush settings live in the sidebar, with size shortcuts and no duplicate readouts', async () => {
+  await withMockStudioApp({ width: 1069, height: 744 }, async ({ app, doc, win }) => {
+    for (const selector of [
+      '.stage-statusbar', '#canvas-status-chip', '#rail-swatch-widget', '#rail-size-indicator',
+      '#topbar-color-btn', '#topbar-color-swatch', '#topbar-tool-name', '#topbar-size-readout',
+      '#btn-size-dec', '#btn-size-inc', '#topbar-opacity-readout',
+    ]) {
+      assert.ok(!doc.querySelector(selector), selector);
     }
-    app.engine.setBrushColor('#245A80');
-    app.engine.setBrushSize(24);
-    assert.equal(doc.getElementById('topbar-color-swatch').style.backgroundColor, '#245A80');
-    assert.equal(doc.getElementById('topbar-size-readout').textContent, '24px');
+
+    const size = doc.getElementById('input-size');
+    const opacity = doc.getElementById('input-opacity');
+    size.value = '24';
+    size.dispatchEvent({ type: 'input' });
+    opacity.value = '45';
+    opacity.dispatchEvent({ type: 'input' });
+    assert.equal(app.engine.brushSize, 24);
+    assert.equal(app.engine.brushOpacity, 0.45);
+    assert.equal(doc.getElementById('input-opacity-num').value, '45');
+
+    win.dispatchKeyDown({ key: ']' });
+    assert.equal(size.value, '26');
+    win.dispatchKeyDown({ key: '[' });
+    assert.equal(doc.getElementById('input-size-num').value, '24');
   });
 });
 
@@ -711,8 +760,7 @@ test('Object Palette owns brush and fill colors and uses a trailing + swatch but
     assert.equal(swatches()[0].classList.contains('is-selected'), true);
 
     byId('dock-tab-layers').click();
-    byId('topbar-color-btn').click();
-    assert.equal(doc.activeElement, picker);
+    byId('dock-tab-essentials').click();
     assert.equal(app.getStudioTab(), 'essentials');
 
     // 2. Mid-adjustment on Hue slider does NOT add swatches; 1 click on '+' adds unregistered color & moves '+' to end
@@ -801,7 +849,7 @@ test('Object Palette owns brush and fill colors and uses a trailing + swatch but
     assert.equal(app.engine.brushColor, initial[1]);
     assert.equal(swatches()[1].classList.contains('is-selected'), true);
     assert.equal(swatches()[1].getAttribute('aria-pressed'), 'true');
-    assert.equal(byId('topbar-color-swatch').style.backgroundColor, initial[1]);
+    assert.equal(picker.value.toUpperCase(), initial[1]);
 
     // 5. Keyboard (Enter & Space) and Pen interaction + wrapped row at Sidecar width (1069x744 -> 6 items/row)
     // 5a. Keyboard Enter adds an unregistered color on the wrapped 2nd row without losing focus
@@ -913,18 +961,24 @@ test('The toolbar shows only the current layer name, including after edits and r
 // 2. Undo/Redo controls
 // =============================================================================
 
-test('Undo and Redo show arrows without history counts and stay in sync with edits', async () => {
-  await withMockStudioApp({ width: 1069, height: 744 }, async ({ app, doc }) => {
+test('Undo and Redo show arrows without counts or tooltips and stay in sync with edits', async () => {
+  await withMockStudioApp({ width: 1069, height: 744 }, async ({ app, doc, win }) => {
     const undo = doc.getElementById('btn-undo');
     const redo = doc.getElementById('btn-redo');
     function checkButtons(canUndo, canRedo) {
       assert.equal(undo.disabled, !canUndo);
       assert.equal(redo.disabled, !canRedo);
-      for (const [button, title] of [[undo, 'Undo'], [redo, 'Redo']]) {
+      for (const [button, label] of [[undo, 'Undo (⌘Z)'], [redo, 'Redo (⇧⌘Z)']]) {
         assert.ok(button.querySelector('svg'));
         assert.equal(button.querySelector('.icon-count-badge'), null);
         assert.equal(button.textContent.trim(), '');
-        assert.equal(button.getAttribute('data-tooltip-title'), title);
+        assert.equal(button.getAttribute('aria-label'), label);
+        for (const attr of ['title', 'data-tooltip-title', 'data-tooltip-desc', 'data-tooltip-disabled-desc', 'data-tooltip-shortcut']) {
+          assert.equal(button.getAttribute(attr), null);
+        }
+        button.dispatchEvent({ type: 'pointerover', target: button, bubbles: true });
+        if (!button.disabled) button.focus();
+        assert.equal(app.tooltip.isVisible(), false);
       }
     }
 
@@ -934,9 +988,9 @@ test('Undo and Redo show arrows without history counts and stay in sync with edi
     checkButtons(true, false);
     undo.click();
     checkButtons(true, true);
-    undo.click();
+    win.dispatchKeyDown({ key: 'z', metaKey: true });
     checkButtons(false, true);
-    redo.click();
+    win.dispatchKeyDown({ key: 'Z', metaKey: true, shiftKey: true });
     checkButtons(true, true);
     redo.click();
     checkButtons(true, false);
@@ -983,11 +1037,11 @@ test('Hovering and focusing icons displays #ui-tooltip with title, desc, shortcu
     assert.ok(clampedLeft >= 8 && clampedLeft + 220 <= 768 - 8, `Tooltip left (${clampedLeft}) clamped inside 768px viewport`);
     assert.ok(clampedTop >= 8 && clampedTop + 56 <= 600 - 8, `Tooltip top (${clampedTop}) clamped inside 600px viewport`);
 
-    // 3. Hovering a DISABLED icon button (#btn-undo) via pointermove on its parent still explains the icon + disabled reason!
-    const btnUndo = doc.getElementById('btn-undo');
-    assert.equal(btnUndo.disabled, true);
-    btnUndo._rect = { left: 260, top: 6, width: 28, height: 28, right: 288, bottom: 34 };
-    const actionsGroup = btnUndo.parentNode;
+    // 3. Disabled Stop Generation still explains why it is unavailable on parent pointermove.
+    const stop = doc.getElementById('editor-btn-topbar-stop');
+    assert.equal(stop.disabled, true);
+    stop._rect = { left: 260, top: 6, width: 28, height: 28, right: 288, bottom: 34 };
+    const actionsGroup = stop.parentNode;
     actionsGroup.dispatchEvent({
       type: 'pointermove',
       target: actionsGroup,
@@ -996,9 +1050,9 @@ test('Hovering and focusing icons displays #ui-tooltip with title, desc, shortcu
       bubbles: true,
     });
     assert.equal(app.tooltip.isVisible(), true);
-    assert.equal(tipTitle.textContent, 'Undo');
-    assert.equal(tipShortcut.textContent, '⌘Z');
-    assert.match(tipDesc.textContent, /No undo history/i);
+    assert.equal(tipTitle.textContent, 'Stop Generation');
+    assert.equal(tipShortcut.classList.contains('is-hidden'), true);
+    assert.match(tipDesc.textContent, /No active generation jobs/i);
 
     // 4. Escape hides tooltip cleanly
     win.dispatchKeyDown({ key: 'Escape' });
@@ -1056,8 +1110,6 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
     const dockAll = doc.getElementById('dock-tab-all');
     const dockLayersBadge = doc.getElementById('dock-layers-badge');
     const topbarStatus = doc.getElementById('editor-topbar-status');
-    const topbarToolName = doc.getElementById('topbar-tool-name');
-    const topbarSwatch = doc.getElementById('topbar-color-swatch');
 
     // All Panels dock tab is removed; the 5 focused studio tabs exist in exact order
     assert.equal(dockAll, null, '#dock-tab-all must be removed from the studio dock');
@@ -1120,35 +1172,13 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
     assert.equal(dockLayersBadge.textContent, '2');
     assert.equal(dockLayersBadge.classList.contains('is-hidden'), false);
 
-    // Activating Rect Marquee (M), Lasso (L), and Paint Bucket (G) syncs topbar contextual tool indicator
-    win.dispatchKeyDown({ key: 'm' });
-    assert.equal(app.lassoTool.isActive(), true);
-    assert.equal(topbarToolName.textContent, 'Rect');
-    assert.equal(topbarSwatch.classList.contains('is-rect'), true);
-    assert.equal(topbarSwatch.classList.contains('is-lasso'), false);
-
-    win.dispatchKeyDown({ key: 'l' });
-    assert.equal(app.lassoTool.isActive(), true);
-    assert.equal(topbarToolName.textContent, 'Lasso');
-    assert.equal(topbarSwatch.classList.contains('is-lasso'), true);
-    assert.equal(topbarSwatch.classList.contains('is-rect'), false);
-
-    win.dispatchKeyDown({ key: 'g' });
-    assert.equal(app.lassoTool.isActive(), false);
-    assert.equal(topbarToolName.textContent, 'Fill');
-    assert.equal(topbarSwatch.classList.contains('is-lasso'), false);
-    assert.equal(topbarSwatch.classList.contains('is-rect'), false);
-
-    win.dispatchKeyDown({ key: 'v' });
-    assert.equal(app.lassoTool.isActive(), false);
-    assert.equal(topbarToolName.textContent, 'Move');
-    assert.equal(topbarSwatch.classList.contains('is-move'), true);
-
-    win.dispatchKeyDown({ key: 'b' });
-    assert.equal(app.lassoTool.isActive(), false);
-    assert.equal(topbarToolName.textContent, 'Brush');
-    assert.equal(topbarSwatch.classList.contains('is-lasso'), false);
-    assert.equal(topbarSwatch.classList.contains('is-move'), false);
+    // Only the active tool is highlighted on the rail, including selection tools.
+    for (const [key, tool] of [['m', 'rect-select'], ['l', 'lasso'], ['g', 'fill'], ['v', 'move'], ['b', 'brush']]) {
+      win.dispatchKeyDown({ key });
+      assert.equal(app.lassoTool.isActive(), key === 'm' || key === 'l');
+      const active = doc.querySelectorAll('.tool-btn').filter((btn) => btn.classList.contains('is-active'));
+      assert.deepEqual(active.map((btn) => btn.id), [`tool-${tool}`]);
+    }
   });
 });
 
