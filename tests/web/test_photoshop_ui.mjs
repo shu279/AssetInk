@@ -634,11 +634,33 @@ test('All primary topbar, tool-rail, studio-dock, and extension icon buttons car
     }
 
     // Also verify status pill and zoom-reset have rich tooltip metadata
-    for (const id of ['layer-badge', 'btn-zoom-reset', 'editor-topbar-status', 'rail-swatch-btn']) {
+    for (const id of ['btn-zoom-reset', 'editor-topbar-status', 'rail-swatch-btn']) {
       const el = doc.getElementById(id);
       assert.ok(el, `Missing control #${id}`);
       assert.ok((el.getAttribute('data-tooltip-title') || '').trim().length > 0, `#${id} needs data-tooltip-title`);
       assert.ok((el.getAttribute('data-tooltip-desc') || '').trim().length > 0, `#${id} needs data-tooltip-desc`);
+    }
+  });
+});
+
+test('The toolbar shows only the current layer name, including after edits and renames', async () => {
+  await withMockStudioApp({ width: 1069, height: 744 }, async ({ app, doc }) => {
+    const badge = doc.getElementById('layer-badge');
+    const first = app.layerStore.activeLayerId;
+    assert.equal(badge.textContent, 'Layer 1');
+    for (let i = 0; i < 7; i++) app.layerStore.incrementEditRevision(first);
+    assert.equal(app.layerStore.getLayer(first).editRevision, 7);
+    assert.equal(badge.textContent, 'Layer 1');
+    app.engine.addLayer();
+    assert.equal(badge.textContent, 'Layer 2');
+    const second = app.layerStore.activeLayerId;
+    app.engine.renameLayer(second, 'Glass');
+    app.engine.setLayerVisible(second, false);
+    assert.equal(badge.textContent, 'Glass');
+    app.engine.setActiveLayer(first);
+    assert.equal(badge.textContent, 'Layer 1');
+    for (const attr of ['title', 'data-tooltip-title', 'data-tooltip-desc']) {
+      assert.equal(badge.getAttribute(attr), null);
     }
   });
 });
