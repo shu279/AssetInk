@@ -118,6 +118,7 @@ MODEL_CANDIDATES: tuple[dict[str, Any], ...] = (
         "pipeline_family": "sdxl",
         "model_id": "stabilityai/stable-diffusion-xl-base-1.0",
         "model_revision": SDXL_VERIFIED_REVISION,
+        "variant": "fp16",
         "license": "CreativeML Open RAIL++-M",
         "commercial_use": "permitted_with_rail_terms",
         "gated_access": False,
@@ -157,6 +158,7 @@ MODEL_CANDIDATES: tuple[dict[str, Any], ...] = (
         "pipeline_family": "sdxl",
         "model_id": "stabilityai/stable-diffusion-xl-base-1.0",
         "model_revision": SDXL_VERIFIED_REVISION,
+        "variant": "fp16",
         "license": "CreativeML Open RAIL++-M",
         "commercial_use": "permitted_with_rail_terms",
         "gated_access": False,
@@ -195,6 +197,7 @@ MODEL_CANDIDATES: tuple[dict[str, Any], ...] = (
         "pipeline_family": "sdxl",
         "model_id": "cagliostrolab/animagine-xl-4.0",
         "model_revision": None,
+        "variant": None,
         "license": "CreativeML Open RAIL++-M",
         "commercial_use": "permitted_with_rail_terms",
         "gated_access": False,
@@ -233,6 +236,7 @@ MODEL_CANDIDATES: tuple[dict[str, Any], ...] = (
         "pipeline_family": "sdxl",
         "model_id": "OnomaAIResearch/Illustrious-xl-early-release-v0",
         "model_revision": None,
+        "variant": None,
         "license": "Fair AI Public License 1.0-SD",
         "commercial_use": "permitted_with_faipl_terms",
         "gated_access": False,
@@ -271,6 +275,7 @@ MODEL_CANDIDATES: tuple[dict[str, Any], ...] = (
         "pipeline_family": "sdxl",
         "model_id": "KBlueLeaf/Kohaku-XL-Zeta",
         "model_revision": None,
+        "variant": None,
         "license": "Fair AI Public License 1.0-SD",
         "commercial_use": "permitted_with_faipl_terms",
         "gated_access": False,
@@ -1693,6 +1698,9 @@ class DiffusersMaterialModelBackend:
         self._pipe: Any | None = None
         self._loaded_candidate_id: str | None = None
         self._torch_dtype: Any | None = None
+        self._lcm_lora_loaded: bool = False
+        self._full_vae: Any | None = None
+        self._tiny_vae: Any | None = None
 
     def _import_deps(self) -> tuple[Any, Any, Any]:
         torch_mod = self._torch
@@ -1786,13 +1794,22 @@ class DiffusersMaterialModelBackend:
         }
         if candidate.get("model_revision"):
             kwargs["revision"] = candidate["model_revision"]
+        if candidate.get("variant"):
+            kwargs["variant"] = candidate["variant"]
         if candidate["pipeline_family"] == "sdxl":
-            kwargs["variant"] = "fp16"
             kwargs["use_safetensors"] = True
 
         t0 = time.perf_counter()
         try:
-            pipe = pipe_cls.from_pretrained(candidate["model_id"], **kwargs)
+            try:
+                pipe = pipe_cls.from_pretrained(candidate["model_id"], **kwargs)
+            except (ValueError, OSError) as var_exc:
+                if "variant" in kwargs and "variant" in str(var_exc).lower():
+                    fallback_kwargs = dict(kwargs)
+                    fallback_kwargs.pop("variant", None)
+                    pipe = pipe_cls.from_pretrained(candidate["model_id"], **fallback_kwargs)
+                else:
+                    raise
             pipe = pipe.to(device=self._device, dtype=torch_dtype)
         except Exception as exc:
             if "OutOfMemoryError" in type(exc).__name__ or "out of memory" in str(exc).lower():
@@ -1853,13 +1870,33 @@ class DiffusersMaterialModelBackend:
 
         want_lora = bool(defaults.get("use_lcm_lora", False))
         if want_lora and hasattr(self._pipe, "load_lora_weights"):
-            if not getattr(self, "_lcm_lora_loaded", False):
+            if not self._lcm_lora_loaded:
                 self._pipe.load_lora_weights(DEFAULT_LCM_LORA_REPO, adapter_name="lcm")
                 self._lcm_lora_loaded = True
             if hasattr(self._pipe, "enable_lora"):
                 self._pipe.enable_lora()
-        elif not want_lora and getattr(self, "_lcm_lora_loaded", False) and hasattr(self._pipe, "disable_lora"):
+        elif not want_lora and self._lcm_lora_loaded and hasattr(self._pipe, "disable_lora"):
             self._pipe.disable_lora()
+
+        want_tiny_vae = bool(defaults.get("use_tiny_vae", False))
+        if hasattr(self._pipe, "vae"):
+            if want_tiny_vae:
+                if self._full_vae is None:
+                    self._full_vae = self._pipe.vae
+                tiny_cls = getattr(diffusers_mod, "AutoencoderTiny", None)
+                if self._tiny_vae is None and tiny_cls is not None:
+                    tiny = tiny_cls.from_pretrained(
+                        DEFAULT_TINY_VAE_REPO,
+                        torch_dtype=self._torch_dtype,
+                        local_files_only=self._local_files_only,
+                    )
+                    if hasattr(tiny, "to"):
+                        tiny = tiny.to(device=self._device, dtype=self._torch_dtype)
+                    self._tiny_vae = tiny
+                if self._tiny_vae is not None:
+                    self._pipe.vae = self._tiny_vae
+            elif self._full_vae is not None:
+                self._pipe.vae = self._full_vae
 
     def _run_single_pass_rgb(
         self,
@@ -2038,6 +2075,8 @@ class DiffusersMaterialModelBackend:
             self._pipe = None
             self._loaded_candidate_id = None
             self._lcm_lora_loaded = False
+            self._full_vae = None
+            self._tiny_vae = None
             gc.collect()
             if self._torch is not None and getattr(self._torch, "cuda", None) is not None:
                 if self._torch.cuda.is_available():
@@ -2475,8 +2514,18 @@ def _render_summary_md(manifest: dict[str, Any]) -> str:
     for cid, rec in manifest["candidates"].items():
         meta = rec["model_metadata"]
         bid = rec["blind_id"]
+        if rec.get("status") != "ok":
+            err = rec.get("error") or {}
+            err_code = err.get("error_code", "FAILED")
+            lines.append(
+                f"| `{cid}` | `{bid}` | {meta['license']} | {meta['min_vram_gb']:.1f} | "
+                f"{rec['cold_model_load_ms']:.2f} | {rec['first_inference_ms']:.2f} | "
+                f"FAILED (`{err_code}`) | FAILED (`{err_code}`) | "
+                f"{_fmt_opt(rec.get('peak_vram_allocated_mib'))} |"
+            )
+            continue
         primary_track = manifest["config"]["tracks"][0]
-        t_rec = rec["tracks"].get(primary_track, {})
+        t_rec = rec.get("tracks", {}).get(primary_track, {})
         prev_stats = t_rec.get("modes", {}).get("preview", {}).get("warm_latency_stats")
         fin_stats = t_rec.get("modes", {}).get("finish", {}).get("warm_latency_stats")
         prev_str = (
@@ -2508,15 +2557,34 @@ def _render_summary_md(manifest: dict[str, Any]) -> str:
         )
         lines.append("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
         for cid, rec in manifest["candidates"].items():
-            t_rec = rec["tracks"][track]
-            if t_rec["status"] != "ok":
+            if rec.get("status") != "ok":
+                err = rec.get("error") or {}
+                err_code = err.get("error_code", "FAILED")
+                err_msg = str(err.get("message", "")).replace("|", "/")[:120]
+                lines.append(
+                    f"| `{cid}` | all | `failed` (`{err_code}`: {err_msg}) | "
+                    f"— | — | — | — | — | — |"
+                )
+                continue
+            t_rec = rec.get("tracks", {}).get(track)
+            if t_rec is None:
+                lines.append(
+                    f"| `{cid}` | all | `not_run` | — | — | — | — | — | — |"
+                )
+                continue
+            if t_rec.get("status") != "ok":
                 lines.append(
                     f"| `{cid}` | all | `{t_rec['status']}` ({t_rec.get('skip_reason', '')}) | "
                     f"— | — | — | — | — | — |"
                 )
                 continue
             for mode in manifest["config"]["modes"]:
-                m_rec = t_rec["modes"][mode]
+                m_rec = t_rec.get("modes", {}).get(mode)
+                if m_rec is None:
+                    lines.append(
+                        f"| `{cid}` | `{mode}` | `not_run` | — | — | — | — | — | — |"
+                    )
+                    continue
                 agg = m_rec["aggregate_metrics"]
                 bleed = m_rec.get("cross_material_bleed")
                 bleed_val = (
@@ -2935,6 +3003,27 @@ def run_material_model_comparison(
                     "skip_reason": None,
                     "modes": modes_out,
                 }
+        except BaselineError as exc:
+            if not cfg.continue_on_error:
+                raise
+            had_failures = True
+            candidates_results[cid] = {
+                "candidate_id": cid,
+                "blind_id": blind_id,
+                "status": "failed",
+                "error": exc.to_dict(),
+                "model_metadata": {
+                    **spec,
+                    "resolved_revision": load_info.resolved_revision,
+                    "pipeline_class": load_info.pipeline_class,
+                },
+                "cold_model_load_ms": load_info.cold_model_load_ms,
+                "first_inference_ms": first_inference_ms if first_inference_ms is not None else 0.0,
+                "peak_vram_allocated_mib": cand_peak_alloc,
+                "peak_vram_reserved_mib": cand_peak_res,
+                "tracks": tracks_out,
+            }
+            continue
         finally:
             backend.unload_candidate()
 
@@ -2976,7 +3065,7 @@ def run_material_model_comparison(
                 ("INPUT", [(lbl, suite.get_case(case_k).image) for case_k, lbl in active_cols])
             ]
             for bid in blind_key["blind_ids"]:
-                if bid not in by_blind:
+                if bid not in by_blind or any(case_k not in by_blind[bid] for case_k, _ in active_cols):
                     continue
                 row_label = bid.replace("_", " ").upper()
                 rows.append(

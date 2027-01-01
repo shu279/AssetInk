@@ -17,6 +17,7 @@ import unittest
 
 from experiments.compare_material_models import (
     CONTRAST_PAIRS,
+    CpuSyntheticModelBackend,
     DEFAULT_SEEDS,
     DEFAULT_TRACKS,
     DiffusersMaterialModelBackend,
@@ -34,10 +35,12 @@ from experiments.compare_material_models import (
 )
 from experiments.png_utils import RgbaImage, read_png_file
 from experiments.sdxl_baseline import (
+    CudaOomError,
     EXIT_ENV_POLICY_ERROR,
     EXIT_OK,
     EXIT_VALIDATION_ERROR,
     EnvironmentPolicyError,
+    InferenceRuntimeError,
 )
 
 
@@ -559,6 +562,222 @@ class TestEndToEndCliAndBackends(unittest.TestCase):
         self.assertIsNone(manifest["disclaimer"])
         self.assertEqual(manifest["candidates"]["sdxl_baseline"]["peak_vram_allocated_mib"], 9216.0)
         self.assertEqual(manifest["candidates"]["sdxl_baseline"]["peak_vram_reserved_mib"], 11264.0)
+
+    def test_continue_on_error_handles_load_failure_and_mid_run_oom_in_summary(self) -> None:
+        class _PartialFailBackend(CpuSyntheticModelBackend):
+            def __init__(self) -> None:
+                super().__init__(mode_name="dry_run")
+                self._oom_calls = 0
+
+            def load_candidate(self, candidate: dict) -> object:
+                if candidate["candidate_id"] == "sd35_medium":
+                    raise InferenceRuntimeError(
+                        "401 Gated repo access required",
+                        stage="load_candidate",
+                    )
+                return super().load_candidate(candidate)
+
+            def generate_case(self, candidate: dict, case, **kwargs):
+                if candidate["candidate_id"] == "flux2_dev":
+                    self._oom_calls += 1
+                    if self._oom_calls >= 2:  # fail midway through inference after warmup
+                        raise CudaOomError(
+                            "CUDA out of memory during flux2_dev inference",
+                            stage="generate_case",
+                        )
+                return super().generate_case(candidate, case, **kwargs)
+
+        cfg = ModelComparisonConfig(
+            output_dir=self.tmp_dir / "partial_runs",
+            run_id="i78-partial",
+            candidates=("sd35_medium", "flux2_dev", "sdxl_baseline"),
+            tracks=("jp_only", "en_equivalent"),
+            modes=("preview", "finish"),
+            layouts=("single",),
+            seeds=(42,),
+            size=64,
+            backend="dry-run",
+            continue_on_error=True,
+            save_contact_sheets=True,
+        )
+        code, manifest, mpath = run_material_model_comparison(
+            cfg,
+            backend_override=_PartialFailBackend(),
+        )
+        self.assertEqual(code, EXIT_OK)
+        self.assertEqual(manifest["status"], "partial")
+        assert mpath is not None and mpath.is_file()
+
+        self.assertEqual(manifest["candidates"]["sd35_medium"]["status"], "failed")
+        self.assertEqual(
+            manifest["candidates"]["sd35_medium"]["error"]["error_code"],
+            "INFERENCE_RUNTIME_ERROR",
+        )
+        self.assertEqual(manifest["candidates"]["flux2_dev"]["status"], "failed")
+        self.assertEqual(
+            manifest["candidates"]["flux2_dev"]["error"]["error_code"],
+            "CUDA_OUT_OF_MEMORY",
+        )
+        self.assertEqual(manifest["candidates"]["sdxl_baseline"]["status"], "ok")
+
+        summary_path = Path(manifest["artifacts"]["summary_md"])
+        self.assertTrue(summary_path.is_file())
+        summary_text = summary_path.read_text(encoding="utf-8")
+        self.assertIn("INFERENCE_RUNTIME_ERROR", summary_text)
+        self.assertIn("CUDA_OUT_OF_MEMORY", summary_text)
+        self.assertIn("`sdxl_baseline`", summary_text)
+
+    def test_sdxl_derivative_loads_without_fp16_variant_and_tiny_vae_toggles_per_mode(self) -> None:
+        recorded_calls: list[tuple[str, dict]] = []
+        tiny_vae_sentinel = object()
+        full_vae_sentinel = object()
+
+        class _FakeEvent:
+            def __init__(self, enable_timing: bool = True) -> None:
+                pass
+
+            def record(self) -> None:
+                pass
+
+            def elapsed_time(self, other: _FakeEvent) -> float:
+                return 25.0
+
+        class _FakeGenerator:
+            def __init__(self, device: str = "cuda") -> None:
+                pass
+
+            def manual_seed(self, seed: int) -> _FakeGenerator:
+                return self
+
+        fake_cuda = types.SimpleNamespace(
+            is_available=lambda: True,
+            get_device_name=lambda idx: "NVIDIA A100-SXM4-40GB",
+            reset_peak_memory_stats=lambda idx: None,
+            Event=_FakeEvent,
+            synchronize=lambda idx: None,
+            max_memory_allocated=lambda idx: 8 * 1024 * 1024 * 1024,
+            max_memory_reserved=lambda idx: 9 * 1024 * 1024 * 1024,
+            empty_cache=lambda: None,
+        )
+        fake_torch = types.SimpleNamespace(
+            cuda=fake_cuda,
+            bfloat16="bf16_dtype",
+            float16="fp16_dtype",
+            float32="fp32_dtype",
+            Generator=_FakeGenerator,
+            inference_mode=lambda: nullcontext(),
+        )
+
+        class _FakePilImg:
+            def __init__(self, size: tuple[int, int], raw: bytes) -> None:
+                self.size = size
+                self._raw = raw
+
+            def convert(self, mode: str) -> _FakePilImg:
+                return self
+
+            def resize(self, size: tuple[int, int]) -> _FakePilImg:
+                return self
+
+            def tobytes(self) -> bytes:
+                return self._raw
+
+        fake_pil = types.SimpleNamespace(frombytes=lambda mode, size, data: _FakePilImg(size, data))
+        observed_vaes: list[tuple[str, object]] = []
+
+        class _FakeSdxlPipe:
+            _commit_hash = SDXL_VERIFIED_REVISION
+
+            def __init__(self, model_id: str) -> None:
+                self.model_id = model_id
+                self.vae = full_vae_sentinel
+                self.scheduler = types.SimpleNamespace(config={"num_train_timesteps": 1000})
+
+            @classmethod
+            def from_pretrained(cls, model_id: str, **kwargs):
+                recorded_calls.append((model_id, dict(kwargs)))
+                if "animagine" in model_id and "variant" in kwargs:
+                    raise ValueError("No fp16 variant files found in animagine repo")
+                return cls(model_id)
+
+            def to(self, **kwargs):
+                return self
+
+            def __call__(self, **kwargs):
+                observed_vaes.append((self.model_id, self.vae))
+                return types.SimpleNamespace(images=[kwargs["image"]])
+
+        class _FakeTinyVae:
+            @classmethod
+            def from_pretrained(cls, repo_id: str, **kwargs):
+                return tiny_vae_sentinel
+
+        fake_diffusers = types.SimpleNamespace(
+            StableDiffusionXLImg2ImgPipeline=_FakeSdxlPipe,
+            AutoPipelineForImage2Image=_FakeSdxlPipe,
+            AutoencoderTiny=_FakeTinyVae,
+            LCMScheduler=types.SimpleNamespace(from_config=lambda cfg: types.SimpleNamespace(config=cfg)),
+            DPMSolverMultistepScheduler=types.SimpleNamespace(
+                from_config=lambda cfg: types.SimpleNamespace(config=cfg)
+            ),
+            EulerAncestralDiscreteScheduler=types.SimpleNamespace(
+                from_config=lambda cfg: types.SimpleNamespace(config=cfg)
+            ),
+            EulerDiscreteScheduler=types.SimpleNamespace(
+                from_config=lambda cfg: types.SimpleNamespace(config=cfg)
+            ),
+        )
+
+        backend = DiffusersMaterialModelBackend(
+            device="cuda",
+            dtype="bf16",
+            torch_module=fake_torch,
+            diffusers_module=fake_diffusers,
+            pil_image_module=fake_pil,
+        )
+        suite = build_material_benchmark_suite(size=64, layouts=("single",))
+        case = suite.cases[0]
+
+        # 1. Community SDXL derivative (animagine_xl_4) loads cleanly WITHOUT variant="fp16"
+        backend.load_candidate(MODEL_CANDIDATES_BY_ID["animagine_xl_4"])
+        self.assertNotIn("variant", recorded_calls[-1][1])
+        backend.unload_candidate()
+
+        # 2. sdxl_baseline loads WITH variant="fp16", swaps to TAESDXL in preview, restores full VAE in finish
+        backend.load_candidate(MODEL_CANDIDATES_BY_ID["sdxl_baseline"])
+        self.assertEqual(recorded_calls[-1][1].get("variant"), "fp16")
+        backend.generate_case(
+            MODEL_CANDIDATES_BY_ID["sdxl_baseline"],
+            case,
+            track="jp_only",
+            mode="preview",
+            seed=42,
+            reference_image=None,
+        )
+        self.assertIs(observed_vaes[-1][1], tiny_vae_sentinel)
+        backend.generate_case(
+            MODEL_CANDIDATES_BY_ID["sdxl_baseline"],
+            case,
+            track="jp_only",
+            mode="finish",
+            seed=42,
+            reference_image=None,
+        )
+        self.assertIs(observed_vaes[-1][1], full_vae_sentinel)
+        backend.unload_candidate()
+
+        # 3. sdxl_tuned keeps full VAE in preview too (use_tiny_vae=False)
+        backend.load_candidate(MODEL_CANDIDATES_BY_ID["sdxl_tuned"])
+        backend.generate_case(
+            MODEL_CANDIDATES_BY_ID["sdxl_tuned"],
+            case,
+            track="jp_only",
+            mode="preview",
+            seed=42,
+            reference_image=None,
+        )
+        self.assertIs(observed_vaes[-1][1], full_vae_sentinel)
+        backend.unload_candidate()
 
 
 if __name__ == "__main__":
