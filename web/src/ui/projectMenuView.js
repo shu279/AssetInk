@@ -130,8 +130,6 @@ export function describeSaveStatus(state) {
       status: SAVE_STATUSES.SAVING,
       cls: 'is-saving',
       text: 'Saving...',
-      tooltipTitle: 'Auto-Saving',
-      tooltipDesc: 'Saving your latest confirmed edits to the browser project library',
       showRecovery: false,
       errorMessage: '',
     };
@@ -141,8 +139,6 @@ export function describeSaveStatus(state) {
       status: SAVE_STATUSES.FAILED,
       cls: 'is-failed',
       text: 'Save failed',
-      tooltipTitle: 'Save Failed',
-      tooltipDesc: `${errorMsg} Retry or export a .assetink.json backup.`,
       showRecovery: true,
       errorMessage: errorMsg,
     };
@@ -152,8 +148,6 @@ export function describeSaveStatus(state) {
       status: SAVE_STATUSES.SAVED,
       cls: 'is-saved',
       text: 'Saved',
-      tooltipTitle: 'Saved',
-      tooltipDesc: 'Latest confirmed edits are saved in the browser project library',
       showRecovery: false,
       errorMessage: '',
     };
@@ -163,8 +157,6 @@ export function describeSaveStatus(state) {
       status: SAVE_STATUSES.IDLE,
       cls: 'is-unsaved',
       text: 'Unsaved',
-      tooltipTitle: 'Unsaved Edits',
-      tooltipDesc: 'Pending automatic save to the browser project library',
       showRecovery: false,
       errorMessage: '',
     };
@@ -173,8 +165,6 @@ export function describeSaveStatus(state) {
     status: SAVE_STATUSES.IDLE,
     cls: 'is-idle',
     text: 'Saved',
-    tooltipTitle: 'Auto-Save Ready',
-    tooltipDesc: 'Edits save automatically to the browser project library',
     showRecovery: false,
     errorMessage: '',
   };
@@ -459,7 +449,7 @@ export function mountProjectMenuView({
   });
   setTooltipAttrs(btnMenuGpuStop, {
     title: 'Stop GPU',
-    desc: 'Disconnect and stop the active shared GPU session immediately',
+    desc: 'Disconnects all projects.',
     disabledDesc: 'GPU session is already stopped',
     placement: 'bottom',
   });
@@ -469,11 +459,6 @@ export function mountProjectMenuView({
     className: 'btn btn-xs btn-subtle',
     text: 'Server',
     attrs: { type: 'button' },
-  });
-  setTooltipAttrs(btnMenuServerTab, {
-    title: 'Server Settings',
-    desc: 'Open the Editor Server tab without starting a paid GPU automatically',
-    placement: 'bottom',
   });
 
   gpuBar.appendChild(gpuPill);
@@ -488,11 +473,6 @@ export function mountProjectMenuView({
     className: 'btn',
     text: 'Return to Editor',
     attrs: { type: 'button' },
-  });
-  setTooltipAttrs(btnReturnEditor, {
-    title: 'Return to Editor',
-    desc: 'Resume editing the active project without reloading or disconnecting GPU',
-    placement: 'bottom',
   });
 
   const inputImportFile = createEl(doc, 'input', {
@@ -511,22 +491,12 @@ export function mountProjectMenuView({
     text: 'Import .assetink.json',
     attrs: { type: 'button' },
   });
-  setTooltipAttrs(btnImport, {
-    title: 'Import Project File',
-    desc: 'Add an exported .assetink.json file into the browser project library',
-    placement: 'bottom',
-  });
 
   const btnExportBackup = createEl(doc, 'button', {
     id: 'btn-menu-export-backup',
     className: 'btn btn-subtle',
     text: 'Export Backup',
-    attrs: { type: 'button' },
-  });
-  setTooltipAttrs(btnExportBackup, {
-    title: 'Export Backup',
-    desc: 'Download the live active project as an offline .assetink.json file',
-    placement: 'bottom',
+    attrs: { type: 'button', 'data-tooltip-title': 'Download .assetink.json' },
   });
 
   const btnNewProject = createEl(doc, 'button', {
@@ -534,11 +504,6 @@ export function mountProjectMenuView({
     className: 'btn btn-primary',
     text: 'New Project',
     attrs: { type: 'button' },
-  });
-  setTooltipAttrs(btnNewProject, {
-    title: 'New Project',
-    desc: 'Create a new transparent canvas project in the browser library',
-    placement: 'bottom',
   });
 
   actionsWrap.appendChild(btnReturnEditor);
@@ -566,7 +531,7 @@ export function mountProjectMenuView({
   const menuActiveLabel = createEl(doc, 'span', {
     id: 'menu-active-project-label',
     className: 'menu-active-project-label',
-    text: 'Active: Untitled Project',
+    text: 'Untitled Project',
   });
   const menuSavePill = createEl(doc, 'span', {
     id: 'menu-save-pill',
@@ -956,17 +921,11 @@ export function mountProjectMenuView({
     menuSaveBar.classList.toggle('is-hidden', !hasSession);
     menuSaveBar.className = `menu-save-bar ${desc.cls}${hasSession ? '' : ' is-hidden'}`;
 
-    const activeName = (effectiveState && effectiveState.activeProjectName) || 'Untitled Project';
-    menuActiveLabel.textContent = `Active: ${activeName}`;
+    menuActiveLabel.textContent = effectiveState?.activeProjectName || 'Untitled Project';
 
     menuSavePill.className = `save-status-pill ${desc.cls}`;
     menuSavePill.setAttribute('data-save-status', desc.status);
     menuSaveText.textContent = desc.text;
-    setTooltipAttrs(menuSavePill, {
-      title: desc.tooltipTitle,
-      desc: desc.tooltipDesc,
-      placement: 'bottom',
-    });
 
     menuSaveErrorDetail.textContent = desc.errorMessage;
     menuSaveErrorDetail.classList.toggle('is-hidden', !desc.showRecovery);
