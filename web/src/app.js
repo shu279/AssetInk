@@ -86,7 +86,6 @@ export function createAssetInkApp(root = document, options = {}) {
 
   const btnUndo = root.getElementById('btn-undo');
   const btnRedo = root.getElementById('btn-redo');
-  const btnClear = root.getElementById('btn-clear');
 
   const topbarColorBtn = root.getElementById('topbar-color-btn');
   const topbarColorSwatch = root.getElementById('topbar-color-swatch');
@@ -318,7 +317,6 @@ export function createAssetInkApp(root = document, options = {}) {
 
   btnUndo.addEventListener('click', () => engine.undo());
   btnRedo.addEventListener('click', () => engine.redo());
-  btnClear.addEventListener('click', () => engine.clearActiveLayer());
 
   if (btnSizeDec) {
     btnSizeDec.addEventListener('click', () => engine.setBrushSize(engine.brushSize - 2));
