@@ -1387,6 +1387,7 @@ export function createPalettePanel(
   function syncBrushControls() {
     // Older projects can restore a brush opacity override after the palette.
     opacity.sync(engine.brushOpacity * 100);
+    matSwatches.style.setProperty?.('--swatch-opacity', String(engine.brushOpacity));
     size.sync(engine.brushSize);
     const dotPx = clamp(engine.brushSize, 4, 24);
     sizeDot.style.width = sizeDot.style.height = `${dotPx}px`;

@@ -1147,8 +1147,11 @@ function camelToKebab(str) {
 
 function createStyleObject() {
   const bag = {};
+  const key = (name) => name.startsWith('--') ? name : kebabToCamel(name);
   return new Proxy(bag, {
     get(target, prop) {
+      if (prop === 'setProperty') return (name, value) => { target[key(name)] = String(value); };
+      if (prop === 'getPropertyValue') return (name) => target[key(name)] ?? '';
       if (prop === 'cssText') {
         return Object.entries(target)
           .map(([k, v]) => `${camelToKebab(k)}:${v}`)

@@ -152,7 +152,10 @@ class MockElement {
     }
     this.children = [];
     this.parentNode = null;
-    this.style = {};
+    this.style = {
+      setProperty(name, value) { this[name] = String(value); },
+      getPropertyValue(name) { return this[name] ?? ''; },
+    };
     this.dataset = {};
     this._listeners = new Map();
     this.classList = createMockClassList(this);
@@ -723,8 +726,19 @@ test('Object remembers opacity per object and shares brush size across objects a
     const sizeNum = doc.getElementById('input-size-num');
     const opacity = doc.getElementById('input-material-opacity');
     const opacityNum = doc.getElementById('input-material-opacity-num');
+    const swatches = doc.getElementById('material-swatches');
+    const wood = [...app.paletteStore.getMaterial('mat_wood').paletteColors];
+    const metal = [...app.paletteStore.getMaterial('mat_metal').paletteColors];
+    function checkSwatches(alpha, colors) {
+      assert.equal(swatches.style.getPropertyValue('--swatch-opacity'), String(alpha));
+      assert.deepEqual(app.paletteStore.getActiveMaterial().paletteColors, colors);
+      const buttons = swatches.querySelectorAll('.material-swatch-btn');
+      assert.deepEqual(buttons.map((btn) => btn.style.backgroundColor), colors);
+    }
+    checkSwatches(1, wood);
     // Older projects can restore a separate brush opacity after the palette.
     app.engine.setBrushOpacity(0.75);
+    checkSwatches(0.75, wood);
     assert.equal(opacity.value, '75');
     assert.equal(opacityNum.value, '75');
     assert.equal(app.paletteStore.getActiveMaterial().opacity, 1);
@@ -732,6 +746,7 @@ test('Object remembers opacity per object and shares brush size across objects a
     size.dispatchEvent({ type: 'input' });
     opacity.value = '45';
     opacity.dispatchEvent({ type: 'input' });
+    checkSwatches(0.45, wood);
     assert.equal(app.engine.brushSize, 24);
     assert.equal(sizeNum.value, '24');
     assert.equal(app.engine.brushOpacity, 0.45);
@@ -739,12 +754,14 @@ test('Object remembers opacity per object and shares brush size across objects a
     assert.equal(app.paletteStore.getActiveMaterial().opacity, 0.45);
 
     app.engine.selectMaterial('mat_metal');
+    checkSwatches(1, metal);
     assert.equal(opacity.value, '100');
     assert.equal(opacityNum.value, '100');
     assert.equal(app.engine.brushOpacity, 1);
     assert.equal(size.value, '24');
     opacityNum.value = '65';
     opacityNum.dispatchEvent({ type: 'change' });
+    checkSwatches(0.65, metal);
     assert.equal(opacity.value, '65');
     assert.equal(app.engine.brushOpacity, 0.65);
     assert.equal(app.paletteStore.getActiveMaterial().opacity, 0.65);
@@ -754,6 +771,7 @@ test('Object remembers opacity per object and shares brush size across objects a
     assert.equal(app.engine.brushSize, 16);
 
     app.engine.selectMaterial('mat_wood');
+    checkSwatches(0.45, wood);
     assert.equal(app.engine.brushOpacity, 0.45);
     assert.equal(opacity.value, '45');
     assert.equal(opacityNum.value, '45');
@@ -764,6 +782,15 @@ test('Object remembers opacity per object and shares brush size across objects a
     win.dispatchKeyDown({ key: '[' });
     assert.equal(sizeNum.value, '16');
   });
+});
+
+test('Only the swatch color fades over the checkerboard, preserving the selection outline and + button', () => {
+  const css = readText(STYLES_CSS_PATH);
+  assert.match(css, /\.material-swatch-btn\s*\{[^}]*repeating-conic-gradient\(/);
+  const fill = css.match(/\.material-swatch-btn::before\s*\{([^}]*)\}/)?.[1] ?? '';
+  assert.match(fill, /background-color:\s*inherit/);
+  assert.match(fill, /opacity:\s*var\(--swatch-opacity,\s*1\)/);
+  assert.doesNotMatch(css, /\.material-(?:swatches|swatch-(?:add-)?btn(?:\.is-selected)?)\s*\{[^}]*\bopacity:/);
 });
 
 test('Object Palette owns brush and fill colors and uses a trailing + swatch button (#154)', async () => {
