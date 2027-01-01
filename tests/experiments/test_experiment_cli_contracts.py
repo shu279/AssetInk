@@ -1,0 +1,1163 @@
+"""CPU `--dry-run` contract & schema regression tests for all 5 AssetInk experiment CLIs.
+
+Covers:
+  - Issue #73: `experiments/verify_jp_materials.py`
+  - Issue #75: `experiments/compare_preview_detail.py`
+  - Issue #76: `experiments/compare_crop_detail.py`
+  - Issue #78: `experiments/compare_material_models.py`
+  - Issue #86: `experiments/compare_layout_synthesis.py`
+
+Contract guarantees verified with Python 3.12 stdlib only (zero GPU, zero network,
+zero writes outside `tempfile.TemporaryDirectory()`):
+  1. `--help` exits 0 with clean usage text and empty stderr for every CLI.
+  2. Fast CPU `--dry-run` exits 0 and emits valid `manifest.json`, `summary.md`,
+     and documented artifacts strictly inside a temporary directory.
+  3. Honesty & reproducibility (`plan-and-run-experiments`):
+     - `real_gpu_verified` is strictly `False` and non-GPU execution/device markers
+       are recorded (never claiming CUDA, NVIDIA A100, or NVIDIA H100).
+     - Records git commit SHA, command/arguments, deterministic seed(s), canvas
+       resolution, and comparison conditions without fabricating GPU VRAM or CUDA
+       event latencies.
+     - Zero leaked secrets or credential file paths across all emitted text files,
+       stdout, and stderr even when sentinel secret environment variables are set.
+  4. Every emitted PNG and contact sheet has a valid PNG signature, valid `IHDR`
+     chunk + CRC-32, valid decompressed `IDAT` payload matching expected dimensions,
+     and clean `IEND` terminator.
+  5. Deterministic PNG output across repeated runs and non-zero failure when
+     `--backend diffusers --device cuda` is requested without CUDA.
+
+Run standalone:
+    python3 -B -m unittest tests/experiments/test_experiment_cli_contracts.py -v
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from typing import Any, Sequence
+import zlib
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+EXPERIMENTS_RUNS_DIR = REPO_ROOT / "experiments" / "runs"
+
+EXPERIMENT_CLIS: dict[str, Path] = {
+    "issue73_verify_jp_materials": REPO_ROOT / "experiments" / "verify_jp_materials.py",
+    "issue75_compare_preview_detail": REPO_ROOT / "experiments" / "compare_preview_detail.py",
+    "issue76_compare_crop_detail": REPO_ROOT / "experiments" / "compare_crop_detail.py",
+    "issue78_compare_material_models": REPO_ROOT / "experiments" / "compare_material_models.py",
+    "issue86_compare_layout_synthesis": REPO_ROOT / "experiments" / "compare_layout_synthesis.py",
+}
+
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+# Sentinel secret values injected into every CLI subprocess env to verify zero leakage
+SECRET_ENV_SENTINELS: dict[str, str] = {
+    "HF_TOKEN": "hf_SentinelTokenDoNotLeak7375767886",
+    "HUGGING_FACE_HUB_TOKEN": "hf_HubSentinelDoNotLeak7375767886",
+    "GITHUB_TOKEN": "ghp_SentinelGitHubTokenDoNotLeak987654",
+    "OPENAI_API_KEY": "sk-SentinelOpenAiKeyDoNotLeak11223344",
+    "AWS_SECRET_ACCESS_KEY": "AwsSentinelSecretKeyDoNotLeak556677",
+    "GOOGLE_APPLICATION_CREDENTIALS": "/etc/sentinel-creds/application_default_credentials.json",
+}
+
+# Patterns that must never appear in experiment manifests, summaries, or CLI streams
+FORBIDDEN_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("huggingface_token", re.compile(r"\bhf_[A-Za-z0-9]{16,}\b")),
+    ("github_pat", re.compile(r"\b(?:ghp|gho|ghs|github_pat)_[A-Za-z0-9_]{16,}\b")),
+    ("openai_key", re.compile(r"\bsk-[A-Za-z0-9]{20,}\b")),
+    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z\-_]{25,}\b")),
+    ("private_key_block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    (
+        "credential_file_path",
+        re.compile(
+            r"(?:/\.ssh/id_|/\.netrc\b|application_default_credentials\.json|"
+            r"/huggingface/token\b|/\.aws/credentials\b)",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+TEXT_ARTIFACT_SUFFIXES = frozenset({".json", ".md", ".txt", ".csv", ".log"})
+
+
+@dataclass(frozen=True)
+class PngMetadata:
+    width: int
+    height: int
+    bit_depth: int
+    color_type: int
+    file_size: int
+
+
+def _snapshot_experiments_runs() -> frozenset[str]:
+    if not EXPERIMENTS_RUNS_DIR.exists():
+        return frozenset()
+    return frozenset(
+        str(p.relative_to(EXPERIMENTS_RUNS_DIR))
+        for p in EXPERIMENTS_RUNS_DIR.rglob("*")
+    )
+
+
+def _has_cuda() -> bool:
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        return bool(torch.cuda.is_available())
+    except Exception:
+        return False
+
+
+def _subprocess_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env.update(SECRET_ENV_SENTINELS)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["HF_HUB_OFFLINE"] = "1"
+    env["TRANSFORMERS_OFFLINE"] = "1"
+    return env
+
+
+def _run_cli(
+    script: Path,
+    args: Sequence[str],
+    *,
+    timeout: float = 30.0,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-B", str(script), *args],
+        cwd=str(REPO_ROOT),
+        env=_subprocess_env(),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _parse_and_validate_png(path: Path) -> PngMetadata:
+    """Strictly verify PNG signature, IHDR, CRCs, zlib IDAT dimensions, and IEND."""
+    if not path.is_file():
+        raise AssertionError(f"Expected PNG file does not exist: {path}")
+    data = path.read_bytes()
+    if len(data) < 33:
+        raise AssertionError(f"PNG file too short ({len(data)} bytes): {path}")
+    if data[:8] != PNG_SIGNATURE:
+        raise AssertionError(f"Invalid PNG signature in {path}: {data[:8]!r}")
+
+    pos = 8
+    chunk_index = 0
+    ihdr: tuple[int, int, int, int, int, int, int] | None = None
+    idat_parts: list[bytes] = []
+    saw_iend = False
+
+    while pos < len(data):
+        if pos + 12 > len(data):
+            raise AssertionError(f"Truncated PNG chunk header at offset {pos} in {path}")
+        length = struct.unpack(">I", data[pos : pos + 4])[0]
+        ctype = data[pos + 4 : pos + 8]
+        payload_start = pos + 8
+        payload_end = payload_start + length
+        crc_end = payload_end + 4
+        if crc_end > len(data):
+            raise AssertionError(f"Truncated PNG chunk {ctype!r} in {path}")
+        payload = data[payload_start:payload_end]
+        expected_crc = struct.unpack(">I", data[payload_end:crc_end])[0]
+        actual_crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
+        if actual_crc != expected_crc:
+            raise AssertionError(
+                f"CRC mismatch on chunk {ctype!r} in {path}: "
+                f"expected 0x{expected_crc:08x}, got 0x{actual_crc:08x}"
+            )
+
+        if chunk_index == 0:
+            if ctype != b"IHDR" or length != 13:
+                raise AssertionError(
+                    f"First PNG chunk must be 13-byte IHDR in {path}, got {ctype!r} ({length} bytes)"
+                )
+            ihdr = struct.unpack(">IIBBBBB", payload)
+        elif ctype == b"IDAT":
+            idat_parts.append(payload)
+        elif ctype == b"IEND":
+            if length != 0:
+                raise AssertionError(f"IEND chunk must have 0 length in {path}, got {length}")
+            saw_iend = True
+            pos = crc_end
+            break
+
+        pos = crc_end
+        chunk_index += 1
+
+    if ihdr is None:
+        raise AssertionError(f"Missing IHDR chunk in {path}")
+    if not saw_iend:
+        raise AssertionError(f"Missing IEND chunk in {path}")
+    if pos != len(data):
+        raise AssertionError(f"Trailing bytes after IEND in {path}: {len(data) - pos} bytes")
+    if not idat_parts:
+        raise AssertionError(f"Missing IDAT chunks in {path}")
+
+    width, height, bit_depth, color_type, compression, filter_method, interlace = ihdr
+    if width <= 0 or height <= 0:
+        raise AssertionError(f"Invalid PNG dimensions {width}x{height} in {path}")
+    if bit_depth != 8:
+        raise AssertionError(f"Expected 8-bit PNG in {path}, got bit_depth={bit_depth}")
+    if color_type not in (2, 6):
+        raise AssertionError(f"Expected RGB(2) or RGBA(6) PNG in {path}, got color_type={color_type}")
+    if (compression, filter_method, interlace) != (0, 0, 0):
+        raise AssertionError(
+            f"Unexpected PNG IHDR flags {(compression, filter_method, interlace)} in {path}"
+        )
+
+    channels = 3 if color_type == 2 else 4
+    raw_scanlines = zlib.decompress(b"".join(idat_parts))
+    expected_bytes = height * (1 + width * channels)
+    if len(raw_scanlines) != expected_bytes:
+        raise AssertionError(
+            f"Decompressed IDAT size mismatch in {path}: "
+            f"expected {expected_bytes} bytes for {width}x{height}x{channels}, got {len(raw_scanlines)}"
+        )
+
+    return PngMetadata(
+        width=width,
+        height=height,
+        bit_depth=bit_depth,
+        color_type=color_type,
+        file_size=len(data),
+    )
+
+
+class _CliContractAssertionsMixin:
+    """Shared contract assertions for honesty, secret hygiene, and git/PNG validation."""
+
+    def assertNoSecretsOrCredentialsLeaked(
+        self,
+        out_dir: Path,
+        proc: subprocess.CompletedProcess[str],
+    ) -> None:
+        sources: list[tuple[str, str]] = [
+            ("stdout", proc.stdout),
+            ("stderr", proc.stderr),
+        ]
+        for path in sorted(out_dir.rglob("*")):
+            if path.is_file() and path.suffix.lower() in TEXT_ARTIFACT_SUFFIXES:
+                sources.append((str(path.relative_to(out_dir)), path.read_text(encoding="utf-8")))
+
+        for source_name, content in sources:
+            for env_key, sentinel_val in SECRET_ENV_SENTINELS.items():
+                self.assertNotIn(
+                    sentinel_val,
+                    content,
+                    f"Leaked sentinel secret env '{env_key}' in {source_name}",
+                )
+            for pattern_name, pattern in FORBIDDEN_SECRET_PATTERNS:
+                match = pattern.search(content)
+                self.assertIsNone(
+                    match,
+                    f"Matched forbidden secret/credential pattern '{pattern_name}' "
+                    f"in {source_name}: {match.group(0) if match else ''!r}",
+                )
+
+    def assertNonGpuDeviceDescriptor(self, device_name: str, context: str) -> None:
+        self.assertIsInstance(device_name, str, f"{context}: device_name must be str")
+        lower = device_name.lower()
+        self.assertIn("cpu", lower, f"{context}: expected CPU device descriptor, got {device_name!r}")
+        for forbidden in ("nvidia a100", "nvidia h100", "cuda:0", "a100-sxm", "h100-sxm"):
+            self.assertNotIn(
+                forbidden,
+                lower,
+                f"{context}: dry-run device descriptor must not claim {forbidden!r}: {device_name!r}",
+            )
+
+    def assertValidGitSha(self, sha: Any, context: str) -> None:
+        self.assertIsInstance(sha, str, f"{context}: git SHA must be str, got {sha!r}")
+        self.assertRegex(sha, GIT_SHA_RE, f"{context}: expected 40-char git SHA, got {sha!r}")
+
+
+class TestAllExperimentClisHelpContract(unittest.TestCase):
+    """Contract 1: Every experiment CLI exposes clean `--help` output and exits 0."""
+
+    def test_all_five_clis_help_exit_zero_with_clean_usage(self) -> None:
+        for label, script in EXPERIMENT_CLIS.items():
+            with self.subTest(cli=label):
+                self.assertTrue(script.is_file(), f"Missing CLI script: {script}")
+                proc = _run_cli(script, ["--help"])
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"{script.name} --help failed (rc={proc.returncode}): {proc.stderr}",
+                )
+                self.assertIn("usage:", proc.stdout.lower(), f"{script.name} --help missing usage:")
+                self.assertIn("--dry-run", proc.stdout, f"{script.name} --help missing --dry-run")
+                self.assertIn(
+                    "--output-dir", proc.stdout, f"{script.name} --help missing --output-dir"
+                )
+                self.assertEqual(proc.stderr.strip(), "", f"{script.name} --help wrote to stderr")
+
+    def test_material_models_list_candidates_emits_valid_catalog_json(self) -> None:
+        proc = _run_cli(EXPERIMENT_CLIS["issue78_compare_material_models"], ["--list-candidates"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        catalog = json.loads(proc.stdout)
+        self.assertIsInstance(catalog, list)
+        self.assertGreaterEqual(len(catalog), 8)
+        ids = {entry["candidate_id"] for entry in catalog}
+        self.assertIn("sdxl_baseline", ids)
+        self.assertIn("sdxl_tuned", ids)
+
+
+class TestIssue73VerifyJpMaterialsContract(_CliContractAssertionsMixin, unittest.TestCase):
+    """Contract suite for `experiments/verify_jp_materials.py` (Issue #73)."""
+
+    _tmp: tempfile.TemporaryDirectory[str]
+    out_dir: Path
+    proc: subprocess.CompletedProcess[str]
+    manifest: dict[str, Any]
+    summary_text: str
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._runs_before = _snapshot_experiments_runs()
+        cls._tmp = tempfile.TemporaryDirectory(prefix="assetink_i73_contract_")
+        cls.addClassCleanup(cls._tmp.cleanup)
+        cls.out_dir = Path(cls._tmp.name) / "run"
+        cls.proc = _run_cli(
+            EXPERIMENT_CLIS["issue73_verify_jp_materials"],
+            [
+                "--dry-run",
+                "--size",
+                "64",
+                "--seed",
+                "42",
+                "--modes",
+                "preview",
+                "--output-dir",
+                str(cls.out_dir),
+            ],
+        )
+        if cls.proc.returncode != 0:
+            raise AssertionError(
+                f"verify_jp_materials.py --dry-run failed (rc={cls.proc.returncode})\n"
+                f"STDOUT:\n{cls.proc.stdout}\nSTDERR:\n{cls.proc.stderr}"
+            )
+        cls.manifest = json.loads((cls.out_dir / "manifest.json").read_text(encoding="utf-8"))
+        cls.summary_text = (cls.out_dir / "summary.md").read_text(encoding="utf-8")
+
+    def test_exit_code_and_required_files(self) -> None:
+        self.assertEqual(self.proc.returncode, 0, self.proc.stderr)
+        self.assertEqual(_snapshot_experiments_runs(), self._runs_before)
+        for name in (
+            "manifest.json",
+            "summary.md",
+            "input_sketch_3mat.png",
+            "input_masks_overlay.png",
+            "contact_sheet_preview.png",
+        ):
+            self.assertTrue((self.out_dir / name).is_file(), f"Missing expected artifact: {name}")
+
+    def test_honesty_and_non_gpu_markers(self) -> None:
+        m = self.manifest
+        self.assertIs(m["real_gpu_verified"], False)
+        self.assertEqual(m["execution_mode"], "cpu_stub_dry_run")
+        self.assertEqual(m["backend"], "stub")
+        self.assertEqual(m["device"], "cpu")
+        self.assertNonGpuDeviceDescriptor(m["gpu_device_name"], "issue73.gpu_device_name")
+        self.assertIn("real_gpu_verified=False", self.summary_text)
+        self.assertIn("cpu_stub_dry_run", self.summary_text)
+
+    def test_reproducibility_and_comparison_schema(self) -> None:
+        m = self.manifest
+        self.assertEqual(m["schema_version"], "1.0")
+        self.assertIn("#73", str(m["issue"]))
+        self.assertTrue(m["timestamp_utc"])
+        self.assertValidGitSha(m["git_sha"], "issue73.git_sha")
+        self.assertIsInstance(m["git_dirty"], bool)
+        self.assertIn("verify_jp_materials.py", m["command_line"])
+        self.assertIn("--dry-run", m["command_line"])
+        self.assertEqual(m["seed"], 42)
+        self.assertEqual(m["canvas_size"], {"width": 64, "height": 64})
+        self.assertEqual(m["global_prompt"], "")
+        self.assertEqual(m["negative_prompt"], "")
+        self.assertIsNone(m["reference_image"])
+
+        preview = m["modes"]["preview"]
+        conditions = preview["conditions"]
+        self.assertEqual(len(conditions), 7)
+        by_name = {c["name"]: c for c in conditions}
+        self.assertTrue(
+            by_name["three_mat_jp_translated_floral_lace"]["prompt_translations"]["mat_lace"][
+                "translated"
+            ]
+        )
+        self.assertFalse(
+            by_name["three_mat_jp_raw_floral_lace"]["prompt_translations"]["mat_lace"]["translated"]
+        )
+
+        for cond in conditions:
+            self.assertEqual(cond["transparent_bg_changed_pixels"], 0)
+            self.assertEqual(cond["alpha_mismatched_pixels"], 0)
+            self.assertIn("active_material_ids", cond["applied_settings"])
+            self.assertIn("regional_conditioning_strategy", cond["applied_settings"])
+            self.assertGreaterEqual(cond["wall_ms"], 0.0)
+            self.assertGreaterEqual(cond["gpu_ms"], 0.0)
+
+        comparisons = preview["comparisons"]
+        self.assertEqual(
+            set(comparisons.keys()),
+            {
+                "jp_i18n_floral_vs_plain_3mat",
+                "en_floral_vs_plain_3mat",
+                "jp_raw_vs_jp_i18n_floral_3mat",
+                "jp_i18n_vs_en_floral_3mat",
+                "single_vs_3mat_floral_lace",
+                "single_mat_floral_vs_plain",
+            },
+        )
+        self.assertEqual(comparisons["jp_i18n_floral_vs_plain_3mat"]["wood_interior_drift_l1_rgb"], 0.0)
+        self.assertEqual(comparisons["jp_i18n_floral_vs_plain_3mat"]["metal_interior_drift_l1_rgb"], 0.0)
+
+    def test_png_and_contact_sheet_validity_and_dimensions(self) -> None:
+        for fname in ("input_sketch_3mat.png", "input_masks_overlay.png"):
+            info = _parse_and_validate_png(self.out_dir / fname)
+            self.assertEqual((info.width, info.height, info.color_type), (64, 64, 6))
+
+        for cond in self.manifest["modes"]["preview"]["conditions"]:
+            info = _parse_and_validate_png(self.out_dir / cond["output_png"])
+            self.assertEqual((info.width, info.height, info.color_type), (64, 64, 6))
+
+        # 8 panels (input + 7 conditions), tile_size=96, pad=8, header=20, crop_h=64 -> 840x204
+        sheet_info = _parse_and_validate_png(self.out_dir / "contact_sheet_preview.png")
+        self.assertEqual((sheet_info.width, sheet_info.height, sheet_info.color_type), (840, 204, 6))
+
+    def test_zero_leaked_secrets(self) -> None:
+        self.assertNoSecretsOrCredentialsLeaked(self.out_dir, self.proc)
+
+
+class TestIssue75ComparePreviewDetailContract(_CliContractAssertionsMixin, unittest.TestCase):
+    """Contract suite for `experiments/compare_preview_detail.py` (Issue #75)."""
+
+    _tmp: tempfile.TemporaryDirectory[str]
+    out_dir: Path
+    proc: subprocess.CompletedProcess[str]
+    manifest: dict[str, Any]
+    summary_text: str
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._runs_before = _snapshot_experiments_runs()
+        cls._tmp = tempfile.TemporaryDirectory(prefix="assetink_i75_contract_")
+        cls.addClassCleanup(cls._tmp.cleanup)
+        cls.out_dir = Path(cls._tmp.name) / "run"
+        cls.proc = _run_cli(
+            EXPERIMENT_CLIS["issue75_compare_preview_detail"],
+            [
+                "--dry-run",
+                "--device",
+                "cpu",
+                "--flat-output",
+                "--base-size",
+                "64",
+                "--high-size",
+                "64",
+                "--seed",
+                "42",
+                "--repeats",
+                "1",
+                "--no-warmup",
+                "--tile-size",
+                "64",
+                "--conditions",
+                "baseline_lcm_s6_cfg1p5_512_taesdxl,vae_full_lcm_s6_cfg1p5_512",
+                "--output-dir",
+                str(cls.out_dir),
+            ],
+        )
+        if cls.proc.returncode != 0:
+            raise AssertionError(
+                f"compare_preview_detail.py --dry-run failed (rc={cls.proc.returncode})\n"
+                f"STDOUT:\n{cls.proc.stdout}\nSTDERR:\n{cls.proc.stderr}"
+            )
+        cls.manifest = json.loads((cls.out_dir / "manifest.json").read_text(encoding="utf-8"))
+        cls.summary_text = (cls.out_dir / "summary.md").read_text(encoding="utf-8")
+
+    def test_exit_code_and_required_files(self) -> None:
+        self.assertEqual(self.proc.returncode, 0, self.proc.stderr)
+        self.assertEqual(_snapshot_experiments_runs(), self._runs_before)
+        for rel in (
+            "manifest.json",
+            "summary.md",
+            "contact_sheet.png",
+            "outputs/input_3mat_64_step1.png",
+            "outputs/input_3mat_64_step2.png",
+        ):
+            self.assertTrue((self.out_dir / rel).is_file(), f"Missing expected artifact: {rel}")
+
+    def test_honesty_non_gpu_and_no_fabricated_vram_or_cuda_timings(self) -> None:
+        m = self.manifest
+        self.assertEqual(m["status"], "ok")
+        self.assertEqual(m["execution_mode"], "dry_run")
+        self.assertIs(m["real_gpu_verified"], False)
+        self.assertTrue(m.get("disclaimer"))
+        self.assertIn("NOT real", m["disclaimer"])
+
+        gpu = m["gpu"]
+        self.assertIs(gpu["available"], False)
+        self.assertEqual(gpu["device"], "cpu-stub")
+        self.assertNonGpuDeviceDescriptor(gpu["device_name"], "issue75.gpu.device_name")
+        self.assertIsNone(gpu["gpu_policy_matched"])
+        self.assertEqual(gpu["total_memory_bytes"], 0)
+        self.assertIsNone(gpu["cuda_version"])
+        self.assertIsNone(gpu["driver_version"])
+
+        # Model load and every condition must report 0 GPU VRAM and stub perf_counter timing
+        self.assertEqual(m["model_load"]["cold_base_load"]["gpu_memory_allocated_bytes"], 0)
+        self.assertEqual(m["model_load"]["cold_base_load"]["gpu_memory_peak_bytes"], 0)
+        for cond in m["conditions"]:
+            self.assertEqual(cond["timings"]["timing_method"], "perf_counter_stub")
+            self.assertEqual(cond["vram"]["peak_allocated_bytes"], 0)
+            self.assertEqual(cond["vram"]["peak_allocated_mib"], 0.0)
+            self.assertEqual(cond["vram"]["peak_reserved_bytes"], 0)
+            self.assertEqual(cond["vram"]["peak_reserved_mib"], 0.0)
+
+        self.assertIn("Real GPU Verified**: `False`", self.summary_text)
+        self.assertIn("Execution Mode**: `dry_run`", self.summary_text)
+
+    def test_reproducibility_and_condition_schema(self) -> None:
+        m = self.manifest
+        self.assertEqual(m["issue"], 75)
+        self.assertEqual(m["schema_version"], 1)
+        self.assertTrue(m["timestamp_utc"])
+        self.assertValidGitSha(m["environment"]["git"]["commit"], "issue75.environment.git.commit")
+        self.assertIn("compare_preview_detail.py", m["command"])
+        self.assertIn("--dry-run", m["command"])
+
+        cfg = m["config"]
+        self.assertEqual(cfg["base_size"], 64)
+        self.assertEqual(cfg["high_size"], 64)
+        self.assertEqual(cfg["seed"], 42)
+        self.assertEqual(cfg["backend"], "dry-run")
+        self.assertEqual(cfg["device"], "cpu")
+        self.assertEqual(cfg["lace_base_hex"], "#FFD4D4")
+        self.assertEqual(m["counts"], {"total": 2, "succeeded": 2, "failed": 0})
+
+        cond_ids = [c["condition_id"] for c in m["conditions"]]
+        self.assertEqual(
+            cond_ids,
+            ["baseline_lcm_s6_cfg1p5_512_taesdxl", "vae_full_lcm_s6_cfg1p5_512"],
+        )
+        for cond in m["conditions"]:
+            self.assertEqual(cond["status"], "ok")
+            self.assertEqual(cond["invariants"]["transparent_bg_changed_pixels"], 0)
+            self.assertEqual(cond["invariants"]["alpha_mismatched_pixels"], 0)
+            self.assertEqual(cond["invariants"]["adjacent_wood_bleed_l1"], 0.0)
+            self.assertEqual(cond["invariants"]["adjacent_metal_bleed_l1"], 0.0)
+            summary = cond["detail_report"]["summary"]
+            for metric in (
+                "lace_high_freq_energy",
+                "wood_directional_anisotropy",
+                "metal_rim_specular_score",
+                "contrast_pair_separability",
+                "untouched_stability_score",
+            ):
+                self.assertIn(metric, summary)
+
+    def test_png_and_contact_sheet_validity_and_dimensions(self) -> None:
+        outputs_pngs = sorted((self.out_dir / "outputs").glob("*.png"))
+        self.assertEqual(len(outputs_pngs), 8)  # 2 inputs + 2 conditions * 3 passes
+        for p in outputs_pngs:
+            info = _parse_and_validate_png(p)
+            self.assertEqual((info.width, info.height, info.color_type), (64, 64, 6))
+
+        sheet_path = self.out_dir / "contact_sheet.png"
+        sheet_info = _parse_and_validate_png(sheet_path)
+        layout = self.manifest["contact_sheet_layout"]
+        self.assertEqual((sheet_info.width, sheet_info.height), (layout["width"], layout["height"]))
+        self.assertEqual(sheet_info.color_type, 2)
+        self.assertEqual(_sha256_file(sheet_path), layout["sha256"])
+
+    def test_zero_leaked_secrets(self) -> None:
+        self.assertNoSecretsOrCredentialsLeaked(self.out_dir, self.proc)
+
+
+class TestIssue76CompareCropDetailContract(_CliContractAssertionsMixin, unittest.TestCase):
+    """Contract suite for `experiments/compare_crop_detail.py` (Issue #76)."""
+
+    _tmp: tempfile.TemporaryDirectory[str]
+    out_dir: Path
+    proc: subprocess.CompletedProcess[str]
+    manifest: dict[str, Any]
+    summary_text: str
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._runs_before = _snapshot_experiments_runs()
+        cls._tmp = tempfile.TemporaryDirectory(prefix="assetink_i76_contract_")
+        cls.addClassCleanup(cls._tmp.cleanup)
+        cls.out_dir = Path(cls._tmp.name) / "run"
+        cls.proc = _run_cli(
+            EXPERIMENT_CLIS["issue76_compare_crop_detail"],
+            [
+                "--dry-run",
+                "--size",
+                "64",
+                "--target-crop-size",
+                "64",
+                "--seed",
+                "42",
+                "--steps",
+                "4",
+                "--output-dir",
+                str(cls.out_dir),
+            ],
+        )
+        if cls.proc.returncode != 0:
+            raise AssertionError(
+                f"compare_crop_detail.py --dry-run failed (rc={cls.proc.returncode})\n"
+                f"STDOUT:\n{cls.proc.stdout}\nSTDERR:\n{cls.proc.stderr}"
+            )
+        cls.manifest = json.loads((cls.out_dir / "manifest.json").read_text(encoding="utf-8"))
+        cls.summary_text = (cls.out_dir / "summary.md").read_text(encoding="utf-8")
+
+    def test_exit_code_stdout_json_and_required_files(self) -> None:
+        self.assertEqual(self.proc.returncode, 0, self.proc.stderr)
+        self.assertEqual(_snapshot_experiments_runs(), self._runs_before)
+        cli_summary = json.loads(self.proc.stdout)
+        self.assertEqual(cli_summary["execution_mode"], "dry_run")
+        self.assertIs(cli_summary["real_gpu_verified"], False)
+        for name in (
+            "manifest.json",
+            "summary.md",
+            "input_fixture.png",
+            "whole_canvas.png",
+            "crop_detail.png",
+            "crop_detail_lasso.png",
+            "contact_sheet_crop_detail.png",
+        ):
+            self.assertTrue((self.out_dir / name).is_file(), f"Missing expected artifact: {name}")
+
+    def test_honesty_non_gpu_and_no_fabricated_vram_or_cuda_timings(self) -> None:
+        m = self.manifest
+        self.assertEqual(m["execution_mode"], "dry_run")
+        self.assertIs(m["real_gpu_verified"], False)
+        self.assertEqual(m["config"]["backend"], "stub")
+        self.assertEqual(m["config"]["device"], "cpu")
+        self.assertIs(m["config"]["dry_run"], True)
+
+        backend_load = m["environment"]["backend_load"]
+        self.assertIs(backend_load["real_gpu_verified"], False)
+        self.assertNonGpuDeviceDescriptor(backend_load["device_name"], "issue76.backend_load")
+
+        timings = m["timings"]
+        self.assertEqual(timings["whole_canvas_timing_method"], "perf_counter_stub")
+        self.assertIsNone(timings["peak_vram_allocated_mb"])
+        self.assertIsNone(timings["peak_vram_reserved_mb"])
+
+        self.assertIn("real_gpu_verified=False", self.summary_text)
+        self.assertIn("`dry_run`", self.summary_text)
+
+    def test_reproducibility_invariants_and_wood_metal_boundary(self) -> None:
+        m = self.manifest
+        self.assertEqual(m["schema_version"], "crop_detail_compare_v1")
+        self.assertEqual(m["issue"], 76)
+        self.assertTrue(m["timestamp_utc"])
+        self.assertValidGitSha(m["git"]["commit"], "issue76.git.commit")
+        self.assertIn("compare_crop_detail.py", m["command"])
+        self.assertIn("--dry-run", m["command"])
+
+        cfg = m["config"]
+        self.assertEqual(cfg["size"], 64)
+        self.assertEqual(cfg["target_crop_size"], 64)
+        self.assertEqual(cfg["seed"], 42)
+        self.assertEqual(cfg["steps"], 4)
+        self.assertIs(cfg["include_wood_metal"], True)
+
+        inv = m["invariants"]
+        self.assertIs(inv["all_invariants_passed"], True)
+        self.assertEqual(inv["outside_material_changed_pixels"], 0)
+        self.assertEqual(inv["outside_lasso_changed_pixels"], 0)
+        self.assertEqual(inv["transparent_bg_changed_pixels"], 0)
+        self.assertEqual(inv["alpha_mismatched_pixels"], 0)
+        self.assertIs(inv["base_image_mutated"], False)
+        self.assertEqual(inv["unrelated_regions_changed_pixels"], 0)
+
+        self.assertEqual(
+            set(m["region_comparison"].keys()),
+            {"wide_band", "narrow_band", "edge_band", "fitting_a", "fitting_b"},
+        )
+        self.assertIsNotNone(m["wood_metal_boundary"])
+        self.assertEqual(m["wood_metal_boundary"]["wood_side_changed_pixels"], 0)
+
+    def test_png_validity_dimensions_and_sha256_integrity(self) -> None:
+        for key, fname in (
+            ("input_fixture_png", "input_fixture.png"),
+            ("whole_canvas_png", "whole_canvas.png"),
+            ("crop_detail_png", "crop_detail.png"),
+            ("crop_detail_lasso_png", "crop_detail_lasso.png"),
+        ):
+            path = self.out_dir / fname
+            info = _parse_and_validate_png(path)
+            self.assertEqual((info.width, info.height, info.color_type), (64, 64, 6))
+            self.assertEqual(_sha256_file(path), self.manifest["artifacts"][key]["sha256"])
+
+        # panel=64, pad=12, header=26, inset_h=96, cols=3 -> 240x248 RGB
+        sheet_path = self.out_dir / "contact_sheet_crop_detail.png"
+        sheet_info = _parse_and_validate_png(sheet_path)
+        self.assertEqual((sheet_info.width, sheet_info.height, sheet_info.color_type), (240, 248, 2))
+        self.assertEqual(
+            _sha256_file(sheet_path),
+            self.manifest["artifacts"]["contact_sheet_png"]["sha256"],
+        )
+
+    def test_zero_leaked_secrets(self) -> None:
+        self.assertNoSecretsOrCredentialsLeaked(self.out_dir, self.proc)
+
+
+class TestIssue78CompareMaterialModelsContract(_CliContractAssertionsMixin, unittest.TestCase):
+    """Contract suite for `experiments/compare_material_models.py` (Issue #78)."""
+
+    _tmp: tempfile.TemporaryDirectory[str]
+    out_root: Path
+    run_dir: Path
+    proc: subprocess.CompletedProcess[str]
+    manifest: dict[str, Any]
+    blind_key: dict[str, Any]
+    blind_rubric: dict[str, Any]
+    summary_text: str
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._runs_before = _snapshot_experiments_runs()
+        cls._tmp = tempfile.TemporaryDirectory(prefix="assetink_i78_contract_")
+        cls.addClassCleanup(cls._tmp.cleanup)
+        cls.out_root = Path(cls._tmp.name) / "runs"
+        cls.run_dir = cls.out_root / "contract-check"
+        cls.proc = _run_cli(
+            EXPERIMENT_CLIS["issue78_compare_material_models"],
+            [
+                "--dry-run",
+                "--run-id",
+                "contract-check",
+                "--size",
+                "48",
+                "--seeds",
+                "42",
+                "--candidates",
+                "sdxl_baseline",
+                "sdxl_tuned",
+                "--tracks",
+                "jp_only",
+                "--modes",
+                "preview",
+                "--layouts",
+                "single",
+                "adjacent_3mat",
+                "--output-dir",
+                str(cls.out_root),
+            ],
+        )
+        if cls.proc.returncode != 0:
+            raise AssertionError(
+                f"compare_material_models.py --dry-run failed (rc={cls.proc.returncode})\n"
+                f"STDOUT:\n{cls.proc.stdout}\nSTDERR:\n{cls.proc.stderr}"
+            )
+        cls.manifest = json.loads((cls.run_dir / "manifest.json").read_text(encoding="utf-8"))
+        cls.blind_key = json.loads((cls.run_dir / "blind_key.json").read_text(encoding="utf-8"))
+        cls.blind_rubric = json.loads(
+            (cls.run_dir / "blinded" / "blind_rubric.json").read_text(encoding="utf-8")
+        )
+        cls.summary_text = (cls.run_dir / "summary.md").read_text(encoding="utf-8")
+
+    def test_exit_code_stdout_json_and_required_files(self) -> None:
+        self.assertEqual(self.proc.returncode, 0, self.proc.stderr)
+        self.assertEqual(_snapshot_experiments_runs(), self._runs_before)
+        cli_summary = json.loads(self.proc.stdout)
+        self.assertEqual(cli_summary["status"], "ok")
+        self.assertEqual(cli_summary["execution_mode"], "dry_run")
+        self.assertIs(cli_summary["real_gpu_verified"], False)
+        for rel in (
+            "manifest.json",
+            "summary.md",
+            "blind_key.json",
+            "blinded/blind_rubric.json",
+            "blinded/contact_sheet_jp_only_preview.png",
+            "fixtures/shared_reference_image.png",
+        ):
+            self.assertTrue((self.run_dir / rel).is_file(), f"Missing expected artifact: {rel}")
+
+    def test_honesty_non_gpu_and_no_fabricated_vram(self) -> None:
+        m = self.manifest
+        self.assertEqual(m["status"], "ok")
+        self.assertEqual(m["execution_mode"], "dry_run")
+        self.assertIs(m["real_gpu_verified"], False)
+        self.assertTrue(m.get("disclaimer"))
+        self.assertIn("NOT real GPU", m["disclaimer"])
+
+        gpu = m["gpu"]
+        self.assertIs(gpu["available"], False)
+        self.assertNonGpuDeviceDescriptor(gpu["device_name"], "issue78.gpu.device_name")
+        self.assertIsNone(gpu["policy_matched"])
+        self.assertIsNone(gpu["driver_version"])
+
+        for cid, rec in m["candidates"].items():
+            self.assertEqual(rec["status"], "ok", f"Candidate {cid} failed")
+            self.assertIsNone(rec["peak_vram_allocated_mib"])
+            self.assertIsNone(rec["peak_vram_reserved_mib"])
+            mode_rec = rec["tracks"]["jp_only"]["modes"]["preview"]
+            self.assertIsNone(mode_rec["peak_vram_allocated_mib"])
+            self.assertIsNone(mode_rec["peak_vram_reserved_mib"])
+
+        self.assertIn("Execution mode: `dry_run`", self.summary_text)
+        self.assertIn("Real GPU verified: `False`", self.summary_text)
+
+    def test_reproducibility_blinding_and_invariants(self) -> None:
+        m = self.manifest
+        self.assertEqual(m["schema_version"], "1.0")
+        self.assertEqual(m["issue"], "#78")
+        self.assertTrue(m["timestamp_utc"])
+        self.assertValidGitSha(m["environment"]["git"]["commit"], "issue78.environment.git.commit")
+
+        cfg = m["config"]
+        self.assertEqual(cfg["size"], 48)
+        self.assertEqual(cfg["seeds"], [42])
+        self.assertEqual(cfg["candidates"], ["sdxl_baseline", "sdxl_tuned"])
+        self.assertEqual(cfg["tracks"], ["jp_only"])
+        self.assertEqual(cfg["modes"], ["preview"])
+        self.assertEqual(cfg["layouts"], ["single", "adjacent_3mat"])
+        self.assertIn("compare_material_models.py", cfg["reproduce_command"])
+        self.assertIn("--dry-run", cfg["reproduce_command"])
+
+        # Strict blinding separation: rubric under blinded/ must never reveal real candidate/model names
+        self.assertEqual(set(self.blind_key["blind_ids"]), {"candidate_A", "candidate_B"})
+        blind_to_cand = self.blind_key["blind_to_candidate"]
+        cand_to_blind = self.blind_key["candidate_to_blind"]
+        self.assertEqual(
+            {entry["candidate_id"] for entry in blind_to_cand.values()},
+            {"sdxl_baseline", "sdxl_tuned"},
+        )
+        self.assertEqual(set(cand_to_blind.keys()), {"sdxl_baseline", "sdxl_tuned"})
+        self.assertEqual(set(cand_to_blind.values()), {"candidate_A", "candidate_B"})
+        for bid, entry in blind_to_cand.items():
+            self.assertEqual(cand_to_blind[entry["candidate_id"]], bid)
+        self.assertIs(self.blind_rubric["blinded"], True)
+        rubric_raw = (self.run_dir / "blinded" / "blind_rubric.json").read_text(encoding="utf-8")
+        for leaked_model_name in ("sdxl_baseline", "sdxl_tuned", "stabilityai/"):
+            self.assertNotIn(leaked_model_name, rubric_raw)
+
+        # Tuning delta and strict RGBA/lasso invariants
+        self.assertIn("jp_only:preview", m["comparison_deltas"]["tuned_sdxl_vs_baseline"])
+        for rec in m["candidates"].values():
+            inv = rec["tracks"]["jp_only"]["modes"]["preview"]["invariants"]
+            self.assertEqual(inv["transparent_bg_changed_pixels_total"], 0)
+            self.assertEqual(inv["alpha_mismatch_pixels_total"], 0)
+            self.assertEqual(inv["outside_lasso_changed_pixels_total"], 0)
+
+    def test_png_validity_dimensions_and_sha256_integrity(self) -> None:
+        fixture_pngs = sorted((self.run_dir / "fixtures").glob("*.png"))
+        self.assertEqual(len(fixture_pngs), 12)  # 6 single + 5 adjacent_3mat + shared_reference_image
+        for p in fixture_pngs:
+            info = _parse_and_validate_png(p)
+            self.assertEqual((info.width, info.height, info.color_type), (48, 48, 6))
+
+        for rec in self.manifest["candidates"].values():
+            for case_rec in rec["tracks"]["jp_only"]["modes"]["preview"]["cases"]:
+                out_png = self.run_dir / case_rec["blinded_output_path"]
+                info = _parse_and_validate_png(out_png)
+                self.assertEqual((info.width, info.height, info.color_type), (48, 48, 6))
+                self.assertEqual(_sha256_file(out_png), case_rec["output_sha256"])
+
+        # row_label_w=96, pad=8, header_h=20, thumb=48, 10 cols x 3 rows -> 664x236 RGB
+        sheet_info = _parse_and_validate_png(
+            self.run_dir / "blinded" / "contact_sheet_jp_only_preview.png"
+        )
+        self.assertEqual((sheet_info.width, sheet_info.height, sheet_info.color_type), (664, 236, 2))
+
+    def test_zero_leaked_secrets(self) -> None:
+        self.assertNoSecretsOrCredentialsLeaked(self.run_dir, self.proc)
+
+
+class TestIssue86CompareLayoutSynthesisContract(_CliContractAssertionsMixin, unittest.TestCase):
+    """Contract suite for `experiments/compare_layout_synthesis.py` (Issue #86)."""
+
+    _tmp: tempfile.TemporaryDirectory[str]
+    out_dir: Path
+    proc: subprocess.CompletedProcess[str]
+    manifest: dict[str, Any]
+    summary_text: str
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._runs_before = _snapshot_experiments_runs()
+        cls._tmp = tempfile.TemporaryDirectory(prefix="assetink_i86_contract_")
+        cls.addClassCleanup(cls._tmp.cleanup)
+        cls.out_dir = Path(cls._tmp.name) / "run"
+        cls.proc = _run_cli(
+            EXPERIMENT_CLIS["issue86_compare_layout_synthesis"],
+            [
+                "--dry-run",
+                "--size",
+                "128",
+                "--seeds",
+                "42",
+                "--modes",
+                "preview",
+                "--output-dir",
+                str(cls.out_dir),
+            ],
+        )
+        if cls.proc.returncode != 0:
+            raise AssertionError(
+                f"compare_layout_synthesis.py --dry-run failed (rc={cls.proc.returncode})\n"
+                f"STDOUT:\n{cls.proc.stdout}\nSTDERR:\n{cls.proc.stderr}"
+            )
+        cls.manifest = json.loads((cls.out_dir / "manifest.json").read_text(encoding="utf-8"))
+        cls.summary_text = (cls.out_dir / "summary.md").read_text(encoding="utf-8")
+
+    def test_exit_code_and_required_files(self) -> None:
+        self.assertEqual(self.proc.returncode, 0, self.proc.stderr)
+        self.assertEqual(_snapshot_experiments_runs(), self._runs_before)
+        for name in (
+            "manifest.json",
+            "summary.md",
+            "contact_sheet_preview_seed42.png",
+            "out_preview_seed42_bottle.png",
+            "out_preview_seed42_crystal.png",
+        ):
+            self.assertTrue((self.out_dir / name).is_file(), f"Missing expected artifact: {name}")
+
+    def test_honesty_non_gpu_and_no_fabricated_vram(self) -> None:
+        m = self.manifest
+        self.assertEqual(m["execution_mode"], "dry_run")
+        self.assertIs(m["real_gpu_verified"], False)
+        self.assertEqual(m["backend"], "stub")
+        self.assertEqual(m["device"], "cpu")
+        self.assertNonGpuDeviceDescriptor(m["gpu_device_name"], "issue86.gpu_device_name")
+        self.assertIsNone(m["gpu_policy_matched"])
+        self.assertIsNone(m["peak_vram_allocated_mb"])
+        self.assertIsNone(m["peak_vram_reserved_mb"])
+
+        seed_rec = m["results_by_mode"]["preview"]["seeds"][0]
+        self.assertIsNone(seed_rec["peak_vram_allocated_mb"])
+        self.assertIsNone(seed_rec["peak_vram_reserved_mb"])
+
+        self.assertIn("real_gpu_verified=False", self.summary_text)
+        self.assertIn("`dry_run`", self.summary_text)
+        self.assertIn("[!NOTE]", self.summary_text)
+
+    def test_reproducibility_suites_and_safety_invariants(self) -> None:
+        m = self.manifest
+        self.assertEqual(m["schema_version"], "1.0")
+        self.assertIn("#86", str(m["issue"]))
+        self.assertTrue(m["timestamp_utc"])
+        self.assertValidGitSha(m["git_sha"], "issue86.git_sha")
+        self.assertIsInstance(m["git_dirty"], bool)
+        self.assertIn("compare_layout_synthesis.py", m["command_line"])
+        self.assertIn("--dry-run", m["command_line"])
+        self.assertEqual(m["canvas_size"], {"width": 128, "height": 128})
+        self.assertEqual(m["seeds"], [42])
+        self.assertEqual(m["modes"], ["preview"])
+        self.assertIn("guidance_config", m)
+        self.assertIn("conflict_policy", m)
+
+        inv = m["invariants"]
+        self.assertEqual(inv["outside_lasso_max_changed_pixels"], 0)
+        self.assertEqual(inv["neighbor_crystal_max_changed_pixels"], 0)
+        self.assertEqual(inv["protected_sibling_max_changed_pixels"], 0)
+        self.assertEqual(inv["invalid_transparent_max_pixels"], 0)
+        self.assertIs(inv["all_painted_color_beat_red_ref"], True)
+        self.assertGreater(inv["min_bottle_protruding_pixels"], 0)
+        self.assertGreater(inv["min_mug_carved_hole_pixels"], 0)
+
+        seeds = m["results_by_mode"]["preview"]["seeds"]
+        self.assertEqual(len(seeds), 1)
+        seed_rec = seeds[0]
+        self.assertEqual(seed_rec["seed"], 42)
+        for suite_key in (
+            "suite_1_text_contrast",
+            "suite_2_reference_contrast",
+            "suite_3_hand_drawn_perturbations",
+            "suite_4_isolation_and_holes",
+        ):
+            self.assertIn(suite_key, seed_rec)
+        self.assertEqual(
+            seed_rec["suite_4_isolation_and_holes"]["selective_regen_dirty_ids"],
+            ["mat_potion"],
+        )
+
+    def test_png_and_contact_sheet_validity_and_dimensions(self) -> None:
+        for fname in ("out_preview_seed42_bottle.png", "out_preview_seed42_crystal.png"):
+            info = _parse_and_validate_png(self.out_dir / fname)
+            self.assertEqual((info.width, info.height, info.color_type), (128, 128, 6))
+
+        # 9 panels, tile_size=min(160, max(96, 128//2))=96, pad=8, header_h=18 -> 944x130 RGBA
+        sheet_info = _parse_and_validate_png(self.out_dir / "contact_sheet_preview_seed42.png")
+        self.assertEqual((sheet_info.width, sheet_info.height, sheet_info.color_type), (944, 130, 6))
+
+    def test_zero_leaked_secrets(self) -> None:
+        self.assertNoSecretsOrCredentialsLeaked(self.out_dir, self.proc)
+
+
+class TestCrossCliDeterminismAndNonGpuSafety(unittest.TestCase):
+    """Cross-CLI checks for deterministic output and honest CUDA rejection on CPU."""
+
+    def test_repeated_dry_run_produces_identical_output_png_bytes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="assetink_det_contract_") as td:
+            root = Path(td)
+            runs_before = _snapshot_experiments_runs()
+            for tag, script, base_args, rel_png in (
+                (
+                    "issue73",
+                    EXPERIMENT_CLIS["issue73_verify_jp_materials"],
+                    ["--dry-run", "--size", "64", "--seed", "42", "--modes", "preview"],
+                    "out_preview_three_mat_jp_translated_floral_lace.png",
+                ),
+                (
+                    "issue78",
+                    EXPERIMENT_CLIS["issue78_compare_material_models"],
+                    [
+                        "--dry-run",
+                        "--run-id",
+                        "det",
+                        "--size",
+                        "48",
+                        "--seeds",
+                        "42",
+                        "--candidates",
+                        "sdxl_baseline",
+                        "--tracks",
+                        "jp_only",
+                        "--modes",
+                        "preview",
+                        "--layouts",
+                        "single",
+                    ],
+                    "det/blinded/candidate_A/jp_only/preview/single_lace_detailed_seed42.png",
+                ),
+            ):
+                with self.subTest(cli=tag):
+                    out_a = root / f"{tag}_a"
+                    out_b = root / f"{tag}_b"
+                    pa = _run_cli(script, [*base_args, "--output-dir", str(out_a)])
+                    pb = _run_cli(script, [*base_args, "--output-dir", str(out_b)])
+                    self.assertEqual(pa.returncode, 0, pa.stderr)
+                    self.assertEqual(pb.returncode, 0, pb.stderr)
+                    self.assertEqual(
+                        (out_a / rel_png).read_bytes(),
+                        (out_b / rel_png).read_bytes(),
+                        f"Non-deterministic dry-run PNG output for {tag}",
+                    )
+            self.assertEqual(_snapshot_experiments_runs(), runs_before)
+
+    @unittest.skipIf(_has_cuda(), "Only runs on CPU-only hosts without CUDA")
+    def test_diffusers_cuda_flag_rejected_honestly_on_cpu_host(self) -> None:
+        cases: tuple[tuple[str, Path, list[str]], ...] = (
+            (
+                "issue73",
+                EXPERIMENT_CLIS["issue73_verify_jp_materials"],
+                ["--backend", "diffusers", "--device", "cuda", "--size", "64", "--modes", "preview"],
+            ),
+            (
+                "issue75",
+                EXPERIMENT_CLIS["issue75_compare_preview_detail"],
+                [
+                    "--backend",
+                    "diffusers",
+                    "--device",
+                    "cuda",
+                    "--flat-output",
+                    "--base-size",
+                    "64",
+                    "--high-size",
+                    "64",
+                    "--repeats",
+                    "1",
+                    "--no-warmup",
+                    "--conditions",
+                    "baseline_lcm_s6_cfg1p5_512_taesdxl",
+                ],
+            ),
+            (
+                "issue76",
+                EXPERIMENT_CLIS["issue76_compare_crop_detail"],
+                [
+                    "--backend",
+                    "diffusers",
+                    "--device",
+                    "cuda",
+                    "--size",
+                    "64",
+                    "--target-crop-size",
+                    "64",
+                    "--steps",
+                    "4",
+                    "--no-wood-metal",
+                ],
+            ),
+            (
+                "issue78",
+                EXPERIMENT_CLIS["issue78_compare_material_models"],
+                [
+                    "--backend",
+                    "diffusers",
+                    "--device",
+                    "cuda",
+                    "--run-id",
+                    "neg",
+                    "--size",
+                    "48",
+                    "--seeds",
+                    "42",
+                    "--candidates",
+                    "sdxl_baseline",
+                    "--tracks",
+                    "jp_only",
+                    "--modes",
+                    "preview",
+                    "--layouts",
+                    "single",
+                ],
+            ),
+            (
+                "issue86",
+                EXPERIMENT_CLIS["issue86_compare_layout_synthesis"],
+                ["--backend", "diffusers", "--device", "cuda", "--size", "64", "--seeds", "42", "--modes", "preview"],
+            ),
+        )
+        with tempfile.TemporaryDirectory(prefix="assetink_nogpu_contract_") as td:
+            root = Path(td)
+            for tag, script, args in cases:
+                with self.subTest(cli=tag):
+                    out_dir = root / tag
+                    proc = _run_cli(script, [*args, "--output-dir", str(out_dir)])
+                    self.assertNotEqual(
+                        proc.returncode,
+                        0,
+                        f"{script.name} should fail on CPU when --backend diffusers --device cuda is requested",
+                    )
+                    for env_key, sentinel_val in SECRET_ENV_SENTINELS.items():
+                        self.assertNotIn(sentinel_val, proc.stdout, f"Leaked {env_key} on stdout")
+                        self.assertNotIn(sentinel_val, proc.stderr, f"Leaked {env_key} on stderr")
+                    for mpath in out_dir.rglob("manifest.json"):
+                        data = json.loads(mpath.read_text(encoding="utf-8"))
+                        self.assertIsNot(
+                            data.get("real_gpu_verified"),
+                            True,
+                            f"{script.name} falsely claimed real_gpu_verified=True on CPU",
+                        )
+
+
+if __name__ == "__main__":
+    unittest.main()
