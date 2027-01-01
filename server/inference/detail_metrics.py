@@ -128,40 +128,60 @@ def _active_bbox_stdlib(
     grain anisotropy, or rim specular metrics. Fully semi-transparent masks fall
     back cleanly to `min_alpha = 1` (`alpha > 0`).
     """
-    min_alpha = 1
-    if prefer_opaque:
-        has_opaque = False
-        for idx in range(width * height):
-            if mask[idx] > 0 and pixels[idx * 4 + 3] == 255:
-                has_opaque = True
-                break
-        if has_opaque:
-            min_alpha = 255
+    zero_row = b"\x00" * width
+    min_x_255 = width
+    max_x_255 = -1
+    min_y_255 = height
+    max_y_255 = -1
+    count_255 = 0
 
-    min_x = width
-    max_x = -1
-    min_y = height
-    max_y = -1
-    count = 0
+    min_x_any = width
+    max_x_any = -1
+    min_y_any = height
+    max_y_any = -1
+    count_any = 0
+
     for y in range(height):
         m_row = y * width
+        if mask[m_row : m_row + width] == zero_row:
+            continue
         p_row = m_row * 4
-        row_has = False
+        row_has_255 = False
+        row_has_any = False
         for x in range(width):
-            if mask[m_row + x] > 0 and pixels[p_row + x * 4 + 3] >= min_alpha:
-                count += 1
-                row_has = True
-                if x < min_x:
-                    min_x = x
-                if x > max_x:
-                    max_x = x
-        if row_has:
-            if y < min_y:
-                min_y = y
-            max_y = y
-    if count == 0:
-        return (0, 0, 0, 0, 0, min_alpha)
-    return (min_x, min_y, max_x + 1, max_y + 1, count, min_alpha)
+            if mask[m_row + x] == 0:
+                continue
+            a = pixels[p_row + x * 4 + 3]
+            if a == 0:
+                continue
+            if prefer_opaque and a == 255:
+                count_255 += 1
+                row_has_255 = True
+                if x < min_x_255:
+                    min_x_255 = x
+                if x > max_x_255:
+                    max_x_255 = x
+            elif count_255 == 0:
+                count_any += 1
+                row_has_any = True
+                if x < min_x_any:
+                    min_x_any = x
+                if x > max_x_any:
+                    max_x_any = x
+        if row_has_255:
+            if y < min_y_255:
+                min_y_255 = y
+            max_y_255 = y
+        if row_has_any and count_255 == 0:
+            if y < min_y_any:
+                min_y_any = y
+            max_y_any = y
+
+    if prefer_opaque and count_255 > 0:
+        return (min_x_255, min_y_255, max_x_255 + 1, max_y_255 + 1, count_255, 255)
+    if count_any > 0:
+        return (min_x_any, min_y_any, max_x_any + 1, max_y_any + 1, count_any, 1)
+    return (0, 0, 0, 0, 0, 1)
 
 
 def _active_mask_numpy(arr: Any, mask_arr: Any, *, prefer_opaque: bool = True) -> Any:
@@ -183,15 +203,16 @@ def _extract_subregion_stdlib(
     y1: int,
     *,
     min_alpha: int = 1,
+    need_rgb: bool = True,
 ) -> tuple[bytearray, list[int], list[int], list[int], list[float]]:
-    """Extract cropped active flags, R/G/B ints, and Rec.601 luminance floats in bbox."""
+    """Extract cropped active flags, optional R/G/B ints, and Rec.601 luminance floats in bbox."""
     bw = x1 - x0
     bh = y1 - y0
     n = bw * bh
     act = bytearray(n)
-    r_arr = [0] * n
-    g_arr = [0] * n
-    b_arr = [0] * n
+    r_arr = [0] * n if need_rgb else []
+    g_arr = [0] * n if need_rgb else []
+    b_arr = [0] * n if need_rgb else []
     lum_arr = [0.0] * n
 
     for ry in range(bh):
@@ -200,17 +221,20 @@ def _extract_subregion_stdlib(
         p_base = m_base * 4
         dst_row = ry * bw
         for rx in range(bw):
-            idx = dst_row + rx
+            if mask[m_base + rx] == 0:
+                continue
             p = p_base + rx * 4
             a = pixels[p + 3]
-            if mask[m_base + rx] > 0 and a >= min_alpha:
+            if a >= min_alpha:
+                idx = dst_row + rx
                 act[idx] = 1
                 rv = pixels[p]
                 gv = pixels[p + 1]
                 bv = pixels[p + 2]
-                r_arr[idx] = rv
-                g_arr[idx] = gv
-                b_arr[idx] = bv
+                if need_rgb:
+                    r_arr[idx] = rv
+                    g_arr[idx] = gv
+                    b_arr[idx] = bv
                 lum_arr[idx] = 0.299 * rv + 0.587 * gv + 0.114 * bv
     return act, r_arr, g_arr, b_arr, lum_arr
 
@@ -424,13 +448,18 @@ def _compute_high_freq_texture_energy_stdlib(
     interior_count = 0
 
     if bh >= 3 and bw >= 3:
+        a = act
+        r = r_arr
+        g = g_arr
+        b = b_arr
+        lum = lum_arr
         for ry in range(1, bh - 1):
             r0 = (ry - 1) * bw
             r1 = ry * bw
             r2 = (ry + 1) * bw
             for rx in range(1, bw - 1):
                 c_idx = r1 + rx
-                if not act[c_idx]:
+                if not a[c_idx]:
                     continue
                 i00 = r0 + rx - 1
                 i01 = r0 + rx
@@ -441,30 +470,39 @@ def _compute_high_freq_texture_energy_stdlib(
                 i21 = r2 + rx
                 i22 = r2 + rx + 1
                 if not (
-                    act[i00]
-                    and act[i01]
-                    and act[i02]
-                    and act[i10]
-                    and act[i12]
-                    and act[i20]
-                    and act[i21]
-                    and act[i22]
+                    a[i00]
+                    and a[i01]
+                    and a[i02]
+                    and a[i10]
+                    and a[i12]
+                    and a[i20]
+                    and a[i21]
+                    and a[i22]
                 ):
                     continue
 
                 interior_count += 1
                 # R channel
-                lap_r = abs(4 * r_arr[c_idx] - r_arr[i10] - r_arr[i12] - r_arr[i01] - r_arr[i21])
-                gx_r = -r_arr[i00] + r_arr[i02] - 2 * r_arr[i10] + 2 * r_arr[i12] - r_arr[i20] + r_arr[i22]
-                gy_r = -r_arr[i00] - 2 * r_arr[i01] - r_arr[i02] + r_arr[i20] + 2 * r_arr[i21] + r_arr[i22]
+                r00, r01, r02 = r[i00], r[i01], r[i02]
+                r10, r12 = r[i10], r[i12]
+                r20, r21, r22 = r[i20], r[i21], r[i22]
+                lap_r = abs(4 * r[c_idx] - r10 - r12 - r01 - r21)
+                gx_r = -r00 + r02 - 2 * r10 + 2 * r12 - r20 + r22
+                gy_r = -r00 - 2 * r01 - r02 + r20 + 2 * r21 + r22
                 # G channel
-                lap_g = abs(4 * g_arr[c_idx] - g_arr[i10] - g_arr[i12] - g_arr[i01] - g_arr[i21])
-                gx_g = -g_arr[i00] + g_arr[i02] - 2 * g_arr[i10] + 2 * g_arr[i12] - g_arr[i20] + g_arr[i22]
-                gy_g = -g_arr[i00] - 2 * g_arr[i01] - g_arr[i02] + g_arr[i20] + 2 * g_arr[i21] + g_arr[i22]
+                g00, g01, g02 = g[i00], g[i01], g[i02]
+                g10, g12 = g[i10], g[i12]
+                g20, g21, g22 = g[i20], g[i21], g[i22]
+                lap_g = abs(4 * g[c_idx] - g10 - g12 - g01 - g21)
+                gx_g = -g00 + g02 - 2 * g10 + 2 * g12 - g20 + g22
+                gy_g = -g00 - 2 * g01 - g02 + g20 + 2 * g21 + g22
                 # B channel
-                lap_b = abs(4 * b_arr[c_idx] - b_arr[i10] - b_arr[i12] - b_arr[i01] - b_arr[i21])
-                gx_b = -b_arr[i00] + b_arr[i02] - 2 * b_arr[i10] + 2 * b_arr[i12] - b_arr[i20] + b_arr[i22]
-                gy_b = -b_arr[i00] - 2 * b_arr[i01] - b_arr[i02] + b_arr[i20] + 2 * b_arr[i21] + b_arr[i22]
+                b00, b01, b02 = b[i00], b[i01], b[i02]
+                b10, b12 = b[i10], b[i12]
+                b20, b21, b22 = b[i20], b[i21], b[i22]
+                lap_b = abs(4 * b[c_idx] - b10 - b12 - b01 - b21)
+                gx_b = -b00 + b02 - 2 * b10 + 2 * b12 - b20 + b22
+                gy_b = -b00 - 2 * b01 - b02 + b20 + 2 * b21 + b22
 
                 lap_v = ((lap_r + lap_g + lap_b) / 3.0) * inv_lap
                 sob_v = ((hypot(gx_r, gy_r) + hypot(gx_g, gy_g) + hypot(gx_b, gy_b)) / 3.0) * inv_sob
@@ -474,23 +512,12 @@ def _compute_high_freq_texture_energy_stdlib(
                 sobel_sum += sob_v
                 sobel_vals.append(sob_v)
 
-                ll = abs(4.0 * lum_arr[c_idx] - lum_arr[i10] - lum_arr[i12] - lum_arr[i01] - lum_arr[i21]) * inv_lap
-                lgx = (
-                    -lum_arr[i00]
-                    + lum_arr[i02]
-                    - 2.0 * lum_arr[i10]
-                    + 2.0 * lum_arr[i12]
-                    - lum_arr[i20]
-                    + lum_arr[i22]
-                ) * inv_sob
-                lgy = (
-                    -lum_arr[i00]
-                    - 2.0 * lum_arr[i01]
-                    - lum_arr[i02]
-                    + lum_arr[i20]
-                    + 2.0 * lum_arr[i21]
-                    + lum_arr[i22]
-                ) * inv_sob
+                l00, l01, l02 = lum[i00], lum[i01], lum[i02]
+                l10, l12 = lum[i10], lum[i12]
+                l20, l21, l22 = lum[i20], lum[i21], lum[i22]
+                ll = abs(4.0 * lum[c_idx] - l10 - l12 - l01 - l21) * inv_lap
+                lgx = (-l00 + l02 - 2.0 * l10 + 2.0 * l12 - l20 + l22) * inv_sob
+                lgy = (-l00 - 2.0 * l01 - l02 + l20 + 2.0 * l21 + l22) * inv_sob
                 lum_lap_sum += ll
                 lum_sobel_sum += hypot(lgx, lgy)
 
@@ -754,7 +781,7 @@ def _compute_directional_anisotropy_stdlib(
         return _empty_anisotropy_report(mask_count)
 
     act, _, _, _, lum_arr = _extract_subregion_stdlib(
-        pixels, mask, width, x0, y0, x1, y1, min_alpha=min_alpha
+        pixels, mask, width, x0, y0, x1, y1, min_alpha=min_alpha, need_rgb=False
     )
     inv_sob = 1.0 / (8.0 * 255.0)
 
@@ -982,7 +1009,7 @@ def _compute_highlight_contrast_stdlib(
     bh = y1 - y0
     rim_w = _resolve_rim_width(bh, bw, rim_width_px)
     act, _, _, _, lum_255 = _extract_subregion_stdlib(
-        pixels, mask, width, x0, y0, x1, y1, min_alpha=min_alpha
+        pixels, mask, width, x0, y0, x1, y1, min_alpha=min_alpha, need_rgb=False
     )
 
     # 2D integral image over sub_act for exact O(bh*bw) Chebyshev rim/core split
@@ -1126,6 +1153,19 @@ def compute_contrast_pair_separability(
     `img_b` = plain pink cloth (`#FFD4D4`). Positive `high_freq_delta` means `img_a`
     exhibits richer fine texture detail than `img_b`.
     """
+    return _compute_contrast_pair_separability_impl(
+        img_a, img_b, mask_weights, use_numpy=use_numpy
+    )
+
+
+def _compute_contrast_pair_separability_impl(
+    img_a: RgbaImageLike,
+    img_b: RgbaImageLike,
+    mask_weights: bytes | bytearray | memoryview | Sequence[int],
+    *,
+    use_numpy: bool | None = None,
+    precomputed_hf_a: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     wa, ha, pa = _validate_image(img_a, name="img_a")
     wb, hb, pb = _validate_image(img_b, name="img_b")
     if (wa, ha) != (wb, hb):
@@ -1135,8 +1175,20 @@ def compute_contrast_pair_separability(
     mask = _normalize_mask_bytes(mask_weights, wa * ha)
     np_active = _resolve_use_numpy(use_numpy)
 
-    hf_a = compute_high_freq_texture_energy(img_a, mask, use_numpy=np_active)
-    hf_b = compute_high_freq_texture_energy(img_b, mask, use_numpy=np_active)
+    hf_a = (
+        precomputed_hf_a
+        if precomputed_hf_a is not None
+        else (
+            _compute_high_freq_texture_energy_numpy(wa, ha, pa, mask)
+            if np_active
+            else _compute_high_freq_texture_energy_stdlib(wa, ha, pa, mask)
+        )
+    )
+    hf_b = (
+        _compute_high_freq_texture_energy_numpy(wb, hb, pb, mask)
+        if np_active
+        else _compute_high_freq_texture_energy_stdlib(wb, hb, pb, mask)
+    )
 
     if np_active:
         assert _NP is not None
@@ -1267,9 +1319,12 @@ def compute_untouched_region_stability(
     mask = _normalize_mask_bytes(untouched_mask_weights, wp * hp, name="untouched_mask_weights")
     np_active = _resolve_use_numpy(use_numpy)
 
-    hf_prev = compute_high_freq_texture_energy(prev_img, mask, use_numpy=np_active)
-    hf_next = compute_high_freq_texture_energy(next_img, mask, use_numpy=np_active)
-    hf_delta = abs(float(hf_next["high_freq_energy"]) - float(hf_prev["high_freq_energy"]))
+    if pp == pn:
+        hf_delta = 0.0
+    else:
+        hf_prev = compute_high_freq_texture_energy(prev_img, mask, use_numpy=np_active)
+        hf_next = compute_high_freq_texture_energy(next_img, mask, use_numpy=np_active)
+        hf_delta = abs(float(hf_next["high_freq_energy"]) - float(hf_prev["high_freq_energy"]))
 
     if np_active:
         assert _NP is not None
@@ -1395,6 +1450,575 @@ def _infer_material_role(material_id: str, explicit_roles: Mapping[str, str] | N
     return "generic"
 
 
+def _compute_highlight_from_subregion_stdlib(
+    act: bytearray,
+    lum_255: list[float],
+    bw: int,
+    bh: int,
+    mask_count: int,
+    rim_width_px: int | None,
+) -> dict[str, Any]:
+    rim_w = _resolve_rim_width(bh, bw, rim_width_px)
+    ps_w = bw + 1
+    ps = [0] * ((bh + 1) * ps_w)
+    for ry in range(bh):
+        row_acc = 0
+        src_row = ry * bw
+        cur_ps_row = (ry + 1) * ps_w
+        prev_ps_row = ry * ps_w
+        for rx in range(bw):
+            row_acc += act[src_row + rx]
+            ps[cur_ps_row + rx + 1] = ps[prev_ps_row + rx + 1] + row_acc
+
+    inv_255 = 1.0 / 255.0
+    all_lum: list[float] = []
+    rim_lum: list[float] = []
+    core_lum: list[float] = []
+    has_core_window = bh > 2 * rim_w and bw > 2 * rim_w
+    win = 2 * rim_w + 1
+    need = win * win
+
+    for ry in range(bh):
+        src_row = ry * bw
+        in_y_core = has_core_window and (rim_w <= ry < bh - rim_w)
+        if in_y_core:
+            r_top = (ry - rim_w) * ps_w
+            r_bot = (ry + rim_w + 1) * ps_w
+        else:
+            r_top = 0
+            r_bot = 0
+        for rx in range(bw):
+            idx = src_row + rx
+            if not act[idx]:
+                continue
+            lv = lum_255[idx] * inv_255
+            all_lum.append(lv)
+            is_core = False
+            if in_y_core and (rim_w <= rx < bw - rim_w):
+                c_left = rx - rim_w
+                c_right = rx + rim_w + 1
+                box_sum = (
+                    ps[r_bot + c_right]
+                    - ps[r_top + c_right]
+                    - ps[r_bot + c_left]
+                    + ps[r_top + c_left]
+                )
+                is_core = box_sum == need
+            if is_core:
+                core_lum.append(lv)
+            else:
+                rim_lum.append(lv)
+
+    all_lum.sort()
+    p05 = _percentile_sorted(all_lum, 5.0)
+    p50 = _percentile_sorted(all_lum, 50.0)
+    p95 = _percentile_sorted(all_lum, 95.0)
+    p99 = _percentile_sorted(all_lum, 99.0)
+
+    rim_count = len(rim_lum)
+    core_count = len(core_lum)
+    if rim_count > 0:
+        rim_lum.sort()
+        rim_p95 = _percentile_sorted(rim_lum, 95.0)
+    else:
+        rim_p95 = p95
+
+    if core_count > 0:
+        core_lum.sort()
+        core_p50 = _percentile_sorted(core_lum, 50.0)
+    else:
+        core_p50 = p50
+
+    upper_95_vs_median = max(0.0, p95 - p50)
+    dyn_range = max(0.0, p95 - p05)
+    spec_tail = max(0.0, p99 - p50)
+    rim_contrast = max(0.0, rim_p95 - core_p50)
+    spec_thresh = min(0.98, p50 + 0.12)
+    rim_spec_frac = (
+        sum(1 for v in rim_lum if v >= spec_thresh) / float(rim_count)
+        if rim_count > 0
+        else 0.0
+    )
+    rim_specular_score = 0.7 * rim_contrast + 0.3 * spec_tail
+    highlight_score = 0.5 * upper_95_vs_median + 0.5 * rim_specular_score
+
+    return {
+        "highlight_contrast_score": round(highlight_score, 6),
+        "upper_95_vs_median": round(upper_95_vs_median, 6),
+        "dynamic_range_p95_p05": round(dyn_range, 6),
+        "specular_tail_p99_p50": round(spec_tail, 6),
+        "rim_highlight_contrast": round(rim_contrast, 6),
+        "rim_specular_fraction": round(rim_spec_frac, 6),
+        "rim_specular_score": round(rim_specular_score, 6),
+        "p05_luminance": round(p05, 6),
+        "p50_luminance": round(p50, 6),
+        "p95_luminance": round(p95, 6),
+        "p99_luminance": round(p99, 6),
+        "rim_p95_luminance": round(rim_p95, 6),
+        "core_p50_luminance": round(core_p50, 6),
+        "rim_width_px": rim_w,
+        "rim_pixel_count": rim_count,
+        "core_pixel_count": core_count,
+        "mask_pixel_count": mask_count,
+    }
+
+
+def _compute_material_metrics_bundle_stdlib(
+    width: int,
+    height: int,
+    pixels: bytes,
+    mask: bytes,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Compute (texture, anisotropy, highlight) in a single bbox + subregion + stencil pass."""
+    x0, y0, x1, y1, mask_count, min_alpha = _active_bbox_stdlib(
+        pixels, mask, width, height, prefer_opaque=True
+    )
+    if mask_count == 0:
+        return (
+            _empty_high_freq_report(0),
+            _empty_anisotropy_report(0),
+            _empty_highlight_report(0),
+        )
+
+    bw = x1 - x0
+    bh = y1 - y0
+    act, r_arr, g_arr, b_arr, lum_arr = _extract_subregion_stdlib(
+        pixels, mask, width, x0, y0, x1, y1, min_alpha=min_alpha, need_rgb=True
+    )
+    hl = _compute_highlight_from_subregion_stdlib(act, lum_arr, bw, bh, mask_count, None)
+    if mask_count < 2:
+        return _empty_high_freq_report(mask_count), _empty_anisotropy_report(mask_count), hl
+
+    inv_lap = 1.0 / (4.0 * 255.0)
+    inv_sob = 1.0 / (8.0 * 255.0)
+    hypot = math.hypot
+
+    lap_sum = 0.0
+    lap_sq_sum = 0.0
+    sobel_sum = 0.0
+    lum_lap_sum = 0.0
+    lum_sobel_sum = 0.0
+    sobel_vals: list[float] = []
+
+    abs_gx_sum = 0.0
+    abs_gy_sum = 0.0
+    jxx_sum = 0.0
+    jyy_sum = 0.0
+    jxy_sum = 0.0
+    interior_count = 0
+
+    if bh >= 3 and bw >= 3:
+        a = act
+        r = r_arr
+        g = g_arr
+        b = b_arr
+        lum = lum_arr
+        for ry in range(1, bh - 1):
+            r0 = (ry - 1) * bw
+            r1 = ry * bw
+            r2 = (ry + 1) * bw
+            for rx in range(1, bw - 1):
+                c_idx = r1 + rx
+                if not a[c_idx]:
+                    continue
+                i00 = r0 + rx - 1
+                i01 = r0 + rx
+                i02 = r0 + rx + 1
+                i10 = c_idx - 1
+                i12 = c_idx + 1
+                i20 = r2 + rx - 1
+                i21 = r2 + rx
+                i22 = r2 + rx + 1
+                if not (
+                    a[i00]
+                    and a[i01]
+                    and a[i02]
+                    and a[i10]
+                    and a[i12]
+                    and a[i20]
+                    and a[i21]
+                    and a[i22]
+                ):
+                    continue
+
+                interior_count += 1
+                r00, r01, r02 = r[i00], r[i01], r[i02]
+                r10, r12 = r[i10], r[i12]
+                r20, r21, r22 = r[i20], r[i21], r[i22]
+                lap_r = abs(4 * r[c_idx] - r10 - r12 - r01 - r21)
+                gx_r = -r00 + r02 - 2 * r10 + 2 * r12 - r20 + r22
+                gy_r = -r00 - 2 * r01 - r02 + r20 + 2 * r21 + r22
+
+                g00, g01, g02 = g[i00], g[i01], g[i02]
+                g10, g12 = g[i10], g[i12]
+                g20, g21, g22 = g[i20], g[i21], g[i22]
+                lap_g = abs(4 * g[c_idx] - g10 - g12 - g01 - g21)
+                gx_g = -g00 + g02 - 2 * g10 + 2 * g12 - g20 + g22
+                gy_g = -g00 - 2 * g01 - g02 + g20 + 2 * g21 + g22
+
+                b00, b01, b02 = b[i00], b[i01], b[i02]
+                b10, b12 = b[i10], b[i12]
+                b20, b21, b22 = b[i20], b[i21], b[i22]
+                lap_b = abs(4 * b[c_idx] - b10 - b12 - b01 - b21)
+                gx_b = -b00 + b02 - 2 * b10 + 2 * b12 - b20 + b22
+                gy_b = -b00 - 2 * b01 - b02 + b20 + 2 * b21 + b22
+
+                lap_v = ((lap_r + lap_g + lap_b) / 3.0) * inv_lap
+                sob_v = ((hypot(gx_r, gy_r) + hypot(gx_g, gy_g) + hypot(gx_b, gy_b)) / 3.0) * inv_sob
+
+                lap_sum += lap_v
+                lap_sq_sum += lap_v * lap_v
+                sobel_sum += sob_v
+                sobel_vals.append(sob_v)
+
+                l00, l01, l02 = lum[i00], lum[i01], lum[i02]
+                l10, l12 = lum[i10], lum[i12]
+                l20, l21, l22 = lum[i20], lum[i21], lum[i22]
+                ll = abs(4.0 * lum[c_idx] - l10 - l12 - l01 - l21) * inv_lap
+                lgx = (-l00 + l02 - 2.0 * l10 + 2.0 * l12 - l20 + l22) * inv_sob
+                lgy = (-l00 - 2.0 * l01 - l02 + l20 + 2.0 * l21 + l22) * inv_sob
+                lum_lap_sum += ll
+                lum_sobel_sum += hypot(lgx, lgy)
+
+                abs_gx_sum += abs(lgx)
+                abs_gy_sum += abs(lgy)
+                jxx_sum += lgx * lgx
+                jyy_sum += lgy * lgy
+                jxy_sum += lgx * lgy
+
+    if interior_count > 0:
+        inv_n = 1.0 / float(interior_count)
+        lap_mean = lap_sum * inv_n
+        lap_rms = math.sqrt(lap_sq_sum * inv_n)
+        sobel_mean = sobel_sum * inv_n
+        sobel_vals.sort()
+        sobel_p90 = _percentile_sorted(sobel_vals, 90.0)
+        lum_lap_mean = lum_lap_sum * inv_n
+        lum_sobel_mean = lum_sobel_sum * inv_n
+        hf = 0.6 * lap_mean + 0.4 * sobel_mean
+        tex = {
+            "high_freq_energy": round(hf, 6),
+            "laplacian_mean": round(lap_mean, 6),
+            "laplacian_rms": round(lap_rms, 6),
+            "sobel_mean": round(sobel_mean, 6),
+            "sobel_p90": round(sobel_p90, 6),
+            "luminance_laplacian_mean": round(lum_lap_mean, 6),
+            "luminance_sobel_mean": round(lum_sobel_mean, 6),
+            "interior_pixel_count": interior_count,
+            "mask_pixel_count": mask_count,
+            "used_thin_mask_fallback": False,
+        }
+        aniso = (
+            _finalize_anisotropy_stats(
+                mean_abs_gx=abs_gx_sum * inv_n,
+                mean_abs_gy=abs_gy_sum * inv_n,
+                jxx=jxx_sum * inv_n,
+                jyy=jyy_sum * inv_n,
+                jxy=jxy_sum * inv_n,
+                interior_count=interior_count,
+                mask_count=mask_count,
+            )
+            if mask_count >= 3
+            else _empty_anisotropy_report(mask_count)
+        )
+        return tex, aniso, hl
+
+    # Thin-mask fallback for texture; anisotropy is empty when interior_count == 0
+    pair_rgb: list[float] = []
+    pair_lum: list[float] = []
+    inv_3_255 = 1.0 / (3.0 * 255.0)
+    inv_255 = 1.0 / 255.0
+    if bw >= 2:
+        for ry in range(bh):
+            row = ry * bw
+            for rx in range(bw - 1):
+                a_idx = row + rx
+                b_idx = a_idx + 1
+                if act[a_idx] and act[b_idx]:
+                    pair_rgb.append(
+                        (
+                            abs(r_arr[b_idx] - r_arr[a_idx])
+                            + abs(g_arr[b_idx] - g_arr[a_idx])
+                            + abs(b_arr[b_idx] - b_arr[a_idx])
+                        )
+                        * inv_3_255
+                    )
+                    pair_lum.append(abs(lum_arr[b_idx] - lum_arr[a_idx]) * inv_255)
+    if bh >= 2:
+        for ry in range(bh - 1):
+            row = ry * bw
+            next_row = row + bw
+            for rx in range(bw):
+                a_idx = row + rx
+                b_idx = next_row + rx
+                if act[a_idx] and act[b_idx]:
+                    pair_rgb.append(
+                        (
+                            abs(r_arr[b_idx] - r_arr[a_idx])
+                            + abs(g_arr[b_idx] - g_arr[a_idx])
+                            + abs(b_arr[b_idx] - b_arr[a_idx])
+                        )
+                        * inv_3_255
+                    )
+                    pair_lum.append(abs(lum_arr[b_idx] - lum_arr[a_idx]) * inv_255)
+
+    if not pair_rgb:
+        return _empty_high_freq_report(mask_count), _empty_anisotropy_report(mask_count), hl
+
+    inv_p = 1.0 / float(len(pair_rgb))
+    d_mean = sum(pair_rgb) * inv_p
+    d_rms = math.sqrt(sum(v * v for v in pair_rgb) * inv_p)
+    pair_rgb.sort()
+    d_p90 = _percentile_sorted(pair_rgb, 90.0)
+    l_mean = sum(pair_lum) * inv_p
+    tex = {
+        "high_freq_energy": round(d_mean, 6),
+        "laplacian_mean": round(d_mean, 6),
+        "laplacian_rms": round(d_rms, 6),
+        "sobel_mean": round(d_mean, 6),
+        "sobel_p90": round(d_p90, 6),
+        "luminance_laplacian_mean": round(l_mean, 6),
+        "luminance_sobel_mean": round(l_mean, 6),
+        "interior_pixel_count": 0,
+        "mask_pixel_count": mask_count,
+        "used_thin_mask_fallback": True,
+    }
+    return tex, _empty_anisotropy_report(mask_count), hl
+
+
+def _compute_material_metrics_bundle_numpy(
+    arr: Any,
+    width: int,
+    height: int,
+    mask: bytes,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Compute (texture, anisotropy, highlight) in NumPy sharing bbox, luma, and Sobel."""
+    assert _NP is not None
+    mask_arr = _NP.frombuffer(mask, dtype=_NP.uint8).reshape(height, width)
+    active = _active_mask_numpy(arr, mask_arr, prefer_opaque=True)
+    mask_count = int(_NP.count_nonzero(active))
+    if mask_count == 0:
+        return (
+            _empty_high_freq_report(0),
+            _empty_anisotropy_report(0),
+            _empty_highlight_report(0),
+        )
+
+    ys = _NP.flatnonzero(active.any(axis=1))
+    xs = _NP.flatnonzero(active.any(axis=0))
+    y0, y1 = int(ys[0]), int(ys[-1]) + 1
+    x0, x1 = int(xs[0]), int(xs[-1]) + 1
+    bh, bw = y1 - y0, x1 - x0
+
+    sub_rgb = arr[y0:y1, x0:x1, :3].astype(_NP.float64)
+    sub_act = active[y0:y1, x0:x1]
+    lum_255 = 0.299 * sub_rgb[:, :, 0] + 0.587 * sub_rgb[:, :, 1] + 0.114 * sub_rgb[:, :, 2]
+
+    # Highlight contrast
+    rim_w = _resolve_rim_width(bh, bw, None)
+    lum_norm = lum_255 / 255.0
+    all_lum = lum_norm[sub_act]
+    p05, p50, p95, p99 = (float(v) for v in _NP.percentile(all_lum, [5.0, 50.0, 95.0, 99.0]))
+
+    ps = _NP.zeros((bh + 1, bw + 1), dtype=_NP.int32)
+    ps[1:, 1:] = _NP.cumsum(_NP.cumsum(sub_act.astype(_NP.int32), axis=0), axis=1)
+    core = _NP.zeros((bh, bw), dtype=bool)
+    if bh > 2 * rim_w and bw > 2 * rim_w:
+        win = 2 * rim_w + 1
+        need = win * win
+        box_sum = ps[win:, win:] - ps[:-win, win:] - ps[win:, :-win] + ps[:-win, :-win]
+        core[rim_w : bh - rim_w, rim_w : bw - rim_w] = box_sum == need
+    rim = sub_act & (~core)
+    rim_lum = lum_norm[rim]
+    core_lum = lum_norm[core]
+    rim_count = int(rim_lum.size)
+    core_count = int(core_lum.size)
+    rim_p95 = float(_NP.percentile(rim_lum, 95.0)) if rim_count > 0 else p95
+    core_p50 = float(_NP.percentile(core_lum, 50.0)) if core_count > 0 else p50
+    upper_95_vs_median = max(0.0, p95 - p50)
+    dyn_range = max(0.0, p95 - p05)
+    spec_tail = max(0.0, p99 - p50)
+    rim_contrast = max(0.0, rim_p95 - core_p50)
+    spec_thresh = min(0.98, p50 + 0.12)
+    rim_spec_frac = (
+        float(_NP.count_nonzero(rim_lum >= spec_thresh)) / float(rim_count)
+        if rim_count > 0
+        else 0.0
+    )
+    rim_specular_score = 0.7 * rim_contrast + 0.3 * spec_tail
+    highlight_score = 0.5 * upper_95_vs_median + 0.5 * rim_specular_score
+    hl = {
+        "highlight_contrast_score": round(highlight_score, 6),
+        "upper_95_vs_median": round(upper_95_vs_median, 6),
+        "dynamic_range_p95_p05": round(dyn_range, 6),
+        "specular_tail_p99_p50": round(spec_tail, 6),
+        "rim_highlight_contrast": round(rim_contrast, 6),
+        "rim_specular_fraction": round(rim_spec_frac, 6),
+        "rim_specular_score": round(rim_specular_score, 6),
+        "p05_luminance": round(p05, 6),
+        "p50_luminance": round(p50, 6),
+        "p95_luminance": round(p95, 6),
+        "p99_luminance": round(p99, 6),
+        "rim_p95_luminance": round(rim_p95, 6),
+        "core_p50_luminance": round(core_p50, 6),
+        "rim_width_px": rim_w,
+        "rim_pixel_count": rim_count,
+        "core_pixel_count": core_count,
+        "mask_pixel_count": mask_count,
+    }
+
+    if mask_count < 2:
+        return _empty_high_freq_report(mask_count), _empty_anisotropy_report(mask_count), hl
+
+    interior_count = 0
+    if bh >= 3 and bw >= 3:
+        interior = (
+            sub_act[0:-2, 0:-2]
+            & sub_act[0:-2, 1:-1]
+            & sub_act[0:-2, 2:]
+            & sub_act[1:-1, 0:-2]
+            & sub_act[1:-1, 1:-1]
+            & sub_act[1:-1, 2:]
+            & sub_act[2:, 0:-2]
+            & sub_act[2:, 1:-1]
+            & sub_act[2:, 2:]
+        )
+        interior_count = int(_NP.count_nonzero(interior))
+    else:
+        interior = None
+
+    if interior is not None and interior_count > 0:
+        inv_lap = 1.0 / (4.0 * 255.0)
+        inv_sob = 1.0 / (8.0 * 255.0)
+
+        c = sub_rgb[1:-1, 1:-1]
+        lap_rgb = _NP.abs(
+            4.0 * c
+            - sub_rgb[1:-1, 0:-2]
+            - sub_rgb[1:-1, 2:]
+            - sub_rgb[0:-2, 1:-1]
+            - sub_rgb[2:, 1:-1]
+        ) * inv_lap
+        lap_px = lap_rgb.mean(axis=2)[interior]
+
+        gx_rgb = (
+            -sub_rgb[0:-2, 0:-2]
+            + sub_rgb[0:-2, 2:]
+            - 2.0 * sub_rgb[1:-1, 0:-2]
+            + 2.0 * sub_rgb[1:-1, 2:]
+            - sub_rgb[2:, 0:-2]
+            + sub_rgb[2:, 2:]
+        ) * inv_sob
+        gy_rgb = (
+            -sub_rgb[0:-2, 0:-2]
+            - 2.0 * sub_rgb[0:-2, 1:-1]
+            - sub_rgb[0:-2, 2:]
+            + sub_rgb[2:, 0:-2]
+            + 2.0 * sub_rgb[2:, 1:-1]
+            + sub_rgb[2:, 2:]
+        ) * inv_sob
+        sobel_px = _NP.hypot(gx_rgb, gy_rgb).mean(axis=2)[interior]
+
+        lum_lap = (
+            _NP.abs(
+                4.0 * lum_255[1:-1, 1:-1]
+                - lum_255[1:-1, 0:-2]
+                - lum_255[1:-1, 2:]
+                - lum_255[0:-2, 1:-1]
+                - lum_255[2:, 1:-1]
+            )
+            * inv_lap
+        )[interior]
+        lum_gx = (
+            -lum_255[0:-2, 0:-2]
+            + lum_255[0:-2, 2:]
+            - 2.0 * lum_255[1:-1, 0:-2]
+            + 2.0 * lum_255[1:-1, 2:]
+            - lum_255[2:, 0:-2]
+            + lum_255[2:, 2:]
+        )[interior] * inv_sob
+        lum_gy = (
+            -lum_255[0:-2, 0:-2]
+            - 2.0 * lum_255[0:-2, 1:-1]
+            - lum_255[0:-2, 2:]
+            + lum_255[2:, 0:-2]
+            + 2.0 * lum_255[2:, 1:-1]
+            + lum_255[2:, 2:]
+        )[interior] * inv_sob
+        lum_sobel = _NP.hypot(lum_gx, lum_gy)
+
+        lap_mean = float(_NP.mean(lap_px))
+        lap_rms = float(_NP.sqrt(_NP.mean(lap_px * lap_px)))
+        sobel_mean = float(_NP.mean(sobel_px))
+        sobel_p90 = float(_NP.percentile(sobel_px, 90.0))
+        lum_lap_mean = float(_NP.mean(lum_lap))
+        lum_sobel_mean = float(_NP.mean(lum_sobel))
+        hf = 0.6 * lap_mean + 0.4 * sobel_mean
+        tex = {
+            "high_freq_energy": round(hf, 6),
+            "laplacian_mean": round(lap_mean, 6),
+            "laplacian_rms": round(lap_rms, 6),
+            "sobel_mean": round(sobel_mean, 6),
+            "sobel_p90": round(sobel_p90, 6),
+            "luminance_laplacian_mean": round(lum_lap_mean, 6),
+            "luminance_sobel_mean": round(lum_sobel_mean, 6),
+            "interior_pixel_count": interior_count,
+            "mask_pixel_count": mask_count,
+            "used_thin_mask_fallback": False,
+        }
+        aniso = (
+            _finalize_anisotropy_stats(
+                mean_abs_gx=float(_NP.mean(_NP.abs(lum_gx))),
+                mean_abs_gy=float(_NP.mean(_NP.abs(lum_gy))),
+                jxx=float(_NP.mean(lum_gx * lum_gx)),
+                jyy=float(_NP.mean(lum_gy * lum_gy)),
+                jxy=float(_NP.mean(lum_gx * lum_gy)),
+                interior_count=interior_count,
+                mask_count=mask_count,
+            )
+            if mask_count >= 3
+            else _empty_anisotropy_report(mask_count)
+        )
+        return tex, aniso, hl
+
+    # Thin-mask fallback
+    rgb_diffs: list[Any] = []
+    lum_diffs: list[Any] = []
+    if bw >= 2:
+        hp = sub_act[:, :-1] & sub_act[:, 1:]
+        if _NP.any(hp):
+            rgb_diffs.append(_NP.abs(sub_rgb[:, 1:] - sub_rgb[:, :-1]).mean(axis=2)[hp] / 255.0)
+            lum_diffs.append(_NP.abs(lum_255[:, 1:] - lum_255[:, :-1])[hp] / 255.0)
+    if bh >= 2:
+        vp = sub_act[:-1, :] & sub_act[1:, :]
+        if _NP.any(vp):
+            rgb_diffs.append(_NP.abs(sub_rgb[1:, :] - sub_rgb[:-1, :]).mean(axis=2)[vp] / 255.0)
+            lum_diffs.append(_NP.abs(lum_255[1:, :] - lum_255[:-1, :])[vp] / 255.0)
+
+    if not rgb_diffs:
+        return _empty_high_freq_report(mask_count), _empty_anisotropy_report(mask_count), hl
+
+    all_rgb = _NP.concatenate(rgb_diffs)
+    all_lum = _NP.concatenate(lum_diffs)
+    d_mean = float(_NP.mean(all_rgb))
+    d_rms = float(_NP.sqrt(_NP.mean(all_rgb * all_rgb)))
+    d_p90 = float(_NP.percentile(all_rgb, 90.0))
+    l_mean = float(_NP.mean(all_lum))
+    tex = {
+        "high_freq_energy": round(d_mean, 6),
+        "laplacian_mean": round(d_mean, 6),
+        "laplacian_rms": round(d_rms, 6),
+        "sobel_mean": round(d_mean, 6),
+        "sobel_p90": round(d_p90, 6),
+        "luminance_laplacian_mean": round(l_mean, 6),
+        "luminance_sobel_mean": round(l_mean, 6),
+        "interior_pixel_count": 0,
+        "mask_pixel_count": mask_count,
+        "used_thin_mask_fallback": True,
+    }
+    return tex, _empty_anisotropy_report(mask_count), hl
+
+
 def evaluate_material_detail_report(
     image: RgbaImageLike,
     material_masks: Mapping[str, bytes | bytearray | memoryview | Sequence[int]],
@@ -1419,30 +2043,47 @@ def evaluate_material_detail_report(
       `next_stroke_image` for `image -> next`, paired with `untouched_mask_weights`).
     - Top-level `summary` aggregating role-specific scores into a reproducible proxy.
     """
-    width, height, _ = _validate_image(image)
+    width, height, pixels = _validate_image(image)
     np_active = _resolve_use_numpy(use_numpy)
+    expected_len = width * height
 
     materials_out: dict[str, dict[str, Any]] = {}
     role_index: dict[str, str] = {}
 
-    for mat_id, mask_w in material_masks.items():
-        role = _infer_material_role(mat_id, material_roles)
-        if role not in role_index:
-            role_index[role] = mat_id
-        tex = compute_high_freq_texture_energy(image, mask_w, use_numpy=np_active)
-        aniso = compute_directional_anisotropy(image, mask_w, use_numpy=np_active)
-        hl = compute_highlight_contrast(image, mask_w, use_numpy=np_active)
-        materials_out[mat_id] = {
-            "role": role,
-            "texture": tex,
-            "anisotropy": aniso,
-            "highlight": hl,
-        }
+    if np_active:
+        assert _NP is not None
+        arr = _NP.frombuffer(pixels, dtype=_NP.uint8).reshape(height, width, 4)
+        for mat_id, mask_w in material_masks.items():
+            role = _infer_material_role(mat_id, material_roles)
+            if role not in role_index:
+                role_index[role] = mat_id
+            mask = _normalize_mask_bytes(mask_w, expected_len)
+            tex, aniso, hl = _compute_material_metrics_bundle_numpy(arr, width, height, mask)
+            materials_out[mat_id] = {
+                "role": role,
+                "texture": tex,
+                "anisotropy": aniso,
+                "highlight": hl,
+            }
+    else:
+        for mat_id, mask_w in material_masks.items():
+            role = _infer_material_role(mat_id, material_roles)
+            if role not in role_index:
+                role_index[role] = mat_id
+            mask = _normalize_mask_bytes(mask_w, expected_len)
+            tex, aniso, hl = _compute_material_metrics_bundle_stdlib(width, height, pixels, mask)
+            materials_out[mat_id] = {
+                "role": role,
+                "texture": tex,
+                "anisotropy": aniso,
+                "highlight": hl,
+            }
 
     contrast_report: dict[str, Any] | None = None
     if contrast_control_image is not None:
         resolved_cmask = contrast_mask_weights
         resolved_key = contrast_mask_key
+        precomputed_hf_a: dict[str, Any] | None = None
         if resolved_cmask is None:
             if resolved_key is None:
                 resolved_key = role_index.get("lace")
@@ -1451,11 +2092,16 @@ def evaluate_material_detail_report(
                     "contrast_control_image requires contrast_mask_weights or a valid contrast_mask_key."
                 )
             resolved_cmask = material_masks[resolved_key]
-        contrast_report = compute_contrast_pair_separability(
+            precomputed_hf_a = materials_out[resolved_key]["texture"]
+        elif resolved_key is not None and resolved_key in materials_out:
+            if resolved_cmask is material_masks[resolved_key]:
+                precomputed_hf_a = materials_out[resolved_key]["texture"]
+        contrast_report = _compute_contrast_pair_separability_impl(
             image,
             contrast_control_image,
             resolved_cmask,
             use_numpy=np_active,
+            precomputed_hf_a=precomputed_hf_a,
         )
         contrast_report["material_id"] = resolved_key
 

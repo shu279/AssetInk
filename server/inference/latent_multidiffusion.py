@@ -40,9 +40,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 import inspect
 import math
+import sys
 import threading
 import time
 from typing import Any, Sequence
+
+try:
+    import numpy as _NP  # type: ignore[import-not-found]
+except ImportError:
+    _NP = None
 
 from server.inference.base import (
     JobCancelledError,
@@ -202,21 +208,94 @@ def downsample_mask_to_latent(
     padded, pad_w, pad_h = pad_mask_to_multiple(mask_weights, width, height, vae_scale_factor)
     lat_w = pad_w // vae_scale_factor
     lat_h = pad_h // vae_scale_factor
+    total_cells = lat_w * lat_h
     denom = float(vae_scale_factor * vae_scale_factor * 255)
-    mv = memoryview(padded)
-    out = [0.0] * (lat_w * lat_h)
 
+    if _NP is not None:
+        arr = _NP.frombuffer(padded, dtype=_NP.uint8).reshape(
+            lat_h, vae_scale_factor, lat_w, vae_scale_factor
+        )
+        sums = arr.sum(axis=(1, 3), dtype=_NP.uint32)
+        return (sums.astype(_NP.float64) * (1.0 / denom)).ravel().tolist(), lat_w, lat_h
+
+    total_bytes = pad_w * pad_h
+    if padded.count(0) == total_bytes:
+        return [0.0] * total_cells, lat_w, lat_h
+    if padded.count(255) == total_bytes:
+        return [1.0] * total_cells, lat_w, lat_h
+
+    inv_denom = 1.0 / denom
+    out = [0.0] * total_cells
+    zero_row = b"\x00" * pad_w
+    full_row = b"\xff" * pad_w
+    full_row_contrib = 255 * vae_scale_factor
+
+    if vae_scale_factor == 8 and sys.byteorder == "little":
+        mv_q = memoryview(padded).cast("Q")
+        m_even = 0x00FF00FF00FF00FF
+        s_mul = 0x0001000100010001
+        mask16 = 0xFFFF
+        lx_range = range(lat_w)
+        for ly in range(lat_h):
+            b0 = (ly * 8) * lat_w
+            b1 = b0 + lat_w
+            b2 = b1 + lat_w
+            b3 = b2 + lat_w
+            b4 = b3 + lat_w
+            b5 = b4 + lat_w
+            b6 = b5 + lat_w
+            b7 = b6 + lat_w
+            dst_row = ly * lat_w
+            for lx in lx_range:
+                x0 = mv_q[b0 + lx]
+                x1 = mv_q[b1 + lx]
+                x2 = mv_q[b2 + lx]
+                x3 = mv_q[b3 + lx]
+                x4 = mv_q[b4 + lx]
+                x5 = mv_q[b5 + lx]
+                x6 = mv_q[b6 + lx]
+                x7 = mv_q[b7 + lx]
+                if not (x0 | x1 | x2 | x3 | x4 | x5 | x6 | x7):
+                    continue
+                acc = (
+                    (((((x0 & m_even) + ((x0 >> 8) & m_even)) * s_mul) >> 48) & mask16)
+                    + (((((x1 & m_even) + ((x1 >> 8) & m_even)) * s_mul) >> 48) & mask16)
+                    + (((((x2 & m_even) + ((x2 >> 8) & m_even)) * s_mul) >> 48) & mask16)
+                    + (((((x3 & m_even) + ((x3 >> 8) & m_even)) * s_mul) >> 48) & mask16)
+                    + (((((x4 & m_even) + ((x4 >> 8) & m_even)) * s_mul) >> 48) & mask16)
+                    + (((((x5 & m_even) + ((x5 >> 8) & m_even)) * s_mul) >> 48) & mask16)
+                    + (((((x6 & m_even) + ((x6 >> 8) & m_even)) * s_mul) >> 48) & mask16)
+                    + (((((x7 & m_even) + ((x7 >> 8) & m_even)) * s_mul) >> 48) & mask16)
+                )
+                out[dst_row + lx] = acc * inv_denom
+        return out, lat_w, lat_h
+
+    lx_range = range(lat_w)
     for ly in range(lat_h):
         py0 = ly * vae_scale_factor
-        row_offsets = [(py0 + dy) * pad_w for dy in range(vae_scale_factor)]
-        dst_row = ly * lat_w
-        for lx in range(lat_w):
-            px0 = lx * vae_scale_factor
-            px1 = px0 + vae_scale_factor
-            acc = 0
-            for roff in row_offsets:
-                acc += sum(mv[roff + px0 : roff + px1])
-            out[dst_row + lx] = acc / denom
+        band_sums = [0] * lat_w
+        non_zero_rows = 0
+        for dy in range(vae_scale_factor):
+            r_off = (py0 + dy) * pad_w
+            row_bytes = padded[r_off : r_off + pad_w]
+            if row_bytes == zero_row:
+                continue
+            if row_bytes == full_row:
+                for lx in lx_range:
+                    band_sums[lx] += full_row_contrib
+                non_zero_rows += 1
+                continue
+            non_zero_rows += 1
+            px = 0
+            for lx in lx_range:
+                band_sums[lx] += sum(row_bytes[px : px + vae_scale_factor])
+                px += vae_scale_factor
+        if non_zero_rows:
+            dst_row = ly * lat_w
+            for lx in lx_range:
+                s = band_sums[lx]
+                if s:
+                    out[dst_row + lx] = s * inv_denom
 
     return out, lat_w, lat_h
 
@@ -309,8 +388,30 @@ def build_normalized_latent_masks(
 
     num_regions = len(raw_grids)
     num_cells = lat_w * lat_h
-    norm_grids: list[list[float]] = [[0.0] * num_cells for _ in range(num_regions)]
     inv_k = 1.0 / float(num_regions)
+
+    if _NP is not None:
+        arr = _NP.asarray(raw_grids, dtype=_NP.float64)
+        pos = _NP.where(arr > 0.0, arr, 0.0)
+        totals = pos.sum(axis=0)
+        nonzero = totals > 1e-8
+        norm_arr = _NP.zeros_like(pos)
+        if bool(_NP.any(nonzero)):
+            norm_arr[:, nonzero] = pos[:, nonzero] / totals[nonzero]
+        if bool(_NP.any(~nonzero)):
+            if fallback_idx is not None:
+                norm_arr[fallback_idx, ~nonzero] = 1.0
+            else:
+                norm_arr[:, ~nonzero] = inv_k
+        return LatentMaskGrid(
+            latent_width=lat_w,
+            latent_height=lat_h,
+            region_ids=tuple(r.region_id for r in regions),
+            weights=tuple(tuple(row.tolist()) for row in norm_arr),
+            latent_feather_px=latent_feather_px,
+        )
+
+    norm_grids: list[list[float]] = [[0.0] * num_cells for _ in range(num_regions)]
 
     for cell in range(num_cells):
         total = 0.0
@@ -322,7 +423,8 @@ def build_normalized_latent_masks(
             inv_total = 1.0 / total
             for k in range(num_regions):
                 val = raw_grids[k][cell]
-                norm_grids[k][cell] = (val * inv_total) if val > 0.0 else 0.0
+                if val > 0.0:
+                    norm_grids[k][cell] = val * inv_total
         elif fallback_idx is not None:
             norm_grids[fallback_idx][cell] = 1.0
         else:
@@ -660,6 +762,18 @@ def run_latent_multidiffusion_img2img(
         latents = latents.to(device=device, dtype=unet_dtype)
 
         step_accepts_gen = _scheduler_step_accepts_generator(scheduler)
+        step_kwargs: dict[str, Any] = {"generator": generator} if step_accepts_gen else {}
+
+        # Hoist per-region added_cond_kwargs dicts outside the denoising step loop.
+        region_step_inputs: list[tuple[Any, dict[str, Any], Any]] = []
+        for (cond_prompt, cond_pooled), weight_t in zip(region_conds, mask_tensors):
+            added_cond_kwargs: dict[str, Any] = {
+                "text_embeds": cond_pooled,
+                "time_ids": add_time_ids,
+            }
+            if ip_adapter_image_embeds is not None:
+                added_cond_kwargs["image_embeds"] = ip_adapter_image_embeds
+            region_step_inputs.append((cond_prompt, added_cond_kwargs, weight_t))
 
         # 4. Denoise with per-step fused predicted noise across regions
         for step_idx, t in enumerate(timesteps):
@@ -673,14 +787,7 @@ def run_latent_multidiffusion_img2img(
             latent_model_input = latent_model_input.to(device=device, dtype=unet_dtype)
 
             fused_noise_pred: Any | None = None
-            for (cond_prompt, cond_pooled), weight_t in zip(region_conds, mask_tensors):
-                added_cond_kwargs: dict[str, Any] = {
-                    "text_embeds": cond_pooled,
-                    "time_ids": add_time_ids,
-                }
-                if ip_adapter_image_embeds is not None:
-                    added_cond_kwargs["image_embeds"] = ip_adapter_image_embeds
-
+            for cond_prompt, added_cond_kwargs, weight_t in region_step_inputs:
                 noise_pred_k = pipe.unet(
                     latent_model_input,
                     t,
@@ -701,9 +808,6 @@ def run_latent_multidiffusion_img2img(
                     weighted if fused_noise_pred is None else (fused_noise_pred + weighted)
                 )
 
-            step_kwargs: dict[str, Any] = {}
-            if step_accepts_gen:
-                step_kwargs["generator"] = generator
             latents = scheduler.step(
                 fused_noise_pred,
                 t,

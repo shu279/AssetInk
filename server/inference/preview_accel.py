@@ -573,30 +573,46 @@ def _resize_rgb_bilinear_stdlib(
     if src_w == dst_w and src_h == dst_h:
         return rgb
 
+    src_stride = src_w * 3
+    dst_stride = dst_w * 3
+    out = bytearray(dst_w * dst_h * 3)
+
+    # Exact 2x box-bilinear fast path: w00=w01=w10=w11=16384 -> (a+b+c+d+2) >> 2
+    if src_w == dst_w * 2 and src_h == dst_h * 2:
+        for y in range(dst_h):
+            row0 = (y * 2) * src_stride
+            row1 = row0 + src_stride
+            d = y * dst_stride
+            for x in range(dst_w):
+                s0 = row0 + x * 6
+                s1 = row1 + x * 6
+                out[d] = (rgb[s0] + rgb[s0 + 3] + rgb[s1] + rgb[s1 + 3] + 2) >> 2
+                out[d + 1] = (rgb[s0 + 1] + rgb[s0 + 4] + rgb[s1 + 1] + rgb[s1 + 4] + 2) >> 2
+                out[d + 2] = (rgb[s0 + 2] + rgb[s0 + 5] + rgb[s1 + 2] + rgb[s1 + 5] + 2) >> 2
+                d += 3
+        return bytes(out)
+
     scale_x = src_w / float(dst_w)
     scale_y = src_h / float(dst_h)
     max_x = src_w - 1
     max_y = src_h - 1
 
-    # Precompute horizontal indices (in byte offsets) and 8-bit fixed-point weights (0..256)
-    x_table: list[tuple[int, int, int, int]] = []
+    # Precompute destination byte offset, source byte offsets, and 8-bit fixed-point weights (0..256)
+    x_table: list[tuple[int, int, int, int, int]] = []
     for x in range(dst_w):
         sx = (x + 0.5) * scale_x - 0.5
+        d_off = x * 3
         if sx <= 0.0:
-            x_table.append((0, 0, 256, 0))
+            x_table.append((d_off, 0, 0, 256, 0))
         elif sx >= max_x:
             off = max_x * 3
-            x_table.append((off, off, 256, 0))
+            x_table.append((d_off, off, off, 256, 0))
         else:
             x0 = int(sx)
             x1 = x0 + 1
             wx1 = int(round((sx - x0) * 256.0))
             wx0 = 256 - wx1
-            x_table.append((x0 * 3, x1 * 3, wx0, wx1))
-
-    src_stride = src_w * 3
-    dst_stride = dst_w * 3
-    out = bytearray(dst_w * dst_h * 3)
+            x_table.append((d_off, x0 * 3, x1 * 3, wx0, wx1))
 
     for y in range(dst_h):
         sy = (y + 0.5) * scale_y - 0.5
@@ -613,38 +629,56 @@ def _resize_rgb_bilinear_stdlib(
             wy0 = 256 - wy1
 
         row0 = y0 * src_stride
-        row1 = y1 * src_stride
         dst_row = y * dst_stride
 
-        for x, (x0_3, x1_3, wx0, wx1) in enumerate(x_table):
-            p00 = row0 + x0_3
-            p01 = row0 + x1_3
-            p10 = row1 + x0_3
-            p11 = row1 + x1_3
-            d = dst_row + x * 3
+        if wy1 == 0:
+            for d_off, x0_3, x1_3, wx0, wx1 in x_table:
+                p00 = row0 + x0_3
+                p01 = row0 + x1_3
+                d = dst_row + d_off
+                out[d] = (rgb[p00] * wx0 + rgb[p01] * wx1 + 128) >> 8
+                out[d + 1] = (rgb[p00 + 1] * wx0 + rgb[p01 + 1] * wx1 + 128) >> 8
+                out[d + 2] = (rgb[p00 + 2] * wx0 + rgb[p01 + 2] * wx1 + 128) >> 8
+        elif wy0 == 0:
+            row1 = y1 * src_stride
+            for d_off, x0_3, x1_3, wx0, wx1 in x_table:
+                p10 = row1 + x0_3
+                p11 = row1 + x1_3
+                d = dst_row + d_off
+                out[d] = (rgb[p10] * wx0 + rgb[p11] * wx1 + 128) >> 8
+                out[d + 1] = (rgb[p10 + 1] * wx0 + rgb[p11 + 1] * wx1 + 128) >> 8
+                out[d + 2] = (rgb[p10 + 2] * wx0 + rgb[p11 + 2] * wx1 + 128) >> 8
+        else:
+            row1 = y1 * src_stride
+            for d_off, x0_3, x1_3, wx0, wx1 in x_table:
+                p00 = row0 + x0_3
+                p01 = row0 + x1_3
+                p10 = row1 + x0_3
+                p11 = row1 + x1_3
+                d = dst_row + d_off
 
-            w00 = wx0 * wy0
-            w01 = wx1 * wy0
-            w10 = wx0 * wy1
-            w11 = wx1 * wy1
+                w00 = wx0 * wy0
+                w01 = wx1 * wy0
+                w10 = wx0 * wy1
+                w11 = wx1 * wy1
 
-            out[d] = (
-                rgb[p00] * w00 + rgb[p01] * w01 + rgb[p10] * w10 + rgb[p11] * w11 + 32768
-            ) >> 16
-            out[d + 1] = (
-                rgb[p00 + 1] * w00
-                + rgb[p01 + 1] * w01
-                + rgb[p10 + 1] * w10
-                + rgb[p11 + 1] * w11
-                + 32768
-            ) >> 16
-            out[d + 2] = (
-                rgb[p00 + 2] * w00
-                + rgb[p01 + 2] * w01
-                + rgb[p10 + 2] * w10
-                + rgb[p11 + 2] * w11
-                + 32768
-            ) >> 16
+                out[d] = (
+                    rgb[p00] * w00 + rgb[p01] * w01 + rgb[p10] * w10 + rgb[p11] * w11 + 32768
+                ) >> 16
+                out[d + 1] = (
+                    rgb[p00 + 1] * w00
+                    + rgb[p01 + 1] * w01
+                    + rgb[p10 + 1] * w10
+                    + rgb[p11 + 1] * w11
+                    + 32768
+                ) >> 16
+                out[d + 2] = (
+                    rgb[p00 + 2] * w00
+                    + rgb[p01 + 2] * w01
+                    + rgb[p10 + 2] * w10
+                    + rgb[p11 + 2] * w11
+                    + 32768
+                ) >> 16
 
     return bytes(out)
 
