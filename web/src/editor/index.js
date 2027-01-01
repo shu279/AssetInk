@@ -4,6 +4,7 @@
  */
 
 import { ConnectionManager } from './connectionManager.js';
+import { GenerationSettingsStore } from './generationSettingsStore.js';
 import { AutoPreviewScheduler } from './autoPreviewScheduler.js';
 import { LassoTool, mountLassoToolButton } from './lassoTool.js';
 import { ManualFinishController } from './manualFinishController.js';
@@ -17,6 +18,12 @@ export {
   DEFAULT_SERVERS,
   decodeBase64PngToCanvas,
 } from './connectionManager.js';
+export {
+  GenerationSettingsStore,
+  FALLBACK_MODE_CONFIG,
+  HARD_STRENGTH_MIN,
+  HARD_STRENGTH_MAX,
+} from './generationSettingsStore.js';
 export {
   AutoPreviewScheduler,
   DEFAULT_INTERVAL_MS,
@@ -47,9 +54,13 @@ export function initEditorConnection(app, options = {}) {
   const root = options.root || (typeof document !== 'undefined' ? document : null);
   const paletteStore = app.paletteStore || (app.engine ? app.engine.paletteStore : null);
 
+  const generationSettings =
+    options.generationSettings || new GenerationSettingsStore();
+
   const manager = new ConnectionManager({
     engine: app.engine,
     layerStore: app.layerStore,
+    generationSettings,
     ...options,
   });
 
@@ -58,6 +69,7 @@ export function initEditorConnection(app, options = {}) {
     layerStore: app.layerStore,
     paletteStore,
     connectionManager: manager,
+    generationSettings,
     intervalMs: options.autoPreviewIntervalMs,
     autoStart: options.autoStartAutoPreview !== false,
   });
@@ -73,6 +85,7 @@ export function initEditorConnection(app, options = {}) {
     layerStore: app.layerStore,
     paletteStore,
     connectionManager: manager,
+    generationSettings,
     lassoTool,
   });
 
@@ -89,6 +102,7 @@ export function initEditorConnection(app, options = {}) {
     lassoTool,
     manualFinish,
     paletteStore,
+    generationSettings,
     root,
   });
 
@@ -103,6 +117,7 @@ export function initEditorConnection(app, options = {}) {
 
   const handle = {
     manager,
+    generationSettings,
     autoPreview,
     lassoTool,
     manualFinish,
@@ -116,10 +131,12 @@ export function initEditorConnection(app, options = {}) {
       autoPreview.destroy();
       panels.destroy();
       manager.destroy();
+      generationSettings.destroy();
     },
   };
 
   app.connectionManager = manager;
+  app.generationSettings = generationSettings;
   app.autoPreview = autoPreview;
   app.lassoTool = lassoTool;
   app.manualFinish = manualFinish;
