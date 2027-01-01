@@ -114,6 +114,7 @@ from server.inference.scene_cohesion import (
     SceneObjectInput,
     build_scene_cohesion_plan,
     fit_prompt_to_clip_budget,
+    suppress_translucent_glass_interior_stain,
 )
 from server.inference.silhouette import (
     analyze_silhouette_context,
@@ -424,6 +425,33 @@ def _enrich_regional_plan_with_scene_cohesion(
             raw_g if (global_was_jp and not plan.original_global_prompt) else plan.original_global_prompt
         ),
         global_prompt_translated=bool(plan.global_prompt_translated or global_was_jp),
+    )
+
+
+def _apply_scene_cohesion_glass_stain_guard(
+    image: RgbaImage,
+    materials: Sequence[Any],
+    cohesion_plan: SceneCohesionPlan,
+    *,
+    region_mask_weights: bytes | None = None,
+) -> RgbaImage:
+    """Suppress isolated anomalous dark interior stains inside slender/frosted glass masks."""
+    if not materials or not cohesion_plan.objects:
+        return image
+    cohesion_masks: dict[str, bytes] = {}
+    for entry in materials:
+        mid = str(getattr(entry, "material_id", None) or getattr(entry, "id", ""))
+        mw = getattr(entry, "mask_weights", None)
+        if mid and mw:
+            cohesion_masks[mid] = mw
+    if not cohesion_masks:
+        return image
+    return suppress_translucent_glass_interior_stain(
+        image,
+        cohesion_masks,
+        {},
+        cohesion_plan,
+        region_mask_weights=region_mask_weights,
     )
 
 
@@ -2393,6 +2421,13 @@ class DiffusersInferenceEngine:
                     output_image = compose_output_rgba(req.image, stream_out.rgb_bytes, None)
 
                 interior_materials = plan.regions if is_refine else req.materials
+                if scene_cohesion_active and interior_materials:
+                    output_image = _apply_scene_cohesion_glass_stain_guard(
+                        output_image,
+                        interior_materials,
+                        scene_cohesion_plan,
+                        region_mask_weights=None,
+                    )
                 interior_alpha_applied = False
                 if effective_interior_alpha_mode != "preserve" and interior_materials:
                     output_image = apply_interior_material_translucency(
@@ -3471,6 +3506,13 @@ class DiffusersInferenceEngine:
         interior_materials = (
             req.materials if layout_guided_applied else (plan.regions if is_refine else req.materials)
         )
+        if scene_cohesion_active and interior_materials:
+            output_image = _apply_scene_cohesion_glass_stain_guard(
+                output_image,
+                interior_materials,
+                scene_cohesion_plan,
+                region_mask_weights=req.region_mask_weights,
+            )
         interior_alpha_applied = False
         if effective_interior_alpha_mode != "preserve" and interior_materials:
             output_image = apply_interior_material_translucency(

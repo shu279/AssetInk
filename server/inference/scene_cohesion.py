@@ -32,6 +32,7 @@ acceleration with strict 0-LSB NumPy/stdlib parity).
 from __future__ import annotations
 
 import array
+from collections import deque
 from dataclasses import dataclass
 import hashlib
 import math
@@ -2328,7 +2329,13 @@ def parse_object_category_profile(
 _GLASS_ANTI_CLEFT_NEGATIVE_HINTS: tuple[str, ...] = (
     "dark vertical crease",
     "black interior crack",
+    "dark interior stain",
 )
+
+_GLASS_STAIN_EXCLUDED_OVERRIDES: frozenset[str] = frozenset(
+    ("opaque", "stained", "cracked")
+)
+_GLASS_STAIN_FEATHER_WEIGHTS: tuple[int, ...] = (255, 191, 128, 64)
 
 
 def _is_slender_or_frosted_glass(profile: ObjectCategoryProfile) -> bool:
@@ -3975,3 +3982,810 @@ def composite_roi_patch_into_canvas(
                 out[d_off + 2] = (bpx[d_off + 2] * inv + rpx[r_off + 2] * mv + 127) // 255
             out[d_off + 3] = ba
     return RgbaImage(width=w, height=h, pixels=bytes(out))
+
+
+# ---------------------------------------------------------------------------
+# Post-diffusion translucent-glass anomalous dark interior stain suppression
+# ---------------------------------------------------------------------------
+
+
+def _is_eligible_translucent_glass_for_stain_guard(
+    profile: ObjectCategoryProfile,
+    bw: int,
+    bh: int,
+) -> bool:
+    """Return True strictly for slender or frosted translucent glass masks."""
+    if profile.category != "glass":
+        return False
+    ov = frozenset(profile.overrides)
+    if ov & _GLASS_STAIN_EXCLUDED_OVERRIDES:
+        return False
+    return (
+        "frosted" in ov
+        or "slender elongated" in profile.shape_cues
+        or "small vial" in profile.shape_cues
+        or (bh * 2 >= bw * 3)  # aspect >= 1.5
+    )
+
+
+def _extract_glass_stain_candidates_numpy(
+    rgba_arr: Any,
+    mask_arr: Any,
+    region_arr: Any | None,
+    bx0: int,
+    by0: int,
+    bx1: int,
+    by1: int,
+) -> tuple[bytes, bytes, list[int], list[int], list[int], list[int], bytes, bytes, int] | None:
+    """Vectorized 100%-integer (`int64`) stain core & halo candidate extraction (0-LSB parity)."""
+    assert _NP is not None
+    roi_rgba = rgba_arr[by0:by1, bx0:bx1, :]
+    roi_m = mask_arr[by0:by1, bx0:bx1]
+    roi_a = roi_rgba[:, :, 3]
+    in_obj_b = (roi_m > 0) & (roi_a > 0)
+    obj_px_count = int(_NP.count_nonzero(in_obj_b))
+    if obj_px_count < 64:
+        return None
+
+    if region_arr is None:
+        edit_u8 = _NP.where(in_obj_b, roi_m, _NP.uint8(0))
+    else:
+        roi_rm = region_arr[by0:by1, bx0:bx1]
+        edit_u8 = _NP.where(in_obj_b, _NP.minimum(roi_m, roi_rm), _NP.uint8(0))
+
+    r64 = roi_rgba[:, :, 0].astype(_NP.int64)
+    g64 = roi_rgba[:, :, 1].astype(_NP.int64)
+    b64 = roi_rgba[:, :, 2].astype(_NP.int64)
+    l64 = 77 * r64 + 150 * g64 + 29 * b64
+
+    obj_lumas = _NP.sort(l64[in_obj_b])
+    obj_med_l256 = int(obj_lumas[obj_lumas.size // 2])
+    if obj_med_l256 < 64 * 256:
+        return None
+
+    cmax = _NP.maximum(_NP.maximum(r64, g64), b64)
+    cmin = _NP.minimum(_NP.minimum(r64, g64), b64)
+    sat_mask = (
+        in_obj_b
+        & (l64 >= 15360)
+        & (l64 <= 55040)
+        & (cmax > 0)
+        & ((cmax - cmin) * 20 >= cmax * 3)
+    )
+    sat_count = int(_NP.count_nonzero(sat_mask))
+    has_ref_chroma = False
+    ref_cr = ref_cg = ref_cb = ref_norm2 = 0
+    if sat_count >= max(16, obj_px_count // 16):
+        sr_sorted = _NP.sort(r64[sat_mask])
+        sg_sorted = _NP.sort(g64[sat_mask])
+        sb_sorted = _NP.sort(b64[sat_mask])
+        mid_s = sat_count // 2
+        mr = int(sr_sorted[mid_s])
+        mg = int(sg_sorted[mid_s])
+        mb = int(sb_sorted[mid_s])
+        ref_cr = 2 * mr - mg - mb
+        ref_cg = 2 * mg - mr - mb
+        ref_cb = 2 * mb - mr - mg
+        ref_norm2 = ref_cr * ref_cr + ref_cg * ref_cg + ref_cb * ref_cb
+        if ref_norm2 >= 900:
+            has_ref_chroma = True
+
+    rh = by1 - by0
+    row_p50 = _NP.zeros(rh, dtype=_NP.int64)
+    row_p65 = _NP.zeros(rh, dtype=_NP.int64)
+    row_valid = _NP.zeros(rh, dtype=_NP.bool_)
+    row_counts = _NP.count_nonzero(in_obj_b, axis=1)
+    valid_ys = _NP.nonzero(row_counts >= 8)[0]
+    for ly_np in valid_ys:
+        ly = int(ly_np)
+        rl = _NP.sort(l64[ly, in_obj_b[ly]])
+        n_rl = rl.size
+        row_p50[ly] = rl[n_rl // 2]
+        row_p65[ly] = rl[(n_rl * 65) // 100]
+        row_valid[ly] = True
+
+    med_60 = (obj_med_l256 * 60) // 100
+    med_30 = (obj_med_l256 * 30) // 100
+    med_88 = (obj_med_l256 * 88) // 100
+
+    drop50 = row_p50[:, None] - l64
+    drop65 = row_p65[:, None] - l64
+    cand = row_valid[:, None] & (edit_u8 > 0) & (drop65 >= 8 * 256)
+
+    cr = 2 * r64 - g64 - b64
+    cg = 2 * g64 - r64 - b64
+    cb = 2 * b64 - r64 - g64
+    norm2 = cr * cr + cg * cg + cb * cb
+
+    if has_ref_chroma:
+        dot = cr * ref_cr + cg * ref_cg + cb * ref_cb
+        has_norm = norm2 >= 400
+        dot2 = dot * dot
+        rhs_base = norm2 * ref_norm2
+        is_off_hue_strict = has_norm & ((dot <= 0) | (4 * dot2 <= 3 * rhs_base))
+        is_off_hue_mild = has_norm & ((dot <= 0) | (100 * dot2 <= 93 * rhs_base))
+    else:
+        sat_35 = (cmax > 0) & ((cmax - cmin) * 100 >= cmax * 35)
+        is_off_hue_strict = sat_35
+        is_off_hue_mild = sat_35
+
+    sat_25 = (cmax > 0) & ((cmax - cmin) * 4 >= cmax)
+    core_cond = (l64 < med_60) & (drop50 >= 38 * 256) & is_off_hue_strict & sat_25
+    if obj_med_l256 >= 85 * 256:
+        core_cond = core_cond | (
+            (l64 < 32 * 256) & (l64 < med_30) & (drop50 >= 60 * 256)
+        )
+    core_b = cand & core_cond
+    core_count = int(_NP.count_nonzero(core_b))
+    if core_count < 8:
+        return None
+
+    halo_b = core_b | (
+        cand
+        & (
+            ((drop65 >= 10 * 256) & is_off_hue_mild)
+            | ((drop50 >= 22 * 256) & (l64 < med_88))
+        )
+    )
+
+    in_obj_bytes = in_obj_b.astype(_NP.uint8).tobytes()
+    edit_bytes = _NP.ascontiguousarray(edit_u8, dtype=_NP.uint8).tobytes()
+    core_bytes = core_b.astype(_NP.uint8).tobytes()
+    halo_bytes = halo_b.astype(_NP.uint8).tobytes()
+    roi_r = _NP.where(in_obj_b, r64, 0).ravel().tolist()
+    roi_g = _NP.where(in_obj_b, g64, 0).ravel().tolist()
+    roi_b = _NP.where(in_obj_b, b64, 0).ravel().tolist()
+    roi_l = _NP.where(in_obj_b, l64, 0).ravel().tolist()
+    return (
+        in_obj_bytes,
+        edit_bytes,
+        roi_r,
+        roi_g,
+        roi_b,
+        roi_l,
+        core_bytes,
+        halo_bytes,
+        obj_px_count,
+    )
+
+
+def _extract_glass_stain_candidates_stdlib(
+    src_rgba: bytes,
+    width: int,
+    mask: bytes,
+    region_mask_weights: bytes | None,
+    bx0: int,
+    by0: int,
+    bx1: int,
+    by1: int,
+) -> tuple[bytes, bytes, list[int], list[int], list[int], list[int], bytes, bytes, int] | None:
+    """Pure-stdlib 100%-integer stain core & halo candidate extraction (0-LSB parity)."""
+    rw = bx1 - bx0
+    rh = by1 - by0
+    n_roi = rw * rh
+    in_obj = bytearray(n_roi)
+    editable = bytearray(n_roi)
+    roi_r = [0] * n_roi
+    roi_g = [0] * n_roi
+    roi_b = [0] * n_roi
+    roi_l = [0] * n_roi
+
+    obj_lumas: list[int] = []
+    sat_rs: list[int] = []
+    sat_gs: list[int] = []
+    sat_bs: list[int] = []
+    obj_px_count = 0
+
+    for ly in range(rh):
+        grow = (by0 + ly) * width
+        lrow = ly * rw
+        for lx in range(rw):
+            gidx = grow + (bx0 + lx)
+            mv = mask[gidx]
+            if mv == 0:
+                continue
+            o4 = gidx * 4
+            if src_rgba[o4 + 3] == 0:
+                continue
+            lidx = lrow + lx
+            r = src_rgba[o4]
+            g = src_rgba[o4 + 1]
+            b = src_rgba[o4 + 2]
+            l256 = 77 * r + 150 * g + 29 * b
+            in_obj[lidx] = 1
+            if region_mask_weights is None:
+                editable[lidx] = mv
+            else:
+                rmv = region_mask_weights[gidx]
+                if rmv > 0:
+                    editable[lidx] = mv if mv < rmv else rmv
+            roi_r[lidx] = r
+            roi_g[lidx] = g
+            roi_b[lidx] = b
+            roi_l[lidx] = l256
+            obj_px_count += 1
+            obj_lumas.append(l256)
+            cmax = r if (r >= g and r >= b) else (g if g >= b else b)
+            cmin = r if (r <= g and r <= b) else (g if g <= b else b)
+            if 15360 <= l256 <= 55040 and cmax > 0 and (cmax - cmin) * 20 >= cmax * 3:
+                sat_rs.append(r)
+                sat_gs.append(g)
+                sat_bs.append(b)
+
+    if obj_px_count < 64:
+        return None
+
+    obj_lumas.sort()
+    obj_med_l256 = obj_lumas[len(obj_lumas) // 2]
+    if obj_med_l256 < 64 * 256:
+        return None
+
+    has_ref_chroma = False
+    ref_cr = ref_cg = ref_cb = ref_norm2 = 0
+    if len(sat_rs) >= max(16, obj_px_count // 16):
+        sat_rs.sort()
+        sat_gs.sort()
+        sat_bs.sort()
+        mid_s = len(sat_rs) // 2
+        mr = sat_rs[mid_s]
+        mg = sat_gs[mid_s]
+        mb = sat_bs[mid_s]
+        ref_cr = 2 * mr - mg - mb
+        ref_cg = 2 * mg - mr - mb
+        ref_cb = 2 * mb - mr - mg
+        ref_norm2 = ref_cr * ref_cr + ref_cg * ref_cg + ref_cb * ref_cb
+        if ref_norm2 >= 900:
+            has_ref_chroma = True
+
+    row_p50 = [0] * rh
+    row_p65 = [0] * rh
+    row_valid = bytearray(rh)
+    for ly in range(rh):
+        lrow = ly * rw
+        rl = [roi_l[lrow + lx] for lx in range(rw) if in_obj[lrow + lx]]
+        if len(rl) >= 8:
+            rl.sort()
+            n_rl = len(rl)
+            row_p50[ly] = rl[n_rl // 2]
+            row_p65[ly] = rl[(n_rl * 65) // 100]
+            row_valid[ly] = 1
+
+    med_60 = (obj_med_l256 * 60) // 100
+    med_30 = (obj_med_l256 * 30) // 100
+    med_88 = (obj_med_l256 * 88) // 100
+    allow_pitch_void = obj_med_l256 >= 85 * 256
+
+    core = bytearray(n_roi)
+    halo = bytearray(n_roi)
+    core_count = 0
+
+    for ly in range(rh):
+        if not row_valid[ly]:
+            continue
+        rp50 = row_p50[ly]
+        rp65 = row_p65[ly]
+        lrow = ly * rw
+        for lx in range(rw):
+            lidx = lrow + lx
+            if not editable[lidx]:
+                continue
+            l256 = roi_l[lidx]
+            drop50 = rp50 - l256
+            drop65 = rp65 - l256
+            if drop65 < 8 * 256:
+                continue
+            r = roi_r[lidx]
+            g = roi_g[lidx]
+            b = roi_b[lidx]
+            cmax = r if (r >= g and r >= b) else (g if g >= b else b)
+            cmin = r if (r <= g and r <= b) else (g if g <= b else b)
+            cr = 2 * r - g - b
+            cg = 2 * g - r - b
+            cb = 2 * b - r - g
+            norm2 = cr * cr + cg * cg + cb * cb
+
+            is_off_hue_strict = False
+            is_off_hue_mild = False
+            if has_ref_chroma:
+                if norm2 >= 400:
+                    dot = cr * ref_cr + cg * ref_cg + cb * ref_cb
+                    if dot <= 0 or (4 * dot * dot <= 3 * norm2 * ref_norm2):
+                        is_off_hue_strict = True
+                    if dot <= 0 or (100 * dot * dot <= 93 * norm2 * ref_norm2):
+                        is_off_hue_mild = True
+            elif cmax > 0 and (cmax - cmin) * 100 >= cmax * 35:
+                is_off_hue_strict = True
+                is_off_hue_mild = True
+
+            sat_25 = cmax > 0 and (cmax - cmin) * 4 >= cmax
+            is_core = (
+                (l256 < med_60 and drop50 >= 38 * 256 and is_off_hue_strict and sat_25)
+                or (
+                    allow_pitch_void
+                    and l256 < 32 * 256
+                    and l256 < med_30
+                    and drop50 >= 60 * 256
+                )
+            )
+            if is_core:
+                core[lidx] = 1
+                halo[lidx] = 1
+                core_count += 1
+            elif (drop65 >= 10 * 256 and is_off_hue_mild) or (
+                drop50 >= 22 * 256 and l256 < med_88
+            ):
+                halo[lidx] = 1
+
+    if core_count < 8:
+        return None
+
+    return (
+        bytes(in_obj),
+        bytes(editable),
+        roi_r,
+        roi_g,
+        roi_b,
+        roi_l,
+        bytes(core),
+        bytes(halo),
+        obj_px_count,
+    )
+
+
+def _repair_glass_stain_roi_integer(
+    rw: int,
+    rh: int,
+    in_obj: bytes,
+    editable: bytes,
+    roi_r: list[int],
+    roi_g: list[int],
+    roi_b: list[int],
+    roi_l: list[int],
+    core: bytes,
+    halo: bytes,
+    obj_px_count: int,
+) -> tuple[bytes, list[int], list[int], list[int]] | None:
+    """Validate isolated interior stain components and reconstruct smooth cylindrical glass RGB."""
+    n_roi = rw * rh
+    visited = bytearray(n_roi)
+    valid_core = bytearray(n_roi)
+    valid_core_count = 0
+    max_area = (obj_px_count * 28) // 100
+
+    for start in range(n_roi):
+        if not core[start] or visited[start]:
+            continue
+        q: deque[int] = deque([start])
+        visited[start] = 1
+        comp: list[int] = []
+        boundary_hits = 0
+        while q:
+            cur = q.popleft()
+            comp.append(cur)
+            cy = cur // rw
+            cx = cur - cy * rw
+            if (
+                cx == 0
+                or cx == rw - 1
+                or cy == 0
+                or cy == rh - 1
+                or not in_obj[cur - 1]
+                or not in_obj[cur + 1]
+                or not in_obj[cur - rw]
+                or not in_obj[cur + rw]
+            ):
+                boundary_hits += 1
+            y_lo = 0 if cy == 0 else cy - 1
+            y_hi = rh - 1 if cy == rh - 1 else cy + 1
+            x_lo = 0 if cx == 0 else cx - 1
+            x_hi = rw - 1 if cx == rw - 1 else cx + 1
+            for ny in range(y_lo, y_hi + 1):
+                nrow = ny * rw
+                for nx in range(x_lo, x_hi + 1):
+                    nidx = nrow + nx
+                    if core[nidx] and not visited[nidx]:
+                        visited[nidx] = 1
+                        q.append(nidx)
+
+        n_comp = len(comp)
+        if n_comp < 8 or n_comp > max_area:
+            continue
+        if boundary_hits * 100 > n_comp * 15:
+            continue
+
+        rows_span: dict[int, list[int]] = {}
+        comp_luma_sum = 0
+        for idx in comp:
+            cy = idx // rw
+            cx = idx - cy * rw
+            comp_luma_sum += roi_l[idx]
+            span_pair = rows_span.get(cy)
+            if span_pair is None:
+                rows_span[cy] = [cx, cx]
+            else:
+                if cx < span_pair[0]:
+                    span_pair[0] = cx
+                if cx > span_pair[1]:
+                    span_pair[1] = cx
+
+        flanked_rows = 0
+        flank_luma_min_sum = 0
+        for cy, (sx0, sx1) in rows_span.items():
+            lrow = cy * rw
+            left_l: list[int] = []
+            for xx in range(sx0 - 1, -1, -1):
+                i = lrow + xx
+                if not in_obj[i]:
+                    break
+                if not halo[i]:
+                    left_l.append(roi_l[i])
+                    if len(left_l) >= 4:
+                        break
+            right_l: list[int] = []
+            for xx in range(sx1 + 1, rw):
+                i = lrow + xx
+                if not in_obj[i]:
+                    break
+                if not halo[i]:
+                    right_l.append(roi_l[i])
+                    if len(right_l) >= 4:
+                        break
+            if len(left_l) >= 2 and len(right_l) >= 2:
+                ml = sum(left_l) // len(left_l)
+                mr = sum(right_l) // len(right_l)
+                flanked_rows += 1
+                flank_luma_min_sum += ml if ml < mr else mr
+
+        if flanked_rows == 0 or flanked_rows * 100 < len(rows_span) * 65:
+            continue
+        avg_core_l = comp_luma_sum // n_comp
+        avg_flank_min_l = flank_luma_min_sum // flanked_rows
+        if (avg_flank_min_l - avg_core_l) < 35 * 256:
+            continue
+
+        for idx in comp:
+            valid_core[idx] = 1
+            valid_core_count += 1
+
+    if valid_core_count == 0:
+        return None
+
+    # Geodesic halo expansion (up to 7 px through halo) strictly inside editable region
+    stain = bytearray(valid_core)
+    dist = [-1] * n_roi
+    q_halo: deque[int] = deque()
+    for i in range(n_roi):
+        if valid_core[i]:
+            dist[i] = 0
+            q_halo.append(i)
+    while q_halo:
+        cur = q_halo.popleft()
+        d = dist[cur]
+        if d >= 7:
+            continue
+        cy = cur // rw
+        cx = cur - cy * rw
+        y_lo = 0 if cy == 0 else cy - 1
+        y_hi = rh - 1 if cy == rh - 1 else cy + 1
+        x_lo = 0 if cx == 0 else cx - 1
+        x_hi = rw - 1 if cx == rw - 1 else cx + 1
+        nd = d + 1
+        for ny in range(y_lo, y_hi + 1):
+            nrow = ny * rw
+            for nx in range(x_lo, x_hi + 1):
+                nidx = nrow + nx
+                if dist[nidx] == -1 and halo[nidx] and editable[nidx]:
+                    dist[nidx] = nd
+                    stain[nidx] = 1
+                    q_halo.append(nidx)
+
+    # Absorb 1px immediate AA rim strictly inside interior (never touching outer silhouette)
+    stain_dilated = bytearray(stain)
+    for i in range(n_roi):
+        if not stain[i]:
+            continue
+        cy = i // rw
+        cx = i - cy * rw
+        for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+            if 1 <= ny < rh - 1 and 1 <= nx < rw - 1:
+                nidx = ny * rw + nx
+                if not stain_dilated[nidx] and editable[nidx]:
+                    if (
+                        in_obj[nidx - 1]
+                        and in_obj[nidx + 1]
+                        and in_obj[nidx - rw]
+                        and in_obj[nidx + rw]
+                    ):
+                        stain_dilated[nidx] = 1
+    stain = stain_dilated
+
+    # 3px smooth feather outside stain: dist 1 -> 191, dist 2 -> 128, dist 3 -> 64
+    weight = bytearray(n_roi)
+    fdist = [-1] * n_roi
+    feather_q: deque[int] = deque()
+    for i in range(n_roi):
+        if stain[i]:
+            weight[i] = 255
+            fdist[i] = 0
+            feather_q.append(i)
+    while feather_q:
+        cur = feather_q.popleft()
+        d = fdist[cur]
+        if d >= 3:
+            continue
+        cy = cur // rw
+        cx = cur - cy * rw
+        nd = d + 1
+        nw = _GLASS_STAIN_FEATHER_WEIGHTS[nd]
+        for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+            if 0 <= ny < rh and 0 <= nx < rw:
+                nidx = ny * rw + nx
+                if fdist[nidx] == -1 and editable[nidx]:
+                    fdist[nidx] = nd
+                    weight[nidx] = nw
+                    feather_q.append(nidx)
+
+    # Horizontal cylindrical flank interpolation initialized from clean (weight == 0) flanks
+    rec_r = list(roi_r)
+    rec_g = list(roi_g)
+    rec_b = list(roi_b)
+    for ly in range(rh):
+        lrow = ly * rw
+        lx = 0
+        while lx < rw:
+            if weight[lrow + lx] == 0:
+                lx += 1
+                continue
+            sx0 = lx
+            while lx < rw and weight[lrow + lx] > 0:
+                lx += 1
+            sx1 = lx
+
+            lr_s = lg_s = lb_s = ln = 0
+            for xx in range(sx0 - 1, max(-1, sx0 - 7), -1):
+                i = lrow + xx
+                if not in_obj[i]:
+                    break
+                if weight[i] == 0:
+                    lr_s += roi_r[i]
+                    lg_s += roi_g[i]
+                    lb_s += roi_b[i]
+                    ln += 1
+                    if ln >= 4:
+                        break
+            rr_s = rg_s = rb_s = rn = 0
+            for xx in range(sx1, min(rw, sx1 + 6)):
+                i = lrow + xx
+                if not in_obj[i]:
+                    break
+                if weight[i] == 0:
+                    rr_s += roi_r[i]
+                    rg_s += roi_g[i]
+                    rb_s += roi_b[i]
+                    rn += 1
+                    if rn >= 4:
+                        break
+
+            span = sx1 - sx0
+            denom = span + 1
+            lr_m = lg_m = lb_m = 0
+            rr_m = rg_m = rb_m = 0
+            if ln > 0:
+                l_half = ln >> 1
+                lr_m = (lr_s + l_half) // ln
+                lg_m = (lg_s + l_half) // ln
+                lb_m = (lb_s + l_half) // ln
+            if rn > 0:
+                r_half = rn >> 1
+                rr_m = (rr_s + r_half) // rn
+                rg_m = (rg_s + r_half) // rn
+                rb_m = (rb_s + r_half) // rn
+
+            d_half = denom >> 1
+            for k in range(span):
+                i = lrow + sx0 + k
+                if ln > 0 and rn > 0:
+                    t_num = k + 1
+                    t_inv = denom - t_num
+                    rec_r[i] = (lr_m * t_inv + rr_m * t_num + d_half) // denom
+                    rec_g[i] = (lg_m * t_inv + rg_m * t_num + d_half) // denom
+                    rec_b[i] = (lb_m * t_inv + rb_m * t_num + d_half) // denom
+                elif ln > 0:
+                    rec_r[i] = lr_m
+                    rec_g[i] = lg_m
+                    rec_b[i] = lb_m
+                elif rn > 0:
+                    rec_r[i] = rr_m
+                    rec_g[i] = rg_m
+                    rec_b[i] = rb_m
+
+    # 4 passes of exact integer harmonic relaxation strictly inside weight > 0
+    active_indices = [i for i in range(n_roi) if weight[i] > 0]
+    for _ in range(4):
+        nr = list(rec_r)
+        ng = list(rec_g)
+        nb = list(rec_b)
+        for i in active_indices:
+            cy = i // rw
+            cx = i - cy * rw
+            sr = sg = sb = cnt = 0
+            y_lo = 0 if cy == 0 else cy - 1
+            y_hi = rh - 1 if cy == rh - 1 else cy + 1
+            x_lo = 0 if cx == 0 else cx - 1
+            x_hi = rw - 1 if cx == rw - 1 else cx + 1
+            for ny in range(y_lo, y_hi + 1):
+                nrow = ny * rw
+                for nx in range(x_lo, x_hi + 1):
+                    ni = nrow + nx
+                    if in_obj[ni]:
+                        sr += rec_r[ni]
+                        sg += rec_g[ni]
+                        sb += rec_b[ni]
+                        cnt += 1
+            if cnt > 0:
+                half = cnt >> 1
+                nr[i] = (sr + half) // cnt
+                ng[i] = (sg + half) // cnt
+                nb[i] = (sb + half) // cnt
+        rec_r, rec_g, rec_b = nr, ng, nb
+
+    return bytes(weight), rec_r, rec_g, rec_b
+
+
+def suppress_translucent_glass_interior_stain(
+    image: RgbaImage,
+    masks: Mapping[str, bytes],
+    bboxes: Mapping[str, tuple[int, int, int, int]] | None,
+    plan: SceneCohesionPlan,
+    *,
+    region_mask_weights: bytes | None = None,
+    use_numpy: bool = True,
+) -> RgbaImage:
+    """Suppress isolated anomalous dark off-hue interior stains inside slender/frosted glass masks.
+
+    Designed for post-diffusion translucent glass cleanup (Issue #156 `full_s055` / `LASSO B2`),
+    repairing isolated low-luminance off-hue pockets (or pitch-black interior voids) that drop
+    steeply below their smooth surrounding horizontal cylinder luminance while strictly preserving:
+    - All non-glass materials (`wood`, `metal`, `ceramic`, etc.) with 0 bytes modified.
+    - Opaque, stained, cracked, dark-tinted, and wide clear round glass flasks with 0 bytes modified.
+    - Legitimate directional shadows (warm-left & cool-right), clear glass facets, and highlights.
+    - Strictly 0 changed pixels outside object masks and outside `region_mask_weights` (lasso).
+    - Exact straight alpha preservation (`out.alpha == image.alpha` at every pixel).
+    - Strict 0-LSB byte-for-byte parity between NumPy and pure-stdlib execution paths.
+    """
+    w, h = image.width, image.height
+    if w <= 0 or h <= 0:
+        raise ValueError(f"image width and height must be positive, got {w}x{h}")
+    total_pixels = w * h
+    if len(image.pixels) != total_pixels * 4:
+        raise ValueError(
+            f"image.pixels length {len(image.pixels)} does not match {w}x{h}x4 ({total_pixels * 4})"
+        )
+    if region_mask_weights is not None and len(region_mask_weights) != total_pixels:
+        raise ValueError(
+            f"region_mask_weights length {len(region_mask_weights)} does not match {w}x{h} ({total_pixels})"
+        )
+    if not masks or not plan.objects:
+        return image
+
+    eff_bboxes = bboxes if bboxes is not None else {}
+    run_numpy = bool(use_numpy and _NP is not None)
+
+    src_arr = (
+        _NP.frombuffer(image.pixels, dtype=_NP.uint8).reshape(h, w, 4)
+        if run_numpy
+        else None
+    )
+    region_arr = (
+        _NP.frombuffer(region_mask_weights, dtype=_NP.uint8).reshape(h, w)
+        if (run_numpy and region_mask_weights is not None)
+        else None
+    )
+    out_arr = None
+    out_buf: bytearray | None = None
+    src_px = image.pixels
+
+    for oid, obj_cond in plan.objects.items():
+        prof = obj_cond.profile
+        if prof.category != "glass":
+            continue
+        if frozenset(prof.overrides) & _GLASS_STAIN_EXCLUDED_OVERRIDES:
+            continue
+        mask = masks.get(oid)
+        if not mask:
+            continue
+        if len(mask) != total_pixels:
+            raise ValueError(
+                f"mask for {oid!r} has length {len(mask)}, expected {total_pixels}"
+            )
+
+        bbox = eff_bboxes.get(oid)
+        if bbox is not None:
+            bx0 = max(0, int(bbox[0]))
+            by0 = max(0, int(bbox[1]))
+            bx1 = min(w, int(bbox[2]))
+            by1 = min(h, int(bbox[3]))
+        else:
+            tight = _tight_mask_bbox(mask, w, h, use_numpy=run_numpy)
+            if tight is None:
+                continue
+            bx0, by0, bx1, by1 = tight
+
+        bw = bx1 - bx0
+        bh = by1 - by0
+        if bw < 8 or bh < 8:
+            continue
+        if not _is_eligible_translucent_glass_for_stain_guard(prof, bw, bh):
+            continue
+
+        if run_numpy:
+            assert _NP is not None and src_arr is not None
+            mask_arr = _NP.frombuffer(mask, dtype=_NP.uint8).reshape(h, w)
+            extracted = _extract_glass_stain_candidates_numpy(
+                src_arr, mask_arr, region_arr, bx0, by0, bx1, by1
+            )
+        else:
+            extracted = _extract_glass_stain_candidates_stdlib(
+                src_px, w, mask, region_mask_weights, bx0, by0, bx1, by1
+            )
+        if extracted is None:
+            continue
+
+        in_obj_b, edit_b, roi_r, roi_g, roi_b, roi_l, core_b, halo_b, obj_px_count = extracted
+        repaired = _repair_glass_stain_roi_integer(
+            bw, bh, in_obj_b, edit_b, roi_r, roi_g, roi_b, roi_l, core_b, halo_b, obj_px_count
+        )
+        if repaired is None:
+            continue
+
+        weight_b, rec_r, rec_g, rec_b = repaired
+        if run_numpy:
+            assert _NP is not None and src_arr is not None
+            w_arr = _NP.frombuffer(weight_b, dtype=_NP.uint8).reshape(bh, bw).astype(_NP.int64)
+            ev_arr = _NP.frombuffer(edit_b, dtype=_NP.uint8).reshape(bh, bw).astype(_NP.int64)
+            eff_w = (w_arr * ev_arr + 127) // 255
+            upd = eff_w > 0
+            if _NP.any(upd):
+                if out_arr is None:
+                    out_arr = src_arr.copy()
+                inv_w = 255 - eff_w
+                rr_arr = _NP.array(rec_r, dtype=_NP.int64).reshape(bh, bw)
+                rg_arr = _NP.array(rec_g, dtype=_NP.int64).reshape(bh, bw)
+                rb_arr = _NP.array(rec_b, dtype=_NP.int64).reshape(bh, bw)
+                sub_src = src_arr[by0:by1, bx0:bx1, :]
+                sub_out = out_arr[by0:by1, bx0:bx1, :]
+                sr0 = sub_src[:, :, 0].astype(_NP.int64)
+                sg0 = sub_src[:, :, 1].astype(_NP.int64)
+                sb0 = sub_src[:, :, 2].astype(_NP.int64)
+                nr = ((sr0 * inv_w + rr_arr * eff_w + 127) // 255).astype(_NP.uint8)
+                ng = ((sg0 * inv_w + rg_arr * eff_w + 127) // 255).astype(_NP.uint8)
+                nb = ((sb0 * inv_w + rb_arr * eff_w + 127) // 255).astype(_NP.uint8)
+                sub_out[:, :, 0] = _NP.where(upd, nr, sub_out[:, :, 0])
+                sub_out[:, :, 1] = _NP.where(upd, ng, sub_out[:, :, 1])
+                sub_out[:, :, 2] = _NP.where(upd, nb, sub_out[:, :, 2])
+        else:
+            for i in range(bw * bh):
+                wv = weight_b[i]
+                if wv == 0:
+                    continue
+                ev = edit_b[i]
+                eff_w_i = (wv * ev + 127) // 255
+                if eff_w_i == 0:
+                    continue
+                if out_buf is None:
+                    out_buf = bytearray(src_px)
+                cy = i // bw
+                cx = i - cy * bw
+                o4 = ((by0 + cy) * w + (bx0 + cx)) * 4
+                inv_i = 255 - eff_w_i
+                out_buf[o4] = (src_px[o4] * inv_i + rec_r[i] * eff_w_i + 127) // 255
+                out_buf[o4 + 1] = (src_px[o4 + 1] * inv_i + rec_g[i] * eff_w_i + 127) // 255
+                out_buf[o4 + 2] = (src_px[o4 + 2] * inv_i + rec_b[i] * eff_w_i + 127) // 255
+
+    if run_numpy:
+        if out_arr is None:
+            return image
+        return RgbaImage(width=w, height=h, pixels=out_arr.tobytes())
+    if out_buf is None:
+        return image
+    return RgbaImage(width=w, height=h, pixels=bytes(out_buf))

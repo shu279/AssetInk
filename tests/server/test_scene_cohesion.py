@@ -27,6 +27,7 @@ from server.inference.scene_cohesion import (
     plan_sdxl_roi_upscale,
     recommended_global_reference_weight,
     scene_cohesion_backends,
+    suppress_translucent_glass_interior_stain,
     upscale_roi_patch_for_sdxl,
 )
 from server.png_codec import RgbaImage
@@ -594,6 +595,7 @@ class TestContrastiveDirectionalLightingCues(unittest.TestCase):
                 self.assertIn("smooth translucent body", w_pos)
                 self.assertIn("dark vertical crease", w_obj.compiled_negative_prompt.lower())
                 self.assertIn("black interior crack", w_obj.compiled_negative_prompt.lower())
+                self.assertIn("dark interior stain", w_obj.compiled_negative_prompt.lower())
 
             # Negative prompts actively suppress opposite direction AND opposite temperature
             w_neg = w_obj.compiled_negative_prompt.lower()
@@ -1382,6 +1384,467 @@ class TestRecommendedGlobalReferenceWeight(unittest.TestCase):
         self.assertEqual(cue.weight, 0.65)
         self.assertEqual(cue.recommended_weight, 0.42)
         self.assertEqual(cue.to_dict()["recommended_weight"], 0.42)
+
+
+class TestTranslucentGlassInteriorStainSuppression(unittest.TestCase):
+    """Regression tests for Issue #156 `full_s055` / `LASSO B2` dark maroon interior stain."""
+
+    @staticmethod
+    def _clamp8(v: float) -> int:
+        iv = int(round(v))
+        return 0 if iv < 0 else (255 if iv > 255 else iv)
+
+    @classmethod
+    def _build_apothecary_rendered_scene(
+        cls,
+        *,
+        tall_base_rgb: tuple[int, int, int] = (138, 117, 203),
+        direction: str = "left",
+        inject_tall_stain: bool = False,
+        stain_rgb: tuple[int, int, int] = (36, 2, 19),
+        inject_wood_dark_spot: bool = False,
+        inject_round_potion: bool = False,
+        inject_cool_shadow: bool = False,
+        inject_clear_facets: bool = False,
+    ) -> tuple[
+        RgbaImage,
+        dict[str, bytes],
+        dict[str, tuple[int, int, int, int]],
+        bytes,
+    ]:
+        w, h = 144, 160
+        px = bytearray(w * h * 4)
+        m_round = bytearray(w * h)
+        m_tall = bytearray(w * h)
+        m_shelf = bytearray(w * h)
+        lasso_tall = bytearray(w * h)
+
+        # Round clear glass flask (wide aspect ~ 1.09, left of shelf)
+        rb_cx, rb_cy, rb_r = 36, 86, 22
+        # Slender elongated glass bottle (36x116 -> aspect 3.22, matching Wave 6 74x255)
+        tx0, ty0, tx1, ty1 = 86, 12, 122, 128
+        # Wide wooden shelf underneath
+        sx0, sy0, sx1, sy1 = 10, 128, 134, 150
+        # Lasso tightly enclosing tall bottle only (with feathered border)
+        lx0, ly0, lx1, ly1 = 80, 6, 128, 128
+
+        for y in range(h):
+            row = y * w
+            for x in range(w):
+                idx = row + x
+                o4 = idx * 4
+                if lx0 <= x < lx1 and ly0 <= y < ly1:
+                    lasso_tall[idx] = (
+                        255 if (lx0 + 2 <= x < lx1 - 2 and ly0 + 2 <= y < ly1 - 2) else 128
+                    )
+
+                # Wooden shelf
+                if sx0 <= x < sx1 and sy0 <= y < sy1:
+                    m_shelf[idx] = 255
+                    t = (x - sx0) / float(max(1, sx1 - sx0 - 1))
+                    grad = (1.0 - t) if direction == "left" else t
+                    r = cls._clamp8(120 + 46 * grad)
+                    g = cls._clamp8(76 + 32 * grad)
+                    b = cls._clamp8(44 + 22 * grad)
+                    if inject_wood_dark_spot and 64 <= x < 78 and 134 <= y < 144:
+                        r, g, b = 34, 4, 18  # deliberate dark maroon wood knot
+                    px[o4 : o4 + 4] = bytes((r, g, b, 255))
+
+                # Round bottle
+                dx = x - rb_cx
+                dy = y - rb_cy
+                if dx * dx + dy * dy <= rb_r * rb_r and y < sy0:
+                    m_round[idx] = 255
+                    t = (dx + rb_r) / float(2 * rb_r)
+                    grad = (1.0 - t) if direction == "left" else t
+                    r = cls._clamp8(62 + 52 * grad)
+                    g = cls._clamp8(138 + 50 * grad)
+                    b = cls._clamp8(146 + 44 * grad)
+                    if inject_round_potion and y >= rb_cy + 4 and abs(dx) <= 13 and y <= rb_cy + 16:
+                        r, g, b = 42, 6, 22  # contrasting dark crimson potion inside round flask
+                    px[o4 : o4 + 4] = bytes((r, g, b, 255))
+
+                # Slender tall glass bottle
+                if tx0 <= x < tx1 and ty0 <= y < ty1:
+                    # 1px semi-transparent anti-aliased edge on top shoulder
+                    alpha = 180 if (y == ty0 and x in (tx0, tx1 - 1)) else 255
+                    m_tall[idx] = 255 if alpha == 255 else 180
+                    nx = ((x - tx0 + 0.5) / float(tx1 - tx0)) * 2.0 - 1.0  # -1..+1
+                    ny = ((y - ty0 + 0.5) / float(ty1 - ty0)) * 2.0 - 1.0
+                    lit = -nx if direction == "left" else nx
+                    # Smooth cylindrical directional shading + subtle warm/cool shift
+                    luma_shift = 26.0 * lit
+                    if inject_cool_shadow and direction == "right" and nx < -0.55:
+                        # Deep legitimate cool-right shadow hugging left silhouette (same violet hue!)
+                        shadow_t = (-nx - 0.55) / 0.45
+                        scale = 1.0 - 0.55 * shadow_t
+                        r = cls._clamp8(tall_base_rgb[0] * scale - 10.0)
+                        g = cls._clamp8(tall_base_rgb[1] * scale - 16.0)
+                        b = cls._clamp8(tall_base_rgb[2] * scale + 10.0)
+                    else:
+                        r = cls._clamp8(tall_base_rgb[0] + luma_shift + (6.0 if direction == "left" else -10.0))
+                        g = cls._clamp8(tall_base_rgb[1] + luma_shift)
+                        b = cls._clamp8(tall_base_rgb[2] + luma_shift + (-4.0 if direction == "left" else 14.0))
+
+                    # Shoulder specular highlight on lit side
+                    if direction == "left" and -0.78 <= nx <= -0.45 and -0.68 <= ny <= -0.42:
+                        r = cls._clamp8(r + 48.0)
+                        g = cls._clamp8(g + 48.0)
+                        b = cls._clamp8(b + 42.0)
+
+                    # Legitimate clear-glass same-hue faceted reflections (full_s065 style)
+                    if inject_clear_facets and 0.15 <= ny <= 0.72 and abs(nx + 0.12) <= 0.35:
+                        # Same-hue deeper violet glass refraction facet (L ~ 65)
+                        r = cls._clamp8(tall_base_rgb[0] * 0.58)
+                        g = cls._clamp8(tall_base_rgb[1] * 0.46)
+                        b = cls._clamp8(tall_base_rgb[2] * 0.78)
+
+                    # Wave 6 full_s055 / LASSO B2 dark maroon S-curved vertical interior stain
+                    if inject_tall_stain and 34 <= y < 110:
+                        # S-curve center meandering between x=96..106 inside [86, 122)
+                        phase = (y - 34) / 76.0
+                        center_x = 101.0 + 4.5 * (
+                            1.0 if phase < 0.25 else (-1.0 if phase < 0.65 else 0.6)
+                        ) * (1.0 - abs(phase - 0.5))
+                        dist_x = abs(x - center_x)
+                        if dist_x <= 2.6:
+                            r, g, b = stain_rgb
+                        elif dist_x <= 4.4:
+                            # Anti-aliased reddish-magenta transition fringe
+                            t_f = (dist_x - 2.6) / 1.8
+                            r = cls._clamp8(stain_rgb[0] * (1.0 - t_f) + r * t_f + 16.0 * (1.0 - t_f))
+                            g = cls._clamp8(stain_rgb[1] * (1.0 - t_f) + g * t_f * 0.68)
+                            b = cls._clamp8(stain_rgb[2] * (1.0 - t_f) + b * t_f * 0.85)
+
+                    px[o4 : o4 + 4] = bytes((r, g, b, alpha))
+
+        masks = {
+            "bottle_round": bytes(m_round),
+            "bottle_tall": bytes(m_tall),
+            "wood_shelf": bytes(m_shelf),
+        }
+        bboxes = {
+            "bottle_round": (rb_cx - rb_r, rb_cy - rb_r, rb_cx + rb_r + 1, min(sy0, rb_cy + rb_r + 1)),
+            "bottle_tall": (tx0, ty0, tx1, ty1),
+            "wood_shelf": (sx0, sy0, sx1, sy1),
+        }
+        return RgbaImage(width=w, height=h, pixels=bytes(px)), masks, bboxes, bytes(lasso_tall)
+
+    @staticmethod
+    def _measure_bottle_stats(
+        img: RgbaImage,
+        mask: bytes,
+        bbox: tuple[int, int, int, int],
+    ) -> dict[str, Any]:
+        w = img.width
+        px = img.pixels
+        bx0, by0, bx1, by1 = bbox
+        mid_x = 0.5 * (bx0 + bx1)
+        min_luma = 999.0
+        row_drops: list[float] = []
+        l_sum = r_sum = 0.0
+        l_n = r_n = 0
+        sr = sg = sb = 0.0
+        total = 0
+        for y in range(by0, by1):
+            row_l: list[float] = []
+            for x in range(bx0, bx1):
+                idx = y * w + x
+                if mask[idx] == 0:
+                    continue
+                o4 = idx * 4
+                if px[o4 + 3] == 0:
+                    continue
+                rr, gg, bb = float(px[o4]), float(px[o4 + 1]), float(px[o4 + 2])
+                luma = 0.299 * rr + 0.587 * gg + 0.114 * bb
+                row_l.append(luma)
+                if luma < min_luma:
+                    min_luma = luma
+                sr += rr
+                sg += gg
+                sb += bb
+                total += 1
+                if (x + 0.5) < mid_x:
+                    l_sum += luma
+                    l_n += 1
+                else:
+                    r_sum += luma
+                    r_n += 1
+            if len(row_l) >= 3:
+                row_drops.append((sum(row_l) / len(row_l)) - min(row_l))
+        return {
+            "min_luma": min_luma,
+            "mean_min_luma_drop": sum(row_drops) / max(1, len(row_drops)),
+            "left_minus_right_luma": (l_sum / max(1, l_n)) - (r_sum / max(1, r_n)),
+            "mean_rgb": (sr / max(1, total), sg / max(1, total), sb / max(1, total)),
+        }
+
+    @staticmethod
+    def _apothecary_plan(
+        *,
+        global_prompt: str = "夕暮れの薬屋。左の窓から暖かい光が差し込む。手描き風のゲーム背景",
+        b2_prompt: str = "",
+    ) -> Any:
+        return build_scene_cohesion_plan(
+            global_prompt,
+            [
+                SceneObjectInput(
+                    object_id="bottle_round",
+                    name="丸いガラスの薬瓶",
+                    prompt="",
+                    color="#3FA9A6",
+                    layer_id="layer_bottle_round",
+                ),
+                SceneObjectInput(
+                    object_id="bottle_tall",
+                    name="細長いガラスの薬瓶",
+                    prompt=b2_prompt,
+                    color="#7E6BC4",
+                    layer_id="layer_bottle_tall",
+                ),
+                SceneObjectInput(
+                    object_id="wood_shelf",
+                    name="木の棚",
+                    prompt="",
+                    color="#9C6B3F",
+                    layer_id="layer_shelf",
+                ),
+            ],
+        )
+
+    def test_full_s055_dark_maroon_center_stain_repaired_preserving_lighting_hue_and_boundaries(
+        self,
+    ) -> None:
+        img, masks, bboxes, _ = self._build_apothecary_rendered_scene(
+            direction="left",
+            inject_tall_stain=True,
+            stain_rgb=(36, 2, 19),
+        )
+        plan = self._apothecary_plan()
+
+        before = self._measure_bottle_stats(img, masks["bottle_tall"], bboxes["bottle_tall"])
+        self.assertLess(before["min_luma"], 20.0)
+        self.assertGreater(before["mean_min_luma_drop"], 60.0)
+
+        repaired = suppress_translucent_glass_interior_stain(img, masks, bboxes, plan)
+        repaired_auto = suppress_translucent_glass_interior_stain(img, masks, None, plan)
+        self.assertEqual(repaired.pixels, repaired_auto.pixels)
+
+        after = self._measure_bottle_stats(repaired, masks["bottle_tall"], bboxes["bottle_tall"])
+        # Central dark maroon stain completely eliminated into smooth translucent violet glass
+        self.assertGreater(after["min_luma"], 90.0)
+        self.assertLess(after["mean_min_luma_drop"], 30.0)
+        # Warm-left directional polarity & violet base hue strictly preserved
+        self.assertGreater(after["left_minus_right_luma"], 20.0)
+        mean_rgb_int = tuple(int(round(c)) for c in after["mean_rgb"])
+        self.assertEqual(describe_rgb_color_name(mean_rgb_int), "violet purple")
+
+        # Shoulder specular highlight on lit left edge strictly preserved
+        spec_before = img.get_pixel(92, 40)
+        spec_after = repaired.get_pixel(92, 40)
+        self.assertEqual(spec_after, spec_before)
+
+        # Strictly 0 changed pixels outside bottle_tall mask and exact alpha everywhere
+        bpx = img.pixels
+        rpx = repaired.pixels
+        for idx in range(img.width * img.height):
+            o4 = idx * 4
+            self.assertEqual(rpx[o4 + 3], bpx[o4 + 3])
+            if masks["bottle_tall"][idx] == 0:
+                self.assertEqual(rpx[o4 : o4 + 4], bpx[o4 : o4 + 4])
+
+    def test_frosted_lasso_b2_stain_repaired_with_zero_outside_lasso_leak(self) -> None:
+        img, masks, bboxes, lasso = self._build_apothecary_rendered_scene(
+            direction="left",
+            inject_tall_stain=True,
+            stain_rgb=(19, 0, 5),  # Wave 6 LASSO B2 L=6.0 maroon-black core
+        )
+        plan_frosted = self._apothecary_plan(b2_prompt="すりガラス")
+        repaired = suppress_translucent_glass_interior_stain(
+            img,
+            masks,
+            bboxes,
+            plan_frosted,
+            region_mask_weights=lasso,
+        )
+        after = self._measure_bottle_stats(repaired, masks["bottle_tall"], bboxes["bottle_tall"])
+        self.assertGreater(after["min_luma"], 85.0)
+        self.assertLess(after["mean_min_luma_drop"], 30.0)
+
+        # Strictly 0 bytes mutated outside lasso and exact straight alpha preservation
+        bpx = img.pixels
+        rpx = repaired.pixels
+        for idx, lv in enumerate(lasso):
+            o4 = idx * 4
+            self.assertEqual(rpx[o4 + 3], bpx[o4 + 3])
+            if lv == 0:
+                self.assertEqual(rpx[o4 : o4 + 4], bpx[o4 : o4 + 4])
+
+    def test_zero_effect_on_legitimate_shadows_clear_facets_wood_round_flask_and_excluded_glass(
+        self,
+    ) -> None:
+        # 1. Legitimate cool-right deep shadow on left edge + wood knot + round flask dark potion
+        img_cool, masks, bboxes, _ = self._build_apothecary_rendered_scene(
+            direction="right",
+            inject_tall_stain=False,
+            inject_cool_shadow=True,
+            inject_wood_dark_spot=True,
+            inject_round_potion=True,
+        )
+        plan_cool = self._apothecary_plan(global_prompt="右から冷たい光が差し込む")
+        out_cool = suppress_translucent_glass_interior_stain(img_cool, masks, bboxes, plan_cool)
+        self.assertEqual(out_cool.pixels, img_cool.pixels)
+
+        # 2. Legitimate warm-left clear glass faceted reflections (full_s065 style)
+        img_facets, masks_f, bboxes_f, _ = self._build_apothecary_rendered_scene(
+            direction="left",
+            inject_tall_stain=False,
+            inject_clear_facets=True,
+        )
+        plan_warm = self._apothecary_plan()
+        out_facets = suppress_translucent_glass_interior_stain(img_facets, masks_f, bboxes_f, plan_warm)
+        self.assertEqual(out_facets.pixels, img_facets.pixels)
+
+        # 3. Excluded glass overrides (stained, opaque, cracked) -> 0 bytes changed even with dark spot
+        img_stained, masks_s, bboxes_s, _ = self._build_apothecary_rendered_scene(
+            direction="left",
+            inject_tall_stain=True,
+        )
+        for ov_prompt in ("stained glass", "opaque glass", "cracked glass"):
+            with self.subTest(override=ov_prompt):
+                plan_ov = self._apothecary_plan(b2_prompt=ov_prompt)
+                out_ov = suppress_translucent_glass_interior_stain(
+                    img_stained, masks_s, bboxes_s, plan_ov
+                )
+                self.assertEqual(out_ov.pixels, img_stained.pixels)
+
+        # 4. Genuinely dark obsidian/smoke glass bottle (median luma < 64) -> 0 bytes changed
+        img_dark, masks_d, bboxes_d, _ = self._build_apothecary_rendered_scene(
+            tall_base_rgb=(36, 34, 52),
+            direction="left",
+            inject_tall_stain=True,
+            stain_rgb=(18, 2, 10),
+        )
+        out_dark = suppress_translucent_glass_interior_stain(img_dark, masks_d, bboxes_d, plan_warm)
+        self.assertEqual(out_dark.pixels, img_dark.pixels)
+
+    def test_hue_agnostic_teal_emerald_and_colorless_glass_stain_repair(self) -> None:
+        cases = (
+            ("teal_glass_maroon_stain", (74, 174, 168), (42, 8, 16)),
+            ("emerald_glass_purple_stain", (66, 172, 114), (44, 6, 48)),
+            ("colorless_glass_maroon_stain", (206, 208, 212), (46, 4, 18)),
+            ("colorless_glass_pitch_crack", (206, 208, 212), (8, 8, 10)),
+        )
+        plan = self._apothecary_plan(b2_prompt="すりガラス")
+        for label, base_rgb, stain_rgb in cases:
+            with self.subTest(case=label):
+                img, masks, bboxes, _ = self._build_apothecary_rendered_scene(
+                    tall_base_rgb=base_rgb,
+                    direction="left",
+                    inject_tall_stain=True,
+                    stain_rgb=stain_rgb,
+                )
+                before = self._measure_bottle_stats(img, masks["bottle_tall"], bboxes["bottle_tall"])
+                self.assertLess(before["min_luma"], 30.0)
+                repaired = suppress_translucent_glass_interior_stain(img, masks, bboxes, plan)
+                after = self._measure_bottle_stats(repaired, masks["bottle_tall"], bboxes["bottle_tall"])
+                self.assertGreater(after["min_luma"], 90.0)
+                self.assertLess(after["mean_min_luma_drop"], 30.0)
+
+    def test_numpy_stdlib_0_lsb_parity_and_validation(self) -> None:
+        img_stain, masks, bboxes, lasso = self._build_apothecary_rendered_scene(
+            direction="left",
+            inject_tall_stain=True,
+            stain_rgb=(36, 2, 19),
+        )
+        img_clean, _, _, _ = self._build_apothecary_rendered_scene(
+            direction="right",
+            inject_tall_stain=False,
+            inject_cool_shadow=True,
+        )
+        plan_warm = self._apothecary_plan()
+        plan_frosted = self._apothecary_plan(b2_prompt="すりガラス")
+        plan_cool = self._apothecary_plan(global_prompt="右から冷たい光が差し込む")
+
+        parity_cases = (
+            (img_stain, bboxes, plan_warm, None),
+            (img_stain, None, plan_warm, None),
+            (img_stain, bboxes, plan_frosted, lasso),
+            (img_clean, bboxes, plan_cool, None),
+        )
+        for im, bb, pl, rm in parity_cases:
+            out_std = suppress_translucent_glass_interior_stain(
+                im, masks, bb, pl, region_mask_weights=rm, use_numpy=False
+            )
+            out_np = suppress_translucent_glass_interior_stain(
+                im, masks, bb, pl, region_mask_weights=rm, use_numpy=True
+            )
+            self.assertEqual(out_np.pixels, out_std.pixels)
+
+        # Input validation
+        with self.assertRaises(ValueError):
+            suppress_translucent_glass_interior_stain(
+                img_stain, {"bottle_tall": b"\xff"}, bboxes, plan_warm
+            )
+        with self.assertRaises(ValueError):
+            suppress_translucent_glass_interior_stain(
+                img_stain, masks, bboxes, plan_warm, region_mask_weights=b"\xff"
+            )
+
+    def test_diffusers_engine_glass_stain_guard_wiring_preserves_wood_and_outside_lasso(
+        self,
+    ) -> None:
+        from server.inference.diffusers_engine import _apply_scene_cohesion_glass_stain_guard
+
+        img, masks, bboxes, lasso = self._build_apothecary_rendered_scene(
+            direction="left",
+            inject_tall_stain=True,
+            inject_wood_dark_spot=True,
+        )
+        plan = self._apothecary_plan(b2_prompt="すりガラス")
+        w, h = img.width, img.height
+        materials = [
+            MaterialSpec(
+                id="bottle_round",
+                name="丸いガラスの薬瓶",
+                prompt="",
+                color="#3FA9A6",
+                palette_colors=("#3FA9A6",),
+                opacity=1.0,
+                mask_image=RgbaImage.blank(w, h),
+                mask_weights=masks["bottle_round"],
+            ),
+            MaterialSpec(
+                id="bottle_tall",
+                name="細長いガラスの薬瓶",
+                prompt="すりガラス",
+                color="#7E6BC4",
+                palette_colors=("#7E6BC4",),
+                opacity=1.0,
+                mask_image=RgbaImage.blank(w, h),
+                mask_weights=masks["bottle_tall"],
+            ),
+            MaterialSpec(
+                id="wood_shelf",
+                name="木の棚",
+                prompt="",
+                color="#9C6B3F",
+                palette_colors=("#9C6B3F",),
+                opacity=1.0,
+                mask_image=RgbaImage.blank(w, h),
+                mask_weights=masks["wood_shelf"],
+            ),
+        ]
+        repaired = _apply_scene_cohesion_glass_stain_guard(
+            img, materials, plan, region_mask_weights=lasso
+        )
+        after = self._measure_bottle_stats(repaired, masks["bottle_tall"], bboxes["bottle_tall"])
+        self.assertGreater(after["min_luma"], 90.0)
+        # Wood dark spot & all outside-lasso pixels remain 100% byte-identical
+        for idx, lv in enumerate(lasso):
+            if lv == 0:
+                o4 = idx * 4
+                self.assertEqual(repaired.pixels[o4 : o4 + 4], img.pixels[o4 : o4 + 4])
 
 
 if __name__ == "__main__":
