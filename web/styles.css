@@ -765,6 +765,7 @@ body {
 }
 
 /* Studio Panel Tab Filtering (keeps all mount slots alive in DOM) */
+#inspector-sidebar[data-studio-tab="essentials"] #layers-panel-slot,
 #inspector-sidebar[data-studio-tab="essentials"] #generation-panel-slot,
 #inspector-sidebar[data-studio-tab="essentials"] #reference-panel-slot,
 #inspector-sidebar[data-studio-tab="essentials"] #storage-panel-slot {
@@ -885,8 +886,8 @@ body {
 
 .dock-status-dot {
   position: absolute;
-  top: 4px;
-  right: 4px;
+  top: 2px;
+  right: 2px;
   width: 6px;
   height: 6px;
   border-radius: 50%;
@@ -1673,6 +1674,11 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
     height: 28px;
   }
 
+  .studio-dock-btn svg {
+    width: 15px;
+    height: 15px;
+  }
+
   .stage-statusbar {
     height: 24px;
     padding: 0 8px;
@@ -1864,6 +1870,8 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .palette-header-actions {

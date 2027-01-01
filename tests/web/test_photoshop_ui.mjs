@@ -871,12 +871,17 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
     const topbarToolName = doc.getElementById('topbar-tool-name');
     const topbarSwatch = doc.getElementById('topbar-color-swatch');
 
-    // All Panels dock tab is removed; the 5 focused studio tabs exist (incl. dedicated Style Reference)
+    // All Panels dock tab is removed; the 5 focused studio tabs exist in exact order
     assert.equal(dockAll, null, '#dock-tab-all must be removed from the studio dock');
-    assert.equal(doc.querySelectorAll('.studio-dock-btn[data-studio-tab]').length, 5);
+    const dockBtns = doc.querySelectorAll('.studio-dock-btn[data-studio-tab]');
+    assert.equal(dockBtns.length, 5);
+    assert.deepEqual(
+      dockBtns.map((b) => b.getAttribute('data-studio-tab')),
+      ['essentials', 'layers', 'ai', 'reference', 'storage']
+    );
     assert.ok(dockRef, '#dock-tab-reference image icon tab must exist');
 
-    // Starts on essentials tab
+    // Starts on essentials tab (Paint & Palette: Object Palette above Brush & Fill, no Layers or Global Prompts)
     assert.equal(app.getStudioTab(), 'essentials');
     assert.equal(sidebarEl.getAttribute('data-studio-tab'), 'essentials');
     assert.equal(headerTitle.textContent, 'Paint & Palette');
@@ -887,11 +892,11 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
     assert.equal(sidebarEl.getAttribute('data-studio-tab'), 'layers');
     assert.equal(headerTitle.textContent, 'Layers');
 
-    // Dedicated Style Reference image tab
+    // Dedicated Global Prompt image tab (Global Style Prompts + Style Reference)
     dockRef.click();
     assert.equal(app.getStudioTab(), 'reference');
     assert.equal(sidebarEl.getAttribute('data-studio-tab'), 'reference');
-    assert.equal(headerTitle.textContent, 'Style Reference');
+    assert.equal(headerTitle.textContent, 'Global Prompt');
     assert.equal(dockRef.classList.contains('is-active'), true);
 
     // Clicking active dock tab again collapses sidebar (Photoshop behavior), clicking another re-opens it
@@ -902,17 +907,17 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
     assert.equal(app.getStudioTab(), 'storage');
     assert.equal(headerTitle.textContent, 'Save & Export');
 
-    // Clicking topbar GPU status pill jumps directly to AI tab
+    // Clicking topbar Server status pill jumps directly to Server tab
     topbarStatus.click();
     assert.equal(app.isSidebarOpen(), true);
     assert.equal(app.getStudioTab(), 'ai');
     assert.equal(dockAi.classList.contains('is-active'), true);
-    assert.equal(headerTitle.textContent, 'AI Generate & Server');
+    assert.equal(headerTitle.textContent, 'Server');
 
     // Attempting to select removed 'all' tab is ignored cleanly
     app.setStudioTab('all');
     assert.equal(app.getStudioTab(), 'ai');
-    assert.equal(headerTitle.textContent, 'AI Generate & Server');
+    assert.equal(headerTitle.textContent, 'Server');
 
     // All extension mount slots remain mounted in DOM
     for (const slotId of ['layers-panel-slot', 'palette-panel-slot', 'generation-panel-slot', 'reference-panel-slot', 'storage-panel-slot']) {
@@ -968,10 +973,11 @@ test('CSS defines Tab canvas focus mode, studio tab filtering, and proper overla
   assert.match(css, /\.app-shell\.is-ui-hidden\s+\.studio-dock-rail/);
   assert.match(css, /\.app-shell\.is-ui-hidden\s+\.stage-statusbar/);
 
-  // Studio tab filtering rules exist for all 5 specialized tabs
+  // Studio tab filtering rules exist for all 5 specialized tabs, and Layers is excluded from essentials
   for (const tab of ['essentials', 'layers', 'ai', 'reference', 'storage']) {
     assert.match(css, new RegExp(`#inspector-sidebar\\[data-studio-tab="${tab}"\\]`));
   }
+  assert.match(css, /#inspector-sidebar\[data-studio-tab="essentials"\]\s+#layers-panel-slot/);
 
   // z-index layering: diagnostics (40) < restore-ui-pill (50) < ui-tooltip (70)
   const zDiag = Number((css.match(/\.diagnostics-panel\s*\{[\s\S]*?z-index:\s*(\d+)/) || [])[1]);
@@ -1057,9 +1063,10 @@ test('Circular ? help button links to English white-theme web/help.html and pane
   assert.match(helpHtml, /--bg-surface:\s*#ffffff\b/i);
   assert.match(helpHtml, /href="\.\/index\.html"/);
   assert.equal(jpRe.test(helpHtml), false, 'web/help.html must be 100% English');
-  for (const topic of ['Move / Transform', 'Eraser', 'Paint Bucket', 'Rectangular Marquee', 'Style Reference Tab', 'Alt+Backspace', 'Delete', 'Ctrl+D', 'Pen Pressure Size', 'Renaming a material', 'Works Offline', '.assetink.json', 'Direct Export', 'Shift+Tab']) {
+  for (const topic of ['Move / Transform', 'Eraser', 'Paint Bucket', 'Rectangular Marquee', 'Paint &amp; Palette Tab', 'Server Tab', 'Global Prompt Tab', 'Style Reference', 'Alt+Backspace', 'Delete', 'Ctrl+D', 'Pen Pressure Size', 'Renaming a material', 'Works Offline', '.assetink.json', 'Direct Export', 'Shift+Tab']) {
     assert.ok(helpHtml.includes(topic), `web/help.html must document "${topic}"`);
   }
+  assert.equal(helpHtml.includes('AI Generate &amp; Server'), false, 'web/help.html must not contain stale AI Generate & Server tab name');
 
   // Circular help button CSS uses 999px radius
   assert.match(css, /\.btn-help-circle\s*\{[\s\S]*?border-radius:\s*999px/);
@@ -1098,10 +1105,10 @@ test('Circular ? help button links to English white-theme web/help.html and pane
 });
 
 // =============================================================================
-// 6. Issue #80: Dedicated Style Reference Tab Dropzone & Slimmed Star (AI) Tab
+// 6. Issues #80 & #91: Global Prompt Tab (Global Style Prompts + Style Reference) & Slimmed Server Tab
 // =============================================================================
 
-test('Style Reference tab mounts #editor-ref-panel with drag-and-drop dropzone, syncs #dock-ref-dot, and slims Star AI tab via collapsed details', async () => {
+test('Global Prompt tab mounts #global-prompt-panel above #editor-ref-panel with dropzone, syncs #dock-ref-dot, and slims Server tab via collapsed details', async () => {
   const savedFileReader = globalThis.FileReader;
   const savedImage = globalThis.Image;
 
@@ -1129,15 +1136,25 @@ test('Style Reference tab mounts #editor-ref-panel with drag-and-drop dropzone, 
     await withMockStudioApp({ width: 1440, height: 900 }, async ({ app, doc }) => {
       const genSlot = doc.getElementById('generation-panel-slot');
       const refSlot = doc.getElementById('reference-panel-slot');
+      const paletteSlot = doc.getElementById('palette-panel-slot');
+      const globalPromptPanel = doc.getElementById('global-prompt-panel');
       const refPanel = doc.getElementById('editor-ref-panel');
       const dropzone = doc.getElementById('editor-ref-dropzone');
       const dockRefDot = doc.getElementById('dock-ref-dot');
       const btnRefClear = doc.getElementById('editor-btn-ref-clear');
 
-      // Reference Image panel lives in dedicated #reference-panel-slot, NOT inside #generation-panel-slot
+      // Global Style Prompts + Style Reference live in #reference-panel-slot in that exact order,
+      // NOT inside #palette-panel-slot or #generation-panel-slot
+      assert.ok(globalPromptPanel, '#global-prompt-panel must exist');
       assert.ok(refPanel, '#editor-ref-panel must exist');
+      assert.equal(paletteSlot.querySelector('#global-prompt-panel'), null, 'Global Style Prompts moved out of Paint & Palette');
+      assert.ok(refSlot.querySelector('#global-prompt-panel'), '#global-prompt-panel must be mounted inside #reference-panel-slot');
       assert.ok(refSlot.querySelector('#editor-ref-panel'), '#editor-ref-panel must be mounted inside #reference-panel-slot');
-      assert.equal(genSlot.querySelector('#editor-ref-section'), null, 'Reference section moved out of Star AI tab');
+      assert.ok(
+        refSlot.children.indexOf(globalPromptPanel) < refSlot.children.indexOf(refPanel),
+        'Global Style Prompts must appear BEFORE Style Reference in Global Prompt tab'
+      );
+      assert.equal(genSlot.querySelector('#editor-ref-section'), null, 'Reference section moved out of Server tab');
 
       // Secondary Star AI tab sections are cleanly folded into collapsed <details> disclosures with IDs preserved
       for (const detailsId of [

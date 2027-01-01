@@ -249,6 +249,8 @@
           </button>
         </div>
 
+        <div id="palette-panel-slot" class="ext-slot-stack" data-slot="palette"></div>
+
         <section class="panel" id="brush-panel">
           <h2 class="panel-title">Brush &amp; Fill</h2>
 
@@ -300,9 +302,8 @@
           </label>
         </section>
 
-        <!-- Modular extension mount slots for #5, #6, #10/#12/#13, #14/#15, #80 -->
+        <!-- Modular extension mount slots for #5, #6, #10/#12/#13, #14/#15, #80, #91 -->
         <div id="layers-panel-slot" class="ext-slot-stack" data-slot="layers"></div>
-        <div id="palette-panel-slot" class="ext-slot-stack" data-slot="palette"></div>
         <div id="generation-panel-slot" class="ext-slot-stack" data-slot="generation"></div>
         <div id="reference-panel-slot" class="ext-slot-stack" data-slot="reference"></div>
         <div id="storage-panel-slot" class="ext-slot-stack" data-slot="storage"></div>
@@ -310,7 +311,7 @@
 
       <!-- Photoshop-inspired Far-Right Vertical Studio Panel Icon Dock -->
       <nav id="studio-dock-rail" class="studio-dock-rail" aria-label="Studio panel switcher">
-        <button id="dock-tab-essentials" class="studio-dock-btn is-active" type="button" data-studio-tab="essentials" aria-pressed="true" aria-label="Paint & Palette" data-tooltip-title="Paint & Palette" data-tooltip-desc="Show Brush settings, Object Palette, and Layers together" data-tooltip-placement="left">
+        <button id="dock-tab-essentials" class="studio-dock-btn is-active" type="button" data-studio-tab="essentials" aria-pressed="true" aria-label="Paint & Palette" data-tooltip-title="Paint & Palette" data-tooltip-desc="Edit Object Palette materials, colors, and Brush & Fill settings" data-tooltip-placement="left">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="13.5" cy="6.5" r="0.8" fill="currentColor" />
             <circle cx="17.5" cy="10.5" r="0.8" fill="currentColor" />
@@ -329,14 +330,17 @@
           <span id="dock-layers-badge" class="dock-mini-badge is-hidden" aria-hidden="true">1</span>
         </button>
 
-        <button id="dock-tab-ai" class="studio-dock-btn" type="button" data-studio-tab="ai" aria-pressed="false" aria-label="AI Generate & Server" data-tooltip-title="AI Generate & Server" data-tooltip-desc="GPU server connection, 5s auto-preview, and manual finish generation" data-tooltip-placement="left">
+        <button id="dock-tab-ai" class="studio-dock-btn" type="button" data-studio-tab="ai" aria-pressed="false" aria-label="Server" data-tooltip-title="Server" data-tooltip-desc="GPU server connection, 5s auto-preview, generation strength, and manual finish" data-tooltip-placement="left">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M12 3l1.9 5.8L20 10.7l-5.1 3.7 1.9 5.9L12 16.7l-4.8 3.6 1.9-5.9L4 10.7l6.1-1.9L12 3z" />
+            <rect x="3" y="4" width="18" height="6" rx="1.5" />
+            <circle cx="6.5" cy="7" r="1" fill="currentColor" stroke="none" />
+            <rect x="3" y="14" width="18" height="6" rx="1.5" />
+            <circle cx="6.5" cy="17" r="1" fill="currentColor" stroke="none" />
           </svg>
           <span id="dock-ai-dot" class="dock-status-dot is-disconnected" aria-hidden="true"></span>
         </button>
 
-        <button id="dock-tab-reference" class="studio-dock-btn" type="button" data-studio-tab="reference" aria-pressed="false" aria-label="Style Reference" data-tooltip-title="Style Reference" data-tooltip-desc="Drop or choose a reference image to guide AI style and adjust reference strength" data-tooltip-placement="left">
+        <button id="dock-tab-reference" class="studio-dock-btn" type="button" data-studio-tab="reference" aria-pressed="false" aria-label="Global Prompt" data-tooltip-title="Global Prompt" data-tooltip-desc="Edit Global Style Prompts and configure the Style Reference image and strength" data-tooltip-placement="left">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
             <circle cx="8.5" cy="8.5" r="1.5" />

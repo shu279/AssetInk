@@ -147,8 +147,8 @@ export function mountEditorPanels({
     attrs: { type: 'button', 'aria-live': 'polite' },
   });
   setTooltipAttrs(statusPill, {
-    title: 'GPU Server Status',
-    desc: 'Click to open the AI Generate & Server panel',
+    title: 'Server Status',
+    desc: 'Click to open the Server panel',
     placement: 'bottom',
   });
   const statusDot = createEl(doc, 'span', {
@@ -222,15 +222,15 @@ export function mountEditorPanels({
   topbarEl.appendChild(btnTopbarPause);
   topbarEl.appendChild(btnTopbarStop);
 
-  // --- 2. Generation / Connection Sidebar Panel ---
+  // --- 2. Server Connection & Generation Sidebar Panel ---
   const panelEl = createEl(doc, 'section', {
     id: 'editor-connection-panel',
     className: 'panel editor-panel',
-    attrs: { 'aria-label': 'GPU Server Connection and Generation' },
+    attrs: { 'aria-label': 'Server' },
   });
 
   const headerRow = createEl(doc, 'div', { className: 'panel-header-row' });
-  headerRow.appendChild(createEl(doc, 'h2', { className: 'panel-title', text: 'GPU Server & Generation' }));
+  headerRow.appendChild(createEl(doc, 'h2', { className: 'panel-title', text: 'Server' }));
   const epochBadge = createEl(doc, 'span', {
     id: 'editor-epoch-badge',
     className: 'badge badge-muted',
@@ -386,7 +386,7 @@ export function mountEditorPanels({
   mgmtDetails.appendChild(serverForm);
   panelEl.appendChild(mgmtDetails);
 
-  // Collapsible Server Info & Capabilities disclosure (keeps Star tab concise)
+  // Collapsible Server Info & Capabilities disclosure (keeps Server tab concise)
   const serverInfoDetails = createEl(doc, 'details', {
     id: 'editor-server-info-details',
     className: 'editor-details',
@@ -1513,10 +1513,10 @@ export function mountEditorPanels({
       dockAiDot.className = `dock-status-dot ${badge.cls}`;
     }
     const statusDesc = state.selectedServer
-      ? `${badge.text} · Endpoint: ${state.selectedServer.url} (epoch #${state.connectionEpoch}) — Click to open AI Generate`
-      : `${badge.text} · No server selected — Click to open AI Generate`;
+      ? `${badge.text} · Endpoint: ${state.selectedServer.url} (epoch #${state.connectionEpoch}) — Click to open Server`
+      : `${badge.text} · No server selected — Click to open Server`;
     setTooltipAttrs(statusPill, {
-      title: 'GPU Server Status',
+      title: 'Server Status',
       desc: statusDesc,
       placement: 'bottom',
     });

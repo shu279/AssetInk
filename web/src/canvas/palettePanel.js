@@ -1,7 +1,10 @@
 /**
- * Self-contained Object Palette, SV+Hue Color Picker, and Global Style Prompt UI (Issue #6).
+ * Self-contained Object Palette, SV+Hue Color Picker, and Global Style Prompts UI (Issues #6, #91).
  *
- * Mounted cleanly into the `palette` extension slot without modifying `web/index.html`.
+ * `createGlobalPromptPanel(engine)` mounts `#global-prompt-panel` (Global Prompt + Negative Prompt)
+ * independently into the Global Prompt studio tab so Paint & Palette opens directly on Object Palette
+ * without duplicating inputs or resetting prompt state across tab switches.
+ *
  * Uses PointerEvent on the SV color canvas so Apple Pencil over Sidecar and Mac trackpad/mouse
  * can smoothly pick Saturation & Value alongside the Hue slider.
  */
@@ -10,27 +13,24 @@ import { clamp } from './coordinates.js';
 import { hexToHsv, hsvToHex } from './paletteStore.js';
 import { setTooltipAttrs } from '../ui/tooltip.js';
 
-export function createPalettePanel(engine) {
+export function createGlobalPromptPanel(engine) {
   const paletteStore = engine.paletteStore;
+  const doc = (engine && engine.displayCanvas && engine.displayCanvas.ownerDocument) || document;
 
-  const wrapper = document.createElement('div');
-  wrapper.className = 'palette-stack';
-
-  // --- Section 1: Global Style & Negative Prompts (shared across all layers) ---
-  const globalSection = document.createElement('section');
+  const globalSection = doc.createElement('section');
   globalSection.className = 'panel palette-global-panel';
   globalSection.id = 'global-prompt-panel';
   globalSection.setAttribute('aria-label', 'Global style prompts');
 
-  const globalTitle = document.createElement('h2');
+  const globalTitle = doc.createElement('h2');
   globalTitle.className = 'panel-title';
   globalTitle.textContent = 'Global Style Prompts';
 
-  const globalPromptWrap = document.createElement('label');
+  const globalPromptWrap = doc.createElement('label');
   globalPromptWrap.className = 'palette-field';
-  const globalPromptLabel = document.createElement('span');
+  const globalPromptLabel = doc.createElement('span');
   globalPromptLabel.textContent = 'Global Prompt';
-  const globalPromptInput = document.createElement('textarea');
+  const globalPromptInput = doc.createElement('textarea');
   globalPromptInput.id = 'input-global-prompt';
   globalPromptInput.className = 'palette-textarea';
   globalPromptInput.rows = 2;
@@ -38,11 +38,11 @@ export function createPalettePanel(engine) {
   globalPromptWrap.appendChild(globalPromptLabel);
   globalPromptWrap.appendChild(globalPromptInput);
 
-  const negPromptWrap = document.createElement('label');
+  const negPromptWrap = doc.createElement('label');
   negPromptWrap.className = 'palette-field';
-  const negPromptLabel = document.createElement('span');
+  const negPromptLabel = doc.createElement('span');
   negPromptLabel.textContent = 'Negative Prompt';
-  const negPromptInput = document.createElement('textarea');
+  const negPromptInput = doc.createElement('textarea');
   negPromptInput.id = 'input-negative-prompt';
   negPromptInput.className = 'palette-textarea';
   negPromptInput.rows = 2;
@@ -54,39 +54,113 @@ export function createPalettePanel(engine) {
   globalSection.appendChild(globalPromptWrap);
   globalSection.appendChild(negPromptWrap);
 
-  // --- Section 2: Object Palette & SV+Hue Color Picker ---
-  const section = document.createElement('section');
+  // Japanese IME composition-safe + change fallback text wiring
+  let globalComposing = false;
+  let negComposing = false;
+
+  const commitGlobalPrompt = () => {
+    paletteStore.setGlobalPrompt(globalPromptInput.value);
+  };
+  const commitNegPrompt = () => {
+    paletteStore.setNegativePrompt(negPromptInput.value);
+  };
+
+  globalPromptInput.addEventListener('compositionstart', () => {
+    globalComposing = true;
+  });
+  globalPromptInput.addEventListener('compositionend', () => {
+    globalComposing = false;
+    commitGlobalPrompt();
+  });
+  globalPromptInput.addEventListener('input', (e) => {
+    if (globalComposing || (e && e.isComposing)) return;
+    commitGlobalPrompt();
+  });
+  globalPromptInput.addEventListener('change', commitGlobalPrompt);
+
+  negPromptInput.addEventListener('compositionstart', () => {
+    negComposing = true;
+  });
+  negPromptInput.addEventListener('compositionend', () => {
+    negComposing = false;
+    commitNegPrompt();
+  });
+  negPromptInput.addEventListener('input', (e) => {
+    if (negComposing || (e && e.isComposing)) return;
+    commitNegPrompt();
+  });
+  negPromptInput.addEventListener('change', commitNegPrompt);
+
+  function render(event) {
+    const state = paletteStore.getState();
+    const forceSync = Boolean(event && event.type === 'palette:restore');
+    if (
+      (forceSync || doc.activeElement !== globalPromptInput) &&
+      globalPromptInput.value !== state.globalPrompt
+    ) {
+      globalPromptInput.value = state.globalPrompt;
+    }
+    if (
+      (forceSync || doc.activeElement !== negPromptInput) &&
+      negPromptInput.value !== state.negativePrompt
+    ) {
+      negPromptInput.value = state.negativePrompt;
+    }
+  }
+
+  const unsubPalette = paletteStore.subscribe(render);
+  render({ type: 'palette:restore' });
+
+  return {
+    element: globalSection,
+    destroy() {
+      unsubPalette();
+    },
+  };
+}
+
+export function createPalettePanel(engine, { includeGlobalPrompts = true } = {}) {
+  const paletteStore = engine.paletteStore;
+  const doc = (engine && engine.displayCanvas && engine.displayCanvas.ownerDocument) || document;
+
+  const wrapper = doc.createElement('div');
+  wrapper.className = 'palette-stack';
+
+  const globalPanel = includeGlobalPrompts ? createGlobalPromptPanel(engine) : null;
+
+  // --- Object Palette & SV+Hue Color Picker ---
+  const section = doc.createElement('section');
   section.className = 'panel palette-panel';
   section.id = 'object-palette-panel';
   section.setAttribute('aria-label', 'Object palette');
 
-  const header = document.createElement('div');
+  const header = doc.createElement('div');
   header.className = 'panel-header-row';
 
-  const title = document.createElement('h2');
+  const title = doc.createElement('h2');
   title.className = 'panel-title';
   title.textContent = 'Object Palette (2 / 16)';
 
-  const headerActions = document.createElement('div');
+  const headerActions = doc.createElement('div');
   headerActions.className = 'palette-header-actions';
 
-  const overlayLabel = document.createElement('label');
+  const overlayLabel = doc.createElement('label');
   overlayLabel.className = 'palette-overlay-toggle';
   setTooltipAttrs(overlayLabel, {
     title: 'Show Material Masks',
     desc: 'Overlay color-coded semantic material masks on the active layer',
     placement: 'left',
   });
-  const overlayCb = document.createElement('input');
+  const overlayCb = doc.createElement('input');
   overlayCb.type = 'checkbox';
   overlayCb.id = 'input-show-semantic-overlay';
   overlayCb.checked = engine.showSemanticOverlay;
-  const overlayText = document.createElement('span');
+  const overlayText = doc.createElement('span');
   overlayText.textContent = 'Masks';
   overlayLabel.appendChild(overlayCb);
   overlayLabel.appendChild(overlayText);
 
-  const addBtn = document.createElement('button');
+  const addBtn = doc.createElement('button');
   addBtn.type = 'button';
   addBtn.className = 'btn btn-xs btn-primary';
   addBtn.id = 'btn-material-add';
@@ -102,35 +176,35 @@ export function createPalettePanel(engine) {
   header.appendChild(title);
   header.appendChild(headerActions);
 
-  const feedbackEl = document.createElement('div');
+  const feedbackEl = doc.createElement('div');
   feedbackEl.className = 'layers-feedback';
   feedbackEl.id = 'palette-feedback';
   feedbackEl.setAttribute('role', 'status');
 
-  const listEl = document.createElement('ul');
+  const listEl = doc.createElement('ul');
   listEl.className = 'material-list';
   listEl.id = 'material-list';
 
   // Active Material Editor
-  const editor = document.createElement('div');
+  const editor = doc.createElement('div');
   editor.className = 'material-editor';
 
-  const nameField = document.createElement('label');
+  const nameField = doc.createElement('label');
   nameField.className = 'palette-field';
-  const nameLabel = document.createElement('span');
+  const nameLabel = doc.createElement('span');
   nameLabel.textContent = 'Material Name';
-  const nameInput = document.createElement('input');
+  const nameInput = doc.createElement('input');
   nameInput.type = 'text';
   nameInput.id = 'input-material-name';
   nameInput.className = 'palette-text-input';
   nameField.appendChild(nameLabel);
   nameField.appendChild(nameInput);
 
-  const promptField = document.createElement('label');
+  const promptField = doc.createElement('label');
   promptField.className = 'palette-field';
-  const promptLabel = document.createElement('span');
+  const promptLabel = doc.createElement('span');
   promptLabel.textContent = 'Material Prompt';
-  const promptInput = document.createElement('textarea');
+  const promptInput = doc.createElement('textarea');
   promptInput.id = 'input-material-prompt';
   promptInput.className = 'palette-textarea';
   promptInput.rows = 2;
@@ -138,24 +212,24 @@ export function createPalettePanel(engine) {
   promptField.appendChild(promptInput);
 
   // Interactive SV Panel + Hue Slider
-  const pickerBlock = document.createElement('div');
+  const pickerBlock = doc.createElement('div');
   pickerBlock.className = 'hsv-picker';
 
-  const svWrap = document.createElement('div');
+  const svWrap = doc.createElement('div');
   svWrap.className = 'sv-canvas-wrap';
-  const svCanvas = document.createElement('canvas');
+  const svCanvas = doc.createElement('canvas');
   svCanvas.id = 'sv-picker-canvas';
   svCanvas.className = 'sv-canvas';
   svCanvas.width = 220;
   svCanvas.height = 110;
   svWrap.appendChild(svCanvas);
 
-  const hueRow = document.createElement('div');
+  const hueRow = doc.createElement('div');
   hueRow.className = 'hue-row';
-  const hueLabel = document.createElement('label');
+  const hueLabel = doc.createElement('label');
   hueLabel.htmlFor = 'input-hue-slider';
   hueLabel.textContent = 'Hue';
-  const hueSlider = document.createElement('input');
+  const hueSlider = doc.createElement('input');
   hueSlider.type = 'range';
   hueSlider.id = 'input-hue-slider';
   hueSlider.className = 'hue-slider';
@@ -166,14 +240,14 @@ export function createPalettePanel(engine) {
   hueRow.appendChild(hueLabel);
   hueRow.appendChild(hueSlider);
 
-  const colorInfoRow = document.createElement('div');
+  const colorInfoRow = doc.createElement('div');
   colorInfoRow.className = 'hsv-info-row';
-  const colorChip = document.createElement('span');
+  const colorChip = doc.createElement('span');
   colorChip.className = 'hsv-color-chip';
-  const hsvReadout = document.createElement('code');
+  const hsvReadout = doc.createElement('code');
   hsvReadout.id = 'hsv-hex-readout';
   hsvReadout.textContent = '#8B5A2B';
-  const addSwatchBtn = document.createElement('button');
+  const addSwatchBtn = doc.createElement('button');
   addSwatchBtn.type = 'button';
   addSwatchBtn.id = 'btn-add-material-color';
   addSwatchBtn.className = 'btn btn-xs';
@@ -182,7 +256,7 @@ export function createPalettePanel(engine) {
   colorInfoRow.appendChild(hsvReadout);
   colorInfoRow.appendChild(addSwatchBtn);
 
-  const matSwatches = document.createElement('div');
+  const matSwatches = doc.createElement('div');
   matSwatches.className = 'material-swatches';
   matSwatches.id = 'material-swatches';
 
@@ -192,14 +266,14 @@ export function createPalettePanel(engine) {
   pickerBlock.appendChild(matSwatches);
 
   // Material Opacity slider
-  const opacityBlock = document.createElement('div');
+  const opacityBlock = doc.createElement('div');
   opacityBlock.className = 'control-block';
-  const opacityHead = document.createElement('div');
+  const opacityHead = doc.createElement('div');
   opacityHead.className = 'control-header';
-  const opacityLabel = document.createElement('label');
+  const opacityLabel = doc.createElement('label');
   opacityLabel.htmlFor = 'input-material-opacity';
   opacityLabel.textContent = 'Opacity (%)';
-  const opacityNum = document.createElement('input');
+  const opacityNum = doc.createElement('input');
   opacityNum.type = 'number';
   opacityNum.id = 'input-material-opacity-num';
   opacityNum.className = 'num-input';
@@ -209,7 +283,7 @@ export function createPalettePanel(engine) {
   opacityHead.appendChild(opacityLabel);
   opacityHead.appendChild(opacityNum);
 
-  const opacitySlider = document.createElement('input');
+  const opacitySlider = doc.createElement('input');
   opacitySlider.type = 'range';
   opacitySlider.id = 'input-material-opacity';
   opacitySlider.min = '1';
@@ -229,7 +303,9 @@ export function createPalettePanel(engine) {
   section.appendChild(listEl);
   section.appendChild(editor);
 
-  wrapper.appendChild(globalSection);
+  if (globalPanel) {
+    wrapper.appendChild(globalPanel.element);
+  }
   wrapper.appendChild(section);
 
   // Local HSV state (preserves Hue cleanly when S=0 or V=0!)
@@ -345,18 +421,10 @@ export function createPalettePanel(engine) {
     engine.addMaterialPaletteColor(active.id, hex);
   });
 
-  // Global & material text input wiring (Japanese IME composition-safe + change fallback)
-  let globalComposing = false;
-  let negComposing = false;
+  // Material text input wiring (Japanese IME composition-safe + change fallback)
   let nameComposing = false;
   let promptComposing = false;
 
-  const commitGlobalPrompt = () => {
-    paletteStore.setGlobalPrompt(globalPromptInput.value);
-  };
-  const commitNegPrompt = () => {
-    paletteStore.setNegativePrompt(negPromptInput.value);
-  };
   const commitMaterialName = () => {
     const active = paletteStore.getActiveMaterial();
     if (active && nameInput.value.trim()) {
@@ -369,32 +437,6 @@ export function createPalettePanel(engine) {
       engine.updateMaterial(active.id, { prompt: promptInput.value });
     }
   };
-
-  globalPromptInput.addEventListener('compositionstart', () => {
-    globalComposing = true;
-  });
-  globalPromptInput.addEventListener('compositionend', () => {
-    globalComposing = false;
-    commitGlobalPrompt();
-  });
-  globalPromptInput.addEventListener('input', (e) => {
-    if (globalComposing || (e && e.isComposing)) return;
-    commitGlobalPrompt();
-  });
-  globalPromptInput.addEventListener('change', commitGlobalPrompt);
-
-  negPromptInput.addEventListener('compositionstart', () => {
-    negComposing = true;
-  });
-  negPromptInput.addEventListener('compositionend', () => {
-    negComposing = false;
-    commitNegPrompt();
-  });
-  negPromptInput.addEventListener('input', (e) => {
-    if (negComposing || (e && e.isComposing)) return;
-    commitNegPrompt();
-  });
-  negPromptInput.addEventListener('change', commitNegPrompt);
 
   nameInput.addEventListener('compositionstart', () => {
     nameComposing = true;
@@ -467,43 +509,37 @@ export function createPalettePanel(engine) {
     }
   });
 
-  function render() {
+  function render(event) {
     const state = paletteStore.getState();
+    const forceSync = Boolean(event && event.type === 'palette:restore');
     title.textContent = `Object Palette (${state.materials.length} / ${state.maxMaterials})`;
     overlayCb.checked = engine.showSemanticOverlay;
-
-    if (document.activeElement !== globalPromptInput && globalPromptInput.value !== state.globalPrompt) {
-      globalPromptInput.value = state.globalPrompt;
-    }
-    if (document.activeElement !== negPromptInput && negPromptInput.value !== state.negativePrompt) {
-      negPromptInput.value = state.negativePrompt;
-    }
 
     // Material list
     listEl.innerHTML = '';
     for (const mat of state.materials) {
-      const li = document.createElement('li');
+      const li = doc.createElement('li');
       li.className = 'material-item';
       li.dataset.materialId = mat.id;
       if (mat.id === state.activeMaterialId) li.classList.add('is-active');
 
-      const dot = document.createElement('span');
+      const dot = doc.createElement('span');
       dot.className = 'material-color-dot';
       dot.style.backgroundColor = mat.color;
       dot.style.opacity = String(mat.opacity);
 
-      const info = document.createElement('div');
+      const info = doc.createElement('div');
       info.className = 'material-info';
-      const mName = document.createElement('span');
+      const mName = doc.createElement('span');
       mName.className = 'material-name';
       mName.textContent = mat.name;
-      const mMeta = document.createElement('span');
+      const mMeta = doc.createElement('span');
       mMeta.className = 'material-meta';
       mMeta.textContent = `${mat.id} · ${mat.color} · ${Math.round(mat.opacity * 100)}%`;
       info.appendChild(mName);
       info.appendChild(mMeta);
 
-      const delBtn = document.createElement('button');
+      const delBtn = doc.createElement('button');
       delBtn.type = 'button';
       delBtn.className = 'btn btn-xs layer-del-btn';
       delBtn.textContent = '×';
@@ -531,10 +567,10 @@ export function createPalettePanel(engine) {
     if (!active) return;
 
     const materialSwitched = active.id !== lastMaterialId;
-    if ((materialSwitched || document.activeElement !== nameInput) && nameInput.value !== active.name) {
+    if ((materialSwitched || forceSync || doc.activeElement !== nameInput) && nameInput.value !== active.name) {
       nameInput.value = active.name;
     }
-    if ((materialSwitched || document.activeElement !== promptInput) && promptInput.value !== active.prompt) {
+    if ((materialSwitched || forceSync || doc.activeElement !== promptInput) && promptInput.value !== active.prompt) {
       promptInput.value = active.prompt;
     }
 
@@ -562,7 +598,7 @@ export function createPalettePanel(engine) {
     // Multi-color swatches for the active object
     matSwatches.innerHTML = '';
     for (const hex of active.paletteColors) {
-      const btn = document.createElement('button');
+      const btn = doc.createElement('button');
       btn.type = 'button';
       btn.className = 'material-swatch-btn';
       if (hex === active.color) btn.classList.add('is-selected');
@@ -595,6 +631,7 @@ export function createPalettePanel(engine) {
       if (feedbackTimer) clearTimeout(feedbackTimer);
       unsubPalette();
       unsubEngine();
+      if (globalPanel) globalPanel.destroy();
     },
   };
 }
