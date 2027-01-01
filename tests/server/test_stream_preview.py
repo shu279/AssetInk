@@ -43,6 +43,9 @@ from server.inference.stream_preview import (
     compute_stream_t_index_list,
     cosine_similarity_rgb,
     probe_external_streamdiffusion,
+    _Canvas,
+    _NP,
+    _snapshot_canvas_rgba,
 )
 
 
@@ -1280,6 +1283,103 @@ class TestReplayRunnerAndCliDryRun(unittest.TestCase):
                 ]
             )
             self.assertEqual(bad, EXIT_VALIDATION_ERROR)
+
+    def test_numpy_stdlib_zero_lsb_parity(self) -> None:
+        rgb_a = bytes((i * 17) % 256 for i in range(64 * 64 * 3))
+        rgb_b = bytes((i * 17 + (3 if i % 19 == 0 else 0)) % 256 for i in range(64 * 64 * 3))
+        out_a = bytes((i * 29) % 256 for i in range(64 * 64 * 3))
+        out_b = bytes((i * 29 + (7 if i % 19 == 0 else 1)) % 256 for i in range(64 * 64 * 3))
+
+        sim_np = cosine_similarity_rgb(rgb_a, rgb_b, sample_stride_px=2, use_numpy=True)
+        sim_std = cosine_similarity_rgb(rgb_a, rgb_b, sample_stride_px=2, use_numpy=False)
+        self.assertEqual(sim_np, sim_std)
+
+        diff_np = compute_rgb_region_diff(
+            rgb_a, rgb_b, out_a, out_b, input_change_threshold=6, use_numpy=True
+        )
+        diff_std = compute_rgb_region_diff(
+            rgb_a, rgb_b, out_a, out_b, input_change_threshold=6, use_numpy=False
+        )
+        self.assertEqual(diff_np, diff_std)
+
+        canvas = _Canvas.create(16)
+        canvas.fill_capsule(2.0, 2.0, 12.0, 12.0, 2.5, (200, 120, 40))
+        # Inject non-zero RGB under alpha==0 to test zeroing parity
+        canvas.buf[0] = 99
+        canvas.buf[1] = 88
+        canvas.buf[2] = 77
+        canvas.buf[3] = 0
+        snap_np = _snapshot_canvas_rgba(canvas, use_numpy=True)
+        snap_std = _snapshot_canvas_rgba(canvas, use_numpy=False)
+        self.assertEqual(snap_np, snap_std)
+        self.assertEqual(snap_std[:4], b"\x00\x00\x00\x00")
+        # Confirm _NP flag is boolean/module
+        self.assertTrue(_NP is None or hasattr(_NP, "frombuffer"))
+
+    def test_stream_telemetry_and_pen_up_never_dropped(self) -> None:
+        eng = SdxlStreamBatchEngine(SdxlStreamBatchConfig(backend="stub", device="cpu"))
+        eng.load()
+        rgb = bytes([90, 130, 170] * (32 * 32))
+        f1 = StreamFrameInput(
+            rgb_bytes=rgb,
+            width=32,
+            height=32,
+            prompt="carved oak",
+            project_id="p_tel",
+            layer_id="layer_01",
+            edit_revision=5,
+            settings_version=1,
+            is_pen_up=False,
+        )
+        o1 = eng.process_frame(f1)
+        self.assertFalse(o1.skipped)
+        # Duplicate mid-stroke revision is coalesced/skipped
+        o_dup = eng.process_frame(f1)
+        self.assertTrue(o_dup.skipped)
+        self.assertEqual(o_dup.skipped_reason, "duplicate_edit_revision")
+        # Stale mid-stroke revision is skipped
+        f_stale = StreamFrameInput(
+            rgb_bytes=rgb,
+            width=32,
+            height=32,
+            prompt="carved oak",
+            project_id="p_tel",
+            layer_id="layer_01",
+            edit_revision=4,
+            settings_version=1,
+            is_pen_up=False,
+        )
+        o_stale = eng.process_frame(f_stale)
+        self.assertTrue(o_stale.skipped)
+        self.assertEqual(o_stale.skipped_reason, "stale_edit_revision")
+
+        # Final commit frame (is_pen_up=True) MUST NEVER be dropped even with matching edit_revision
+        f_commit = StreamFrameInput(
+            rgb_bytes=rgb,
+            width=32,
+            height=32,
+            prompt="carved oak",
+            project_id="p_tel",
+            layer_id="layer_01",
+            edit_revision=5,
+            settings_version=1,
+            is_pen_up=True,
+        )
+        o_commit = eng.process_frame(f_commit)
+        self.assertFalse(o_commit.skipped)
+        self.assertEqual(o_commit.unet_calls, 1)
+
+        o_pen = eng.run_pen_up_final(f_commit)
+        self.assertEqual(o_pen.phase, "pen_up_final")
+
+        tel = eng.stream_telemetry()
+        self.assertEqual(tel["frames_skipped_duplicate_revision"], 1)
+        self.assertEqual(tel["frames_skipped_stale_revision"], 1)
+        self.assertEqual(tel["coalesced_frames"], 2)
+        self.assertEqual(tel["pen_up_final_count"], 1)
+        self.assertEqual(tel["resets_count"], 1)
+        self.assertEqual(tel["frames_processed"], 3)
+        self.assertIn("stream_telemetry", eng.cache_stats())
 
 
 if __name__ == "__main__":

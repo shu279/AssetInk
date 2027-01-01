@@ -1029,6 +1029,7 @@ def run_streamdiffusion_live_benchmark(
         contact_sheets_written: dict[str, str] = {}
         png_artifacts: list[dict[str, Any]] = []
         outputs_by_resolution: dict[str, dict[str, dict[str, dict[str, Any]]]] = {}
+        first_res_histories: tuple[StrokeHistorySequence, ...] | None = None
 
         def _record_png_artifact(
             png_path: Path,
@@ -1065,6 +1066,8 @@ def run_streamdiffusion_live_benchmark(
                 )
                 for h_id in config.histories
             )
+            if first_res_histories is None:
+                first_res_histories = histories
 
             trials_by_condition: dict[str, list[ReplayTrialMetrics]] = {
                 c: [] for c in ALL_REPLAY_CONDITIONS
@@ -1251,7 +1254,7 @@ def run_streamdiffusion_live_benchmark(
 
         # Isolation check across projects/layers/stop/disconnect/manual_finish
         iso_size = config.sizes[0]
-        iso_histories = tuple(
+        iso_histories = first_res_histories or tuple(
             build_stroke_history(
                 h_id, size=iso_size, stroke_interval_ms=config.stroke_interval_ms
             )

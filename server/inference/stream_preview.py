@@ -57,6 +57,11 @@ import time
 import traceback
 from typing import Any, Callable, Mapping, Sequence
 
+try:
+    import numpy as _NP  # type: ignore[import-not-found]
+except Exception:  # pragma: no cover
+    _NP = None
+
 from server.inference.base import (
     EngineLoadError,
     EngineRuntimeError,
@@ -153,13 +158,29 @@ def summarize_samples(values: Sequence[float]) -> dict[str, float | int]:
     }
 
 
-def cosine_similarity_rgb(rgb_a: bytes, rgb_b: bytes, *, sample_stride_px: int = 1) -> float:
+def cosine_similarity_rgb(
+    rgb_a: bytes,
+    rgb_b: bytes,
+    *,
+    sample_stride_px: int = 1,
+    use_numpy: bool = True,
+) -> float:
     """Compute cosine similarity between two equal-size 8-bit RGB buffers."""
     if len(rgb_a) != len(rgb_b):
         raise ValueError(
             f"RGB buffers must have identical byte lengths ({len(rgb_a)} vs {len(rgb_b)})."
         )
-    step = max(1, int(sample_stride_px)) * 3
+    stride = max(1, int(sample_stride_px))
+    if use_numpy and _NP is not None and len(rgb_a) > 0:
+        arr_a = _NP.frombuffer(rgb_a, dtype=_NP.uint8).reshape(-1, 3)[::stride].astype(_NP.int64)
+        arr_b = _NP.frombuffer(rgb_b, dtype=_NP.uint8).reshape(-1, 3)[::stride].astype(_NP.int64)
+        dot = int(_NP.sum(arr_a * arr_b))
+        na = int(_NP.sum(arr_a * arr_a))
+        nb = int(_NP.sum(arr_b * arr_b))
+        denom = math.sqrt(float(na)) * math.sqrt(float(nb))
+        return (dot / denom) if denom > 0.0 else 1.0
+
+    step = stride * 3
     dot = 0
     na = 0
     nb = 0
@@ -180,6 +201,7 @@ def compute_rgb_region_diff(
     curr_output_rgb: bytes,
     *,
     input_change_threshold: int = 6,
+    use_numpy: bool = True,
 ) -> dict[str, Any]:
     """Measure whether localized input changes (thin strokes / erasers) reflect in outputs."""
     n_bytes = len(prev_input_rgb)
@@ -188,31 +210,53 @@ def compute_rgb_region_diff(
     ):
         raise ValueError("All four RGB buffers must have identical byte lengths.")
     total_px = n_bytes // 3
-    changed_px = 0
-    changed_out_l1_acc = 0
-    unchanged_out_l1_acc = 0
-    unchanged_px = 0
-    changed_out_max_delta = 0
 
-    for i in range(0, n_bytes, 3):
-        in_diff = (
-            abs(curr_input_rgb[i] - prev_input_rgb[i])
-            + abs(curr_input_rgb[i + 1] - prev_input_rgb[i + 1])
-            + abs(curr_input_rgb[i + 2] - prev_input_rgb[i + 2])
-        )
-        out_diff = (
-            abs(curr_output_rgb[i] - prev_output_rgb[i])
-            + abs(curr_output_rgb[i + 1] - prev_output_rgb[i + 1])
-            + abs(curr_output_rgb[i + 2] - prev_output_rgb[i + 2])
-        )
-        if in_diff >= input_change_threshold:
-            changed_px += 1
-            changed_out_l1_acc += out_diff
-            if out_diff > changed_out_max_delta:
-                changed_out_max_delta = out_diff
+    if use_numpy and _NP is not None and total_px > 0:
+        prev_in = _NP.frombuffer(prev_input_rgb, dtype=_NP.uint8).reshape(-1, 3).astype(_NP.int16)
+        curr_in = _NP.frombuffer(curr_input_rgb, dtype=_NP.uint8).reshape(-1, 3).astype(_NP.int16)
+        prev_out = _NP.frombuffer(prev_output_rgb, dtype=_NP.uint8).reshape(-1, 3).astype(_NP.int16)
+        curr_out = _NP.frombuffer(curr_output_rgb, dtype=_NP.uint8).reshape(-1, 3).astype(_NP.int16)
+
+        in_diff = _NP.abs(curr_in - prev_in).sum(axis=1)
+        out_diff = _NP.abs(curr_out - prev_out).sum(axis=1)
+        changed_mask = in_diff >= input_change_threshold
+
+        changed_px = int(_NP.count_nonzero(changed_mask))
+        unchanged_px = total_px - changed_px
+        if changed_px > 0:
+            changed_vals = out_diff[changed_mask]
+            changed_out_l1_acc = int(changed_vals.sum())
+            changed_out_max_delta = int(changed_vals.max())
         else:
-            unchanged_px += 1
-            unchanged_out_l1_acc += out_diff
+            changed_out_l1_acc = 0
+            changed_out_max_delta = 0
+        unchanged_out_l1_acc = int(out_diff[~changed_mask].sum()) if unchanged_px > 0 else 0
+    else:
+        changed_px = 0
+        changed_out_l1_acc = 0
+        unchanged_out_l1_acc = 0
+        unchanged_px = 0
+        changed_out_max_delta = 0
+
+        for i in range(0, n_bytes, 3):
+            in_diff = (
+                abs(curr_input_rgb[i] - prev_input_rgb[i])
+                + abs(curr_input_rgb[i + 1] - prev_input_rgb[i + 1])
+                + abs(curr_input_rgb[i + 2] - prev_input_rgb[i + 2])
+            )
+            out_diff = (
+                abs(curr_output_rgb[i] - prev_output_rgb[i])
+                + abs(curr_output_rgb[i + 1] - prev_output_rgb[i + 1])
+                + abs(curr_output_rgb[i + 2] - prev_output_rgb[i + 2])
+            )
+            if in_diff >= input_change_threshold:
+                changed_px += 1
+                changed_out_l1_acc += out_diff
+                if out_diff > changed_out_max_delta:
+                    changed_out_max_delta = out_diff
+            else:
+                unchanged_px += 1
+                unchanged_out_l1_acc += out_diff
 
     changed_l1 = (
         changed_out_l1_acc / float(changed_px * 3 * 255) if changed_px > 0 else 0.0
@@ -224,7 +268,9 @@ def compute_rgb_region_diff(
         "total_pixels": total_px,
         "input_changed_pixels": changed_px,
         "input_changed_ratio": round(changed_px / max(1, total_px), 6),
-        "input_cosine_similarity": round(cosine_similarity_rgb(prev_input_rgb, curr_input_rgb), 6),
+        "input_cosine_similarity": round(
+            cosine_similarity_rgb(prev_input_rgb, curr_input_rgb, use_numpy=use_numpy), 6
+        ),
         "output_changed_region_l1": round(changed_l1, 6),
         "output_changed_region_max_rgb_delta": changed_out_max_delta,
         "output_unchanged_region_l1": round(unchanged_l1, 6),
@@ -1116,6 +1162,16 @@ def _rgb_bytes_to_tensor(
         pil_img = pil_image_mod.frombytes("RGB", (width, height), rgb_bytes)
         tensor = pipe.image_processor.preprocess(pil_img)
         return _cast_tensor(tensor, device=device, dtype=dtype)
+    if _NP is not None and hasattr(torch_mod, "from_numpy"):
+        arr = (
+            _NP.frombuffer(rgb_bytes, dtype=_NP.uint8)
+            .reshape(height, width, 3)
+            .astype(_NP.float32)
+            / 127.5
+            - 1.0
+        )
+        t = torch_mod.from_numpy(_NP.ascontiguousarray(arr.transpose(2, 0, 1))).unsqueeze(0)
+        return _cast_tensor(t, device=device, dtype=dtype)
     # Lightweight fallback for unit-test FakeTensor / no-PIL environments
     scale_vals = [((b / 127.5) - 1.0) for b in rgb_bytes]
     t = torch_mod.tensor(scale_vals, device=device, dtype=dtype)
@@ -1144,6 +1200,8 @@ def _decoded_tensor_to_rgb_bytes(
     img_u8 = (img[0].permute(1, 2, 0) * 255.0).round().cpu()
     if hasattr(img_u8, "tobytes"):
         raw = img_u8.tobytes()
+    elif _NP is not None and hasattr(img_u8, "numpy"):
+        raw = _NP.clip(_NP.rint(img_u8.numpy()), 0, 255).astype(_NP.uint8).tobytes()
     else:
         flat = img_u8.reshape(-1).tolist()
         raw = bytes(max(0, min(255, int(round(v)))) for v in flat)
@@ -1231,6 +1289,15 @@ class SdxlStreamBatchEngine:
         self._last_input_rgb: bytes | None = None
         self._last_output: StreamFrameOutput | None = None
         self._reset_history: list[StreamResetRecord] = []
+        self._telemetry: dict[str, int] = {
+            "frames_processed": 0,
+            "frames_skipped_duplicate_revision": 0,
+            "frames_skipped_stale_revision": 0,
+            "frames_skipped_similarity": 0,
+            "pen_up_final_count": 0,
+            "fallback_to_condition_b_count": 0,
+            "resets_count": 0,
+        }
 
         # Cached LCM schedule constants for t_index_list
         self._lcm_sub_timesteps: list[int] = []
@@ -1265,11 +1332,23 @@ class SdxlStreamBatchEngine:
     def load_info(self) -> dict[str, Any]:
         return dict(self._load_info)
 
+    def stream_telemetry(self) -> dict[str, int]:
+        """Return counters for processed, skipped/coalesced, fallback, and pen-up frames."""
+        with self._lock:
+            out = dict(self._telemetry)
+            out["coalesced_frames"] = (
+                out["frames_skipped_duplicate_revision"]
+                + out["frames_skipped_stale_revision"]
+                + out["frames_skipped_similarity"]
+            )
+            return out
+
     def cache_stats(self) -> dict[str, Any]:
         return {
             "added_cond_cache": self._added_cond_cache.stats(),
             "prompt_cache": self._prompt_cache.stats(),
             "tiny_vae": self._tiny_vae_mgr.stats() if self._tiny_vae_mgr is not None else None,
+            "stream_telemetry": self.stream_telemetry(),
         }
 
     def _import_gpu_deps(self) -> tuple[Any, Any, Any]:
@@ -1576,6 +1655,7 @@ class SdxlStreamBatchEngine:
                 self._added_cond_cache.clear()
                 self._prompt_cache.clear()
             self._stream_epoch += 1
+            self._telemetry["resets_count"] += 1
             rec = StreamResetRecord(
                 epoch=self._stream_epoch,
                 reason=str(reason),
@@ -2014,6 +2094,8 @@ class SdxlStreamBatchEngine:
                 # Clear stale stream queue before falling back to Condition B
                 if self._latent_queue or self._stub_queue:
                     self.reset_stream_state(reason="fallback_to_condition_b")
+                self._telemetry["fallback_to_condition_b_count"] += 1
+                self._telemetry["frames_processed"] += 1
                 return self._run_condition_b_single(
                     frame,
                     phase="condition_b_fallback",
@@ -2024,7 +2106,7 @@ class SdxlStreamBatchEngine:
                     warnings=support.warnings,
                 )
 
-            # 3. Strict edit_revision deduplication (never skips changed edits!)
+            # 3. Strict edit_revision deduplication (never skips changed edits or final commit frames!)
             dedup_key = (
                 frame.project_id,
                 frame.layer_id,
@@ -2033,7 +2115,12 @@ class SdxlStreamBatchEngine:
                 prompt_key,
                 resolution,
             )
-            if dedup_key == self._last_accepted_dedup_key and self._last_output is not None:
+            if (
+                not frame.is_pen_up
+                and dedup_key == self._last_accepted_dedup_key
+                and self._last_output is not None
+            ):
+                self._telemetry["frames_skipped_duplicate_revision"] += 1
                 return StreamFrameOutput(
                     rgb_bytes=self._last_output.rgb_bytes,
                     width=frame.width,
@@ -2058,10 +2145,12 @@ class SdxlStreamBatchEngine:
                 )
 
             if (
-                self._last_accepted_edit_revision is not None
+                not frame.is_pen_up
+                and self._last_accepted_edit_revision is not None
                 and frame.edit_revision < self._last_accepted_edit_revision
                 and self._last_output is not None
             ):
+                self._telemetry["frames_skipped_stale_revision"] += 1
                 return StreamFrameOutput(
                     rgb_bytes=self._last_output.rgb_bytes,
                     width=frame.width,
@@ -2085,15 +2174,17 @@ class SdxlStreamBatchEngine:
                     warnings=support.warnings,
                 )
 
-            # 4. Optional similarity skip (DISABLED by default per Issue #108!)
+            # 4. Optional similarity skip (DISABLED by default per Issue #108; never drops pen_up!)
             if (
-                self._config.similarity_skip
+                not frame.is_pen_up
+                and self._config.similarity_skip
                 and self._last_input_rgb is not None
                 and len(self._last_input_rgb) == len(frame.rgb_bytes)
                 and self._last_output is not None
             ):
                 sim = cosine_similarity_rgb(self._last_input_rgb, frame.rgb_bytes)
                 if sim >= self._config.similarity_threshold:
+                    self._telemetry["frames_skipped_similarity"] += 1
                     return StreamFrameOutput(
                         rgb_bytes=self._last_output.rgb_bytes,
                         width=frame.width,
@@ -2124,6 +2215,7 @@ class SdxlStreamBatchEngine:
             self._last_accepted_dedup_key = dedup_key
             self._last_accepted_edit_revision = frame.edit_revision
             self._last_input_rgb = frame.rgb_bytes if self._config.similarity_skip else None
+            self._telemetry["frames_processed"] += 1
 
             if self._config.backend == "stub":
                 out = self._process_frame_stub(frame, warnings=support.warnings)
@@ -2486,6 +2578,8 @@ class SdxlStreamBatchEngine:
                 raise EngineRuntimeError("SdxlStreamBatchEngine.load() must be called first.")
             # Clear stream pipeline state immediately so older during-stroke latents never leak
             self.reset_stream_state(reason="pen_up_final", clear_prompt_cache=False)
+            self._telemetry["pen_up_final_count"] += 1
+            self._telemetry["frames_processed"] += 1
             final_frame = StreamFrameInput(
                 rgb_bytes=frame.rgb_bytes,
                 width=frame.width,
@@ -3047,7 +3141,11 @@ def _erase_capsule_on_canvas(
                 canvas.buf[idx + 2] = 0
 
 
-def _snapshot_canvas_rgba(canvas: _Canvas) -> bytes:
+def _snapshot_canvas_rgba(canvas: _Canvas, *, use_numpy: bool = True) -> bytes:
+    if use_numpy and _NP is not None and len(canvas.buf) > 0:
+        arr = _NP.frombuffer(canvas.buf, dtype=_NP.uint8).reshape(-1, 4).copy()
+        arr[arr[:, 3] == 0] = 0
+        return arr.tobytes()
     snap = bytearray(canvas.buf)
     for idx in range(0, len(snap), 4):
         if snap[idx + 3] == 0:
