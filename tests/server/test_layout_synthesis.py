@@ -2589,6 +2589,109 @@ class TestIssue86A100VisualFailureFixes(unittest.TestCase):
         self.assertEqual(holes_off, 0)
         self.assertEqual(ext_no_holes.get_pixel(int(round(mcx + 13.0)), int(round(mcy)))[3], 255)
 
+    def test_outer_pale_mist_aura_peeled_while_crisp_bottle_rim_stays_intact(self) -> None:
+        # Wave 4 v3 visual fix: pale tinted mist aura (rgb ~= (215, 232, 246)) outside a crisp
+        # dark-rimmed bottle contour must be peeled to alpha == 0 while the glass rim stays intact.
+        w, h = 160, 160
+        img, mask = render_rough_circle_blob(w, h, 80.0, 88.0, 20.0, LIGHT_BLUE_RGB)
+        mat = make_material_spec("mat_bottle_mist", "薬瓶", JP_POTION_PROMPT, LIGHT_BLUE_HEX, mask, w, h)
+        lay = extract_object_layouts(img, (mat,))[0]
+        gw, gh = lay.generation_width, lay.generation_height
+        gx0, gy0, _, _ = lay.generation_box
+        cx, cy = lay.centroid[0] - gx0, lay.centroid[1] - gy0
+
+        bg_rgb = (248, 248, 250)
+        rim_rgb = (30, 55, 80)
+        mist_rgb = (215, 232, 246)
+        buf = bytearray(bytes(bg_rgb) * (gw * gh))
+        for y in range(gh):
+            for x in range(gw):
+                d = math.hypot((x + 0.5) - cx, (y + 0.5) - cy)
+                o3 = (y * gw + x) * 3
+                if d <= 16.0:
+                    buf[o3 : o3 + 3] = bytes(LIGHT_BLUE_RGB)
+                elif d <= 18.0:
+                    buf[o3 : o3 + 3] = bytes(rim_rgb)
+                elif d <= 21.0:
+                    buf[o3 : o3 + 3] = bytes(mist_rgb)
+
+        ext, _, holes = extract_object_foreground_rgba(lay, bytes(buf))
+        self.assertEqual(holes, 0)
+        self.assertEqual(count_invalid_transparent_pixels(ext), 0)
+
+        # Pale mist ring outside the crisp dark-rimmed glass contour is cleanly removed to alpha == 0
+        for sx, sy in (
+            (int(round(cx + 19.5)), int(round(cy))),
+            (int(round(cx - 19.5)), int(round(cy))),
+            (int(round(cx)), int(round(cy + 19.5))),
+            (int(round(cx)), int(round(cy - 19.5))),
+        ):
+            self.assertEqual(ext.get_pixel(sx, sy), (0, 0, 0, 0), f"Pale mist survived at ({sx}, {sy})")
+
+        # Crisp dark-rimmed glass contour and bottle interior stay intact
+        self.assertGreaterEqual(ext.get_pixel(int(round(cx + 17.0)), int(round(cy)))[3], 240)
+        self.assertEqual(ext.get_pixel(int(round(cx)), int(round(cy)))[3], 255)
+
+        if ls_mod._NP is not None:
+            saved_np = ls_mod._NP
+            try:
+                ls_mod._NP = None
+                ext_std, _, holes_std = extract_object_foreground_rgba(lay, bytes(buf))
+            finally:
+                ls_mod._NP = saved_np
+            self.assertEqual(ext.pixels, ext_std.pixels)
+            self.assertEqual(holes, holes_std)
+
+    def test_mug_bright_specular_left_rim_not_chipped_on_preview_backdrop(self) -> None:
+        # Wave 4 v3 visual fix: bright specular left rim (rgb ~= (235, 244, 250)) on a light-blue
+        # mug bounded by the mug silhouette must NOT be chipped by outer flood-fill or hole carving.
+        w, h = 160, 160
+        img_m, mask_m = render_rough_circle_blob(w, h, 80.0, 88.0, 24.0, LIGHT_BLUE_RGB)
+        mat_m = make_material_spec("mat_mug_spec", "マグカップ", JP_MUG_PROMPT, LIGHT_BLUE_HEX, mask_m, w, h)
+        lay_m = extract_object_layouts(img_m, (mat_m,))[0]
+        mw, mh = lay_m.generation_width, lay_m.generation_height
+        mgx0, mgy0, _, _ = lay_m.generation_box
+        mcx, mcy = lay_m.centroid[0] - mgx0, lay_m.centroid[1] - mgy0
+
+        for label, use_grain in (("uniform_bg", False), ("noisy_preview_bg", True)):
+            buf_m = bytearray(mw * mh * 3)
+            for y in range(mh):
+                for x in range(mw):
+                    dx, dy = (x + 0.5) - mcx, (y + 0.5) - mcy
+                    o3 = (y * mw + x) * 3
+                    if -18.0 <= dx <= 10.0 and abs(dy) <= 18.0:
+                        if dx <= -14.0 and abs(dy) <= 10.0:
+                            buf_m[o3 : o3 + 3] = bytes((235, 244, 250))
+                        else:
+                            buf_m[o3 : o3 + 3] = bytes(LIGHT_BLUE_RGB)
+                    else:
+                        g = (((x * 5 + y * 11) % 5) - 2) if use_grain else 0
+                        buf_m[o3] = 248 + g
+                        buf_m[o3 + 1] = 248 + g
+                        buf_m[o3 + 2] = min(255, 250 + g)
+
+            ext_m, _, holes_m = extract_object_foreground_rgba(lay_m, bytes(buf_m))
+            self.assertEqual(holes_m, 0, label)
+            self.assertEqual(count_invalid_transparent_pixels(ext_m), 0, label)
+            # Specular left rim pixels stay opaque and unchipped!
+            for dy_chk in (-6.0, 0.0, 6.0):
+                self.assertEqual(
+                    ext_m.get_pixel(int(round(mcx - 16.0)), int(round(mcy + dy_chk)))[3],
+                    255,
+                    f"{label}: specular left rim chipped at dy={dy_chk}",
+                )
+            self.assertEqual(ext_m.get_pixel(int(round(mcx)), int(round(mcy)))[3], 255, label)
+
+            if ls_mod._NP is not None:
+                saved_np = ls_mod._NP
+                try:
+                    ls_mod._NP = None
+                    ext_m_std, _, holes_m_std = extract_object_foreground_rgba(lay_m, bytes(buf_m))
+                finally:
+                    ls_mod._NP = saved_np
+                self.assertEqual(ext_m.pixels, ext_m_std.pixels, label)
+                self.assertEqual(holes_m, holes_m_std, label)
+
 
 if __name__ == "__main__":
     unittest.main()
