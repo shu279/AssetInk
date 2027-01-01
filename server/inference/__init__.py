@@ -2,6 +2,7 @@
 
 from server.inference.base import (
     ALLOWED_GPU_SUBSTRINGS,
+    VALID_INTERIOR_ALPHA_MODES,
     VALID_SILHOUETTE_MODES,
     ConditioningPlan,
     EngineLoadError,
@@ -82,6 +83,7 @@ __all__ = [
     "SilhouetteContext",
     "StubInferenceEngine",
     "TranslatedPrompt",
+    "VALID_INTERIOR_ALPHA_MODES",
     "VALID_SILHOUETTE_MODES",
     "analyze_material_swap",
     "analyze_silhouette_context",

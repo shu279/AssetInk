@@ -11,8 +11,11 @@ import copy
 import math
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
+
+if TYPE_CHECKING:
+    from server.inference.material_reference import MaterialReferenceSpec
 
 from server import API_VERSION
 from server.png_codec import (
@@ -50,9 +53,28 @@ ALLOWED_GENERATE_TOP_KEYS = frozenset(
         "mock",
     }
 )
-ALLOWED_SETTINGS_KEYS = frozenset({"steps", "strength", "guidance_scale", "seed"})
+VALID_INTERIOR_ALPHA_MODES: tuple[str, ...] = (
+    "preserve",
+    "lace_mesh",
+    "tinted_glass",
+    "auto",
+)
+VALID_MATERIAL_REFERENCE_MODES: tuple[str, ...] = ("style", "texture", "pattern")
+ALLOWED_SETTINGS_KEYS = frozenset(
+    {"steps", "strength", "guidance_scale", "seed", "interior_alpha_mode"}
+)
 ALLOWED_MATERIAL_KEYS = frozenset(
-    {"id", "name", "prompt", "color", "palette_colors", "opacity", "mask_png_base64"}
+    {
+        "id",
+        "name",
+        "prompt",
+        "color",
+        "palette_colors",
+        "opacity",
+        "mask_png_base64",
+        "reference_image",
+        "reference",
+    }
 )
 ALLOWED_REFERENCE_KEYS = frozenset({"image_png_base64", "mode", "weight"})
 ALLOWED_MOCK_KEYS = frozenset({"delay_ms", "queue_delay_ms", "fault"})
@@ -107,11 +129,14 @@ def default_mock_capabilities(
     server_kind: str = "mock",
     mock_fault_injection: bool = True,
     preview_supports_negative_prompt: bool = True,
+    interior_alpha_mode: str = "preserve",
 ) -> dict[str, Any]:
     """Build a canonical GET /capabilities document."""
     return {
         "api_version": API_VERSION,
         "server_kind": server_kind,
+        "interior_alpha_mode": interior_alpha_mode,
+        "interior_alpha_modes": list(VALID_INTERIOR_ALPHA_MODES),
         "coordinate_system": {
             "origin": "top_left",
             "pixel_center_offset": 0.5,
@@ -131,6 +156,7 @@ def default_mock_capabilities(
                 "supported": True,
                 "supports_negative_prompt": preview_supports_negative_prompt,
                 "supports_reference_image": True,
+                "supports_per_material_reference": True,
                 "supports_region_mask": True,
                 "supports_material_masks": True,
                 "defaults": {
@@ -149,6 +175,7 @@ def default_mock_capabilities(
                 "supported": True,
                 "supports_negative_prompt": True,
                 "supports_reference_image": True,
+                "supports_per_material_reference": True,
                 "supports_region_mask": True,
                 "supports_material_masks": True,
                 "defaults": {
@@ -167,6 +194,8 @@ def default_mock_capabilities(
         "reference_image": {
             "supported": True,
             "modes": ["style"],
+            "per_material_supported": True,
+            "per_material_modes": list(VALID_MATERIAL_REFERENCE_MODES),
             "weight_min": 0.0,
             "weight_max": 1.0,
             "default_weight": 0.6,
@@ -174,6 +203,8 @@ def default_mock_capabilities(
         "materials": {
             "supported": True,
             "max_materials": 16,
+            "supports_per_material_reference": True,
+            "reference_modes": list(VALID_MATERIAL_REFERENCE_MODES),
         },
         "limits": {
             "max_layers_recommended": 10,
@@ -183,6 +214,9 @@ def default_mock_capabilities(
             "cancellation": True,
             "stage_timings": True,
             "mock_fault_injection": mock_fault_injection,
+            "supports_reference_image": True,
+            "supports_per_material_reference": True,
+            "interior_alpha_translucency": True,
         },
     }
 
@@ -197,6 +231,11 @@ class MaterialSpec:
     opacity: float
     mask_image: RgbaImage
     mask_weights: bytes
+    reference: MaterialReferenceSpec | None = None
+
+    @property
+    def reference_image(self) -> MaterialReferenceSpec | None:
+        return self.reference
 
 
 @dataclass(frozen=True)
@@ -212,14 +251,18 @@ class GenerationSettings:
     strength: float
     guidance_scale: float
     seed: int
+    interior_alpha_mode: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "steps": self.steps,
             "strength": self.strength,
             "guidance_scale": self.guidance_scale,
             "seed": self.seed,
         }
+        if self.interior_alpha_mode is not None:
+            out["interior_alpha_mode"] = self.interior_alpha_mode
+        return out
 
 
 @dataclass(frozen=True)
@@ -700,6 +743,31 @@ def parse_generate_request(
                     },
                     request_id=request_id,
                 )
+            raw_mat_ref_short = item.get("reference")
+            raw_mat_ref_long = item.get("reference_image")
+            if raw_mat_ref_short is not None and raw_mat_ref_long is not None:
+                raise ApiError(
+                    422,
+                    "UNSUPPORTED_SETTING",
+                    f"Specify at most one of '{prefix}.reference' or '{prefix}.reference_image'",
+                    details={"field": f"{prefix}.reference_image", "material_id": mat_id},
+                    request_id=request_id,
+                )
+            raw_mat_ref = raw_mat_ref_long if raw_mat_ref_long is not None else raw_mat_ref_short
+            mat_reference: MaterialReferenceSpec | None = None
+            if raw_mat_ref is not None:
+                from server.inference.material_reference import (
+                    validate_material_reference_payload,
+                )
+
+                res_cap = capabilities["resolution"]
+                mat_reference = validate_material_reference_payload(
+                    raw_mat_ref,
+                    mat_id,
+                    max_width=int(res_cap["max_width"]),
+                    max_height=int(res_cap["max_height"]),
+                    request_id=request_id,
+                )
             materials.append(
                 MaterialSpec(
                     id=mat_id,
@@ -710,6 +778,7 @@ def parse_generate_request(
                     opacity=mat_opacity,
                     mask_image=mask_img,
                     mask_weights=extract_mask_weights(mask_img),
+                    reference=mat_reference,
                 )
             )
 
@@ -900,11 +969,36 @@ def parse_generate_request(
             request_id=request_id,
         )
 
+    raw_interior_alpha = raw_settings.get("interior_alpha_mode")
+    interior_alpha_mode: str | None = None
+    if raw_interior_alpha is not None:
+        if (
+            not isinstance(raw_interior_alpha, str)
+            or raw_interior_alpha not in VALID_INTERIOR_ALPHA_MODES
+        ):
+            raise ApiError(
+                422,
+                "UNSUPPORTED_SETTING",
+                f"Setting 'interior_alpha_mode' must be one of {list(VALID_INTERIOR_ALPHA_MODES)}",
+                details={
+                    "field": "settings.interior_alpha_mode",
+                    "value": (
+                        raw_interior_alpha
+                        if isinstance(raw_interior_alpha, str)
+                        else type(raw_interior_alpha).__name__
+                    ),
+                    "supported_modes": list(VALID_INTERIOR_ALPHA_MODES),
+                },
+                request_id=request_id,
+            )
+        interior_alpha_mode = raw_interior_alpha
+
     settings = GenerationSettings(
         steps=int(steps),
         strength=float(strength),
         guidance_scale=float(guidance_scale),
         seed=int(seed),
+        interior_alpha_mode=interior_alpha_mode,
     )
 
     # Optional mock fault control (body + headers)
@@ -1033,6 +1127,17 @@ def serialize_generate_request(req: GenerateRequest, *, include_mock: bool = Fal
                 "palette_colors": list(m.palette_colors),
                 "opacity": m.opacity,
                 "mask_png_base64": m.mask_image.to_base64(),
+                **(
+                    {
+                        "reference": {
+                            "image_png_base64": m.reference.image.to_base64(),
+                            "mode": m.reference.mode,
+                            "weight": m.reference.weight,
+                        }
+                    }
+                    if m.reference is not None
+                    else {}
+                ),
             }
             for m in req.materials
         ],

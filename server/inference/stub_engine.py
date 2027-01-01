@@ -7,7 +7,14 @@ import threading
 import time
 from typing import Any
 
+try:
+    import numpy as _NP  # type: ignore[import-not-found]
+except ImportError:
+    _NP = None
+
 from server.inference.base import (
+    VALID_INTERIOR_ALPHA_MODES,
+    EngineLoadError,
     InferenceEngineConfig,
     InferenceOutput,
     JobCancelledError,
@@ -17,12 +24,21 @@ from server.inference.base import (
     crop_rgb,
     pad_rgb_to_multiple,
 )
+from server.inference.interior_alpha import (
+    apply_interior_material_translucency,
+    infer_material_translucency_mode,
+)
+from server.inference.material_reference import (
+    compute_average_opaque_rgb,
+    resolve_regional_references,
+)
 from server.inference.presets import LoadedPresets, load_inference_presets
 from server.inference.regional import (
     build_regional_conditioning_plan,
     composite_regional_rgb,
 )
-from server.protocol import GenerateRequest
+from server.png_codec import RgbaImage
+from server.protocol import GenerateRequest, MaterialSpec
 
 
 def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
@@ -33,20 +49,153 @@ def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
     )
 
 
-def _average_opaque_rgb(pixels: bytes) -> tuple[int, int, int]:
-    r_sum = 0
-    g_sum = 0
-    b_sum = 0
-    count = 0
-    for idx in range(0, len(pixels), 4):
-        if pixels[idx + 3] > 0:
-            r_sum += pixels[idx]
-            g_sum += pixels[idx + 1]
-            b_sum += pixels[idx + 2]
-            count += 1
-    if count == 0:
-        return (128, 128, 128)
-    return (r_sum // count, g_sum // count, b_sum // count)
+def _overlay_masked_rgb_exact(
+    base_rgb: bytes,
+    overlay_rgb: bytes,
+    mask_weights: bytes,
+) -> bytes:
+    """Composite `overlay_rgb` onto `base_rgb` strictly inside `mask_weights > 0` with 0px bleed."""
+    if not any(mask_weights):
+        return base_rgb
+    if _NP is not None:
+        mw = _NP.frombuffer(mask_weights, dtype=_NP.uint8).reshape(-1, 1)
+        nz = mw[:, 0] > 0
+        if not bool(nz.any()):
+            return base_rgb
+        out_arr = _NP.frombuffer(base_rgb, dtype=_NP.uint8).reshape(-1, 3).copy()
+        ov_arr = _NP.frombuffer(overlay_rgb, dtype=_NP.uint8).reshape(-1, 3)
+        full = mw[:, 0] == 255
+        if bool(full.any()):
+            out_arr[full] = ov_arr[full]
+        soft = nz & (~full)
+        if bool(soft.any()):
+            sw = mw[soft].astype(_NP.uint16)
+            inv = _NP.uint16(255) - sw
+            out_arr[soft] = (
+                (
+                    out_arr[soft].astype(_NP.uint16) * inv
+                    + ov_arr[soft].astype(_NP.uint16) * sw
+                    + _NP.uint16(127)
+                )
+                // _NP.uint16(255)
+            ).astype(_NP.uint8)
+        return out_arr.tobytes()
+
+    out = bytearray(base_rgb)
+    for px_idx, mw in enumerate(mask_weights):
+        if mw == 0:
+            continue
+        off = px_idx * 3
+        if mw == 255:
+            out[off] = overlay_rgb[off]
+            out[off + 1] = overlay_rgb[off + 1]
+            out[off + 2] = overlay_rgb[off + 2]
+        else:
+            inv = 255 - mw
+            out[off] = (base_rgb[off] * inv + overlay_rgb[off] * mw + 127) // 255
+            out[off + 1] = (base_rgb[off + 1] * inv + overlay_rgb[off + 1] * mw + 127) // 255
+            out[off + 2] = (base_rgb[off + 2] * inv + overlay_rgb[off + 2] * mw + 127) // 255
+    return bytes(out)
+
+
+def _resolve_material_interior_modes(
+    materials: tuple[MaterialSpec, ...],
+    effective_mode: str,
+) -> dict[str, str]:
+    if effective_mode == "preserve":
+        return {m.id: "preserve" for m in materials}
+    if effective_mode == "auto":
+        return {
+            m.id: infer_material_translucency_mode(
+                prompt=m.prompt, name=m.name, opacity=m.opacity
+            )
+            for m in materials
+        }
+    return {m.id: effective_mode for m in materials}
+
+
+def _prepare_stub_lace_backdrop_rgb(
+    original: RgbaImage,
+    stylized_rgb: bytes,
+    materials: tuple[MaterialSpec, ...],
+    material_modes: dict[str, str],
+    backdrop_rgb: tuple[int, int, int],
+) -> bytes:
+    """Keep explicit backdrop lace openings intact (and render deterministic openwork for flat lace)."""
+    lace_materials = [m for m in materials if material_modes.get(m.id) == "lace_mesh"]
+    if not lace_materials:
+        return stylized_rgb
+
+    width, height = original.width, original.height
+    total = width * height
+    src = original.pixels
+    br, bg, bb = backdrop_rgb
+
+    opaque_block = bytearray(total)
+    for m in materials:
+        if material_modes.get(m.id) == "preserve":
+            mw = m.mask_weights
+            for i in range(total):
+                if mw[i] > opaque_block[i]:
+                    opaque_block[i] = mw[i]
+
+    out = bytearray(stylized_rgb)
+    for mat in lace_materials:
+        mw = mat.mask_weights
+        backdrop_hits = 0
+        for i in range(total):
+            w = mw[i]
+            if w == 0 or opaque_block[i] >= w:
+                continue
+            off4 = i * 4
+            if src[off4 + 3] == 0:
+                continue
+            if (
+                abs(src[off4] - br) <= 4
+                and abs(src[off4 + 1] - bg) <= 4
+                and abs(src[off4 + 2] - bb) <= 4
+            ):
+                off3 = i * 3
+                out[off3] = br
+                out[off3 + 1] = bg
+                out[off3 + 2] = bb
+                backdrop_hits += 1
+
+        # If a genuinely lace-classified material has a flat solid sketch (zero backdrop openings),
+        # synthesize deterministic 4x4 openwork cells strictly inside its interior so CPU stub
+        # end-to-end verification exercises `apply_interior_material_translucency(..., "lace_mesh")`.
+        if (
+            backdrop_hits == 0
+            and infer_material_translucency_mode(
+                prompt=mat.prompt, name=mat.name, opacity=mat.opacity
+            )
+            == "lace_mesh"
+        ):
+            for y in range(2, height - 2):
+                ly = y % 12
+                if not (4 <= ly <= 7):
+                    continue
+                row = y * width
+                for x in range(2, width - 2):
+                    lx = x % 12
+                    if not (4 <= lx <= 7):
+                        continue
+                    idx = row + x
+                    if (
+                        mw[idx] == 255
+                        and opaque_block[idx] == 0
+                        and src[idx * 4 + 3] == 255
+                        and mw[idx - 1] == 255
+                        and mw[idx + 1] == 255
+                        and mw[idx - width] == 255
+                        and mw[idx + width] == 255
+                    ):
+                        off3 = idx * 3
+                        out[off3] = br
+                        out[off3 + 1] = bg
+                        out[off3 + 2] = bb
+
+    return bytes(out)
 
 
 def _stylize_rgb_with_prompt(
@@ -63,9 +212,17 @@ def _stylize_rgb_with_prompt(
     material_opacity: float = 1.0,
     ref_rgb: tuple[int, int, int] | None = None,
     ref_weight: float = 0.0,
+    ref_mode: str | None = None,
+    ref_digest: str | None = None,
 ) -> bytes:
     """Fast C-level channel LUT stylizer keyed deterministically by prompt/color/reference."""
-    ref_tag = f"{ref_rgb}:{ref_weight:.3f}" if ref_rgb is not None else "noref"
+    if ref_rgb is not None:
+        if ref_mode is None and ref_digest is None:
+            ref_tag = f"{ref_rgb}:{ref_weight:.3f}"
+        else:
+            ref_tag = f"{ref_rgb}:{ref_weight:.3f}:{ref_mode or ''}:{ref_digest or ''}"
+    else:
+        ref_tag = "noref"
     digest = hashlib.sha256(
         (
             f"{mode}|{prompt}|{negative_prompt}|{material_color or 'none'}|"
@@ -109,6 +266,11 @@ class StubInferenceEngine:
 
     def __init__(self, config: InferenceEngineConfig | None = None) -> None:
         self._config = config or InferenceEngineConfig(backend="stub", device="cpu")
+        if self._config.interior_alpha_mode not in VALID_INTERIOR_ALPHA_MODES:
+            raise EngineLoadError(
+                f"Unsupported interior_alpha_mode '{self._config.interior_alpha_mode}' "
+                f"(expected one of {VALID_INTERIOR_ALPHA_MODES})"
+            )
         self._presets: LoadedPresets = load_inference_presets(
             self._config.presets_path,
             preview_no_cfg=self._config.preview_no_cfg,
@@ -126,6 +288,10 @@ class StubInferenceEngine:
     @property
     def silhouette_mode(self) -> str:
         return "preserve"
+
+    @property
+    def interior_alpha_mode(self) -> str:
+        return self._config.interior_alpha_mode
 
     @property
     def load_count(self) -> int:
@@ -226,16 +392,25 @@ class StubInferenceEngine:
         if cancel_event.is_set():
             raise JobCancelledError("Cancelled after stub denoising steps")
 
-        # Stateless per-request reference image tone cue (zero state retained across requests)
-        ref_rgb: tuple[int, int, int] | None = None
-        ref_weight = 0.0
-        ref_applied = False
-        ref_method: str | None = None
-        if req.reference_image is not None and self._presets.reference_style.method != "disabled":
-            ref_rgb = _average_opaque_rgb(req.reference_image.image.pixels)
-            ref_weight = req.reference_image.weight
-            ref_applied = True
-            ref_method = self._presets.reference_style.method
+        # Resolve global & per-material references (strict priority + unsupported-server guard)
+        ref_supported = self._presets.reference_style.method != "disabled"
+        ref_resolution = resolve_regional_references(
+            {m.id: m.reference for m in req.materials},
+            req.reference_image,
+            [r.material_id for r in plan.regions],
+            server_supports_reference=ref_supported,
+        )
+        for ref_warn in ref_resolution.warnings:
+            if ref_warn not in warnings:
+                warnings.append(ref_warn)
+
+        global_ref_rgb: tuple[int, int, int] | None = None
+        global_ref_weight = 0.0
+        if ref_resolution.global_reference is not None:
+            global_ref_rgb = compute_average_opaque_rgb(ref_resolution.global_reference.image)
+            global_ref_weight = ref_resolution.global_reference.weight
+        ref_applied = ref_resolution.any_reference_applied
+        ref_method = self._presets.reference_style.method if ref_applied else None
 
         rgb_in = composite_rgba_over_rgb(req.image, self._config.background_rgb)
         padded_rgb, pad_w, pad_h = pad_rgb_to_multiple(rgb_in, req.image.width, req.image.height, 8)
@@ -261,8 +436,8 @@ class StubInferenceEngine:
                     eff_strength=eff_strength,
                     material_color=region.color,
                     material_opacity=region.opacity,
-                    ref_rgb=ref_rgb,
-                    ref_weight=ref_weight,
+                    ref_rgb=global_ref_rgb,
+                    ref_weight=global_ref_weight,
                 )
                 cropped_reg = crop_rgb(styled_pad, pad_w, pad_h, req.image.width, req.image.height)
                 regional_passes.append((region.mask_weights, cropped_reg))
@@ -278,8 +453,8 @@ class StubInferenceEngine:
                     steps=req.settings.steps,
                     guidance_scale=req.settings.guidance_scale,
                     eff_strength=eff_strength,
-                    ref_rgb=ref_rgb,
-                    ref_weight=ref_weight,
+                    ref_rgb=global_ref_rgb,
+                    ref_weight=global_ref_weight,
                 )
                 fallback_rgb = crop_rgb(base_pad, pad_w, pad_h, req.image.width, req.image.height)
                 regional_passes.append((plan.unassigned_mask_weights, fallback_rgb))
@@ -292,9 +467,55 @@ class StubInferenceEngine:
                 fallback_rgb=fallback_rgb,
                 feather_radius=self._config.regional_feather_radius_px,
             )
+
+            # Overlay per-material reference passes strictly inside each material's own mask
+            # with 0px feathering so replacing/clearing one material never bleeds onto siblings.
+            if ref_resolution.has_per_material_overrides:
+                for region in plan.regions:
+                    resolved_reg = ref_resolution.regions[region.material_id]
+                    if resolved_reg.source != "material" or resolved_reg.reference is None:
+                        continue
+                    if cancel_event.is_set():
+                        raise JobCancelledError("Cancelled during stub per-material reference pass")
+                    reg_ref = resolved_reg.reference
+                    reg_neg = plan.negative_prompt_for_region(region) if neg_allowed else ""
+                    mat_ref_rgb = compute_average_opaque_rgb(reg_ref.image)
+                    styled_mat_pad = _stylize_rgb_with_prompt(
+                        padded_rgb,
+                        mode=req.mode,
+                        prompt=region.combined_prompt,
+                        negative_prompt=reg_neg,
+                        seed=req.settings.seed,
+                        steps=req.settings.steps,
+                        guidance_scale=req.settings.guidance_scale,
+                        eff_strength=eff_strength,
+                        material_color=region.color,
+                        material_opacity=region.opacity,
+                        ref_rgb=mat_ref_rgb,
+                        ref_weight=reg_ref.weight,
+                        ref_mode=reg_ref.mode,
+                        ref_digest=reg_ref.image_digest(),
+                    )
+                    mat_cropped = crop_rgb(
+                        styled_mat_pad, pad_w, pad_h, req.image.width, req.image.height
+                    )
+                    cropped_rgb = _overlay_masked_rgb_exact(
+                        cropped_rgb, mat_cropped, region.mask_weights
+                    )
         else:
             single_mat = plan.regions[0] if len(plan.regions) == 1 else None
             single_neg = plan.single_pass_negative_prompt if neg_allowed else ""
+            single_ref_rgb = global_ref_rgb
+            single_ref_weight = global_ref_weight
+            single_ref_mode: str | None = None
+            single_ref_digest: str | None = None
+            if single_mat is not None and plan.unassigned_pixel_count == 0:
+                resolved_single = ref_resolution.regions[single_mat.material_id]
+                if resolved_single.source == "material" and resolved_single.reference is not None:
+                    single_ref_rgb = compute_average_opaque_rgb(resolved_single.reference.image)
+                    single_ref_weight = resolved_single.reference.weight
+                    single_ref_mode = resolved_single.reference.mode
+                    single_ref_digest = resolved_single.reference.image_digest()
             styled_pad = _stylize_rgb_with_prompt(
                 padded_rgb,
                 mode=req.mode,
@@ -306,16 +527,50 @@ class StubInferenceEngine:
                 eff_strength=eff_strength,
                 material_color=single_mat.color if single_mat is not None else None,
                 material_opacity=single_mat.opacity if single_mat is not None else 1.0,
-                ref_rgb=ref_rgb,
-                ref_weight=ref_weight,
+                ref_rgb=single_ref_rgb,
+                ref_weight=single_ref_weight,
+                ref_mode=single_ref_mode,
+                ref_digest=single_ref_digest,
             )
             cropped_rgb = crop_rgb(styled_pad, pad_w, pad_h, req.image.width, req.image.height)
             pass_count = 1
 
+        effective_interior_alpha_mode = (
+            req.settings.interior_alpha_mode
+            if req.settings.interior_alpha_mode is not None
+            else self._config.interior_alpha_mode
+        )
+        material_interior_modes = _resolve_material_interior_modes(
+            req.materials, effective_interior_alpha_mode
+        )
+        if effective_interior_alpha_mode != "preserve" and req.materials:
+            cropped_rgb = _prepare_stub_lace_backdrop_rgb(
+                req.image,
+                cropped_rgb,
+                req.materials,
+                material_interior_modes,
+                self._config.background_rgb,
+            )
+
         output_image = compose_output_rgba(req.image, cropped_rgb, req.region_mask_weights)
+
+        interior_alpha_applied = False
+        if effective_interior_alpha_mode != "preserve" and req.materials:
+            output_image = apply_interior_material_translucency(
+                req.image,
+                output_image,
+                req.materials,
+                backdrop_rgb=self._config.background_rgb,
+                region_mask_weights=req.region_mask_weights,
+                mode_overrides=effective_interior_alpha_mode,
+                exterior_refined=(self.silhouette_mode == "refine"),
+            )
+            interior_alpha_applied = any(m != "preserve" for m in material_interior_modes.values())
+
         gpu_ms = (time.perf_counter() - t_gpu_start) * 1000.0
 
         plan_applied = plan.to_applied_settings(negative_prompt_allowed=neg_allowed)
+        ref_summary = ref_resolution.to_applied_settings_summary()
         any_neg_applied = bool(
             effective_neg or (neg_allowed and plan.has_regional_negative_hints)
         )
@@ -340,8 +595,12 @@ class StubInferenceEngine:
             "model_load_count": self._load_count,
             "lora_load_count": self._lora_load_count,
             "silhouette_mode": "preserve",
-            "alpha_preserved": True,
+            "interior_alpha_mode": effective_interior_alpha_mode,
+            "interior_alpha_applied": interior_alpha_applied,
+            "material_interior_alpha_modes": material_interior_modes,
+            "alpha_preserved": not interior_alpha_applied,
             "negative_prompt_applied": any_neg_applied,
+            **ref_summary,
             "reference_image_applied": ref_applied,
             "reference_image_method": ref_method,
             "region_mask_applied": req.region_mask_weights is not None,

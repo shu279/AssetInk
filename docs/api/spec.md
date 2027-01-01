@@ -83,7 +83,7 @@ AssetInk のブラウザ描画画面（`web/`）と画像生成サーバー（�
 
 ## `GET /capabilities`
 
-サーバーが対応する生成モード（`preview`・`finish`）とパラメータの既定値・許容範囲を返す。あわせて、解像度制限やネガティブプロンプト・参考画像・マスク・シルエット整形（`silhouette_mode` / `features.silhouette_refinement`）の対応状況も通知する。`preview` で高速化モデル（LCM や SD-Turbo など）を使いネガティブプロンプトを反映できない場合、サーバーは `modes.preview.supports_negative_prompt` を `false` に設定する。クライアント画面はその値を見て利用者へ通知できる。
+サーバーが対応する生成モード（`preview`・`finish`）とパラメータの既定値・許容範囲を返す。あわせて、解像度制限やネガティブプロンプト・全体参考画像・素材別参考画像（`features.supports_per_material_reference`・`materials.supports_per_material_reference`）・マスク・シルエット整形（`silhouette_mode` / `features.silhouette_refinement`）・内部透過モード（`interior_alpha_mode` / `interior_alpha_modes`）の対応状況も通知する。`preview` で高速化モデル（LCM や SD-Turbo など）を使いネガティブプロンプトを反映できない場合、サーバーは `modes.preview.supports_negative_prompt` を `false` に設定する。クライアント画面はその値を見て利用者へ通知できる。
 
 ### 応答例（`200 OK`）
 
@@ -91,6 +91,8 @@ AssetInk のブラウザ描画画面（`web/`）と画像生成サーバー（�
 {
   "api_version": "0.1.0",
   "server_kind": "mock",
+  "interior_alpha_mode": "preserve",
+  "interior_alpha_modes": ["preserve", "lace_mesh", "tinted_glass", "auto"],
   "coordinate_system": {
     "origin": "top_left",
     "pixel_center_offset": 0.5,
@@ -110,6 +112,7 @@ AssetInk のブラウザ描画画面（`web/`）と画像生成サーバー（�
       "supported": true,
       "supports_negative_prompt": true,
       "supports_reference_image": true,
+      "supports_per_material_reference": true,
       "supports_region_mask": true,
       "supports_material_masks": true,
       "defaults": {
@@ -128,6 +131,7 @@ AssetInk のブラウザ描画画面（`web/`）と画像生成サーバー（�
       "supported": true,
       "supports_negative_prompt": true,
       "supports_reference_image": true,
+      "supports_per_material_reference": true,
       "supports_region_mask": true,
       "supports_material_masks": true,
       "defaults": {
@@ -146,13 +150,17 @@ AssetInk のブラウザ描画画面（`web/`）と画像生成サーバー（�
   "reference_image": {
     "supported": true,
     "modes": ["style"],
+    "per_material_supported": true,
+    "per_material_modes": ["style", "texture", "pattern"],
     "weight_min": 0.0,
     "weight_max": 1.0,
     "default_weight": 0.6
   },
   "materials": {
     "supported": true,
-    "max_materials": 16
+    "max_materials": 16,
+    "supports_per_material_reference": true,
+    "reference_modes": ["style", "texture", "pattern"]
   },
   "limits": {
     "max_layers_recommended": 10,
@@ -161,7 +169,10 @@ AssetInk のブラウザ描画画面（`web/`）と画像生成サーバー（�
   "features": {
     "cancellation": true,
     "stage_timings": true,
-    "mock_fault_injection": true
+    "mock_fault_injection": true,
+    "supports_reference_image": true,
+    "supports_per_material_reference": true,
+    "interior_alpha_translucency": true
   }
 }
 ```
@@ -181,10 +192,10 @@ AssetInk のブラウザ描画画面（`web/`）と画像生成サーバー（�
 | `image_png_base64` | string | 必須 | 入力画像の 8 bit RGBA PNG（生の Base64 文字列） |
 | `global_prompt` | string | 任意 | 全体に適用する画風・雰囲気プロンプト（既定 `""`） |
 | `negative_prompt` | string | 任意 | 全体で避けたい要素のプロンプト（既定 `""`） |
-| `materials` | array | 任意 | 素材配列。各要素は `id`, `name`, `prompt`, `color`（`#RRGGBB`）, `palette_colors`（任意）, `opacity`（`0.0..1.0`）, `mask_png_base64` |
+| `materials` | array | 任意 | 素材配列。各要素は `id`, `name`, `prompt`, `color`（`#RRGGBB`）, `palette_colors`（任意）, `opacity`（`0.0..1.0`）, `mask_png_base64` に加え、任意の素材別参考画像 `reference`（別名 `reference_image`、`{ image_png_base64, mode, weight }`、`mode` は `"style"` / `"texture"` / `"pattern"`、`weight` は `0.0..1.0`、省略または `null` で未指定）を指定できる。対象素材のマスク内では全体の `reference_image` より優先され、未対応サーバーでは全体へ代替適用せず `warnings` に記録して無効化する |
 | `region_mask_png_base64` | string \| null | 任意 | 投げ縄など生成範囲のマスク PNG。省略または `null` でキャンバス全体を対象とする。範囲外の画素は入力と完全一致させる |
-| `reference_image` | object \| null | 任意 | 参考画像オブジェクト `{ image_png_base64, mode, weight }`。省略または `null` で文章のみ生成 |
-| `settings` | object | 任意 | `steps`, `strength`, `guidance_scale`, `seed`。省略した項目は `/capabilities` のモード別既定値を使う |
+| `reference_image` | object \| null | 任意 | 全体参考画像オブジェクト `{ image_png_base64, mode, weight }`。省略または `null` で文章のみ生成 |
+| `settings` | object | 任意 | `steps`, `strength`, `guidance_scale`, `seed` に加え、任意の `interior_alpha_mode`（`"preserve"` / `"auto"` / `"lace_mesh"` / `"tinted_glass"`、省略時はサーバー起動設定 `--interior-alpha-mode` の既定 `"preserve"`）。他の省略項目は `/capabilities` のモード別既定値を使う |
 | `mock` | object \| null | 任意 | テスト用サーバー専用 `{ delay_ms, queue_delay_ms, fault }`。実機 GPU サーバー（`mock_fault_injection: false`）へ送ると `422 UNSUPPORTED_SETTING` |
 
 ### リクエスト例（共通サンプル `fixtures/api/request_full_with_ref.json` 抜粋）
@@ -255,10 +266,20 @@ AssetInk のブラウザ描画画面（`web/`）と画像生成サーバー（�
     "guidance_scale": 7.0,
     "seed": 42,
     "negative_prompt_applied": true,
+    "reference_image_supported": true,
     "reference_image_applied": true,
+    "global_reference_applied": true,
+    "per_material_reference_count": 0,
+    "material_references_applied": {
+      "mat_wood": { "source": "global", "weight": 0.6, "mode": "style" },
+      "mat_metal": { "source": "global", "weight": 0.6, "mode": "style" }
+    },
+    "unassigned_reference": { "source": "global", "weight": 0.6, "mode": "style" },
     "region_mask_applied": true,
     "material_ids_applied": ["mat_wood", "mat_metal"],
     "silhouette_mode": "refine",
+    "interior_alpha_mode": "preserve",
+    "interior_alpha_applied": false,
     "model_id": "mock-stylizer-v1"
   },
   "timings": {

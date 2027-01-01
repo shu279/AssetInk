@@ -23,6 +23,7 @@ try:
 except ImportError:
     _NP = None
 
+from server.inference.interior_alpha import VALID_INTERIOR_ALPHA_MODES
 from server.png_codec import RgbaImage
 from server.protocol import GenerateRequest
 
@@ -98,6 +99,7 @@ class InferenceEngineConfig:
     regional_strategy: str = "latent_multidiffusion"  # "latent_multidiffusion" | "pixel"
     latent_feather_px: int = 1
     silhouette_mode: str = "refine"  # "refine" | "preserve"
+    interior_alpha_mode: str = "preserve"  # "preserve" | "lace_mesh" | "tinted_glass" | "auto"
 
 
 @dataclass(frozen=True)
@@ -153,7 +155,10 @@ def build_conditioning_plan(req: GenerateRequest) -> ConditioningPlan:
         negative_prompt=req.negative_prompt.strip(),
         material_ids=tuple(m.id for m in req.materials),
         has_region_mask=req.region_mask_weights is not None,
-        has_reference_image=req.reference_image is not None,
+        has_reference_image=(
+            req.reference_image is not None
+            or any(m.reference is not None for m in req.materials)
+        ),
     )
 
 

@@ -30,6 +30,7 @@ from typing import Any
 from experiments.hf_revision import resolve_hf_commit_hash
 from server.inference.base import (
     VALID_DTYPES,
+    VALID_INTERIOR_ALPHA_MODES,
     VALID_SCHEDULERS,
     VALID_SILHOUETTE_MODES,
     EngineLoadError,
@@ -46,9 +47,18 @@ from server.inference.base import (
     crop_rgb,
     pad_rgb_to_multiple,
 )
+from server.inference.interior_alpha import (
+    apply_interior_material_translucency,
+    infer_material_translucency_mode,
+)
 from server.inference.latent_multidiffusion import (
     LatentRegionSpec,
     run_latent_multidiffusion_img2img,
+)
+from server.inference.material_reference import (
+    ResolvedRegionReference,
+    prepare_material_reference_isolation_guard,
+    resolve_regional_references,
 )
 from server.inference.presets import LoadedPresets, load_inference_presets
 from server.inference.preview_accel import (
@@ -123,22 +133,6 @@ def build_latent_region_specs(
     return latent_regions
 
 
-def _average_opaque_rgb(pixels: bytes) -> tuple[int, int, int]:
-    r_sum = 0
-    g_sum = 0
-    b_sum = 0
-    count = 0
-    for idx in range(0, len(pixels), 4):
-        if pixels[idx + 3] > 0:
-            r_sum += pixels[idx]
-            g_sum += pixels[idx + 1]
-            b_sum += pixels[idx + 2]
-            count += 1
-    if count == 0:
-        return (128, 128, 128)
-    return (r_sum // count, g_sum // count, b_sum // count)
-
-
 def _apply_reference_color_tone_blend(
     rgb_bytes: bytes,
     ref_rgb: tuple[int, int, int],
@@ -184,6 +178,11 @@ class DiffusersInferenceEngine:
                 f"Unsupported silhouette_mode '{self._config.silhouette_mode}' "
                 f"(expected one of {VALID_SILHOUETTE_MODES})"
             )
+        if self._config.interior_alpha_mode not in VALID_INTERIOR_ALPHA_MODES:
+            raise EngineLoadError(
+                f"Unsupported interior_alpha_mode '{self._config.interior_alpha_mode}' "
+                f"(expected one of {VALID_INTERIOR_ALPHA_MODES})"
+            )
         if self._config.device != "cuda":
             raise GpuPolicyError(
                 f"DiffusersInferenceEngine requires device='cuda' on NVIDIA A100/H100, got '{self._config.device}'. "
@@ -217,6 +216,10 @@ class DiffusersInferenceEngine:
     @property
     def silhouette_mode(self) -> str:
         return self._config.silhouette_mode
+
+    @property
+    def interior_alpha_mode(self) -> str:
+        return self._config.interior_alpha_mode
 
     @property
     def load_count(self) -> int:
@@ -636,32 +639,36 @@ class DiffusersInferenceEngine:
         supports_step_cb = self._pipe_accepts_kwarg(pipe, "callback_on_step_end")
         supports_ip_kwarg = self._pipe_accepts_kwarg(pipe, "ip_adapter_image")
 
-        # Configure optional reference image conditioning inside try/finally so state NEVER leaks
-        ip_adapter_active = False
-        pil_ref: Any | None = None
-        ref_fallback_rgb: tuple[int, int, int] | None = None
+        # Resolve per-material & global references with strict priority and unsupported-server guard
+        ref_supported = self._presets.reference_style.method != "disabled"
+        ref_resolution = resolve_regional_references(
+            {m.id: m.reference for m in req.materials},
+            req.reference_image,
+            [r.material_id for r in plan.regions],
+            server_supports_reference=ref_supported,
+        )
+        for ref_warn in ref_resolution.warnings:
+            if ref_warn not in warnings:
+                warnings.append(ref_warn)
+
         ref_method: str | None = None
         ref_applied = False
-
-        if req.reference_image is not None and self._presets.reference_style.method != "disabled":
-            ref_rgb_bytes = composite_rgba_over_rgb(
-                req.reference_image.image,
-                self._config.background_rgb,
+        guard = (
+            prepare_material_reference_isolation_guard(
+                pipe if supports_ip_kwarg else None,
+                ip_adapter_repo=self._presets.reference_style.ip_adapter_repo,
+                ip_adapter_subfolder=self._presets.reference_style.ip_adapter_subfolder,
+                ip_adapter_weight=self._presets.reference_style.ip_adapter_weight,
+                method=self._presets.reference_style.method,
+                pil_image_module=pil_mod,
+                background_rgb=self._config.background_rgb,
+                device="cuda",
+                torch_dtype=self._torch_dtype,
+                local_files_only=self._config.local_files_only,
             )
-            if hasattr(pipe, "load_ip_adapter") and supports_ip_kwarg:
-                pil_ref = pil_mod.frombytes(
-                    "RGB",
-                    (req.reference_image.image.width, req.reference_image.image.height),
-                    ref_rgb_bytes,
-                )
-                ref_method = self._presets.reference_style.method
-            else:
-                # Minimal pipeline mock fallback (stateless color-tone blend)
-                ref_fallback_rgb = _average_opaque_rgb(req.reference_image.image.pixels)
-                ref_method = "color_tone_baseline"
-                warnings.append(
-                    "Pipeline does not expose load_ip_adapter; applied stateless reference color-tone fallback"
-                )
+            if ref_resolution.any_reference_applied
+            else None
+        )
 
         supports_prompt_embeds = (
             self._prompt_cache is not None
@@ -673,6 +680,7 @@ class DiffusersInferenceEngine:
             prompt_text: str,
             *,
             negative_prompt_text: str | None = None,
+            ip_adapter_kwargs: dict[str, Any] | None = None,
         ) -> tuple[bytes, float, int]:
             if cancel_event.is_set():
                 raise JobCancelledError("Cancelled before Diffusers pass")
@@ -735,8 +743,8 @@ class DiffusersInferenceEngine:
 
             if supports_step_cb:
                 call_kwargs["callback_on_step_end"] = _on_step_end
-            if pil_ref is not None and ip_adapter_active:
-                call_kwargs["ip_adapter_image"] = pil_ref
+            if ip_adapter_kwargs:
+                call_kwargs.update(ip_adapter_kwargs)
 
             if hasattr(pipe, "_interrupt"):
                 pipe._interrupt = False
@@ -755,6 +763,45 @@ class DiffusersInferenceEngine:
             cropped = crop_rgb(out_pil.tobytes(), out_w, out_h, req.image.width, req.image.height)
             return cropped, elapsed_ms, (pass_steps or effective_steps)
 
+        def _run_pass_with_resolved_ref(
+            prompt_text: str,
+            *,
+            negative_prompt_text: str | None,
+            resolved_ref: ResolvedRegionReference,
+        ) -> tuple[bytes, float, int]:
+            nonlocal pipe, ref_applied, ref_method
+            if cancel_event.is_set():
+                raise JobCancelledError("Cancelled before Diffusers reference pass")
+            if guard is None or resolved_ref.source == "none" or resolved_ref.reference is None:
+                return _run_single_pass(
+                    prompt_text,
+                    negative_prompt_text=negative_prompt_text,
+                )
+            with guard.isolate(resolved_ref) as ref_ctx:
+                if guard._pipe is not None:
+                    pipe = guard._pipe
+                    self._pipe = pipe
+                if ref_ctx.warning and ref_ctx.warning not in warnings:
+                    warnings.append(ref_ctx.warning)
+                pass_rgb, pass_ms, pass_steps = _run_single_pass(
+                    prompt_text,
+                    negative_prompt_text=negative_prompt_text,
+                    ip_adapter_kwargs=ref_ctx.call_kwargs(),
+                )
+                if ref_ctx.fallback_rgb is not None:
+                    pass_rgb = _apply_reference_color_tone_blend(
+                        pass_rgb,
+                        ref_ctx.fallback_rgb,
+                        resolved_ref.reference.weight,
+                    )
+                if ref_ctx.active:
+                    ref_applied = True
+                    if ref_ctx.ip_adapter_loaded:
+                        ref_method = self._presets.reference_style.method
+                    elif ref_method is None:
+                        ref_method = "color_tone_baseline"
+                return pass_rgb, pass_ms, pass_steps
+
         total_gpu_ms = 0.0
         total_steps_executed = 0
         pass_count = 0
@@ -764,28 +811,10 @@ class DiffusersInferenceEngine:
             torch_mod.cuda.synchronize(0)
             torch_mod.cuda.reset_peak_memory_stats(0)
 
-            if pil_ref is not None:
-                pipe.load_ip_adapter(
-                    self._presets.reference_style.ip_adapter_repo,
-                    subfolder=self._presets.reference_style.ip_adapter_subfolder,
-                    weight_name=self._presets.reference_style.ip_adapter_weight,
-                    local_files_only=self._config.local_files_only,
-                )
-                ip_adapter_active = True
-                pipe = pipe.to(device="cuda", dtype=self._torch_dtype)
-                self._pipe = pipe
-                if hasattr(pipe, "set_ip_adapter_scale"):
-                    weight_val = float(req.reference_image.weight)  # type: ignore[union-attr]
-                    if self._presets.reference_style.method == "instantstyle":
-                        pipe.set_ip_adapter_scale({"up": {"block_0": [0.0, weight_val, 0.0]}})
-                    else:
-                        pipe.set_ip_adapter_scale(weight_val)
-                ref_applied = True
-
             if plan.strategy == "regional_multidiffusion":
                 can_run_latent_md = (
                     self._config.regional_strategy == "latent_multidiffusion"
-                    and pil_ref is None
+                    and not ref_resolution.any_reference_applied
                     and all(hasattr(pipe, attr) for attr in ("vae", "unet", "encode_prompt"))
                     and callable(getattr(pipe, "encode_prompt", None))
                 )
@@ -818,8 +847,101 @@ class DiffusersInferenceEngine:
                     total_steps_executed = md_res.steps_executed
                     pass_count = 1
                     applied_regional_strategy = "latent_multidiffusion"
-                else:
+                elif ref_resolution.has_per_material_overrides:
                     regional_passes: list[tuple[bytes, bytes]] = []
+                    for region in plan.regions:
+                        reg_neg = plan.negative_prompt_for_region(region) if neg_allowed else None
+                        reg_rgb, pass_ms, pass_steps = _run_pass_with_resolved_ref(
+                            region.combined_prompt,
+                            negative_prompt_text=reg_neg,
+                            resolved_ref=ref_resolution.regions[region.material_id],
+                        )
+                        total_gpu_ms += pass_ms
+                        total_steps_executed += pass_steps
+                        regional_passes.append((region.mask_weights, reg_rgb))
+
+                    fallback_rgb = rgb_in
+                    if plan.unassigned_mask_weights is not None and plan.unassigned_pixel_count > 0:
+                        base_rgb, pass_ms, pass_steps = _run_pass_with_resolved_ref(
+                            plan.global_prompt,
+                            negative_prompt_text=effective_neg,
+                            resolved_ref=ref_resolution.unassigned,
+                        )
+                        total_gpu_ms += pass_ms
+                        total_steps_executed += pass_steps
+                        fallback_rgb = base_rgb
+                        regional_passes.append((plan.unassigned_mask_weights, base_rgb))
+
+                    pass_count = len(regional_passes)
+                    cropped_rgb = composite_regional_rgb(
+                        req.image.width,
+                        req.image.height,
+                        regional_passes,
+                        fallback_rgb=fallback_rgb,
+                        feather_radius=self._config.regional_feather_radius_px,
+                    )
+                elif guard is not None and ref_resolution.global_reference is not None:
+                    # Global-only reference across multiple regions: isolate once for the full request
+                    if cancel_event.is_set():
+                        raise JobCancelledError("Cancelled before Diffusers global reference pass")
+                    regional_passes = []
+                    with guard.isolate(ref_resolution.unassigned) as global_ctx:
+                        if guard._pipe is not None:
+                            pipe = guard._pipe
+                            self._pipe = pipe
+                        if global_ctx.warning and global_ctx.warning not in warnings:
+                            warnings.append(global_ctx.warning)
+                        global_ip_kwargs = global_ctx.call_kwargs()
+                        for region in plan.regions:
+                            reg_neg = (
+                                plan.negative_prompt_for_region(region) if neg_allowed else None
+                            )
+                            reg_rgb, pass_ms, pass_steps = _run_single_pass(
+                                region.combined_prompt,
+                                negative_prompt_text=reg_neg,
+                                ip_adapter_kwargs=global_ip_kwargs,
+                            )
+                            total_gpu_ms += pass_ms
+                            total_steps_executed += pass_steps
+                            regional_passes.append((region.mask_weights, reg_rgb))
+
+                        fallback_rgb = rgb_in
+                        if (
+                            plan.unassigned_mask_weights is not None
+                            and plan.unassigned_pixel_count > 0
+                        ):
+                            base_rgb, pass_ms, pass_steps = _run_single_pass(
+                                plan.global_prompt,
+                                negative_prompt_text=effective_neg,
+                                ip_adapter_kwargs=global_ip_kwargs,
+                            )
+                            total_gpu_ms += pass_ms
+                            total_steps_executed += pass_steps
+                            fallback_rgb = base_rgb
+                            regional_passes.append((plan.unassigned_mask_weights, base_rgb))
+
+                        pass_count = len(regional_passes)
+                        cropped_rgb = composite_regional_rgb(
+                            req.image.width,
+                            req.image.height,
+                            regional_passes,
+                            fallback_rgb=fallback_rgb,
+                            feather_radius=self._config.regional_feather_radius_px,
+                        )
+                        if global_ctx.fallback_rgb is not None:
+                            cropped_rgb = _apply_reference_color_tone_blend(
+                                cropped_rgb,
+                                global_ctx.fallback_rgb,
+                                ref_resolution.global_reference.weight,
+                            )
+                        if global_ctx.active:
+                            ref_applied = True
+                            if global_ctx.ip_adapter_loaded:
+                                ref_method = self._presets.reference_style.method
+                            elif ref_method is None:
+                                ref_method = "color_tone_baseline"
+                else:
+                    regional_passes = []
                     for region in plan.regions:
                         reg_neg = plan.negative_prompt_for_region(region) if neg_allowed else None
                         reg_rgb, pass_ms, pass_steps = _run_single_pass(
@@ -850,10 +972,16 @@ class DiffusersInferenceEngine:
                         feather_radius=self._config.regional_feather_radius_px,
                     )
             else:
+                single_resolved_ref = (
+                    ref_resolution.regions[plan.regions[0].material_id]
+                    if (len(plan.regions) == 1 and plan.unassigned_pixel_count == 0)
+                    else ref_resolution.unassigned
+                )
                 single_neg = plan.single_pass_negative_prompt if neg_allowed else None
-                cropped_rgb, pass_ms, pass_steps = _run_single_pass(
+                cropped_rgb, pass_ms, pass_steps = _run_pass_with_resolved_ref(
                     plan.single_pass_prompt,
                     negative_prompt_text=single_neg,
+                    resolved_ref=single_resolved_ref,
                 )
                 total_gpu_ms += pass_ms
                 total_steps_executed += pass_steps
@@ -881,28 +1009,9 @@ class DiffusersInferenceEngine:
                     details=details,
                 ) from exc
             raise EngineRuntimeError(f"SDXL inference failed: {exc}") from exc
-        finally:
-            # Always unload/zero IP-Adapter after every request so reference images NEVER leak
-            if ip_adapter_active:
-                try:
-                    if hasattr(pipe, "unload_ip_adapter"):
-                        pipe.unload_ip_adapter()
-                    elif hasattr(pipe, "set_ip_adapter_scale"):
-                        pipe.set_ip_adapter_scale(0.0)
-                finally:
-                    ip_adapter_active = False
-                    pil_ref = None
 
         if cancel_event.is_set():
             raise JobCancelledError("Cancelled immediately after Diffusers inference")
-
-        if ref_fallback_rgb is not None and req.reference_image is not None:
-            cropped_rgb = _apply_reference_color_tone_blend(
-                cropped_rgb,
-                ref_fallback_rgb,
-                req.reference_image.weight,
-            )
-            ref_applied = True
 
         if is_refine:
             output_image = extract_refined_foreground_alpha(
@@ -915,10 +1024,42 @@ class DiffusersInferenceEngine:
         else:
             output_image = compose_output_rgba(req.image, cropped_rgb, req.region_mask_weights)
 
+        effective_interior_alpha_mode = (
+            req.settings.interior_alpha_mode
+            if req.settings.interior_alpha_mode is not None
+            else self._config.interior_alpha_mode
+        )
+        if effective_interior_alpha_mode == "preserve":
+            material_interior_modes = {m.id: "preserve" for m in req.materials}
+        elif effective_interior_alpha_mode == "auto":
+            material_interior_modes = {
+                m.id: infer_material_translucency_mode(
+                    prompt=m.prompt, name=m.name, opacity=m.opacity
+                )
+                for m in req.materials
+            }
+        else:
+            material_interior_modes = {m.id: effective_interior_alpha_mode for m in req.materials}
+
+        interior_materials = plan.regions if is_refine else req.materials
+        interior_alpha_applied = False
+        if effective_interior_alpha_mode != "preserve" and interior_materials:
+            output_image = apply_interior_material_translucency(
+                req.image,
+                output_image,
+                interior_materials,
+                backdrop_rgb=backdrop_rgb,
+                region_mask_weights=req.region_mask_weights,
+                mode_overrides=effective_interior_alpha_mode,
+                exterior_refined=is_refine,
+            )
+            interior_alpha_applied = any(m != "preserve" for m in material_interior_modes.values())
+
         plan_applied = plan.to_applied_settings(
             negative_prompt_allowed=neg_allowed,
             regional_strategy_override=applied_regional_strategy,
         )
+        ref_summary = ref_resolution.to_applied_settings_summary()
         any_neg_applied = bool(
             effective_neg or (neg_allowed and plan.has_regional_negative_hints)
         )
@@ -943,10 +1084,14 @@ class DiffusersInferenceEngine:
             "model_load_count": self._load_count,
             "lora_load_count": self._lora_load_count,
             "silhouette_mode": self._config.silhouette_mode,
+            "interior_alpha_mode": effective_interior_alpha_mode,
+            "interior_alpha_applied": interior_alpha_applied,
+            "material_interior_alpha_modes": material_interior_modes,
             "studio_backdrop_rgb": list(backdrop_rgb),
             "silhouette_margin_px": refinement_margin_px,
-            "alpha_preserved": not is_refine,
+            "alpha_preserved": (not is_refine) and (not interior_alpha_applied),
             "negative_prompt_applied": any_neg_applied,
+            **ref_summary,
             "reference_image_applied": ref_applied,
             "reference_image_method": ref_method,
             "region_mask_applied": req.region_mask_weights is not None,
