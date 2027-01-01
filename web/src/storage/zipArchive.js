@@ -18,17 +18,27 @@ const ZIP_MAX_UINT32 = 0xffffffff;
 
 const TEXT_ENCODER = new TextEncoder();
 
-const CRC32_TABLE = (() => {
-  const table = new Uint32Array(256);
+const CRC32_TABLES = (() => {
+  const t0 = new Uint32Array(256);
   for (let i = 0; i < 256; i += 1) {
     let c = i;
     for (let bit = 0; bit < 8; bit += 1) {
       c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
     }
-    table[i] = c >>> 0;
+    t0[i] = c >>> 0;
   }
-  return table;
+  const t1 = new Uint32Array(256);
+  const t2 = new Uint32Array(256);
+  const t3 = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    t1[i] = (t0[i] >>> 8) ^ t0[t0[i] & 0xff];
+    t2[i] = (t1[i] >>> 8) ^ t0[t1[i] & 0xff];
+    t3[i] = (t2[i] >>> 8) ^ t0[t2[i] & 0xff];
+  }
+  return { t0, t1, t2, t3 };
 })();
+
+const CRC32_TABLE = CRC32_TABLES.t0;
 
 function toUint8Array(data, label = 'data') {
   if (data instanceof Uint8Array) {
@@ -77,7 +87,7 @@ function sanitizeSegment(text, maxLen = 64, extension = '') {
 }
 
 /**
- * Compute exact IEEE 802.3 CRC-32 checksum over a byte sequence.
+ * Compute exact IEEE 802.3 CRC-32 checksum over a byte sequence using fast slice-by-4 table.
  *
  * @param {Uint8Array | ArrayBuffer | ArrayBufferView} bytes
  * @returns {number} Unsigned 32-bit CRC-32 integer
@@ -85,9 +95,36 @@ function sanitizeSegment(text, maxLen = 64, extension = '') {
 export function crc32(bytes) {
   const view = toUint8Array(bytes, 'bytes');
   let crc = 0xffffffff;
-  for (let i = 0; i < view.length; i += 1) {
-    crc = CRC32_TABLE[(crc ^ view[i]) & 0xff] ^ (crc >>> 8);
+  const len = view.length;
+  let offset = 0;
+
+  const { t0, t1, t2, t3 } = CRC32_TABLES;
+
+  // Align byteOffset to a 4-byte boundary for Uint32Array access
+  const align = (4 - (view.byteOffset & 3)) & 3;
+  const preLen = len < align ? len : align;
+  while (offset < preLen) {
+    crc = t0[(crc ^ view[offset]) & 0xff] ^ (crc >>> 8);
+    offset += 1;
   }
+
+  // Slice-by-4 main loop over 32-bit words
+  const u32Words = Math.floor((len - offset) / 4);
+  if (u32Words > 0) {
+    const u32 = new Uint32Array(view.buffer, view.byteOffset + offset, u32Words);
+    for (let j = 0; j < u32Words; j += 1) {
+      const one = u32[j] ^ crc;
+      crc = t3[one & 0xff] ^ t2[(one >>> 8) & 0xff] ^ t1[(one >>> 16) & 0xff] ^ t0[(one >>> 24) & 0xff];
+    }
+    offset += u32Words * 4;
+  }
+
+  // Trailing bytes
+  while (offset < len) {
+    crc = t0[(crc ^ view[offset]) & 0xff] ^ (crc >>> 8);
+    offset += 1;
+  }
+
   return (crc ^ 0xffffffff) >>> 0;
 }
 
@@ -150,73 +187,86 @@ export function buildZipArchive(entries = []) {
 
   const totalSize = localSectionSize + centralDirSize + 22;
   const output = new Uint8Array(totalSize);
-  const view = new DataView(output.buffer);
   let offset = 0;
 
-  // Write Local File Headers + raw STORE payloads
-  for (const item of prepared) {
+  // Single-pass fast byte packing for Local File Headers + raw STORE payloads
+  for (let i = 0; i < prepared.length; i += 1) {
+    const item = prepared[i];
     const { nameBytes, dataBytes, dosTime, dosDate, crc } = item;
     const size = dataBytes.length;
+    const nlen = nameBytes.length;
 
-    view.setUint32(offset, ZIP_LOCAL_FILE_HEADER_SIG, true);
-    view.setUint16(offset + 4, ZIP_VERSION_2_0, true);
-    view.setUint16(offset + 6, ZIP_FLAG_UTF8, true);
-    view.setUint16(offset + 8, ZIP_METHOD_STORE, true);
-    view.setUint16(offset + 10, dosTime, true);
-    view.setUint16(offset + 12, dosDate, true);
-    view.setUint32(offset + 14, crc, true);
-    view.setUint32(offset + 18, size, true);
-    view.setUint32(offset + 22, size, true);
-    view.setUint16(offset + 26, nameBytes.length, true);
-    view.setUint16(offset + 28, 0, true);
+    output[offset] = 0x50; output[offset + 1] = 0x4b; output[offset + 2] = 0x03; output[offset + 3] = 0x04;
+    output[offset + 4] = 20; output[offset + 5] = 0;
+    output[offset + 6] = 0x00; output[offset + 7] = 0x08;
+    output[offset + 8] = 0; output[offset + 9] = 0;
+    output[offset + 10] = dosTime & 0xff; output[offset + 11] = (dosTime >>> 8) & 0xff;
+    output[offset + 12] = dosDate & 0xff; output[offset + 13] = (dosDate >>> 8) & 0xff;
+    output[offset + 14] = crc & 0xff; output[offset + 15] = (crc >>> 8) & 0xff;
+    output[offset + 16] = (crc >>> 16) & 0xff; output[offset + 17] = (crc >>> 24) & 0xff;
+    output[offset + 18] = size & 0xff; output[offset + 19] = (size >>> 8) & 0xff;
+    output[offset + 20] = (size >>> 16) & 0xff; output[offset + 21] = (size >>> 24) & 0xff;
+    output[offset + 22] = size & 0xff; output[offset + 23] = (size >>> 8) & 0xff;
+    output[offset + 24] = (size >>> 16) & 0xff; output[offset + 25] = (size >>> 24) & 0xff;
+    output[offset + 26] = nlen & 0xff; output[offset + 27] = (nlen >>> 8) & 0xff;
+    output[offset + 28] = 0; output[offset + 29] = 0;
     offset += 30;
 
     output.set(nameBytes, offset);
-    offset += nameBytes.length;
+    offset += nlen;
 
     output.set(dataBytes, offset);
-    offset += dataBytes.length;
+    offset += size;
   }
 
   const centralDirOffset = offset;
 
-  // Write Central Directory File Headers
-  for (const item of prepared) {
+  // Single-pass fast byte packing for Central Directory File Headers
+  for (let i = 0; i < prepared.length; i += 1) {
+    const item = prepared[i];
     const { nameBytes, dataBytes, dosTime, dosDate, crc, localHeaderOffset } = item;
     const size = dataBytes.length;
+    const nlen = nameBytes.length;
 
-    view.setUint32(offset, ZIP_CENTRAL_DIR_HEADER_SIG, true);
-    view.setUint16(offset + 4, ZIP_VERSION_2_0, true);
-    view.setUint16(offset + 6, ZIP_VERSION_2_0, true);
-    view.setUint16(offset + 8, ZIP_FLAG_UTF8, true);
-    view.setUint16(offset + 10, ZIP_METHOD_STORE, true);
-    view.setUint16(offset + 12, dosTime, true);
-    view.setUint16(offset + 14, dosDate, true);
-    view.setUint32(offset + 16, crc, true);
-    view.setUint32(offset + 20, size, true);
-    view.setUint32(offset + 24, size, true);
-    view.setUint16(offset + 28, nameBytes.length, true);
-    view.setUint16(offset + 30, 0, true);
-    view.setUint16(offset + 32, 0, true);
-    view.setUint16(offset + 34, 0, true);
-    view.setUint16(offset + 36, 0, true);
-    view.setUint32(offset + 38, 0, true);
-    view.setUint32(offset + 42, localHeaderOffset, true);
+    output[offset] = 0x50; output[offset + 1] = 0x4b; output[offset + 2] = 0x01; output[offset + 3] = 0x02;
+    output[offset + 4] = 20; output[offset + 5] = 0;
+    output[offset + 6] = 20; output[offset + 7] = 0;
+    output[offset + 8] = 0x00; output[offset + 9] = 0x08;
+    output[offset + 10] = 0; output[offset + 11] = 0;
+    output[offset + 12] = dosTime & 0xff; output[offset + 13] = (dosTime >>> 8) & 0xff;
+    output[offset + 14] = dosDate & 0xff; output[offset + 15] = (dosDate >>> 8) & 0xff;
+    output[offset + 16] = crc & 0xff; output[offset + 17] = (crc >>> 8) & 0xff;
+    output[offset + 18] = (crc >>> 16) & 0xff; output[offset + 19] = (crc >>> 24) & 0xff;
+    output[offset + 20] = size & 0xff; output[offset + 21] = (size >>> 8) & 0xff;
+    output[offset + 22] = (size >>> 16) & 0xff; output[offset + 23] = (size >>> 24) & 0xff;
+    output[offset + 24] = size & 0xff; output[offset + 25] = (size >>> 8) & 0xff;
+    output[offset + 26] = (size >>> 16) & 0xff; output[offset + 27] = (size >>> 24) & 0xff;
+    output[offset + 28] = nlen & 0xff; output[offset + 29] = (nlen >>> 8) & 0xff;
+    output[offset + 30] = 0; output[offset + 31] = 0;
+    output[offset + 32] = 0; output[offset + 33] = 0;
+    output[offset + 34] = 0; output[offset + 35] = 0;
+    output[offset + 36] = 0; output[offset + 37] = 0;
+    output[offset + 38] = 0; output[offset + 39] = 0; output[offset + 40] = 0; output[offset + 41] = 0;
+    output[offset + 42] = localHeaderOffset & 0xff; output[offset + 43] = (localHeaderOffset >>> 8) & 0xff;
+    output[offset + 44] = (localHeaderOffset >>> 16) & 0xff; output[offset + 45] = (localHeaderOffset >>> 24) & 0xff;
     offset += 46;
 
     output.set(nameBytes, offset);
-    offset += nameBytes.length;
+    offset += nlen;
   }
 
   // Write End of Central Directory Record
-  view.setUint32(offset, ZIP_END_OF_CENTRAL_DIR_SIG, true);
-  view.setUint16(offset + 4, 0, true);
-  view.setUint16(offset + 6, 0, true);
-  view.setUint16(offset + 8, prepared.length, true);
-  view.setUint16(offset + 10, prepared.length, true);
-  view.setUint32(offset + 12, centralDirSize, true);
-  view.setUint32(offset + 16, centralDirOffset, true);
-  view.setUint16(offset + 20, 0, true);
+  const entryCount = prepared.length;
+  output[offset] = 0x50; output[offset + 1] = 0x4b; output[offset + 2] = 0x05; output[offset + 3] = 0x06;
+  output[offset + 4] = 0; output[offset + 5] = 0;
+  output[offset + 6] = 0; output[offset + 7] = 0;
+  output[offset + 8] = entryCount & 0xff; output[offset + 9] = (entryCount >>> 8) & 0xff;
+  output[offset + 10] = entryCount & 0xff; output[offset + 11] = (entryCount >>> 8) & 0xff;
+  output[offset + 12] = centralDirSize & 0xff; output[offset + 13] = (centralDirSize >>> 8) & 0xff;
+  output[offset + 14] = (centralDirSize >>> 16) & 0xff; output[offset + 15] = (centralDirSize >>> 24) & 0xff;
+  output[offset + 16] = centralDirOffset & 0xff; output[offset + 17] = (centralDirOffset >>> 8) & 0xff;
+  output[offset + 18] = (centralDirOffset >>> 16) & 0xff; output[offset + 19] = (centralDirOffset >>> 24) & 0xff;
+  output[offset + 20] = 0; output[offset + 21] = 0;
 
   return output;
 }
