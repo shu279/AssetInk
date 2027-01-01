@@ -519,16 +519,428 @@ class _FakeSdxlPipeline:
 
 
 class _FakeDiffusersModule:
-    def __init__(self, pipe: _FakeSdxlPipeline) -> None:
+    def __init__(self, pipe: Any) -> None:
         self._pipe = pipe
         outer = self
 
         class _PipeCls:
             @staticmethod
-            def from_pretrained(model_id: str, **kwargs: Any) -> _FakeSdxlPipeline:
+            def from_pretrained(model_id: str, **kwargs: Any) -> Any:
                 return outer._pipe
 
         self.StableDiffusionXLImg2ImgPipeline = _PipeCls
+
+
+class _FakeTensor:
+    """Minimal tensor mock with device, dtype, and PyTorch-like `.to()` semantics."""
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        device: str = "cpu",
+        dtype: str = "torch.float16",
+        floating: bool = True,
+        payload: tuple[int, int, int] = (0, 0, 0),
+    ) -> None:
+        self.name = name
+        self.device = device
+        self.dtype = dtype
+        self._floating = floating
+        self.payload = payload
+        self.to_calls: list[tuple[Any, Any]] = []
+
+    def is_floating_point(self) -> bool:
+        return self._floating
+
+    def element_size(self) -> int:
+        return 2
+
+    def nelement(self) -> int:
+        return 16
+
+    def to(self, *args: Any, **kwargs: Any) -> "_FakeTensor":
+        dev = kwargs.get("device", args[0] if len(args) >= 1 else None)
+        dt = kwargs.get("dtype", args[1] if len(args) >= 2 else None)
+        self.to_calls.append((dev, dt))
+        new_dev = str(dev) if dev is not None else self.device
+        new_dt = str(dt) if (dt is not None and self._floating) else self.dtype
+        out = _FakeTensor(
+            self.name,
+            device=new_dev,
+            dtype=new_dt,
+            floating=self._floating,
+            payload=self.payload,
+        )
+        out.to_calls = list(self.to_calls)
+        return out
+
+
+class _FakeTorchModule:
+    """Mock PyTorch `nn.Module` supporting mixed parameter/buffer dtypes and in-place `.to()`."""
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        params: Sequence[_FakeTensor],
+        buffers: Sequence[_FakeTensor] = (),
+        children: Sequence["_FakeTorchModule"] = (),
+        expose_device_dtype_attrs: bool = True,
+    ) -> None:
+        self.name = name
+        self._params = list(params)
+        self._buffers = list(buffers)
+        self._children = list(children)
+        self._expose_attrs = expose_device_dtype_attrs
+        self.to_calls: list[tuple[Any, Any]] = []
+
+    @property
+    def device(self) -> str | None:
+        if not self._expose_attrs or not self._params:
+            return None
+        return self._params[0].device
+
+    @property
+    def dtype(self) -> str | None:
+        if not self._expose_attrs or not self._params:
+            return None
+        return self._params[0].dtype
+
+    def parameters(self) -> list[_FakeTensor]:
+        out = list(self._params)
+        for ch in self._children:
+            out.extend(ch.parameters())
+        return out
+
+    def buffers(self) -> list[_FakeTensor]:
+        out = list(self._buffers)
+        for ch in self._children:
+            out.extend(ch.buffers())
+        return out
+
+    def to(self, *args: Any, **kwargs: Any) -> "_FakeTorchModule":
+        dev = kwargs.get("device", args[0] if len(args) >= 1 else None)
+        dt = kwargs.get("dtype", args[1] if len(args) >= 2 else None)
+        self.to_calls.append((dev, dt))
+        for p in self._params:
+            if dev is not None:
+                p.device = str(dev)
+            if dt is not None and p.is_floating_point():
+                p.dtype = str(dt)
+        for b in self._buffers:
+            if dev is not None:
+                b.device = str(dev)
+            if dt is not None and b.is_floating_point():
+                b.dtype = str(dt)
+        for ch in self._children:
+            ch.to(*args, **kwargs)
+        return self
+
+
+class _StatelessBaseAttnProcessor:
+    """Non-module base UNet attention processor (no `.to()` method, like Diffusers AttnProcessor2_0)."""
+
+
+class _FakeUnetWithIpAdapter(_FakeTorchModule):
+    """Mock SDXL UNet supporting O(1) resident IP-Adapter processor swap or legacy fallback."""
+
+    def __init__(self, *, support_resident_swap: bool = True) -> None:
+        super().__init__(
+            "unet",
+            params=[_FakeTensor("unet.conv_in", device="cpu", dtype="torch.bfloat16")],
+        )
+        self._support_resident_swap = support_resident_swap
+        self.base_attn_processors: dict[str, Any] = {
+            "down_blocks.0.attn1.processor": _StatelessBaseAttnProcessor(),
+            "up_blocks.0.attentions.1.processor": _StatelessBaseAttnProcessor(),
+        }
+        self._attn_processors: dict[str, Any] = dict(self.base_attn_processors)
+        self.encoder_hid_proj: Any = None
+        self.config: dict[str, Any] = {"encoder_hid_dim_type": None}
+        if not support_resident_swap:
+            self.set_attn_processor = None  # type: ignore[assignment]
+
+    @property
+    def attn_processors(self) -> dict[str, Any]:
+        return dict(self._attn_processors)
+
+    def set_attn_processor(self, procs: dict[str, Any]) -> None:
+        self._attn_processors = dict(procs)
+
+    def register_to_config(self, **kwargs: Any) -> None:
+        self.config.update(kwargs)
+
+
+class _FakeBf16Torch(_FakeTorch):
+    bfloat16 = "torch.bfloat16"
+    float16 = "torch.float16"
+    float32 = "torch.float32"
+
+
+class _FakeBf16MixedDiffusersPipeline:
+    """Mock Diffusers SDXL pipeline reproducing real A100 `c10::Half != c10::BFloat16` failures.
+
+    - `text_encoder_2` and `vae` start in `torch.float16` (`Half`) on `cpu` (matching SDXL
+      `variant="fp16"` loaded with `--dtype bf16` before explicit `pipe.to(device=..., dtype=...)`).
+    - `load_ip_adapter()` injects `fp16` (`Half`) weights into `image_encoder` (plus an `int64`
+      `position_ids` buffer), `unet.encoder_hid_proj` (with mixed first-param `bf16` + second-param
+      and child `image_projection_layers[0]` in `fp16`), and `unet.attn_processors` (`to_k_ip`/`to_v_ip`
+      in `fp16`).
+    - Both `prepare_ip_adapter_image_embeds()` and `__call__()` raise the exact A100 PyTorch
+      `RuntimeError: expected mat1 and mat2 to have the same dtype, but got: c10::Half != c10::BFloat16`
+      if ANY active component or `ip_adapter_image_embeds` tensor is not aligned to `("cuda", "torch.bfloat16")`.
+    """
+
+    def __init__(
+        self,
+        commit_hash: str,
+        *,
+        support_resident_swap: bool = True,
+        pipe_to_ignores_ip_modules: bool = False,
+    ) -> None:
+        self._commit_hash = commit_hash
+        self._pipe_to_ignores_ip_modules = pipe_to_ignores_ip_modules
+        self.unet = _FakeUnetWithIpAdapter(support_resident_swap=support_resident_swap)
+        self.vae = _FakeTorchModule(
+            "vae",
+            params=[_FakeTensor("vae.encoder", device="cpu", dtype="torch.float16")],
+        )
+        self.text_encoder = _FakeTorchModule(
+            "text_encoder",
+            params=[_FakeTensor("te1.weight", device="cpu", dtype="torch.bfloat16")],
+        )
+        self.text_encoder_2 = _FakeTorchModule(
+            "text_encoder_2",
+            params=[_FakeTensor("te2.fp16_variant_weight", device="cpu", dtype="torch.float16")],
+        )
+        self.image_encoder: _FakeTorchModule | None = None
+        self.last_ip_encoder_hid_proj: _FakeTorchModule | None = None
+        self.last_ip_attn_processors: list[_FakeTorchModule] = []
+
+        self.to_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+        self.ip_adapter_load_calls = 0
+        self.ip_adapter_unload_calls = 0
+        self.ip_adapter_scale: Any = None
+        self.seen_embed_dtypes: list[str] = []
+        self.seen_embed_devices: list[str] = []
+        self.progress_bar_disabled = False
+
+    def set_progress_bar_config(self, *, disable: bool = True) -> None:
+        self.progress_bar_disabled = disable
+
+    @staticmethod
+    def _assert_module_cuda_bf16(mod: _FakeTorchModule, label: str) -> None:
+        for p in mod.parameters():
+            if p.device not in ("cuda", "cuda:0"):
+                raise RuntimeError(f"{label} parameter {p.name} on wrong device: {p.device}")
+            if p.is_floating_point() and p.dtype != "torch.bfloat16":
+                raise RuntimeError(
+                    "expected mat1 and mat2 to have the same dtype, "
+                    f"but got: c10::Half != c10::BFloat16 ({label}.{p.name}={p.dtype})"
+                )
+        for b in mod.buffers():
+            if b.device not in ("cuda", "cuda:0"):
+                raise RuntimeError(f"{label} buffer {b.name} on wrong device: {b.device}")
+            if b.is_floating_point() and b.dtype != "torch.bfloat16":
+                raise RuntimeError(
+                    "expected mat1 and mat2 to have the same dtype, "
+                    f"but got: c10::Half != c10::BFloat16 ({label}.{b.name}={b.dtype})"
+                )
+
+    def to(self, *args: Any, **kwargs: Any) -> "_FakeBf16MixedDiffusersPipeline":
+        self.to_calls.append((args, dict(kwargs)))
+        dev = kwargs.get("device", args[0] if len(args) >= 1 else None)
+        dt = kwargs.get("dtype", args[1] if len(args) >= 2 else None)
+        # Only cast base components with the arguments explicitly supplied (reproducing pipe.to("cuda") bug!)
+        for comp in (self.unet, self.vae, self.text_encoder, self.text_encoder_2):
+            comp.to(device=dev, dtype=dt)
+        if not self._pipe_to_ignores_ip_modules and self.image_encoder is not None:
+            self.image_encoder.to(device=dev, dtype=dt)
+        return self
+
+    def load_ip_adapter(self, repo: str, **kwargs: Any) -> None:
+        self.ip_adapter_load_calls += 1
+        # Simulate h94/IP-Adapter loading fp16 weights on CPU (+ int64 position_ids buffer)
+        self.image_encoder = _FakeTorchModule(
+            "clip_image_encoder",
+            params=[
+                _FakeTensor("image_encoder.visual_projection", device="cpu", dtype="torch.float16"),
+            ],
+            buffers=[
+                _FakeTensor(
+                    "image_encoder.position_ids",
+                    device="cpu",
+                    dtype="torch.int64",
+                    floating=False,
+                ),
+            ],
+        )
+        proj_child = _FakeTorchModule(
+            "image_projection_layers.0",
+            params=[
+                _FakeTensor("proj.weight", device="cpu", dtype="torch.float16"),
+                _FakeTensor("norm.weight", device="cpu", dtype="torch.float16"),
+            ],
+        )
+        # Intentionally set first param to bf16/cuda while child layer stays fp16/cpu to verify
+        # deep all-parameter alignment (catching mixed dtypes missed by first-param-only checks).
+        ip_proj = _FakeTorchModule(
+            "encoder_hid_proj",
+            params=[_FakeTensor("encoder_hid_proj.header", device="cuda", dtype="torch.bfloat16")],
+            children=[proj_child],
+        )
+        ip_proj.image_projection_layers = [proj_child]  # type: ignore[attr-defined]
+        self.unet.encoder_hid_proj = ip_proj
+        self.unet.register_to_config(encoder_hid_dim_type="ip_image_proj")
+        self.last_ip_encoder_hid_proj = ip_proj
+
+        ip_proc = _FakeTorchModule(
+            "IPAdapterAttnProcessor2_0",
+            params=[
+                _FakeTensor("to_k_ip.0.weight", device="cpu", dtype="torch.float16"),
+                _FakeTensor("to_v_ip.0.weight", device="cpu", dtype="torch.float16"),
+            ],
+            expose_device_dtype_attrs=False,
+        )
+        self.last_ip_attn_processors = [ip_proc]
+        self.unet._attn_processors = {
+            "down_blocks.0.attn1.processor": self.unet.base_attn_processors[
+                "down_blocks.0.attn1.processor"
+            ],
+            "up_blocks.0.attentions.1.processor": ip_proc,
+        }
+
+    def set_ip_adapter_scale(self, scale: Any) -> None:
+        self.ip_adapter_scale = scale
+
+    def unload_ip_adapter(self) -> None:
+        self.ip_adapter_unload_calls += 1
+        self.image_encoder = None
+        self.unet.encoder_hid_proj = None
+        self.unet.register_to_config(encoder_hid_dim_type=None)
+        self.unet._attn_processors = dict(self.unet.base_attn_processors)
+        self.ip_adapter_scale = None
+
+    def prepare_ip_adapter_image_embeds(
+        self,
+        *,
+        ip_adapter_image: _FakePilImage,
+        ip_adapter_image_embeds: Any = None,
+        device: Any = "cuda",
+        num_images_per_prompt: int = 1,
+        do_classifier_free_guidance: bool = True,
+    ) -> list[_FakeTensor]:
+        if self.image_encoder is None:
+            raise RuntimeError("prepare_ip_adapter_image_embeds called without image_encoder")
+        self._assert_module_cuda_bf16(self.image_encoder, "image_encoder")
+        ip_bytes = ip_adapter_image.tobytes()
+        ip_w, ip_h = ip_adapter_image.size
+        cx, cy = ip_w // 2, ip_h // 2
+        off = (cy * ip_w + cx) * 3
+        bias = (
+            (ip_bytes[off] - 128) // 6,
+            (ip_bytes[off + 1] - 128) // 6,
+            (ip_bytes[off + 2] - 128) // 6,
+        )
+        # Return fp16 embed tensor to verify downstream casting to bf16 before UNet matmul
+        return [
+            _FakeTensor(
+                "ip_embed",
+                device="cpu",
+                dtype="torch.float16",
+                payload=bias,
+            )
+        ]
+
+    def __call__(
+        self,
+        *,
+        prompt: str,
+        image: _FakePilImage,
+        strength: float,
+        num_inference_steps: int,
+        guidance_scale: float,
+        generator: _FakeGenerator,
+        negative_prompt: str | None = None,
+        ip_adapter_image: _FakePilImage | None = None,
+        ip_adapter_image_embeds: list[_FakeTensor] | None = None,
+    ) -> _FakeResult:
+        # 1. Verify all base SDXL components are aligned to (cuda, bfloat16)
+        self._assert_module_cuda_bf16(self.unet, "unet")
+        self._assert_module_cuda_bf16(self.vae, "vae")
+        self._assert_module_cuda_bf16(self.text_encoder, "text_encoder")
+        self._assert_module_cuda_bf16(self.text_encoder_2, "text_encoder_2")
+
+        ip_bias = (0, 0, 0)
+        using_ip = ip_adapter_image is not None or ip_adapter_image_embeds is not None
+        if using_ip:
+            # 2. Verify all IP-Adapter components are aligned to (cuda, bfloat16)
+            if self.image_encoder is None or self.unet.encoder_hid_proj is None:
+                raise RuntimeError("IP-Adapter invocation missing image_encoder or encoder_hid_proj")
+            self._assert_module_cuda_bf16(self.image_encoder, "image_encoder")
+            self._assert_module_cuda_bf16(self.unet.encoder_hid_proj, "unet.encoder_hid_proj")
+            for name, proc in self.unet.attn_processors.items():
+                if isinstance(proc, _FakeTorchModule):
+                    self._assert_module_cuda_bf16(proc, f"unet.attn_processors[{name}]")
+
+            if ip_adapter_image_embeds is not None:
+                for emb in ip_adapter_image_embeds:
+                    self.seen_embed_devices.append(emb.device)
+                    self.seen_embed_dtypes.append(emb.dtype)
+                    if emb.device not in ("cuda", "cuda:0"):
+                        raise RuntimeError(f"ip_adapter_image_embeds on wrong device: {emb.device}")
+                    if emb.dtype != "torch.bfloat16":
+                        raise RuntimeError(
+                            "expected mat1 and mat2 to have the same dtype, "
+                            f"but got: c10::Half != c10::BFloat16 (embed={emb.dtype})"
+                        )
+                ip_bias = ip_adapter_image_embeds[0].payload
+            elif ip_adapter_image is not None:
+                ip_bytes = ip_adapter_image.tobytes()
+                ip_w, ip_h = ip_adapter_image.size
+                cx, cy = ip_w // 2, ip_h // 2
+                off = (cy * ip_w + cx) * 3
+                ip_bias = (
+                    (ip_bytes[off] - 128) // 6,
+                    (ip_bytes[off + 1] - 128) // 6,
+                    (ip_bytes[off + 2] - 128) // 6,
+                )
+        else:
+            # Verify base UNet state is completely restored when IP-Adapter is inactive
+            if self.unet.encoder_hid_proj is not None:
+                raise RuntimeError("Residual encoder_hid_proj leaked onto no-ref pass")
+            for proc in self.unet.attn_processors.values():
+                if isinstance(proc, _FakeTorchModule):
+                    raise RuntimeError("Residual IP-Adapter attn_processor leaked onto no-ref pass")
+
+        w, h = image.size
+        src = image.tobytes()
+        out = bytearray(src)
+        p_low = prompt.lower()
+        is_left = "from left" in p_low or "on left" in p_low
+        is_right = "from right" in p_low or "on right" in p_low
+        is_warm = "warm" in p_low
+        is_cool = "cool" in p_low
+        is_frosted = "frosted" in p_low
+        is_wood = "wood grain" in p_low
+
+        for y in range(h):
+            for x in range(w):
+                off = (y * w + x) * 3
+                r, g, b = src[off], src[off + 1], src[off + 2]
+                nx = (x / float(max(1, w - 1))) * 2.0 - 1.0
+                dir_term = -nx if is_left else (nx if is_right else 0.0)
+                luma_delta = dir_term * (18.0 if is_wood else (14.0 if is_frosted else 26.0))
+                if not is_wood and not is_frosted and dir_term > 0.35:
+                    luma_delta += 32.0 * (dir_term - 0.35)
+                temp_r = 16.0 if is_warm else (-12.0 if is_cool else 0.0)
+                temp_b = -14.0 if is_warm else (18.0 if is_cool else 0.0)
+                out[off] = max(0, min(255, int(round(r + luma_delta + temp_r + ip_bias[0]))))
+                out[off + 1] = max(0, min(255, int(round(g + luma_delta + temp_b * 0.0 + ip_bias[1]))))
+                out[off + 2] = max(0, min(255, int(round(b + luma_delta + temp_b + ip_bias[2]))))
+
+        return _FakeResult(_FakePilImage("RGB", (w, h), bytes(out)))
 
 
 class TestSceneLightingCohesionMockedDiffusersCuda(unittest.TestCase):
@@ -608,6 +1020,149 @@ class TestSceneLightingCohesionMockedDiffusersCuda(unittest.TestCase):
                 path = out_dir / entry["path"]
                 self.assertTrue(path.is_file(), f"Missing artifact {key}")
                 self.assertEqual(_sha256_file(path), entry["sha256"])
+
+    def test_bf16_aligns_base_and_ip_adapter_components_against_half_mismatch(self) -> None:
+        """Regression for A100 bf16 `c10::Half != c10::BFloat16` across base + IP-Adapter modules."""
+        with tempfile.TemporaryDirectory(prefix="assetink_i156_bf16_align_") as td:
+            root = Path(td)
+            hub_cache = root / "hf_hub"
+            ip_ref = hub_cache / "models--h94--IP-Adapter" / "refs" / "main"
+            ip_ref.parent.mkdir(parents=True, exist_ok=True)
+            ip_ref.write_text(self.IP_ADAPTER_SHA + "\n", encoding="utf-8")
+
+            fake_pipe = _FakeBf16MixedDiffusersPipeline(
+                commit_hash=self.BASE_SHA,
+                support_resident_swap=True,
+            )
+            backend = DiffusersSceneCohesionBackend(
+                model_id="stabilityai/stable-diffusion-xl-base-1.0",
+                dtype="bf16",
+                device="cuda",
+                local_files_only=True,
+                cache_dir=hub_cache,
+                torch_module=_FakeBf16Torch("NVIDIA A100-SXM4-40GB", available=True),
+                diffusers_module=_FakeDiffusersModule(fake_pipe),
+                pil_image_module=_FakePilModule(),
+            )
+
+            out_dir = root / "out"
+            manifest = run_scene_lighting_cohesion_comparison(
+                backend="diffusers",
+                device="cuda",
+                dtype="bf16",
+                model_id="stabilityai/stable-diffusion-xl-base-1.0",
+                size=64,
+                seed=42,
+                steps=4,
+                output_dir=out_dir,
+                command_line="compare_scene_lighting_cohesion.py --backend diffusers --device cuda --dtype bf16",
+                backend_instance=backend,
+            )
+
+            self.assertIs(manifest["real_gpu_verified"], True)
+            self.assertTrue(manifest["invariants"]["ip_adapter_cleanup_verified"])
+            self.assertTrue(manifest["invariants"]["zero_residual_ref_leak_after_clear"])
+
+            # Base load explicitly invoked pipe.to(device="cuda", dtype=torch.bfloat16)
+            self.assertGreaterEqual(len(fake_pipe.to_calls), 1)
+            _, first_to_kw = fake_pipe.to_calls[0]
+            self.assertEqual(first_to_kw.get("device"), "cuda")
+            self.assertEqual(first_to_kw.get("dtype"), "torch.bfloat16")
+            self.assertEqual(fake_pipe.text_encoder_2.dtype, "torch.bfloat16")
+            self.assertEqual(fake_pipe.vae.dtype, "torch.bfloat16")
+
+            # Resident IP-Adapter loaded ONCE across Ref A -> Ref B -> Clear (O(1) UNet swap)
+            self.assertEqual(fake_pipe.ip_adapter_load_calls, 1)
+            self.assertEqual(fake_pipe.ip_adapter_unload_calls, 0)
+
+            # image_encoder aligned to (cuda, bfloat16) while preserving int64 position_ids buffer
+            self.assertIsNotNone(fake_pipe.image_encoder)
+            assert fake_pipe.image_encoder is not None
+            self.assertEqual(fake_pipe.image_encoder.device, "cuda")
+            self.assertEqual(fake_pipe.image_encoder.dtype, "torch.bfloat16")
+            pos_buf = fake_pipe.image_encoder.buffers()[0]
+            self.assertEqual(pos_buf.device, "cuda")
+            self.assertEqual(pos_buf.dtype, "torch.int64")
+
+            # encoder_hid_proj (including mixed-dtype child image_projection_layers) aligned to bfloat16
+            self.assertIsNotNone(fake_pipe.last_ip_encoder_hid_proj)
+            assert fake_pipe.last_ip_encoder_hid_proj is not None
+            for param in fake_pipe.last_ip_encoder_hid_proj.parameters():
+                self.assertEqual(param.device, "cuda")
+                self.assertEqual(param.dtype, "torch.bfloat16")
+
+            # IP-Adapter attn_processors aligned to (cuda, bfloat16)
+            self.assertEqual(len(fake_pipe.last_ip_attn_processors), 1)
+            for proc in fake_pipe.last_ip_attn_processors:
+                for param in proc.parameters():
+                    self.assertEqual(param.device, "cuda")
+                    self.assertEqual(param.dtype, "torch.bfloat16")
+
+            # Pre-encoded ip_adapter_image_embeds cast to (cuda, bfloat16) across all Ref A & Ref B passes
+            self.assertEqual(len(fake_pipe.seen_embed_dtypes), 6)  # 3 regions * (Ref A + Ref B)
+            self.assertTrue(all(dt == "torch.bfloat16" for dt in fake_pipe.seen_embed_dtypes))
+            self.assertTrue(all(dev == "cuda" for dev in fake_pipe.seen_embed_devices))
+
+            # Cleanly detached back to base UNet processors after Ref B & Ref Cleared
+            self.assertIsNone(fake_pipe.unet.encoder_hid_proj)
+            self.assertEqual(
+                fake_pipe.unet.attn_processors,
+                fake_pipe.unet.base_attn_processors,
+            )
+
+            # Distinct Ref A vs Ref B modulation + 0-px leak after clear
+            ref_cmp = manifest["comparisons"]["global_ref_replace_and_clear"]
+            self.assertGreater(ref_cmp["ref_a_vs_ref_b_l1"], 0.0)
+            self.assertEqual(ref_cmp["cleared_vs_no_ref_changed_pixels"], 0)
+
+    def test_bf16_aligns_ip_adapter_components_on_legacy_fallback_pipe(self) -> None:
+        """Even on pipelines without resident UNet swap, image_encoder/encoder_hid_proj/attn_processors align to bf16."""
+        with tempfile.TemporaryDirectory(prefix="assetink_i156_bf16_legacy_") as td:
+            root = Path(td)
+            fake_pipe = _FakeBf16MixedDiffusersPipeline(
+                commit_hash=self.BASE_SHA,
+                support_resident_swap=False,
+                pipe_to_ignores_ip_modules=True,
+            )
+            backend = DiffusersSceneCohesionBackend(
+                model_id="stabilityai/stable-diffusion-xl-base-1.0",
+                dtype="bf16",
+                device="cuda",
+                local_files_only=True,
+                torch_module=_FakeBf16Torch("NVIDIA A100-SXM4-40GB", available=True),
+                diffusers_module=_FakeDiffusersModule(fake_pipe),
+                pil_image_module=_FakePilModule(),
+            )
+
+            out_dir = root / "out"
+            manifest = run_scene_lighting_cohesion_comparison(
+                backend="diffusers",
+                device="cuda",
+                dtype="bf16",
+                model_id="stabilityai/stable-diffusion-xl-base-1.0",
+                size=64,
+                seed=42,
+                steps=4,
+                output_dir=out_dir,
+                command_line="compare_scene_lighting_cohesion.py --backend diffusers --device cuda --dtype bf16",
+                backend_instance=backend,
+            )
+
+            self.assertIs(manifest["real_gpu_verified"], True)
+            self.assertEqual(fake_pipe.ip_adapter_load_calls, 2)
+            self.assertEqual(fake_pipe.ip_adapter_unload_calls, 2)
+            self.assertIsNone(fake_pipe.image_encoder)
+            self.assertIsNone(fake_pipe.unet.encoder_hid_proj)
+            assert fake_pipe.last_ip_encoder_hid_proj is not None
+            for param in fake_pipe.last_ip_encoder_hid_proj.parameters():
+                self.assertEqual(param.device, "cuda")
+                self.assertEqual(param.dtype, "torch.bfloat16")
+            for proc in fake_pipe.last_ip_attn_processors:
+                for param in proc.parameters():
+                    self.assertEqual(param.device, "cuda")
+                    self.assertEqual(param.dtype, "torch.bfloat16")
+            self.assertTrue(manifest["invariants"]["ip_adapter_cleanup_verified"])
+            self.assertTrue(manifest["invariants"]["zero_residual_ref_leak_after_clear"])
 
     def test_disallowed_gpu_is_rejected_by_agents_policy(self) -> None:
         fake_pipe = _FakeSdxlPipeline(commit_hash=self.BASE_SHA)

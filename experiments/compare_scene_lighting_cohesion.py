@@ -56,7 +56,7 @@ import shlex
 import subprocess
 import sys
 import time
-from typing import Any, Protocol, Sequence
+from typing import Any, Mapping, Protocol, Sequence
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -83,6 +83,7 @@ from server.inference.material_reference import (
     DEFAULT_IP_ADAPTER_SUBFOLDER,
     DEFAULT_IP_ADAPTER_WEIGHT,
     MaterialReferenceSpec,
+    ResidentIpAdapterManager,
     ResolvedRegionReference,
     prepare_material_reference_isolation_guard,
 )
@@ -705,6 +706,148 @@ class StubSceneCohesionBackend:
         )
 
 
+def _canonical_device_str(device: Any) -> str:
+    if device is None:
+        return ""
+    raw = str(device).strip().lower()
+    if raw == "cuda:0":
+        return "cuda"
+    return raw
+
+
+def _canonical_dtype_str(dtype: Any) -> str:
+    if dtype is None:
+        return ""
+    raw = str(dtype).strip().lower()
+    if raw in ("bf16", "bfloat16", "torch.bfloat16", "c10::bfloat16"):
+        return "bf16"
+    if raw in ("fp16", "float16", "half", "torch.float16", "c10::half"):
+        return "fp16"
+    if raw in ("fp32", "float32", "float", "torch.float32"):
+        return "fp32"
+    return raw
+
+
+def _tensor_is_floating(tensor: Any) -> bool:
+    is_fp_fn = getattr(tensor, "is_floating_point", None)
+    if callable(is_fp_fn):
+        try:
+            return bool(is_fp_fn())
+        except Exception:
+            pass
+    dt = _canonical_dtype_str(getattr(tensor, "dtype", None))
+    if not dt:
+        return True
+    if any(tok in dt for tok in ("int", "uint", "long", "short", "byte", "bool")):
+        return False
+    return True
+
+
+def _module_matches_device_dtype(
+    mod: Any,
+    *,
+    device: Any | None,
+    torch_dtype: Any | None,
+) -> bool:
+    """Return True iff `mod` and all inspected parameters / floating-point buffers match `(device, torch_dtype)`."""
+    target_dev = _canonical_device_str(device) if device is not None else ""
+    target_dt = _canonical_dtype_str(torch_dtype) if torch_dtype is not None else ""
+    if not target_dev and not target_dt:
+        return True
+
+    checked_dev = False
+    checked_dt = False
+
+    mod_dev = getattr(mod, "device", None)
+    mod_dt = getattr(mod, "dtype", None)
+    if mod_dev is not None:
+        checked_dev = True
+        if target_dev and _canonical_device_str(mod_dev) != target_dev:
+            return False
+    if mod_dt is not None:
+        checked_dt = True
+        if target_dt and _canonical_dtype_str(mod_dt) != target_dt:
+            return False
+
+    params_fn = getattr(mod, "parameters", None)
+    if callable(params_fn):
+        try:
+            for param in params_fn():
+                p_dev = getattr(param, "device", None)
+                if p_dev is not None:
+                    checked_dev = True
+                    if target_dev and _canonical_device_str(p_dev) != target_dev:
+                        return False
+                if _tensor_is_floating(param):
+                    p_dt = getattr(param, "dtype", None)
+                    if p_dt is not None:
+                        checked_dt = True
+                        if target_dt and _canonical_dtype_str(p_dt) != target_dt:
+                            return False
+        except Exception:
+            return False
+
+    buffers_fn = getattr(mod, "buffers", None)
+    if callable(buffers_fn):
+        try:
+            for buf in buffers_fn():
+                b_dev = getattr(buf, "device", None)
+                if b_dev is not None:
+                    checked_dev = True
+                    if target_dev and _canonical_device_str(b_dev) != target_dev:
+                        return False
+                if _tensor_is_floating(buf):
+                    b_dt = getattr(buf, "dtype", None)
+                    if b_dt is not None:
+                        checked_dt = True
+                        if target_dt and _canonical_dtype_str(b_dt) != target_dt:
+                            return False
+        except Exception:
+            return False
+
+    if target_dev and not checked_dev:
+        return False
+    if target_dt and not checked_dt:
+        return False
+    return True
+
+
+def _move_module_to_device_dtype(
+    mod: Any,
+    *,
+    device: Any | None,
+    torch_dtype: Any | None,
+    force: bool = False,
+) -> Any:
+    """Move/cast a Diffusers pipeline, `nn.Module`, or tensor to `(device, torch_dtype)`."""
+    if mod is None or (device is None and torch_dtype is None):
+        return mod
+    to_fn = getattr(mod, "to", None)
+    if not callable(to_fn):
+        return mod
+    if not force and _module_matches_device_dtype(mod, device=device, torch_dtype=torch_dtype):
+        return mod
+
+    to_kwargs: dict[str, Any] = {}
+    if device is not None:
+        to_kwargs["device"] = device
+    if torch_dtype is not None:
+        to_kwargs["dtype"] = torch_dtype
+    try:
+        moved = to_fn(**to_kwargs)
+    except TypeError:
+        if device is not None and torch_dtype is not None:
+            try:
+                moved = to_fn(device, torch_dtype)
+            except TypeError:
+                moved = to_fn(device)
+        elif device is not None:
+            moved = to_fn(device)
+        else:
+            moved = to_fn(torch_dtype)
+    return moved if moved is not None else mod
+
+
 class DiffusersSceneCohesionBackend:
     """Resident SDXL CUDA backend for Issue #156 with strict A100/H100 policy & IP-Adapter guard."""
 
@@ -744,6 +887,7 @@ class DiffusersSceneCohesionBackend:
         self._gpu_device_name: str = ""
         self._gpu_policy_matched: str | None = None
         self._resolved_model_revision: str | None = None
+        self._ip_adapter_mgr: ResidentIpAdapterManager | None = None
         self._ip_adapter_used: bool = False
         self._ip_adapter_cleanup_ok: bool = True
 
@@ -840,6 +984,11 @@ class DiffusersSceneCohesionBackend:
         self._gpu_policy_matched = check_allowed_gpu_name(dev_name)
         self._gpu_device_name = dev_name
 
+        # Enable TF32 matmul on A100/H100 (matching DiffusersInferenceEngine)
+        cuda_backend = getattr(getattr(torch_mod, "backends", None), "cuda", None)
+        if cuda_backend is not None and hasattr(cuda_backend, "matmul"):
+            cuda_backend.matmul.allow_tf32 = True
+
         dtype_map = {
             "bf16": getattr(torch_mod, "bfloat16", None),
             "fp16": getattr(torch_mod, "float16", None),
@@ -860,14 +1009,142 @@ class DiffusersSceneCohesionBackend:
             self._model_id,
             **load_kwargs,
         )
-        pipe = pipe.to("cuda")
+        # Explicitly cast ALL base components (incl. text_encoder_2 loaded from fp16 variant) to torch_dtype.
+        pipe = _move_module_to_device_dtype(
+            pipe,
+            device=self._device,
+            torch_dtype=self._torch_dtype,
+            force=True,
+        )
+        for comp_name in ("unet", "vae", "text_encoder", "text_encoder_2", "image_encoder"):
+            comp = getattr(pipe, comp_name, None)
+            if comp is not None:
+                moved_comp = _move_module_to_device_dtype(
+                    comp,
+                    device=self._device,
+                    torch_dtype=self._torch_dtype,
+                )
+                if moved_comp is not comp:
+                    setattr(pipe, comp_name, moved_comp)
+        if hasattr(pipe, "set_progress_bar_config"):
+            pipe.set_progress_bar_config(disable=True)
+
         self._pipe = pipe
+        self._ip_adapter_mgr = ResidentIpAdapterManager(torch_module=torch_mod)
+        self._ip_adapter_mgr.bind_pipeline(pipe, torch_module=torch_mod)
         self._resolved_model_revision = resolve_hf_commit_hash(
             self._model_id,
             requested_revision=self._requested_revision,
             pipe=pipe,
             cache_dir=self._cache_dir,
         )
+
+    def _align_ip_adapter_components(self, pipe: Any) -> None:
+        """Explicitly align all IP-Adapter modules (`image_encoder`, `unet.encoder_hid_proj`,
+        and UNet `attn_processors`) to `(self._device, self._torch_dtype)`.
+
+        Prevents `RuntimeError: expected mat1 and mat2 to have the same dtype, but got:
+        c10::Half != c10::BFloat16` on A100/H100 when `h94/IP-Adapter` loads `fp16`
+        weights (`ip-adapter_sdxl.bin` / `image_encoder`) onto a `bf16` SDXL UNet.
+        """
+        if pipe is None or (self._device is None and self._torch_dtype is None):
+            return
+
+        img_enc = getattr(pipe, "image_encoder", None)
+        if img_enc is not None:
+            moved_enc = _move_module_to_device_dtype(
+                img_enc,
+                device=self._device,
+                torch_dtype=self._torch_dtype,
+            )
+            if moved_enc is not img_enc:
+                pipe.image_encoder = moved_enc
+
+        unet = getattr(pipe, "unet", None)
+        if unet is None:
+            return
+
+        ip_proj = getattr(unet, "encoder_hid_proj", None)
+        if ip_proj is not None:
+            moved_proj = _move_module_to_device_dtype(
+                ip_proj,
+                device=self._device,
+                torch_dtype=self._torch_dtype,
+            )
+            if moved_proj is not ip_proj:
+                unet.encoder_hid_proj = moved_proj
+                ip_proj = moved_proj
+            proj_layers = getattr(ip_proj, "image_projection_layers", None)
+            if proj_layers is not None and not isinstance(proj_layers, (str, bytes)):
+                try:
+                    for idx, layer in enumerate(proj_layers):
+                        moved_layer = _move_module_to_device_dtype(
+                            layer,
+                            device=self._device,
+                            torch_dtype=self._torch_dtype,
+                        )
+                        if moved_layer is not layer and isinstance(proj_layers, list):
+                            proj_layers[idx] = moved_layer
+                except TypeError:
+                    pass
+
+        attn_procs = getattr(unet, "attn_processors", None)
+        if isinstance(attn_procs, Mapping):
+            moved_by_id: dict[int, Any] = {}
+            updated_procs: dict[str, Any] = {}
+            any_replaced = False
+            for name, proc in attn_procs.items():
+                pid = id(proc)
+                if pid not in moved_by_id:
+                    moved_proc = _move_module_to_device_dtype(
+                        proc,
+                        device=self._device,
+                        torch_dtype=self._torch_dtype,
+                    )
+                    moved_by_id[pid] = moved_proc
+                    if moved_proc is not proc:
+                        any_replaced = True
+                updated_procs[name] = moved_by_id[pid]
+            if (
+                any_replaced
+                and hasattr(unet, "set_attn_processor")
+                and callable(unet.set_attn_processor)
+            ):
+                unet.set_attn_processor(updated_procs)
+
+    def _align_ip_adapter_kwargs(self, ip_kw: dict[str, Any]) -> dict[str, Any]:
+        """Ensure pre-encoded `ip_adapter_image_embeds` tensors match `(self._device, self._torch_dtype)`."""
+        if not ip_kw or "ip_adapter_image_embeds" not in ip_kw:
+            return ip_kw
+        embeds = ip_kw["ip_adapter_image_embeds"]
+        if embeds is None:
+            return ip_kw
+        aligned = dict(ip_kw)
+        if isinstance(embeds, list):
+            aligned["ip_adapter_image_embeds"] = [
+                _move_module_to_device_dtype(
+                    item,
+                    device=self._device,
+                    torch_dtype=self._torch_dtype,
+                )
+                for item in embeds
+            ]
+        elif isinstance(embeds, tuple):
+            aligned["ip_adapter_image_embeds"] = tuple(
+                _move_module_to_device_dtype(
+                    item,
+                    device=self._device,
+                    torch_dtype=self._torch_dtype,
+                )
+                for item in embeds
+            )
+        else:
+            aligned["ip_adapter_image_embeds"] = _move_module_to_device_dtype(
+                embeds,
+                device=self._device,
+                torch_dtype=self._torch_dtype,
+            )
+        return aligned
 
     @staticmethod
     def _pipe_accepts_kwarg(pipe: Any, name: str) -> bool:
@@ -905,7 +1182,10 @@ class DiffusersSceneCohesionBackend:
         padded_rgb, pad_w, pad_h = pad_rgb_to_multiple(rgb_in, base_image.width, base_image.height, 8)
         pil_in = pil_mod.frombytes("RGB", (pad_w, pad_h), padded_rgb)
 
-        supports_ip = self._pipe_accepts_kwarg(pipe, "ip_adapter_image")
+        supports_ip = (
+            self._pipe_accepts_kwarg(pipe, "ip_adapter_image")
+            or self._pipe_accepts_kwarg(pipe, "ip_adapter_image_embeds")
+        )
         guard = (
             prepare_material_reference_isolation_guard(
                 pipe if supports_ip else None,
@@ -915,13 +1195,20 @@ class DiffusersSceneCohesionBackend:
                 method="instantstyle",
                 pil_image_module=pil_mod,
                 background_rgb=bg_rgb,
-                device="cuda",
+                device=self._device,
                 torch_dtype=self._torch_dtype,
                 local_files_only=self._local_files_only,
+                resident_manager=self._ip_adapter_mgr,
+                do_cfg=(guidance_scale > 1.0),
+                num_images_per_prompt=1,
+                dtype_key=self._dtype,
+                torch_module=torch_mod,
             )
             if global_reference is not None
             else None
         )
+        if guard is None and self._ip_adapter_mgr is not None and self._ip_adapter_mgr.is_attached:
+            self._ip_adapter_mgr.detach(pipe)
 
         torch_mod.cuda.synchronize(0)
         torch_mod.cuda.reset_peak_memory_stats(0)
@@ -935,7 +1222,7 @@ class DiffusersSceneCohesionBackend:
 
         def _invoke_one(prompt_text: str, neg_text: str, ip_kw: dict[str, Any]) -> bytes:
             nonlocal total_gpu_ms, total_steps
-            gen = torch_mod.Generator(device="cuda").manual_seed(seed)
+            gen = torch_mod.Generator(device=self._device).manual_seed(seed)
             call_kw: dict[str, Any] = {
                 "prompt": prompt_text,
                 "image": pil_in,
@@ -969,25 +1256,47 @@ class DiffusersSceneCohesionBackend:
                 warning=None,
             )
             ip_was_loaded = False
-            with guard.isolate(resolved_ref) as ctx:
-                if guard._pipe is not None:
-                    pipe = guard._pipe
-                    self._pipe = pipe
-                ip_kw = ctx.call_kwargs()
-                ip_active = bool(ctx.active)
-                if ctx.ip_adapter_loaded:
-                    self._ip_adapter_used = True
-                    ip_was_loaded = True
-                for oid, obj_cond in plan.objects.items():
-                    m = masks.get(oid)
-                    if not m:
-                        continue
-                    reg_rgb = _invoke_one(
-                        obj_cond.compiled_prompt,
-                        obj_cond.compiled_negative_prompt,
-                        ip_kw,
+            try:
+                if (
+                    supports_ip
+                    and self._ip_adapter_mgr is not None
+                    and not self._ip_adapter_mgr.is_loaded
+                ):
+                    resident_supported, _ = self._ip_adapter_mgr.ensure_loaded(
+                        pipe,
+                        ip_adapter_repo=self._ip_adapter_repo,
+                        ip_adapter_subfolder=self._ip_adapter_subfolder,
+                        ip_adapter_weight=self._ip_adapter_weight,
+                        device=self._device,
+                        torch_dtype=self._torch_dtype,
+                        local_files_only=self._local_files_only,
                     )
-                    regional_passes.append((m, reg_rgb))
+                    if resident_supported:
+                        self._align_ip_adapter_components(pipe)
+
+                with guard.isolate(resolved_ref) as ctx:
+                    if guard._pipe is not None:
+                        pipe = guard._pipe
+                        self._pipe = pipe
+                    if ctx.ip_adapter_loaded:
+                        self._align_ip_adapter_components(pipe)
+                        self._ip_adapter_used = True
+                        ip_was_loaded = True
+                    ip_kw = self._align_ip_adapter_kwargs(ctx.call_kwargs())
+                    ip_active = bool(ctx.active)
+                    for oid, obj_cond in plan.objects.items():
+                        m = masks.get(oid)
+                        if not m:
+                            continue
+                        reg_rgb = _invoke_one(
+                            obj_cond.compiled_prompt,
+                            obj_cond.compiled_negative_prompt,
+                            ip_kw,
+                        )
+                        regional_passes.append((m, reg_rgb))
+            finally:
+                if self._ip_adapter_mgr is not None and self._ip_adapter_mgr.is_attached:
+                    self._ip_adapter_mgr.detach(pipe)
             cleaned_up = bool(ctx.cleaned_up) and (not ip_was_loaded or guard.cleanup_count >= 1)
             self._ip_adapter_cleanup_ok = self._ip_adapter_cleanup_ok and cleaned_up
         else:
