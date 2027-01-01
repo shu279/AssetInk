@@ -1282,7 +1282,7 @@ class TestMultiBackgroundFringePngAndParity(unittest.TestCase):
         _, gen_g, glass_mask, _, _, _ = _build_tinted_glass_canvas()
         w, h = orig_l.width, orig_l.height
 
-        # Split canvas: top metal, middle-left bright-hole lace, bottom-left shaded-pink lace, right tinted glass
+        # Split canvas: top metal, middle-left bright-hole lace, bottom-left shaded-pink + pastel AO lace, right tinted glass
         comb_orig = bytearray(w * h * 4)
         comb_gen = bytearray(w * h * 4)
         m_lace = bytearray(w * h)
@@ -1297,14 +1297,30 @@ class TestMultiBackgroundFringePngAndParity(unittest.TestCase):
                     m_metal[idx] = 255
                     comb_orig[off : off + 4] = b"\xb0\xb8\xc1\xff"
                     comb_gen[off : off + 4] = b"\xb0\xb8\xc1\xff"
-                elif x < 32 and y < 36:
+                elif x < 32 and y < 28:
                     m_lace[idx] = lace_mask[idx]
                     comb_orig[off : off + 4] = orig_l.pixels[off : off + 4]
                     comb_gen[off : off + 4] = gen_l.pixels[off : off + 4]
-                elif x < 32:
+                elif x < 32 and y < 46:
                     m_shaded[idx] = shaded_mask[idx]
                     comb_orig[off : off + 4] = orig_s.pixels[off : off + 4]
                     comb_gen[off : off + 4] = gen_s.pixels[off : off + 4]
+                elif x < 32:
+                    # Pastel pink lace with tinted AO cavities + deep cavity center speck
+                    m_shaded[idx] = shaded_mask[idx]
+                    comb_orig[off : off + 4] = b"\xff\xd4\xd4\xff"
+                    if shaded_mask[idx] > 0:
+                        lx = (x - 6) % 12
+                        ly = (y - 46) % 12
+                        d = math.hypot(lx - 5.5, ly - 5.5)
+                        if d <= 0.8:
+                            comb_gen[off : off + 4] = bytes((118, 48, 52, 255))
+                        elif d <= 2.2:
+                            comb_gen[off : off + 4] = bytes((224, 178, 188, 255))
+                        elif d <= 3.1:
+                            comb_gen[off : off + 4] = bytes((238, 204, 210, 255))
+                        else:
+                            comb_gen[off : off + 4] = bytes((250, 229, 232, 255))
                 else:
                     m_glass[idx] = glass_mask[idx]
                     comb_orig[off : off + 4] = gen_g.pixels[off : off + 4]

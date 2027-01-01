@@ -12,12 +12,14 @@ opaque materials, white highlights, lasso boundaries, and `"preserve"` mode:
 - `apply_interior_material_translucency(...)`:
   * `"preserve"`: leaves material alpha bit-for-bit identical to input.
   * `"lace_mesh"`: punches clean openwork holes where uniform backdrop-matching
-    openings OR adaptive local-contrast / low-chroma recessed inter-thread pores
-    appear inside the lace mask, protects white/colored lace threads, dark
-    embroidered floral motifs, and 1-pixel bright highlights via directional
-    enclosure + luminance/saturation-drop guards, anti-aliases hole rims via
-    color-line projection, and decontaminates straight-alpha RGB toward the
-    surrounding lace thread color (zero dark rim halo / color fringe).
+    openings, low-chroma recessed inter-thread pores, OR same-hue pastel tinted
+    ambient-occlusion cavities appear inside the lace mask, protects white/colored
+    lace threads, vivid/cross-hue embroidered floral motifs, multiplicative cloth
+    folds, and 1-pixel bright highlights via directional enclosure + luminance/
+    saturation/chromaticity-alignment guards, fills trapped dark pore-center
+    specks, anti-aliases hole rims via color-line projection, and decontaminates
+    straight-alpha RGB toward the surrounding lace thread color (zero dark rim
+    halo / color fringe).
   * `"tinted_glass"`: preserves crisp specular highlights and dark rims while
     applying smooth Beer-Lambert-guided semi-transparent interior alpha and
     clip-free straight-alpha background decontamination.
@@ -412,7 +414,22 @@ _LACE_PORE_NEUTRAL_MAX_SAT = 0.075
 _LACE_PORE_OPEN_STRENGTH = 0.88
 _LACE_PORE_RIM_MIN_V_SQ = 100.0
 _LACE_PORE_RIM_MIN_T = 0.05
-_LACE_PORE_RIM_MAX_T = 0.92
+_LACE_PORE_RIM_MAX_T = 0.75
+# Adaptive tinted ambient-occlusion cavity detection inside bright/pastel openwork lace (Issue #77)
+_LACE_AO_MIN_REF_Y = 204.0
+_LACE_AO_MAX_REF_SAT = 0.18
+_LACE_AO_MAX_REF_CHROMA = 44.0
+_LACE_AO_MAX_CHROMA = 76
+_LACE_AO_MAX_SAT = 0.38
+_LACE_AO_DEEP_Y_MAX = 135.0
+_LACE_AO_DEEP_MIN_DELTA_Y = 65.0
+_LACE_AO_DEEP_MAX_CHROMA = 105
+_LACE_AO_MIN_DELTA_Y = 15.5
+_LACE_AO_MIN_SAT_RATIO = 1.22
+_LACE_AO_MIN_CHROMA_GAIN = 4.0
+_LACE_AO_DEEP_SKIP_CGAIN_DELTA_Y = 38.0
+_LACE_AO_MIN_HUE_COS_SQ = 0.35 * 0.35
+_LACE_AO_OPEN_STRENGTH = 0.62
 # Chromatic-enclosed near-backdrop neutral openings inside colored lace
 _LACE_OFFWHITE_MAX_D = 30.0
 _LACE_OFFWHITE_MAX_D_CHR = 8.0
@@ -887,7 +904,7 @@ def _apply_lace_mesh_stdlib(
                         out_b[gidx] = (pb * wo + nb * wn + half) // wt
                         out_a[gidx] = a_blend
 
-    # Pass 2: adaptive local-contrast / low-chroma recessed inter-thread pores
+    # Pass 2: adaptive local-contrast recessed inter-thread pores (desaturated/neutral & pastel tinted-AO cavities)
     valid_ref = [0] * roi_n
     valid_cnt = 0
     min_y_int = 255000
@@ -909,12 +926,19 @@ def _apply_lace_mesh_stdlib(
     vr_y = [roi_y_int[i] if valid_ref[i] else 0 for i in range(roi_n)]
     vr_c = [roi_c_int[i] if valid_ref[i] else 0 for i in range(roi_n)]
     vr_m = [roi_m_int[i] if valid_ref[i] else 0 for i in range(roi_n)]
+    vr_r = [roi_r[i] if valid_ref[i] else 0 for i in range(roi_n)]
+    vr_g = [roi_g[i] if valid_ref[i] else 0 for i in range(roi_n)]
+    vr_b = [roi_b[i] if valid_ref[i] else 0 for i in range(roi_n)]
     p_cnt = _build_prefix_2d_stdlib(valid_ref, rh, rw)
     p_y = _build_prefix_2d_stdlib(vr_y, rh, rw)
     p_c = _build_prefix_2d_stdlib(vr_c, rh, rw)
     p_m = _build_prefix_2d_stdlib(vr_m, rh, rw)
+    p_r = _build_prefix_2d_stdlib(vr_r, rh, rw)
+    p_g = _build_prefix_2d_stdlib(vr_g, rh, rw)
+    p_b = _build_prefix_2d_stdlib(vr_b, rh, rw)
 
     pore_cand = bytearray(roi_n)
+    pore_is_ao = bytearray(roi_n)
     pore_str = [0.0] * roi_n
 
     for ly in range(rh):
@@ -923,21 +947,23 @@ def _apply_lace_mesh_stdlib(
             lidx = l_row + lx
             if not valid_ref[lidx]:
                 continue
-            c_px_i = roi_c_int[lidx]
-            if c_px_i > _LACE_PORE_MAX_CHROMA:
-                continue
-            s_px = roi_s[lidx]
-            if s_px > _LACE_PORE_MAX_SAT:
-                continue
             y_px_i = roi_y_int[lidx]
             if (max_y_int - y_px_i) < min_delta_y_int:
                 continue
+            c_px_i = roi_c_int[lidx]
+            s_px = roi_s[lidx]
             y_px = float(y_px_i) / 1000.0
+            is_deep_cand = (y_px <= _LACE_AO_DEEP_Y_MAX) and (c_px_i <= _LACE_AO_DEEP_MAX_CHROMA)
+            if not is_deep_cand and (c_px_i > _LACE_AO_MAX_CHROMA or s_px > _LACE_AO_MAX_SAT):
+                continue
             c_px = float(c_px_i)
 
             y_sum_b = 0.0
             c_sum_b = 0.0
             s_sum_b = 0.0
+            r_sum_b = 0.0
+            g_sum_b = 0.0
+            b_sum_b = 0.0
             b_cnt = 0
             has_v = False
             has_h = False
@@ -946,6 +972,9 @@ def _apply_lace_mesh_stdlib(
                 best_y = -1.0
                 best_c = 0.0
                 best_s = 0.0
+                best_r = 0.0
+                best_g = 0.0
+                best_b = 0.0
                 for r_in, r_out in _LACE_PORE_RAY_SCALES:
                     if d_idx == 0:
                         q_y0 = 0 if ly < r_out else ly - r_out
@@ -973,14 +1002,23 @@ def _apply_lace_mesh_stdlib(
                     if yd > best_y:
                         cs = _rect_sum_stdlib(p_c, w1, q_y0, q_x0, q_y1, q_x1)
                         ms = _rect_sum_stdlib(p_m, w1, q_y0, q_x0, q_y1, q_x1)
+                        rs = _rect_sum_stdlib(p_r, w1, q_y0, q_x0, q_y1, q_x1)
+                        gs = _rect_sum_stdlib(p_g, w1, q_y0, q_x0, q_y1, q_x1)
+                        bs = _rect_sum_stdlib(p_b, w1, q_y0, q_x0, q_y1, q_x1)
                         best_y = yd
                         best_c = float(cs) / float(cnt)
                         best_s = (float(cs) / float(ms)) if ms > 0 else 0.0
+                        best_r = float(rs) / float(cnt)
+                        best_g = float(gs) / float(cnt)
+                        best_b = float(bs) / float(cnt)
 
                 if best_y >= 0.0 and (best_y - y_px) >= _LACE_PORE_DIR_MIN_DELTA_Y:
                     y_sum_b += best_y
                     c_sum_b += best_c
                     s_sum_b += best_s
+                    r_sum_b += best_r
+                    g_sum_b += best_g
+                    b_sum_b += best_b
                     b_cnt += 1
                     if d_idx < 2:
                         has_v = True
@@ -1000,33 +1038,91 @@ def _apply_lace_mesh_stdlib(
             if delta_y < _LACE_PORE_MIN_DELTA_Y:
                 continue
 
-            if s_ref >= _LACE_PORE_CHROMATIC_MIN_REF_SAT and c_ref >= _LACE_PORE_CHROMATIC_MIN_REF_CHROMA:
-                sat_ratio = s_px / s_ref
-                c_ratio = c_px / c_ref
-                if (
-                    sat_ratio > _LACE_PORE_MAX_SAT_RATIO
-                    or c_ratio > _LACE_PORE_MAX_CHROMA_RATIO
-                    or (c_ref - c_px) < _LACE_PORE_MIN_CHROMA_DROP
-                ):
-                    continue
-                s_lum = _smoothstep(12.0, 28.0, delta_y)
-                s_sat = _smoothstep(_LACE_PORE_MAX_SAT_RATIO, 0.42, sat_ratio)
-                strength = s_lum * (0.45 + 0.55 * s_sat)
-            else:
-                if (
-                    c_px_i > _LACE_PORE_NEUTRAL_MAX_CHROMA
-                    or s_px > _LACE_PORE_NEUTRAL_MAX_SAT
-                    or c_px > c_ref + 3.0
-                    or delta_y < _LACE_PORE_NEUTRAL_MIN_DELTA_Y
-                ):
-                    continue
-                s_lum = _smoothstep(20.0, 44.0, delta_y)
-                s_sat = 1.0 - _smoothstep(0.035, _LACE_PORE_NEUTRAL_MAX_SAT, s_px)
-                strength = s_lum * (0.50 + 0.50 * s_sat)
+            strength = 0.0
+            branch_a_ok = False
+            if c_px_i <= _LACE_PORE_MAX_CHROMA and s_px <= _LACE_PORE_MAX_SAT:
+                if s_ref >= _LACE_PORE_CHROMATIC_MIN_REF_SAT and c_ref >= _LACE_PORE_CHROMATIC_MIN_REF_CHROMA:
+                    sat_ratio = s_px / s_ref
+                    c_ratio = c_px / c_ref
+                    if (
+                        sat_ratio <= _LACE_PORE_MAX_SAT_RATIO
+                        and c_ratio <= _LACE_PORE_MAX_CHROMA_RATIO
+                        and (c_ref - c_px) >= _LACE_PORE_MIN_CHROMA_DROP
+                    ):
+                        s_lum = _smoothstep(12.0, 28.0, delta_y)
+                        s_sat = _smoothstep(_LACE_PORE_MAX_SAT_RATIO, 0.42, sat_ratio)
+                        cand_str = s_lum * (0.45 + 0.55 * s_sat)
+                        if cand_str > 0.02:
+                            strength = cand_str
+                            branch_a_ok = True
+                else:
+                    if (
+                        c_px_i <= _LACE_PORE_NEUTRAL_MAX_CHROMA
+                        and s_px <= _LACE_PORE_NEUTRAL_MAX_SAT
+                        and c_px <= c_ref + 3.0
+                        and delta_y >= _LACE_PORE_NEUTRAL_MIN_DELTA_Y
+                    ):
+                        s_lum = _smoothstep(20.0, 44.0, delta_y)
+                        s_sat = 1.0 - _smoothstep(0.035, _LACE_PORE_NEUTRAL_MAX_SAT, s_px)
+                        cand_str = s_lum * (0.50 + 0.50 * s_sat)
+                        if cand_str > 0.02:
+                            strength = cand_str
+                            branch_a_ok = True
 
-            if strength > 0.02:
+            if branch_a_ok:
                 pore_cand[lidx] = 1
                 pore_str[lidx] = strength
+                continue
+
+            # Branch B: bright/pastel raised lace threads enclosing same-hue tinted ambient-occlusion cavities
+            if (
+                y_ref >= _LACE_AO_MIN_REF_Y
+                and s_ref > 0.0
+                and s_ref <= _LACE_AO_MAX_REF_SAT
+                and c_ref > 0.0
+                and c_ref <= _LACE_AO_MAX_REF_CHROMA
+                and delta_y >= _LACE_AO_MIN_DELTA_Y
+            ):
+                norm_cavity = (c_px_i <= _LACE_AO_MAX_CHROMA) and (s_px <= _LACE_AO_MAX_SAT)
+                deep_cavity = (
+                    (y_px <= _LACE_AO_DEEP_Y_MAX)
+                    and (delta_y >= _LACE_AO_DEEP_MIN_DELTA_Y)
+                    and (c_px_i <= _LACE_AO_DEEP_MAX_CHROMA)
+                )
+                sat_ratio = s_px / s_ref
+                if (
+                    (norm_cavity or deep_cavity)
+                    and sat_ratio >= _LACE_AO_MIN_SAT_RATIO
+                    and (
+                        delta_y >= _LACE_AO_DEEP_SKIP_CGAIN_DELTA_Y
+                        or (c_px - c_ref) >= _LACE_AO_MIN_CHROMA_GAIN
+                    )
+                ):
+                    r_ref = r_sum_b / nb
+                    g_ref = g_sum_b / nb
+                    b_ref = b_sum_b / nb
+                    vrx = r_ref - y_ref
+                    vry = g_ref - y_ref
+                    vrz = b_ref - y_ref
+                    vpx = float(roi_r[lidx]) - y_px
+                    vpy = float(roi_g[lidx]) - y_px
+                    vpz = float(roi_b[lidx]) - y_px
+                    nr_sq = vrx * vrx + vry * vry + vrz * vrz
+                    np_sq = vpx * vpx + vpy * vpy + vpz * vpz
+                    dot_h = vrx * vpx + vry * vpy + vrz * vpz
+                    hue_ok = (
+                        nr_sq < 16.0
+                        or np_sq < 16.0
+                        or (dot_h > 0.0 and (dot_h * dot_h) >= (_LACE_AO_MIN_HUE_COS_SQ * nr_sq * np_sq))
+                    )
+                    if hue_ok:
+                        s_lum = _smoothstep(14.5, 23.0, delta_y)
+                        s_boost = _smoothstep(_LACE_AO_MIN_SAT_RATIO, 1.55, sat_ratio)
+                        ao_str = s_lum * (0.55 + 0.45 * s_boost)
+                        if ao_str > 0.02:
+                            pore_cand[lidx] = 1
+                            pore_is_ao[lidx] = 1
+                            pore_str[lidx] = ao_str
 
     if b"\x01" not in pore_cand:
         return bytes(out_r), bytes(out_g), bytes(out_b), bytes(out_a)
@@ -1054,13 +1150,45 @@ def _apply_lace_mesh_stdlib(
             if n8 >= 3:
                 pore_core[lidx] = 1
                 st = pore_str[lidx]
-                if st >= _LACE_PORE_OPEN_STRENGTH:
+                open_thresh = _LACE_AO_OPEN_STRENGTH if pore_is_ao[lidx] else _LACE_PORE_OPEN_STRENGTH
+                if st >= open_thresh:
                     core_a_target[lidx] = 0
                 else:
                     core_a_target[lidx] = max(1, min(254, _round_u8_float((1.0 - st) * 255.0)))
 
     if b"\x01" not in pore_core:
         return bytes(out_r), bytes(out_g), bytes(out_b), bytes(out_a)
+
+    # 1-pass interior cavity fill: dark specks completely trapped inside carved pores (>=5 of 8 neighbors
+    # in pore_core and strictly at or darker than neighboring pore luminance; never touches bright threads)
+    fill_add = bytearray(roi_n)
+    for ly in range(rh):
+        l_row = ly * rw
+        for lx in range(rw):
+            lidx = l_row + lx
+            if not valid_ref[lidx] or pore_core[lidx]:
+                continue
+            nb_cnt = 0
+            nb_y_sum = 0
+            for dy in (-1, 0, 1):
+                ny = ly + dy
+                if 0 <= ny < rh:
+                    n_row = ny * rw
+                    for dx in (-1, 0, 1):
+                        if dx == 0 and dy == 0:
+                            continue
+                        nx = lx + dx
+                        if 0 <= nx < rw:
+                            nidx = n_row + nx
+                            if pore_core[nidx]:
+                                nb_cnt += 1
+                                nb_y_sum += roi_y_int[nidx]
+            if nb_cnt >= 5 and (roi_y_int[lidx] * nb_cnt) <= nb_y_sum:
+                fill_add[lidx] = 1
+    for i in range(roi_n):
+        if fill_add[i]:
+            pore_core[i] = 1
+            core_a_target[i] = 0
 
     # 1px transition rim around shaded pore cores
     pore_rim = bytearray(roi_n)
@@ -1225,7 +1353,11 @@ def _apply_lace_mesh_stdlib(
                 fmax = fr if fr >= fg and fr >= fb else (fg if fg >= fb else fb)
                 fmin = fr if fr <= fg and fr <= fb else (fg if fg <= fb else fb)
                 c_f = fmax - fmin
-                if roi_c_int[lidx] > c_f + 6:
+                smax = sr if sr >= sg and sr >= sb else (sg if sg >= sb else sb)
+                smin = sr if sr <= sg and sr <= sb else (sg if sg <= sb else sb)
+                c_s = smax - smin
+                c_guard = (c_f if c_f >= c_s else c_s) + 6
+                if roi_c_int[lidx] > c_guard:
                     continue
 
                 vx = float(fr - sr)
@@ -1670,7 +1802,7 @@ def _apply_lace_mesh_numpy(
                         ob_roi[ly_i, lx_i] = (pb * wo + nb * wn + half) // wt
                         oa_roi[ly_i, lx_i] = a_blend
 
-    # Pass 2: adaptive local-contrast / low-chroma recessed inter-thread pores
+    # Pass 2: adaptive local-contrast recessed inter-thread pores (desaturated/neutral & pastel tinted-AO cavities)
     valid_ref = in_lace & (~hole_core) & (~rim_mask)
     valid_cnt = int(_NP.count_nonzero(valid_ref))
     min_delta_y_int = int(_LACE_PORE_MIN_DELTA_Y * 1000.0)
@@ -1687,6 +1819,9 @@ def _apply_lace_mesh_numpy(
     p_y = _build_prefix_2d_numpy(_NP.where(valid_ref, y_int, 0))
     p_c = _build_prefix_2d_numpy(_NP.where(valid_ref, c_int, 0))
     p_m = _build_prefix_2d_numpy(_NP.where(valid_ref, m_int, 0))
+    p_r = _build_prefix_2d_numpy(_NP.where(valid_ref, r_i64, 0))
+    p_g = _build_prefix_2d_numpy(_NP.where(valid_ref, g_i64, 0))
+    p_b = _build_prefix_2d_numpy(_NP.where(valid_ref, b_i64, 0))
 
     y_px = y_int.astype(_NP.float64) / 1000.0
     c_px_f = c_int.astype(_NP.float64)
@@ -1694,6 +1829,9 @@ def _apply_lace_mesh_numpy(
     y_sum_b = _NP.zeros((rh, rw), dtype=_NP.float64)
     c_sum_b = _NP.zeros((rh, rw), dtype=_NP.float64)
     s_sum_b = _NP.zeros((rh, rw), dtype=_NP.float64)
+    r_sum_b = _NP.zeros((rh, rw), dtype=_NP.float64)
+    g_sum_b = _NP.zeros((rh, rw), dtype=_NP.float64)
+    b_sum_b = _NP.zeros((rh, rw), dtype=_NP.float64)
     b_cnt = _NP.zeros((rh, rw), dtype=_NP.int32)
     has_v = _NP.zeros((rh, rw), dtype=_NP.bool_)
     has_h = _NP.zeros((rh, rw), dtype=_NP.bool_)
@@ -1702,6 +1840,9 @@ def _apply_lace_mesh_numpy(
         best_y = _NP.full((rh, rw), -1.0, dtype=_NP.float64)
         best_c = _NP.zeros((rh, rw), dtype=_NP.float64)
         best_s = _NP.zeros((rh, rw), dtype=_NP.float64)
+        best_r = _NP.zeros((rh, rw), dtype=_NP.float64)
+        best_g = _NP.zeros((rh, rw), dtype=_NP.float64)
+        best_b = _NP.zeros((rh, rw), dtype=_NP.float64)
         for r_in, r_out in _LACE_PORE_RAY_SCALES:
             if d_idx == 0:
                 q_y0 = _NP.maximum(0, ys - r_out)
@@ -1727,27 +1868,37 @@ def _apply_lace_mesh_numpy(
             better = ok & (yd > best_y)
             cs = _rect_sum_numpy(p_c, q_y0, q_x0, q_y1, q_x1)
             ms = _rect_sum_numpy(p_m, q_y0, q_x0, q_y1, q_x1)
+            rs = _rect_sum_numpy(p_r, q_y0, q_x0, q_y1, q_x1)
+            gs = _rect_sum_numpy(p_g, q_y0, q_x0, q_y1, q_x1)
+            bs = _rect_sum_numpy(p_b, q_y0, q_x0, q_y1, q_x1)
             cd = cs.astype(_NP.float64) / safe_cnt
             safe_ms = _NP.where(ms > 0, ms, 1).astype(_NP.float64)
             sd = _NP.where(ms > 0, cs.astype(_NP.float64) / safe_ms, 0.0)
+            rd = rs.astype(_NP.float64) / safe_cnt
+            gd = gs.astype(_NP.float64) / safe_cnt
+            bd = bs.astype(_NP.float64) / safe_cnt
             best_y = _NP.where(better, yd, best_y)
             best_c = _NP.where(better, cd, best_c)
             best_s = _NP.where(better, sd, best_s)
+            best_r = _NP.where(better, rd, best_r)
+            best_g = _NP.where(better, gd, best_g)
+            best_b = _NP.where(better, bd, best_b)
 
         bright = (best_y >= 0.0) & ((best_y - y_px) >= _LACE_PORE_DIR_MIN_DELTA_Y)
         y_sum_b = _NP.where(bright, y_sum_b + best_y, y_sum_b)
         c_sum_b = _NP.where(bright, c_sum_b + best_c, c_sum_b)
         s_sum_b = _NP.where(bright, s_sum_b + best_s, s_sum_b)
+        r_sum_b = _NP.where(bright, r_sum_b + best_r, r_sum_b)
+        g_sum_b = _NP.where(bright, g_sum_b + best_g, g_sum_b)
+        b_sum_b = _NP.where(bright, b_sum_b + best_b, b_sum_b)
         b_cnt = b_cnt + bright.astype(_NP.int32)
         if d_idx < 2:
             has_v = has_v | bright
         else:
             has_h = has_h | bright
 
-    eligible = (
+    eligible_base = (
         valid_ref
-        & (c_int <= _LACE_PORE_MAX_CHROMA)
-        & (s_roi <= _LACE_PORE_MAX_SAT)
         & ((max_y_int - y_int) >= min_delta_y_int)
         & (b_cnt >= 3)
         & has_v
@@ -1757,9 +1908,17 @@ def _apply_lace_mesh_numpy(
     y_ref = y_sum_b / safe_nb
     c_ref = c_sum_b / safe_nb
     s_ref = s_sum_b / safe_nb
+    r_ref = r_sum_b / safe_nb
+    g_ref = g_sum_b / safe_nb
+    b_ref = b_sum_b / safe_nb
     delta_y = y_ref - y_px
 
-    base_ok = eligible & (y_ref >= _LACE_PORE_MIN_REF_Y) & (delta_y >= _LACE_PORE_MIN_DELTA_Y)
+    base_ok = (
+        eligible_base
+        & (y_ref >= _LACE_PORE_MIN_REF_Y)
+        & (delta_y >= _LACE_PORE_MIN_DELTA_Y)
+    )
+    base_a_ok = base_ok & (c_int <= _LACE_PORE_MAX_CHROMA) & (s_roi <= _LACE_PORE_MAX_SAT)
     is_chrom = (s_ref >= _LACE_PORE_CHROMATIC_MIN_REF_SAT) & (c_ref >= _LACE_PORE_CHROMATIC_MIN_REF_CHROMA)
 
     safe_s_ref = _NP.where(s_ref > 0.0, s_ref, 1.0)
@@ -1768,7 +1927,7 @@ def _apply_lace_mesh_numpy(
     c_ratio = c_px_f / safe_c_ref
 
     chrom_ok = (
-        base_ok
+        base_a_ok
         & is_chrom
         & (sat_ratio <= _LACE_PORE_MAX_SAT_RATIO)
         & (c_ratio <= _LACE_PORE_MAX_CHROMA_RATIO)
@@ -1777,9 +1936,10 @@ def _apply_lace_mesh_numpy(
     chrom_str = _smoothstep_numpy(12.0, 28.0, delta_y) * (
         0.45 + 0.55 * _smoothstep_numpy(_LACE_PORE_MAX_SAT_RATIO, 0.42, sat_ratio)
     )
+    chrom_cand = chrom_ok & (chrom_str > 0.02)
 
     neut_ok = (
-        base_ok
+        base_a_ok
         & (~is_chrom)
         & (c_int <= _LACE_PORE_NEUTRAL_MAX_CHROMA)
         & (s_roi <= _LACE_PORE_NEUTRAL_MAX_SAT)
@@ -1789,9 +1949,51 @@ def _apply_lace_mesh_numpy(
     neut_str = _smoothstep_numpy(20.0, 44.0, delta_y) * (
         0.50 + 0.50 * (1.0 - _smoothstep_numpy(0.035, _LACE_PORE_NEUTRAL_MAX_SAT, s_roi))
     )
+    neut_cand = neut_ok & (neut_str > 0.02)
+    branch_a_ok = chrom_cand | neut_cand
 
-    pore_str = _NP.where(chrom_ok, chrom_str, _NP.where(neut_ok, neut_str, 0.0))
-    pore_cand = (chrom_ok | neut_ok) & (pore_str > 0.02)
+    # Branch B: bright/pastel raised lace threads enclosing same-hue tinted ambient-occlusion cavities
+    norm_cavity = (c_int <= _LACE_AO_MAX_CHROMA) & (s_roi <= _LACE_AO_MAX_SAT)
+    deep_cavity = (
+        (y_px <= _LACE_AO_DEEP_Y_MAX)
+        & (delta_y >= _LACE_AO_DEEP_MIN_DELTA_Y)
+        & (c_int <= _LACE_AO_DEEP_MAX_CHROMA)
+    )
+    vrx = r_ref - y_ref
+    vry = g_ref - y_ref
+    vrz = b_ref - y_ref
+    vpx = r_roi - y_px
+    vpy = g_roi - y_px
+    vpz = b_roi - y_px
+    nr_sq = vrx * vrx + vry * vry + vrz * vrz
+    np_sq = vpx * vpx + vpy * vpy + vpz * vpz
+    dot_h = vrx * vpx + vry * vpy + vrz * vpz
+    hue_ok = (
+        (nr_sq < 16.0)
+        | (np_sq < 16.0)
+        | ((dot_h > 0.0) & ((dot_h * dot_h) >= (_LACE_AO_MIN_HUE_COS_SQ * nr_sq * np_sq)))
+    )
+    ao_ok = (
+        base_ok
+        & (~branch_a_ok)
+        & (y_ref >= _LACE_AO_MIN_REF_Y)
+        & (s_ref > 0.0)
+        & (s_ref <= _LACE_AO_MAX_REF_SAT)
+        & (c_ref > 0.0)
+        & (c_ref <= _LACE_AO_MAX_REF_CHROMA)
+        & (delta_y >= _LACE_AO_MIN_DELTA_Y)
+        & (norm_cavity | deep_cavity)
+        & (sat_ratio >= _LACE_AO_MIN_SAT_RATIO)
+        & ((delta_y >= _LACE_AO_DEEP_SKIP_CGAIN_DELTA_Y) | ((c_px_f - c_ref) >= _LACE_AO_MIN_CHROMA_GAIN))
+        & hue_ok
+    )
+    ao_str = _smoothstep_numpy(14.5, 23.0, delta_y) * (
+        0.55 + 0.45 * _smoothstep_numpy(_LACE_AO_MIN_SAT_RATIO, 1.55, sat_ratio)
+    )
+    ao_cand = ao_ok & (ao_str > 0.02)
+
+    pore_str = _NP.where(chrom_cand, chrom_str, _NP.where(neut_cand, neut_str, _NP.where(ao_cand, ao_str, 0.0)))
+    pore_cand = branch_a_ok | ao_cand
     if not bool(pore_cand.any()):
         return out_r.tobytes(), out_g.tobytes(), out_b.tobytes(), out_a.tobytes()
 
@@ -1810,12 +2012,42 @@ def _apply_lace_mesh_numpy(
     if not bool(pore_core.any()):
         return out_r.tobytes(), out_g.tobytes(), out_b.tobytes(), out_a.tobytes()
 
+    open_thresh = _NP.where(ao_cand, _LACE_AO_OPEN_STRENGTH, _LACE_PORE_OPEN_STRENGTH)
     semi_a = _NP.clip(_NP.floor((1.0 - pore_str) * 255.0 + 0.5), 1.0, 254.0).astype(_NP.int64)
     core_a_target = _NP.where(
         pore_core,
-        _NP.where(pore_str >= _LACE_PORE_OPEN_STRENGTH, 0, semi_a),
+        _NP.where(pore_str >= open_thresh, 0, semi_a),
         255,
     )
+
+    # 1-pass interior cavity fill: dark specks completely trapped inside carved pores
+    pcore_i64 = pore_core.astype(_NP.int64)
+    pcore_y = _NP.where(pore_core, y_int, 0)
+    pc_i_pad = _NP.pad(pcore_i64, ((1, 1), (1, 1)), mode="constant", constant_values=0)
+    pc_y_pad = _NP.pad(pcore_y, ((1, 1), (1, 1)), mode="constant", constant_values=0)
+    fill_nb_cnt = (
+        pc_i_pad[0:rh, 0:rw]
+        + pc_i_pad[0:rh, 1 : rw + 1]
+        + pc_i_pad[0:rh, 2 : rw + 2]
+        + pc_i_pad[1 : rh + 1, 0:rw]
+        + pc_i_pad[1 : rh + 1, 2 : rw + 2]
+        + pc_i_pad[2 : rh + 2, 0:rw]
+        + pc_i_pad[2 : rh + 2, 1 : rw + 1]
+        + pc_i_pad[2 : rh + 2, 2 : rw + 2]
+    )
+    fill_nb_y = (
+        pc_y_pad[0:rh, 0:rw]
+        + pc_y_pad[0:rh, 1 : rw + 1]
+        + pc_y_pad[0:rh, 2 : rw + 2]
+        + pc_y_pad[1 : rh + 1, 0:rw]
+        + pc_y_pad[1 : rh + 1, 2 : rw + 2]
+        + pc_y_pad[2 : rh + 2, 0:rw]
+        + pc_y_pad[2 : rh + 2, 1 : rw + 1]
+        + pc_y_pad[2 : rh + 2, 2 : rw + 2]
+    )
+    fill_add = valid_ref & (~pore_core) & (fill_nb_cnt >= 5) & ((y_int * fill_nb_cnt) <= fill_nb_y)
+    pore_core = pore_core | fill_add
+    core_a_target = _NP.where(fill_add, 0, core_a_target)
 
     pcore_pad = _NP.pad(pore_core, ((1, 1), (1, 1)), mode="constant", constant_values=False)
     pcore_dil = (
@@ -1954,6 +2186,10 @@ def _apply_lace_mesh_numpy(
         fmax = _NP.maximum(_NP.maximum(f_r, f_g), f_b)
         fmin = _NP.minimum(_NP.minimum(f_r, f_g), f_b)
         c_f = fmax - fmin
+        smax = _NP.maximum(_NP.maximum(sr, sg), sb)
+        smin = _NP.minimum(_NP.minimum(sr, sg), sb)
+        c_s = smax - smin
+        c_guard = _NP.maximum(c_f, c_s) + 6
 
         vx = (f_r - sr).astype(_NP.float64)
         vy = (f_g - sg).astype(_NP.float64)
@@ -1974,7 +2210,7 @@ def _apply_lace_mesh_numpy(
         rim_ok = (
             pore_rim
             & (pc_cnt > 0)
-            & (c_int <= (c_f + 6))
+            & (c_int <= c_guard)
             & (v_sq >= _LACE_PORE_RIM_MIN_V_SQ)
             & (t > _LACE_PORE_RIM_MIN_T)
             & (t < _LACE_PORE_RIM_MAX_T)
