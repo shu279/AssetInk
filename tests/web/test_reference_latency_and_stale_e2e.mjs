@@ -1721,12 +1721,11 @@ test('Live HTTP E2E: stale slow response (req-slow-ref) finishing AFTER newer st
 
     // --- Part A: True Out-Of-Order Concurrent Race (req-slow-ref held while req-newer-stroke completes & renders FIRST) ---
     stack.paintMaterialRect(layer.id, 'mat_wood', 6, 8, 28, 40);
-    const refRes = stack.paletteStore.setMaterialReference('mat_wood', {
+    stack.paletteStore.setReferenceImage({
       image_png_base64: REF_A_PNG,
-      mode: 'texture',
+      mode: 'style',
       weight: 0.9,
     });
-    assert.equal(refRes.ok, true);
 
     // Deterministic request IDs so the proxy holds `req-slow-ref` while `req-newer-stroke` flies through
     const idQueue = ['req-slow-ref', 'req-newer-stroke'];
@@ -1744,10 +1743,11 @@ test('Live HTTP E2E: stale slow response (req-slow-ref) finishing AFTER newer st
     const slowWire = await slowGate.arrived;
     assert.equal(slowWire.statusCode, 200);
     assert.equal(slowWire.response.applied_settings.reference_image_applied, true);
-    assert.equal(slowWire.response.applied_settings.per_material_reference_count, 1);
+    assert.equal(slowWire.response.applied_settings.global_reference_applied, true);
+    assert.equal(slowWire.response.applied_settings.per_material_reference_count, 0);
 
-    // While req-slow-ref is STILL in-flight, user draws Stroke #2 (rev 2) AND clears Reference A!
-    stack.paletteStore.clearMaterialReference('mat_wood');
+    // While req-slow-ref is STILL in-flight, user draws Stroke #2 (rev 2) AND clears Global Reference A!
+    stack.paletteStore.setReferenceImage(null);
     stack.paintMaterialRect(layer.id, 'mat_metal', 34, 8, 24, 40);
     assert.equal(layer.editRevision, 2);
 
@@ -1801,7 +1801,7 @@ test('Live HTTP E2E: stale slow response (req-slow-ref) finishing AFTER newer st
     assert.equal(slowTelemetry.outcome, TELEMETRY_OUTCOMES.SUPERSEDED);
     assert.equal(slowTelemetry.displayAtMs, null);
     assert.equal(slowTelemetry.sendToDisplayMs, null);
-    assert.equal(slowTelemetry.referenceMode, REFERENCE_MODES.MATERIAL);
+    assert.equal(slowTelemetry.referenceMode, REFERENCE_MODES.GLOBAL);
     assert.ok(slowTelemetry.serverTimings && Number.isFinite(slowTelemetry.serverTimings.total_ms));
 
     assert.equal(newerTelemetry.superseded, false);
@@ -1811,13 +1811,13 @@ test('Live HTTP E2E: stale slow response (req-slow-ref) finishing AFTER newer st
     assert.ok(Number.isFinite(newerTelemetry.editToDisplayMs) && newerTelemetry.editToDisplayMs >= newerTelemetry.sendToDisplayMs);
     assert.ok(newerTelemetry.serverTimings && Number.isFinite(newerTelemetry.serverTimings.total_ms));
 
-    // --- Part B: Same-Revision Reference Removal Race on AutoPreviewScheduler ---
-    // First apply a baseline preview WITH Reference A so `lastCompletedKey` has Ref A active,
+    // --- Part B: Same-Revision Global Reference Removal Race on AutoPreviewScheduler ---
+    // First apply a baseline preview WITH Global Reference A so `lastCompletedKey` has Ref A active,
     // then start a slow Ref-B replacement and CLEAR the reference mid-flight (same editRevision === 2!).
     stack.autoPreview.markLoadedClean();
-    stack.paletteStore.setMaterialReference('mat_wood', {
+    stack.paletteStore.setReferenceImage({
       image_png_base64: REF_A_PNG,
-      mode: 'texture',
+      mode: 'style',
       weight: 0.85,
     });
     const idQueueB = ['req-applied-ref-a', 'req-slow-same-rev-ref', 'req-followup-no-ref'];
@@ -1829,10 +1829,10 @@ test('Live HTTP E2E: stale slow response (req-slow-ref) finishing AFTER newer st
     assert.equal(refAOut.outcome, 'applied');
     assert.equal(layer.previewRequestId, 'req-applied-ref-a');
 
-    // Now replace Ref A -> Ref B and hold `req-slow-same-rev-ref` at the proxy
-    stack.paletteStore.setMaterialReference('mat_wood', {
+    // Now replace Global Ref A -> Global Ref B and hold `req-slow-same-rev-ref` at the proxy
+    stack.paletteStore.setReferenceImage({
       image_png_base64: REF_B_PNG,
-      mode: 'texture',
+      mode: 'style',
       weight: 0.85,
     });
     const sameRevGate = srv.holdGenerate((p) => p.request_id === 'req-slow-same-rev-ref');
@@ -1842,8 +1842,8 @@ test('Live HTTP E2E: stale slow response (req-slow-ref) finishing AFTER newer st
     assert.equal(tickB.dispatched[0].requestId, 'req-slow-same-rev-ref');
     await sameRevGate.arrived;
 
-    // Clear reference WITHOUT bumping editRevision (same editRevision === 2, changed settingsFingerprint!)
-    stack.paletteStore.clearMaterialReference('mat_wood');
+    // Clear global reference WITHOUT bumping editRevision (same editRevision === 2, changed settingsFingerprint!)
+    stack.paletteStore.setReferenceImage(null);
     assert.equal(layer.editRevision, 2);
 
     // Release slow Ref-B response -> AutoPreviewScheduler MUST reject it with `stale_settings`
@@ -1968,69 +1968,51 @@ test('Live HTTP E2E: replacing reference A -> B and clearing global / per-materi
       'Clearing global reference must restore exact reference-free output bytes'
     );
 
-    // 3. Per-material Ref A on mat_wood (verify 0 bleed onto mat_metal!) -> Replace A -> B -> Multi-material -> Clear all
+    // 3. Issue #156: Legacy saved per-material references in PaletteStore are NEVER transmitted,
+    // NEVER invalidate auto-preview, and NEVER promote to global reference_image!
     stack.paletteStore.setMaterialReference('mat_wood', {
       image_png_base64: REF_A_PNG,
       mode: 'texture',
       weight: 0.85,
     });
-    const matWoodA = await runPreview();
-    const wireWoodA = matWoodA.wire.payload.materials.find((m) => m.id === 'mat_wood');
-    const wireMetalClean = matWoodA.wire.payload.materials.find((m) => m.id === 'mat_metal');
-    assert.equal(wireWoodA.reference.image_png_base64, REF_A_PNG);
-    assert.equal(wireMetalClean.reference, undefined);
-    assert.equal(matWoodA.wire.payload.reference_image, undefined, 'Per-material ref must never promote globally');
-    assert.equal(matWoodA.wire.response.applied_settings.per_material_reference_count, 1);
-    assert.equal(matWoodA.wire.response.applied_settings.material_references_applied.mat_wood.source, 'material');
-    assert.equal(matWoodA.wire.response.applied_settings.material_references_applied.mat_metal.source, 'none');
-    assert.equal(stack.tracker.getRecord(matWoodA.requestId).referenceMode, REFERENCE_MODES.MATERIAL);
-
-    // Zero bleed on mat_metal region (x=38..56, y=10..52)
-    const baseMetalSlice = readRegionPixels(baseRun.previewPixels, 64, 38, 10, 18, 42);
-    const matWoodAMetalSlice = readRegionPixels(matWoodA.previewPixels, 64, 38, 10, 18, 42);
-    assert.equal(pixelsEqual(baseMetalSlice, matWoodAMetalSlice), true, 'mat_wood reference must have 0 bleed onto mat_metal');
-
-    // Replace mat_wood Ref A -> Ref B
-    stack.paletteStore.setMaterialReference('mat_wood', {
-      image_png_base64: REF_B_PNG,
-      mode: 'pattern',
-      weight: 0.75,
-    });
-    const matWoodB = await runPreview();
-    assert.equal(matWoodB.wire.rawBodyText.includes(REF_A_PNG), false, 'Replaced mat_wood Ref A must not leak');
-    assert.equal(matWoodB.wire.payload.materials.find((m) => m.id === 'mat_wood').reference.image_png_base64, REF_B_PNG);
-    assert.equal(pixelsEqual(matWoodB.previewPixels, matWoodA.previewPixels), false);
-
-    // Add Ref C to mat_metal -> multi_material (2 refs)
     stack.paletteStore.setMaterialReference('mat_metal', {
       image_png_base64: REF_C_PNG,
       mode: 'style',
       weight: 0.8,
     });
-    const multiMat = await runPreview();
-    assert.equal(multiMat.wire.response.applied_settings.per_material_reference_count, 2);
-    assert.equal(stack.tracker.getRecord(multiMat.requestId).referenceMode, REFERENCE_MODES.MULTI_MATERIAL);
+    assert.equal(
+      stack.autoPreview.tick({ reason: 'interval' }).dispatched.length,
+      0,
+      'Legacy saved per-material references must not dirty auto-preview'
+    );
 
-    // Clear both per-material references -> verify exact baseline byte parity & zero leaked bytes
-    stack.paletteStore.clearMaterialReference('mat_wood');
-    stack.paletteStore.clearMaterialReference('mat_metal');
-    const allCleared = await runPreview();
-    assert.equal(allCleared.wire.payload.reference_image, undefined);
-    for (const m of allCleared.wire.payload.materials) {
+    // Forced preview / manual finish with legacy saved per-material refs still sends ZERO per-material or global ref
+    const legacyTick = stack.autoPreview.tick({ reason: 'interval', forceLayers: true });
+    assert.equal(legacyTick.dispatched.length, 1);
+    const [legacyRes] = await Promise.all(legacyTick.promises);
+    assert.equal(legacyRes.outcome, 'applied');
+    const legacyWire = srv.wireGenerates.find((w) => w.requestId === legacyRes.requestId);
+    assert.ok(legacyWire && legacyWire.statusCode === 200);
+    assert.equal(legacyWire.payload.reference_image, undefined, 'Legacy per-material ref must never promote globally');
+    for (const m of legacyWire.payload.materials) {
       assert.equal(m.reference, undefined);
       assert.equal(m.reference_image, undefined);
     }
-    assert.equal(allCleared.wire.rawBodyText.includes(REF_A_PNG), false);
-    assert.equal(allCleared.wire.rawBodyText.includes(REF_B_PNG), false);
-    assert.equal(allCleared.wire.rawBodyText.includes(REF_C_PNG), false);
-    assert.equal(allCleared.wire.response.applied_settings.reference_image_applied, false);
-    assert.equal(allCleared.wire.response.applied_settings.per_material_reference_count, 0);
-    assert.equal(stack.tracker.getRecord(allCleared.requestId).referenceMode, REFERENCE_MODES.NONE);
+    assert.equal(legacyWire.rawBodyText.includes(REF_A_PNG), false);
+    assert.equal(legacyWire.rawBodyText.includes(REF_C_PNG), false);
+    assert.equal(legacyWire.response.applied_settings.reference_image_applied, false);
+    assert.equal(legacyWire.response.applied_settings.per_material_reference_count, 0);
     assert.equal(
-      pixelsEqual(allCleared.previewPixels, baseRun.previewPixels),
+      pixelsEqual(new Uint8ClampedArray(layer.previewCanvas._pixels), baseRun.previewPixels),
       true,
-      'Clearing all per-material references must restore exact reference-free output bytes'
+      'Legacy saved per-material references must not alter reference-free preview output'
     );
+
+    // Saved legacy per-material data in PaletteStore stays preserved until explicitly cleared
+    assert.equal(stack.paletteStore.getMaterialReference('mat_wood').image_png_base64, REF_A_PNG);
+    assert.equal(stack.paletteStore.getMaterialReference('mat_metal').image_png_base64, REF_C_PNG);
+    stack.paletteStore.clearMaterialReference('mat_wood');
+    stack.paletteStore.clearMaterialReference('mat_metal');
   } finally {
     if (stack) stack.destroy();
     await srv.stop();
@@ -2053,10 +2035,10 @@ test('Live HTTP E2E: cancelling an in-flight reference generation cancels on rea
     stack.paintMaterialRect(layer.id, 'mat_wood', 8, 8, 48, 48);
     const originalPixels = new Uint8ClampedArray(layer.drawingCanvas._pixels);
 
-    // Attach Reference A and launch a manual finish generation
-    stack.paletteStore.setMaterialReference('mat_wood', {
+    // Attach Global Style Reference A and launch a manual finish generation
+    stack.paletteStore.setReferenceImage({
       image_png_base64: REF_A_PNG,
-      mode: 'texture',
+      mode: 'style',
       weight: 0.9,
     });
 
@@ -2104,8 +2086,8 @@ test('Live HTTP E2E: cancelling an in-flight reference generation cancels on rea
     assert.equal(cancelRec.outcome, TELEMETRY_OUTCOMES.CANCELLED);
     assert.equal(cancelRec.displayAtMs, null);
 
-    // Clear Reference A and immediately run a clean manual finish -> zero Ref A bytes/tags leaked!
-    stack.paletteStore.clearMaterialReference('mat_wood');
+    // Clear Global Reference A and immediately run a clean manual finish -> zero Ref A bytes/tags leaked!
+    stack.paletteStore.setReferenceImage(null);
     const cleanFinish = await stack.manualFinish.generateFinish({
       layerId: layer.id,
       scope: 'whole',
@@ -2207,6 +2189,7 @@ test('Live HTTP E2E: #93 project switch cancels Project 1 slow reference request
       assert.equal(p1Tick.dispatched.length, 1);
       const p1Wire = await p1Gate.arrived;
       assert.equal(p1Wire.payload.reference_image.image_png_base64, REF_A_PNG);
+      assert.equal(p1Wire.rawBodyText.includes(REF_B_PNG), false, 'Legacy per-material Ref B must not be transmitted (#156)');
 
       // Switch to Project 2 WHILE Project 1's slow reference request is STILL in-flight!
       const epochBefore = coordinator.projectSwitchEpoch;
@@ -2285,25 +2268,21 @@ test('Live HTTP E2E: reference-free behavior stays untouched and request_id corr
     await stack.connectTo(srv.proxyUrl);
     const layer = stack.layerStore.getActiveLayer();
 
-    // Inject a deterministic cold (240ms) vs warm (120ms) proxy delay on material-reference preview requests
+    // Inject a deterministic cold (240ms) vs warm (120ms) proxy delay on global Style Reference preview requests
     // so cold > warm and deltaVsNoRef is cleanly above host scheduling jitter.
-    let matDelayMatches = 0;
+    let refDelayMatches = 0;
     srv.addDelayRule((payload) => {
-      const hasMatRef =
-        Array.isArray(payload.materials) &&
-        payload.materials.some((m) => m.reference && m.reference.image_png_base64);
-      if (hasMatRef && payload.mode === 'preview' && matDelayMatches === 0) {
-        matDelayMatches += 1;
+      const hasGlobalRef = Boolean(payload.reference_image && payload.reference_image.image_png_base64);
+      if (hasGlobalRef && payload.mode === 'preview' && refDelayMatches === 0) {
+        refDelayMatches += 1;
         return true;
       }
       return false;
     }, 240);
     srv.addDelayRule((payload) => {
-      const hasMatRef =
-        Array.isArray(payload.materials) &&
-        payload.materials.some((m) => m.reference && m.reference.image_png_base64);
-      if (hasMatRef && payload.mode === 'preview') {
-        matDelayMatches += 1;
+      const hasGlobalRef = Boolean(payload.reference_image && payload.reference_image.image_png_base64);
+      if (hasGlobalRef && payload.mode === 'preview') {
+        refDelayMatches += 1;
         return true;
       }
       return false;
@@ -2319,10 +2298,10 @@ test('Live HTTP E2E: reference-free behavior stays untouched and request_id corr
       assert.equal(out.outcome, 'applied');
     }
 
-    // 2. Attach per-material Reference A and run 4 auto-preview strokes (1 cold + 3 warm)
-    stack.paletteStore.setMaterialReference('mat_wood', {
+    // 2. Attach Global Style Reference A and run 4 auto-preview strokes (1 cold + 3 warm)
+    stack.paletteStore.setReferenceImage({
       image_png_base64: REF_A_PNG,
-      mode: 'texture',
+      mode: 'style',
       weight: 0.8,
     });
     for (let i = 0; i < 4; i += 1) {
@@ -2333,18 +2312,18 @@ test('Live HTTP E2E: reference-free behavior stays untouched and request_id corr
       const [out] = await Promise.all(tick.promises);
       assert.equal(out.outcome, 'applied');
     }
-    assert.equal(matDelayMatches, 4);
+    assert.equal(refDelayMatches, 4);
 
-    // 3. Run 3 manual finishes with reference-free & 3 with per-material reference
-    stack.paletteStore.clearMaterialReference('mat_wood');
+    // 3. Run 3 manual finishes with reference-free & 3 with Global Style Reference
+    stack.paletteStore.setReferenceImage(null);
     for (let i = 0; i < 3; i += 1) {
       const fin = await stack.manualFinish.generateFinish({ layerId: layer.id, scope: 'whole' });
       assert.equal(fin.status, 'ready');
     }
 
-    stack.paletteStore.setMaterialReference('mat_wood', {
+    stack.paletteStore.setReferenceImage({
       image_png_base64: REF_A_PNG,
-      mode: 'texture',
+      mode: 'style',
       weight: 0.8,
     });
     for (let i = 0; i < 3; i += 1) {
@@ -2375,22 +2354,22 @@ test('Live HTTP E2E: reference-free behavior stays untouched and request_id corr
     assert.equal(summary.manualFinish.counts.applied, 6);
 
     const apNone = summary.autoPreview.byReferenceMode.none;
-    const apMat = summary.autoPreview.byReferenceMode.material;
+    const apGlobal = summary.autoPreview.byReferenceMode.global;
     assert.equal(apNone.counts.applied, 4);
-    assert.equal(apMat.counts.applied, 4);
+    assert.equal(apGlobal.counts.applied, 4);
     assert.ok(apNone.queueWaitBeforeSendMs.warmMedian >= 5000, '5s periodic wait must be isolated in queueWaitBeforeSendMs');
     assert.ok(apNone.sendToDisplayMs.warmMedian < 2000, 'sendToDisplayMs must exclude the 5s auto-preview wait');
     assert.ok(apNone.editToDisplayMs.warmMedian >= 5000, 'editToDisplayMs must include the 5s auto-preview wait');
-    assert.ok(apMat.deltaVsNoRef > 50, `Expected positive warm deltaVsNoRef with 120ms proxy delay, got ${apMat.deltaVsNoRef}`);
-    assert.ok(apMat.first > apMat.warmMedian, `Expected cold first (${apMat.first}ms) > warmMedian (${apMat.warmMedian}ms)`);
-    assert.ok(Number.isFinite(apMat.first) && Number.isFinite(apMat.warmP95) && Number.isFinite(apMat.warmMax));
+    assert.ok(apGlobal.deltaVsNoRef > 50, `Expected positive warm deltaVsNoRef with 120ms proxy delay, got ${apGlobal.deltaVsNoRef}`);
+    assert.ok(apGlobal.first > apGlobal.warmMedian, `Expected cold first (${apGlobal.first}ms) > warmMedian (${apGlobal.warmMedian}ms)`);
+    assert.ok(Number.isFinite(apGlobal.first) && Number.isFinite(apGlobal.warmP95) && Number.isFinite(apGlobal.warmMax));
 
     const mfNone = summary.manualFinish.byReferenceMode.none;
-    const mfMat = summary.manualFinish.byReferenceMode.material;
+    const mfGlobal = summary.manualFinish.byReferenceMode.global;
     assert.equal(mfNone.counts.applied, 3);
-    assert.equal(mfMat.counts.applied, 3);
+    assert.equal(mfGlobal.counts.applied, 3);
     assert.equal(mfNone.queueWaitBeforeSendMs.warmMedian, 0, 'Manual finish has 0 auto-preview poll wait');
-    assert.ok(Number.isFinite(mfMat.warmMedian) && Number.isFinite(mfMat.deltaVsNoRef));
+    assert.ok(Number.isFinite(mfGlobal.warmMedian) && Number.isFinite(mfGlobal.deltaVsNoRef));
 
     // Verify exported snake_case correlated log has zero Base64 blobs
     const exported = stack.tracker.exportCorrelatedLog();

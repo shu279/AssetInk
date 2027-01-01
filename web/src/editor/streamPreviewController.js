@@ -171,11 +171,6 @@ export function evaluateStreamDiffusionCompatibility(capabilities, conditioning 
     reasons.push('reference_image_unsupported');
   }
 
-  const supportsPerMaterialReference = Boolean(capObj.supports_per_material_reference === true);
-  if (conditioning.hasPerMaterialReference && !supportsPerMaterialReference) {
-    reasons.push('per_material_reference_unsupported');
-  }
-
   if (capObj.supports_negative_prompt === false && conditioning.hasNegativePrompt) {
     reasons.push('negative_prompt_unsupported');
   }
@@ -411,7 +406,6 @@ export class StreamPreviewController {
   _extractLayerConditioning(layer) {
     const ps = this._paletteStore;
     let materialCount = 0;
-    let hasPerMaterialReference = false;
 
     if (
       ps &&
@@ -423,18 +417,6 @@ export class StreamPreviewController {
       if (present.size > 0) {
         const presentMats = ps.getMaterials().filter((m) => present.has(m.maskIndex));
         materialCount = presentMats.length;
-        const registry =
-          typeof ps.getMaterialReferenceRegistry === 'function'
-            ? ps.getMaterialReferenceRegistry()
-            : null;
-        if (registry) {
-          for (const mat of presentMats) {
-            if (registry.get(mat.id)) {
-              hasPerMaterialReference = true;
-              break;
-            }
-          }
-        }
       }
     }
 
@@ -448,7 +430,7 @@ export class StreamPreviewController {
     return {
       materialCount,
       hasReferenceImage,
-      hasPerMaterialReference,
+      hasPerMaterialReference: false,
       hasNegativePrompt,
       hasRegionMask: false,
     };
@@ -791,7 +773,6 @@ export class StreamPreviewController {
             'global:prompt',
             'global:negative',
             'global:reference',
-            'palette:material-reference',
             'material:update',
             'material:delete',
           ]);
@@ -809,7 +790,13 @@ export class StreamPreviewController {
             this.markLoadedClean();
             return;
           }
-          if (event && event.strengthChanged === false) return;
+          const settingChanged =
+            !event ||
+            event.strengthChanged !== false ||
+            event.interiorAlphaChanged === true ||
+            event.cropDetailChanged === true ||
+            event.synthesisModeChanged === true;
+          if (!settingChanged) return;
           this._handleSettingsChanged('generation_settings');
         })
       );

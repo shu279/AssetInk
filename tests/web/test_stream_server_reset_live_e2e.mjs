@@ -2237,33 +2237,49 @@ test('5. Multi-material / reference-attached Condition C -> B fallback without H
     assert.equal(refDirectRes.body.applied_settings.reference_image_applied, true);
     assertValidRgbaPngBase64(refDirectRes.body.image_png_base64, 64, 64);
 
-    // 5c. Per-Material Reference Image attached -> graceful C -> B fallback
+    // 5c. Legacy saved Per-Material Reference in PaletteStore -> client keeps Condition C compatible & never transmits it (#156),
+    // while raw direct server API mode="stream_preview" with materials[].reference still falls back cleanly on server.
     ps.setReferenceImage(null);
+    const legacyMatRefPng = makeSolidPngBase64(64, 64, [180, 90, 40, 255]);
     ps.setMaterialReference(matWood.id, {
-      image_png_base64: makeSolidPngBase64(64, 64, [180, 90, 40, 255]),
+      image_png_base64: legacyMatRefPng,
       mode: 'texture',
       weight: 0.7,
     });
 
     const matRefCompat = streamPreview.getCompatibility(layer);
-    assert.equal(matRefCompat.compatible, false);
-    assert.equal(matRefCompat.fallbackReason, 'per_material_reference_unsupported');
+    assert.equal(matRefCompat.compatible, true);
+    assert.equal(matRefCompat.fallbackReason, null);
+    assert.equal(matRefCompat.effectiveMode, STREAM_PREVIEW_MODES.STREAM_DIFFUSION);
 
     streamPreview.notifyStrokeStart({ layerId: layer.id, tool: 'brush' });
     engine.layerStore.incrementEditRevision(layer.id);
     await streamPreview.waitForIdle();
+    const matRefDuringCall = httpLog.generate[httpLog.generate.length - 1];
+    assert.equal(matRefDuringCall.status, 200);
+    assert.equal(matRefDuringCall.res.applied_settings.stream_preview_applied, true);
+    assert.equal(matRefDuringCall.res.applied_settings.reference_image_applied, false);
+    for (const m of matRefDuringCall.req.materials || []) {
+      assert.equal('reference' in m, false);
+      assert.equal('reference_image' in m, false);
+    }
+
     streamPreview.notifyStrokeEnd({ layerId: layer.id, tool: 'brush' });
     await streamPreview.waitForIdle();
 
     const matRefClientCall = httpLog.generate[httpLog.generate.length - 1];
     assert.equal(matRefClientCall.status, 200);
     assert.equal(matRefClientCall.res.applied_settings.stream_preview_applied, false);
-    assert.equal(matRefClientCall.res.applied_settings.reference_image_applied, true);
+    assert.equal(matRefClientCall.res.applied_settings.reference_image_applied, false);
+    for (const m of matRefClientCall.req.materials || []) {
+      assert.equal('reference' in m, false);
+      assert.equal('reference_image' in m, false);
+    }
 
-    // Direct server-side fallback for per-material reference in mode="stream_preview"
+    // Client payload helper strips per-material references (#156)
     const matRefInput = engine.layerStore.exportLayerApiInput(layer.id);
     const matRefOverlay = manager.applyMaterialReferencesToPayload({
-      request_id: 'direct-fb-mref-1',
+      request_id: 'client-strip-mref-1',
       layer_id: matRefInput.layer_id,
       edit_revision: matRefInput.edit_revision,
       mode: 'stream_preview',
@@ -2271,7 +2287,26 @@ test('5. Multi-material / reference-attached Condition C -> B fallback without H
       global_prompt: matRefInput.global_prompt,
       materials: matRefInput.materials,
     });
-    const matRefDirectRes = await httpJson(srv.baseUrl, 'POST', '/generate', matRefOverlay.payload);
+    for (const m of matRefOverlay.payload.materials || []) {
+      assert.equal('reference' in m, false);
+      assert.equal('reference_image' in m, false);
+    }
+
+    // Direct raw server-side fallback test for per-material reference in mode="stream_preview"
+    const rawMaterialsWithRef = matRefInput.materials.map((m) =>
+      m.id === matWood.id
+        ? { ...m, reference: { image_png_base64: legacyMatRefPng, mode: 'texture', weight: 0.7 } }
+        : m
+    );
+    const matRefDirectRes = await httpJson(srv.baseUrl, 'POST', '/generate', {
+      request_id: 'direct-fb-mref-1',
+      layer_id: matRefInput.layer_id,
+      edit_revision: matRefInput.edit_revision,
+      mode: 'stream_preview',
+      image_png_base64: matRefInput.image_png_base64,
+      global_prompt: matRefInput.global_prompt,
+      materials: rawMaterialsWithRef,
+    });
     assert.equal(matRefDirectRes.status, 200);
     assert.equal(matRefDirectRes.body.applied_settings.stream_preview_applied, false);
     assert.equal(
@@ -2287,7 +2322,7 @@ test('5. Multi-material / reference-attached Condition C -> B fallback without H
       0,
       'All fallback requests must succeed cleanly with zero HTTP errors'
     );
-    assert.ok(streamPreview.getMetricsSnapshot().counters.fallback_to_b >= 3);
+    assert.ok(streamPreview.getMetricsSnapshot().counters.fallback_to_b >= 2);
 
     // 5d. Lasso selection (`region_mask_png_base64`): C -> B fallback + bit-for-bit outside-lasso pixel invariance
     ps.clearMaterialReference(matWood.id);

@@ -379,87 +379,38 @@ export class ConnectionManager {
   }
 
   /**
-   * Read per-material reference image support from /capabilities.
-   * Defaults safely to false when absent or disconnected so older servers never receive
-   * unknown materials[].reference fields and per-material refs are NEVER promoted globally.
+   * Per-material reference image transmission is retired (Issue #156).
+   * Always returns false so legacy saved material references are never sent or
+   * promoted to the global Style Reference.
    */
   supportsPerMaterialReference() {
-    const caps = this.capabilities;
-    if (!caps || typeof caps !== 'object') {
-      return false;
-    }
-    if (caps.reference_image && caps.reference_image.supported === false) {
-      return false;
-    }
-    if (caps.features && typeof caps.features.supports_per_material_reference === 'boolean') {
-      return caps.features.supports_per_material_reference;
-    }
-    if (caps.materials && typeof caps.materials.supports_per_material_reference === 'boolean') {
-      return caps.materials.supports_per_material_reference;
-    }
-    if (caps.reference_image && typeof caps.reference_image.per_material_supported === 'boolean') {
-      return caps.reference_image.per_material_supported;
-    }
     return false;
   }
 
   /**
-   * Overlay per-material `reference` (`{ image_png_base64, mode, weight }`) onto `materials[]`
-   * ONLY when the connected server supports per-material references. Never pollutes global
-   * `reference_image` when unsupported.
+   * Ensure `materials[]` entries never carry per-material `reference` or
+   * `reference_image` fields in `/generate` payloads (Issue #156), while
+   * preserving global `reference_image` untouched and keeping legacy saved
+   * per-material data in PaletteStore intact without warnings or errors.
    */
-  applyMaterialReferencesToPayload(payload, { paletteStore = this._getPaletteStore() } = {}) {
+  applyMaterialReferencesToPayload(payload) {
     if (!payload || typeof payload !== 'object') {
       return { payload, warnings: [], blockedMaterialIds: [], promotesToGlobal: false };
     }
 
     const nextPayload = { ...payload };
-    if (!Array.isArray(nextPayload.materials) || nextPayload.materials.length === 0) {
-      return { payload: nextPayload, warnings: [], blockedMaterialIds: [], promotesToGlobal: false };
+    if (Array.isArray(nextPayload.materials) && nextPayload.materials.length > 0) {
+      nextPayload.materials = nextPayload.materials.map((mat) => {
+        if (!mat || typeof mat !== 'object') return mat;
+        const { reference: _r, reference_image: _ri, ...cleanMat } = mat;
+        return cleanMat;
+      });
     }
-
-    const supported = this.supportsPerMaterialReference();
-    const registry =
-      paletteStore && typeof paletteStore.getMaterialReferenceRegistry === 'function'
-        ? paletteStore.getMaterialReferenceRegistry()
-        : null;
-
-    if (!registry) {
-      if (!supported) {
-        nextPayload.materials = nextPayload.materials.map((mat) => {
-          if (!mat || typeof mat !== 'object') return mat;
-          const { reference: _r, reference_image: _ri, ...cleanMat } = mat;
-          return cleanMat;
-        });
-      }
-      return { payload: nextPayload, warnings: [], blockedMaterialIds: [], promotesToGlobal: false };
-    }
-
-    const overlay = registry.buildApiMaterialsOverlay(nextPayload.materials, {
-      serverSupportsReference: supported,
-      capabilities: this.capabilities,
-    });
-
-    nextPayload.materials = overlay.materials.map((mat) => {
-      if (!mat || typeof mat !== 'object') return mat;
-      const { reference_image: overlaidRef, reference: _existingRef, ...cleanMat } = mat;
-      if (supported && overlaidRef && typeof overlaidRef === 'object' && overlaidRef.image_png_base64) {
-        return {
-          ...cleanMat,
-          reference: {
-            image_png_base64: overlaidRef.image_png_base64,
-            mode: overlaidRef.mode,
-            weight: overlaidRef.weight,
-          },
-        };
-      }
-      return cleanMat;
-    });
 
     return {
       payload: nextPayload,
-      warnings: overlay.warnings,
-      blockedMaterialIds: overlay.blockedMaterialIds,
+      warnings: [],
+      blockedMaterialIds: [],
       promotesToGlobal: false,
     };
   }
@@ -470,17 +421,6 @@ export class ConnectionManager {
       typeof this._generationSettings.syncCapabilities === 'function'
     ) {
       this._generationSettings.syncCapabilities(this.capabilities, { silent });
-    }
-    const paletteStore = this._getPaletteStore();
-    if (
-      paletteStore &&
-      typeof paletteStore.setServerPerMaterialReferenceSupport === 'function'
-    ) {
-      const supportState =
-        this.isConnected() && this.capabilities
-          ? this.supportsPerMaterialReference()
-          : null;
-      paletteStore.setServerPerMaterialReferenceSupport(supportState);
     }
   }
 
@@ -1126,15 +1066,7 @@ export class ConnectionManager {
     };
     const matRefOverlay = this.applyMaterialReferencesToPayload(rawPayload);
     const payload = matRefOverlay.payload;
-    this.lastMaterialReferenceWarnings = matRefOverlay.warnings.slice();
-    if (matRefOverlay.blockedMaterialIds.length > 0) {
-      this._emit('material:reference:blocked', {
-        requestId,
-        blockedMaterialIds: matRefOverlay.blockedMaterialIds.slice(),
-        warnings: matRefOverlay.warnings.slice(),
-        promotesToGlobal: false,
-      });
-    }
+    this.lastMaterialReferenceWarnings = [];
 
     const abortController = new AbortController();
     const jobEntry = {
@@ -1511,13 +1443,6 @@ export class ConnectionManager {
     if (this._destroyed) return;
     this._destroyed = true;
     this._invalidateCurrentSession({ cancelActive: false, clearPreview: true });
-    const paletteStore = this._getPaletteStore();
-    if (
-      paletteStore &&
-      typeof paletteStore.setServerPerMaterialReferenceSupport === 'function'
-    ) {
-      paletteStore.setServerPerMaterialReferenceSupport(null);
-    }
     if (this._unsubLayerStore) {
       this._unsubLayerStore();
       this._unsubLayerStore = null;
