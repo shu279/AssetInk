@@ -1001,6 +1001,21 @@ class _EmbedCacheEntry:
     size_bytes: int
 
 
+@dataclass(frozen=True)
+class _EmbedCacheStatsSnapshot:
+    """Immutable counter snapshot for lock-free / microsecond-locked status reads."""
+
+    hits: int = 0
+    misses: int = 0
+    evictions: int = 0
+    oversized_skips: int = 0
+    clears: int = 0
+    entries: int = 0
+    bytes: int = 0
+    max_entries: int = DEFAULT_IP_ADAPTER_EMBED_CACHE_MAX_ENTRIES
+    max_bytes: int = DEFAULT_IP_ADAPTER_EMBED_CACHE_MAX_BYTES
+
+
 class IpAdapterEmbedCache:
     """Thread-safe bounded-memory LRU cache for pre-encoded `ip_adapter_image_embeds`.
 
@@ -1024,6 +1039,7 @@ class IpAdapterEmbedCache:
         self._max_bytes = int(max_bytes)
         self._torch = torch_module
         self._lock = threading.RLock()
+        self._state_lock = threading.Lock()
         self._entries: OrderedDict[IpAdapterEmbedCacheKey, _EmbedCacheEntry] = OrderedDict()
         self._total_bytes: int = 0
         self._hits: int = 0
@@ -1031,6 +1047,25 @@ class IpAdapterEmbedCache:
         self._evictions: int = 0
         self._oversized_skips: int = 0
         self._clears: int = 0
+        self._stats_snapshot = _EmbedCacheStatsSnapshot(
+            max_entries=self._max_entries,
+            max_bytes=self._max_bytes,
+        )
+
+    def _publish_stats_snapshot_locked(self) -> None:
+        snap = _EmbedCacheStatsSnapshot(
+            hits=self._hits,
+            misses=self._misses,
+            evictions=self._evictions,
+            oversized_skips=self._oversized_skips,
+            clears=self._clears,
+            entries=len(self._entries),
+            bytes=self._total_bytes,
+            max_entries=self._max_entries,
+            max_bytes=self._max_bytes,
+        )
+        with self._state_lock:
+            self._stats_snapshot = snap
 
     @property
     def max_entries(self) -> int:
@@ -1042,13 +1077,13 @@ class IpAdapterEmbedCache:
 
     @property
     def entry_count(self) -> int:
-        with self._lock:
-            return len(self._entries)
+        with self._state_lock:
+            return self._stats_snapshot.entries
 
     @property
     def total_bytes(self) -> int:
-        with self._lock:
-            return self._total_bytes
+        with self._state_lock:
+            return self._stats_snapshot.bytes
 
     def set_torch_module(self, torch_module: Any | None) -> None:
         with self._lock:
@@ -1141,6 +1176,7 @@ class IpAdapterEmbedCache:
                 return None
             self._entries.move_to_end(key)
             self._hits += 1
+            self._publish_stats_snapshot_locked()
             return _shallow_copy_embeds(entry.embeds)
 
     def put(self, key: IpAdapterEmbedCacheKey, embeds: Any) -> tuple[bool, int]:
@@ -1152,6 +1188,7 @@ class IpAdapterEmbedCache:
 
             if size_bytes > self._max_bytes:
                 self._oversized_skips += 1
+                self._publish_stats_snapshot_locked()
                 return False, size_bytes
 
             while self._entries and (
@@ -1165,6 +1202,7 @@ class IpAdapterEmbedCache:
             self._entries[key] = _EmbedCacheEntry(embeds=embeds, size_bytes=size_bytes)
             self._entries.move_to_end(key)
             self._total_bytes += size_bytes
+            self._publish_stats_snapshot_locked()
             return True, size_bytes
 
     def get_or_encode(
@@ -1213,6 +1251,7 @@ class IpAdapterEmbedCache:
 
         with self._lock:
             self._misses += 1
+            self._publish_stats_snapshot_locked()
         self.put(key, embeds)
         encode_ms = (time.perf_counter() - t0) * 1000.0
         return _shallow_copy_embeds(embeds), False, encode_ms
@@ -1229,21 +1268,34 @@ class IpAdapterEmbedCache:
                 self._misses = 0
                 self._evictions = 0
                 self._oversized_skips = 0
+            self._publish_stats_snapshot_locked()
             return removed
 
     def stats(self) -> dict[str, int]:
-        with self._lock:
-            return {
-                "hits": self._hits,
-                "misses": self._misses,
-                "evictions": self._evictions,
-                "oversized_skips": self._oversized_skips,
-                "clears": self._clears,
-                "entries": len(self._entries),
-                "bytes": self._total_bytes,
-                "max_entries": self._max_entries,
-                "max_bytes": self._max_bytes,
-            }
+        with self._state_lock:
+            snap = self._stats_snapshot
+        return {
+            "hits": snap.hits,
+            "misses": snap.misses,
+            "evictions": snap.evictions,
+            "oversized_skips": snap.oversized_skips,
+            "clears": snap.clears,
+            "entries": snap.entries,
+            "bytes": snap.bytes,
+            "max_entries": snap.max_entries,
+            "max_bytes": snap.max_bytes,
+        }
+
+
+@dataclass(frozen=True)
+class _ResidentIpAdapterStatusSnapshot:
+    """Immutable status snapshot so /health and telemetry never block on weight-loading."""
+
+    load_count: int = 0
+    unload_count: int = 0
+    loaded: bool = False
+    attached: bool = False
+    resident_swap_supported: bool = False
 
 
 class ResidentIpAdapterManager:
@@ -1266,6 +1318,7 @@ class ResidentIpAdapterManager:
         torch_module: Any | None = None,
     ) -> None:
         self._lock = threading.RLock()
+        self._state_lock = threading.Lock()
         self._pipe: Any | None = None
         self._torch = torch_module
         self._embed_cache = IpAdapterEmbedCache(
@@ -1286,31 +1339,43 @@ class ResidentIpAdapterManager:
         self._ip_attn_processors: dict[str, Any] | None = None
         self._ip_encoder_hid_proj: Any = None
         self._ip_encoder_hid_dim_type: Any = None
+        self._status_snapshot = _ResidentIpAdapterStatusSnapshot()
+
+    def _publish_status_snapshot_locked(self) -> None:
+        snap = _ResidentIpAdapterStatusSnapshot(
+            load_count=self._load_count,
+            unload_count=self._unload_count,
+            loaded=self._loaded_adapter_key is not None,
+            attached=self._attached,
+            resident_swap_supported=bool(self._supports_resident_swap),
+        )
+        with self._state_lock:
+            self._status_snapshot = snap
 
     @property
     def load_count(self) -> int:
-        with self._lock:
-            return self._load_count
+        with self._state_lock:
+            return self._status_snapshot.load_count
 
     @property
     def unload_count(self) -> int:
-        with self._lock:
-            return self._unload_count
+        with self._state_lock:
+            return self._status_snapshot.unload_count
 
     @property
     def is_loaded(self) -> bool:
-        with self._lock:
-            return self._loaded_adapter_key is not None
+        with self._state_lock:
+            return self._status_snapshot.loaded
 
     @property
     def is_attached(self) -> bool:
-        with self._lock:
-            return self._attached
+        with self._state_lock:
+            return self._status_snapshot.attached
 
     @property
     def supports_resident_swap(self) -> bool:
-        with self._lock:
-            return bool(self._supports_resident_swap)
+        with self._state_lock:
+            return self._status_snapshot.resident_swap_supported
 
     @property
     def embed_cache(self) -> IpAdapterEmbedCache:
@@ -1326,6 +1391,7 @@ class ResidentIpAdapterManager:
                 self._pipe = pipe
                 self._supports_resident_swap = _pipe_supports_resident_unet_swap(pipe)
                 self._embed_cache.clear()
+                self._publish_status_snapshot_locked()
 
     def _reset_snapshots_locked(self) -> None:
         self._loaded_adapter_key = None
@@ -1341,10 +1407,12 @@ class ResidentIpAdapterManager:
         """Track load count when running on a mock/custom pipeline using legacy load/unload."""
         with self._lock:
             self._load_count += 1
+            self._publish_status_snapshot_locked()
 
     def record_fallback_unload(self) -> None:
         with self._lock:
             self._unload_count += 1
+            self._publish_status_snapshot_locked()
 
     def _move_new_ip_components(
         self,
@@ -1398,6 +1466,7 @@ class ResidentIpAdapterManager:
         with self._lock:
             if not _pipe_supports_resident_unet_swap(pipe):
                 self._supports_resident_swap = False
+                self._publish_status_snapshot_locked()
                 return False, 0.0
 
             if self._pipe is not pipe:
@@ -1405,6 +1474,7 @@ class ResidentIpAdapterManager:
                 self._pipe = pipe
                 self._embed_cache.clear()
             self._supports_resident_swap = True
+            self._publish_status_snapshot_locked()
 
             adapter_key = (ip_adapter_repo, ip_adapter_subfolder, ip_adapter_weight)
             if self._loaded_adapter_key == adapter_key and self._ip_attn_processors is not None:
@@ -1426,6 +1496,7 @@ class ResidentIpAdapterManager:
                     _set_encoder_hid_dim_type(pipe.unet, self._base_encoder_hid_dim_type)
                 self._reset_snapshots_locked()
                 self._embed_cache.clear()
+                self._publish_status_snapshot_locked()
 
             t0 = time.perf_counter()
             unet = pipe.unet
@@ -1485,6 +1556,7 @@ class ResidentIpAdapterManager:
                 except Exception:
                     pass
                 self._reset_snapshots_locked()
+                self._publish_status_snapshot_locked()
                 raise
 
             self._base_attn_processors = base_procs
@@ -1496,6 +1568,7 @@ class ResidentIpAdapterManager:
             self._loaded_adapter_key = adapter_key
             self._load_count += 1
             self._attached = True
+            self._publish_status_snapshot_locked()
             load_ms = (time.perf_counter() - t0) * 1000.0
             return True, load_ms
 
@@ -1511,6 +1584,7 @@ class ResidentIpAdapterManager:
                 unet.encoder_hid_proj = self._ip_encoder_hid_proj
                 _set_encoder_hid_dim_type(unet, self._ip_encoder_hid_dim_type)
                 self._attached = True
+                self._publish_status_snapshot_locked()
             elif _get_encoder_hid_dim_type(pipe.unet) != self._ip_encoder_hid_dim_type:
                 _set_encoder_hid_dim_type(pipe.unet, self._ip_encoder_hid_dim_type)
             if hasattr(pipe, "set_ip_adapter_scale") and callable(pipe.set_ip_adapter_scale):
@@ -1522,6 +1596,7 @@ class ResidentIpAdapterManager:
         with self._lock:
             if self._base_attn_processors is None:
                 self._attached = False
+                self._publish_status_snapshot_locked()
                 return 0.0
             t0 = time.perf_counter()
             unet = pipe.unet
@@ -1538,6 +1613,7 @@ class ResidentIpAdapterManager:
                     self._base_attn_processors, self._ip_attn_processors
                 )
                 self._attached = False
+                self._publish_status_snapshot_locked()
             except BaseException:
                 # Defensive fallback: if restoring base UNet processors fails while
                 # attached, zero scale via the pipeline API before propagating.
@@ -1583,23 +1659,26 @@ class ResidentIpAdapterManager:
         return self._embed_cache.clear(reset_stats=reset_stats)
 
     def telemetry_snapshot(self) -> dict[str, int]:
-        with self._lock:
-            return {
-                "ip_adapter_load_count": self._load_count,
-                "ip_adapter_embed_cache_entries": self._embed_cache.entry_count,
-                "ip_adapter_embed_cache_bytes": self._embed_cache.total_bytes,
-            }
+        with self._state_lock:
+            snap = self._status_snapshot
+        cache_stats = self._embed_cache.stats()
+        return {
+            "ip_adapter_load_count": snap.load_count,
+            "ip_adapter_embed_cache_entries": cache_stats["entries"],
+            "ip_adapter_embed_cache_bytes": cache_stats["bytes"],
+        }
 
     def stats(self) -> dict[str, Any]:
-        with self._lock:
-            return {
-                "load_count": self._load_count,
-                "unload_count": self._unload_count,
-                "loaded": self._loaded_adapter_key is not None,
-                "attached": self._attached,
-                "resident_swap_supported": bool(self._supports_resident_swap),
-                "embed_cache": self._embed_cache.stats(),
-            }
+        with self._state_lock:
+            snap = self._status_snapshot
+        return {
+            "load_count": snap.load_count,
+            "unload_count": snap.unload_count,
+            "loaded": snap.loaded,
+            "attached": snap.attached,
+            "resident_swap_supported": snap.resident_swap_supported,
+            "embed_cache": self._embed_cache.stats(),
+        }
 
 
 @dataclass
