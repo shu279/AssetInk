@@ -12,6 +12,7 @@ import { ERROR_KINDS } from '../api/client.js';
 import { CONNECTION_STATES } from './connectionManager.js';
 import { FINISH_SCOPES, COMPARE_MODES } from './manualFinishController.js';
 import { stripPngDataUrlPrefix } from '../canvas/layerStore.js';
+import { setTooltipAttrs } from '../ui/tooltip.js';
 
 const SERVER_STATUS_LABELS = Object.freeze({
   starting: '起動中（モデル読込中）',
@@ -101,16 +102,41 @@ export function mountEditorPanels({
 }) {
   const doc = (root && (root.ownerDocument || root)) || document;
 
-  // --- 1. Topbar compact status & quick controls ---
+  const svgNS = 'http://www.w3.org/2000/svg';
+  function createSvgIcon(paths, size = 15) {
+    const svg = doc.createElementNS(svgNS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', String(size));
+    svg.setAttribute('height', String(size));
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    for (const d of paths) {
+      const p = doc.createElementNS(svgNS, 'path');
+      p.setAttribute('d', d);
+      svg.appendChild(p);
+    }
+    return svg;
+  }
+
+  // --- 1. Topbar compact status & quick icon controls ---
   const topbarEl = createEl(doc, 'div', {
     id: 'editor-topbar-widget',
     className: 'editor-topbar-widget',
   });
 
-  const statusPill = createEl(doc, 'span', {
+  const statusPill = createEl(doc, 'button', {
     id: 'editor-topbar-status',
     className: 'editor-status-pill is-disconnected',
-    attrs: { 'aria-live': 'polite', title: 'GPUサーバー接続状態' },
+    attrs: { type: 'button', 'aria-live': 'polite' },
+  });
+  setTooltipAttrs(statusPill, {
+    title: 'GPU サーバー接続状態',
+    desc: 'クリックして右パネルの AI 生成・サーバー接続タブを開きます',
+    placement: 'bottom',
   });
   const statusDot = createEl(doc, 'span', {
     className: 'editor-status-dot',
@@ -126,24 +152,57 @@ export function mountEditorPanels({
 
   const btnTopbarPause = createEl(doc, 'button', {
     id: 'editor-btn-topbar-pause',
-    className: 'btn btn-xs editor-topbar-btn',
-    text: '自動更新: ON',
+    className: 'btn btn-icon btn-xs editor-topbar-btn',
     attrs: {
       type: 'button',
       'aria-pressed': 'false',
-      title: '自動プレビューを一時停止／再開します（手動生成には影響しません）',
     },
+  });
+  const pauseIconWrap = createEl(doc, 'span', {
+    className: 'editor-topbar-icon-wrap',
+    attrs: { 'aria-hidden': 'true' },
+  });
+  const pauseSrLabel = createEl(doc, 'span', {
+    className: 'sr-only',
+    text: '自動更新: ON',
+  });
+  const iconPauseSvg = createSvgIcon(['M10 4H6v16h4V4z', 'M18 4h-4v16h4V4z'], 14);
+  const iconPlaySvg = createSvgIcon(['M6 4l14 8-14 8V4z'], 14);
+  pauseIconWrap.appendChild(iconPauseSvg);
+  btnTopbarPause.appendChild(pauseIconWrap);
+  btnTopbarPause.appendChild(pauseSrLabel);
+  setTooltipAttrs(btnTopbarPause, {
+    title: '自動プレビュー: ON',
+    desc: 'クリックで5秒自動プレビューを一時停止します（手動生成には影響しません）',
+    placement: 'bottom',
   });
 
   const btnTopbarStop = createEl(doc, 'button', {
     id: 'editor-btn-topbar-stop',
-    className: 'btn btn-xs editor-btn-danger editor-topbar-btn',
-    text: '生成停止',
+    className: 'btn btn-icon btn-xs editor-btn-danger editor-topbar-btn',
     attrs: {
       type: 'button',
       disabled: 'disabled',
-      title: '実行中・待機中の生成リクエストをサーバーへ停止通知します',
     },
+  });
+  const iconStopSvg = createSvgIcon(['M6 6h12v12H6z'], 13);
+  const stopSrLabel = createEl(doc, 'span', {
+    className: 'sr-only',
+    text: '生成停止',
+  });
+  btnTopbarStop.appendChild(iconStopSvg);
+  btnTopbarStop.appendChild(stopSrLabel);
+  setTooltipAttrs(btnTopbarStop, {
+    title: '生成を停止',
+    desc: '実行中・待機中の生成リクエストをサーバーへ停止通知します',
+    disabledDesc: '実行中の生成がないため現在は無効です',
+    placement: 'bottom',
+  });
+
+  statusPill.addEventListener('click', () => {
+    if (app && typeof app.setStudioTab === 'function') {
+      app.setStudioTab('ai', { openSidebar: true, toggleIfSame: false, reason: 'status-pill-click' });
+    }
   });
 
   topbarEl.appendChild(statusPill);
@@ -1202,17 +1261,37 @@ export function mountEditorPanels({
 
   // --- Reactive render ---
   function renderState(state) {
-    // 1. Topbar badge & quick buttons
+    // 1. Topbar badge, studio dock AI status dot, & quick icon buttons
     const badge = describeConnectionBadge(state);
     statusPill.className = `editor-status-pill ${badge.cls}`;
     statusText.textContent = badge.text;
-    statusPill.title = state.selectedServer
-      ? `${badge.text} · 接続先: ${state.selectedServer.url} (epoch #${state.connectionEpoch})`
-      : `${badge.text} · 接続先未選択`;
+    const dockAiDot =
+      root && typeof root.getElementById === 'function' ? root.getElementById('dock-ai-dot') : null;
+    if (dockAiDot) {
+      dockAiDot.className = `dock-status-dot ${badge.cls}`;
+    }
+    const statusDesc = state.selectedServer
+      ? `${badge.text} · 接続先: ${state.selectedServer.url} (epoch #${state.connectionEpoch}) — クリックで AI 生成タブを開く`
+      : `${badge.text} · 接続先未選択 — クリックで AI 生成タブを開く`;
+    setTooltipAttrs(statusPill, {
+      title: 'GPU サーバー接続状態',
+      desc: statusDesc,
+      placement: 'bottom',
+    });
 
-    btnTopbarPause.textContent = state.autoPreviewPaused ? '自動更新: 停止中' : '自動更新: ON';
-    btnTopbarPause.classList.toggle('is-paused', state.autoPreviewPaused);
-    btnTopbarPause.setAttribute('aria-pressed', String(Boolean(state.autoPreviewPaused)));
+    const isPaused = Boolean(state.autoPreviewPaused);
+    pauseSrLabel.textContent = isPaused ? '自動更新: 停止中' : '自動更新: ON';
+    pauseIconWrap.innerHTML = '';
+    pauseIconWrap.appendChild(isPaused ? iconPlaySvg : iconPauseSvg);
+    btnTopbarPause.classList.toggle('is-paused', isPaused);
+    btnTopbarPause.setAttribute('aria-pressed', String(isPaused));
+    setTooltipAttrs(btnTopbarPause, {
+      title: isPaused ? '自動プレビュー: 停止中（クリックで再開）' : '自動プレビュー: ON（クリックで一時停止）',
+      desc: isPaused
+        ? '5秒自動プレビューは一時停止中です（手動生成には影響しません）'
+        : '5秒自動プレビューが有効です（一時停止しても手動生成は使えます）',
+      placement: 'bottom',
+    });
 
     btnTopbarStop.disabled = !state.hasActiveJobs;
     btnStopGeneration.disabled = !state.hasActiveJobs;
