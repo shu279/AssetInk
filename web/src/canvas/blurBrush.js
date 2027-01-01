@@ -456,45 +456,90 @@ export function applyBlurBrushDab({
 
   // Pass 1: Horizontal masked premultiplied-alpha Gaussian accumulation.
   // Source samples outside canvas bounds or outside regionMaskData (alpha < 128) get exact weight 0.
-  for (let row = 0; row < hRows; row += 1) {
-    const sy = hy0 + row;
-    const srcRowBase = sy * width;
-    const dstRowBase = row * roiW;
+  if (!regionMaskData) {
+    for (let row = 0; row < hRows; row += 1) {
+      const sy = hy0 + row;
+      const srcRowBase = sy * width;
+      const dstRowBase = row * roiW;
 
-    for (let col = 0; col < roiW; col += 1) {
-      const px = minX + col;
-      const sxStart = Math.max(0, px - kR);
-      const sxEnd = Math.min(width - 1, px + kR);
+      for (let col = 0; col < roiW; col += 1) {
+        const px = minX + col;
+        const sxStart = Math.max(0, px - kR);
+        const sxEnd = Math.min(width - 1, px + kR);
 
-      let accPR = 0;
-      let accPG = 0;
-      let accPB = 0;
-      let accPA = 0;
-      let accW = 0;
+        let accPR = 0;
+        let accPG = 0;
+        let accPB = 0;
+        let accPA = 0;
+        let accW = 0;
 
-      for (let sx = sxStart; sx <= sxEnd; sx += 1) {
-        const p = (srcRowBase + sx) * 4;
-        if (regionMaskData && regionMaskData[p + 3] < SELECTION_ALPHA_THRESHOLD) {
-          continue;
+        let p = (srcRowBase + sxStart) << 2;
+        let wIdx = sxStart - px + kR;
+        for (let sx = sxStart; sx <= sxEnd; sx += 1) {
+          const w = weights[wIdx++];
+          const a = rgbaData[p + 3];
+          accW += w;
+          if (a > 0) {
+            const wa = w * a;
+            accPR += rgbaData[p] * wa;
+            accPG += rgbaData[p + 1] * wa;
+            accPB += rgbaData[p + 2] * wa;
+            accPA += wa;
+          }
+          p += 4;
         }
-        const w = weights[sx - px + kR];
-        const a = rgbaData[p + 3];
-        accW += w;
-        if (a > 0) {
-          const wa = w * a;
-          accPR += rgbaData[p] * wa;
-          accPG += rgbaData[p + 1] * wa;
-          accPB += rgbaData[p + 2] * wa;
-          accPA += wa;
-        }
+
+        const outIdx = dstRowBase + col;
+        hPR[outIdx] = accPR;
+        hPG[outIdx] = accPG;
+        hPB[outIdx] = accPB;
+        hPA[outIdx] = accPA;
+        hW[outIdx] = accW;
       }
+    }
+  } else {
+    for (let row = 0; row < hRows; row += 1) {
+      const sy = hy0 + row;
+      const srcRowBase = sy * width;
+      const dstRowBase = row * roiW;
 
-      const outIdx = dstRowBase + col;
-      hPR[outIdx] = accPR;
-      hPG[outIdx] = accPG;
-      hPB[outIdx] = accPB;
-      hPA[outIdx] = accPA;
-      hW[outIdx] = accW;
+      for (let col = 0; col < roiW; col += 1) {
+        const px = minX + col;
+        const sxStart = Math.max(0, px - kR);
+        const sxEnd = Math.min(width - 1, px + kR);
+
+        let accPR = 0;
+        let accPG = 0;
+        let accPB = 0;
+        let accPA = 0;
+        let accW = 0;
+
+        let p = (srcRowBase + sxStart) << 2;
+        let wIdx = sxStart - px + kR;
+        for (let sx = sxStart; sx <= sxEnd; sx += 1) {
+          if (regionMaskData[p + 3] >= SELECTION_ALPHA_THRESHOLD) {
+            const w = weights[wIdx];
+            const a = rgbaData[p + 3];
+            accW += w;
+            if (a > 0) {
+              const wa = w * a;
+              accPR += rgbaData[p] * wa;
+              accPG += rgbaData[p + 1] * wa;
+              accPB += rgbaData[p + 2] * wa;
+              accPA += wa;
+            }
+          }
+          wIdx += 1;
+          p += 4;
+        }
+
+        const outIdx = dstRowBase + col;
+        hPR[outIdx] = accPR;
+        hPG[outIdx] = accPG;
+        hPB[outIdx] = accPB;
+        hPA[outIdx] = accPA;
+        hW[outIdx] = accW;
+      }
     }
   }
 
@@ -519,13 +564,15 @@ export function applyBlurBrushDab({
     const dstRowBase = py * width;
     const vyStart = Math.max(hy0, py - kR);
     const vyEnd = Math.min(hy1, py + kR);
+    const vyStartMinusHy0 = vyStart - hy0;
+    const vyEndMinusHy0 = vyEnd - hy0;
 
     for (let px = minX; px <= maxX; px += 1) {
       const dx = px + 0.5 - centerX;
       const distSq = dx * dx + dySq;
       if (distSq >= radiusSq) continue;
 
-      const p = (dstRowBase + px) * 4;
+      const p = (dstRowBase + px) << 2;
       if (regionMaskData && regionMaskData[p + 3] < SELECTION_ALPHA_THRESHOLD) {
         continue;
       }
@@ -546,16 +593,20 @@ export function applyBlurBrushDab({
       let accPA = 0;
       let accW = 0;
 
-      for (let vy = vyStart; vy <= vyEnd; vy += 1) {
-        const w = weights[vy - py + kR];
-        const hIdx = (vy - hy0) * roiW + col;
+      let wIdx = vyStart - py + kR;
+      let hIdx = vyStartMinusHy0 * roiW + col;
+      for (let r = vyStartMinusHy0; r <= vyEndMinusHy0; r += 1) {
         const hw = hW[hIdx];
-        if (hw === 0) continue;
-        accPR += w * hPR[hIdx];
-        accPG += w * hPG[hIdx];
-        accPB += w * hPB[hIdx];
-        accPA += w * hPA[hIdx];
-        accW += w * hw;
+        if (hw !== 0) {
+          const w = weights[wIdx];
+          accPR += w * hPR[hIdx];
+          accPG += w * hPG[hIdx];
+          accPB += w * hPB[hIdx];
+          accPA += w * hPA[hIdx];
+          accW += w * hw;
+        }
+        wIdx += 1;
+        hIdx += roiW;
       }
 
       if (accW <= 0) continue;

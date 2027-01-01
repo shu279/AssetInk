@@ -499,53 +499,68 @@ function sampleRoiUnmasked(
   const a01 = roiRgba[p01 + 3];
   const a11 = roiRgba[p11 + 3];
 
-  const sumA = w00 * a00 + w10 * a10 + w01 * a01 + w11 * a11;
-  const outA = Math.round(sumA);
-  if (outA <= 0) {
-    outRgba[0] = 0;
-    outRgba[1] = 0;
-    outRgba[2] = 0;
-    outRgba[3] = 0;
-    return 0;
+  let outA;
+  let wa00, wa10, wa01, wa11;
+
+  if (a00 === 255 && a10 === 255 && a01 === 255 && a11 === 255) {
+    outRgba[0] = clamp(Math.round(w00 * roiRgba[p00] + w10 * roiRgba[p10] + w01 * roiRgba[p01] + w11 * roiRgba[p11]), 0, 255);
+    outRgba[1] = clamp(Math.round(w00 * roiRgba[p00 + 1] + w10 * roiRgba[p10 + 1] + w01 * roiRgba[p01 + 1] + w11 * roiRgba[p11 + 1]), 0, 255);
+    outRgba[2] = clamp(Math.round(w00 * roiRgba[p00 + 2] + w10 * roiRgba[p10 + 2] + w01 * roiRgba[p01 + 2] + w11 * roiRgba[p11 + 2]), 0, 255);
+    outRgba[3] = 255;
+    outA = 255;
+    wa00 = w00 * 255;
+    wa10 = w10 * 255;
+    wa01 = w01 * 255;
+    wa11 = w11 * 255;
+  } else {
+    const sumA = w00 * a00 + w10 * a10 + w01 * a01 + w11 * a11;
+    outA = Math.round(sumA);
+    if (outA <= 0) {
+      outRgba[0] = 0;
+      outRgba[1] = 0;
+      outRgba[2] = 0;
+      outRgba[3] = 0;
+      return 0;
+    }
+
+    wa00 = w00 * a00;
+    wa10 = w10 * a10;
+    wa01 = w01 * a01;
+    wa11 = w11 * a11;
+
+    const invSumA = 1 / sumA;
+    outRgba[0] = clamp(
+      Math.round(
+        (wa00 * roiRgba[p00] + wa10 * roiRgba[p10] + wa01 * roiRgba[p01] + wa11 * roiRgba[p11]) *
+          invSumA
+      ),
+      0,
+      255
+    );
+    outRgba[1] = clamp(
+      Math.round(
+        (wa00 * roiRgba[p00 + 1] +
+          wa10 * roiRgba[p10 + 1] +
+          wa01 * roiRgba[p01 + 1] +
+          wa11 * roiRgba[p11 + 1]) *
+          invSumA
+      ),
+      0,
+      255
+    );
+    outRgba[2] = clamp(
+      Math.round(
+        (wa00 * roiRgba[p00 + 2] +
+          wa10 * roiRgba[p10 + 2] +
+          wa01 * roiRgba[p01 + 2] +
+          wa11 * roiRgba[p11 + 2]) *
+          invSumA
+      ),
+      0,
+      255
+    );
+    outRgba[3] = clamp(outA, 0, 255);
   }
-
-  const wa00 = w00 * a00;
-  const wa10 = w10 * a10;
-  const wa01 = w01 * a01;
-  const wa11 = w11 * a11;
-
-  const invSumA = 1 / sumA;
-  outRgba[0] = clamp(
-    Math.round(
-      (wa00 * roiRgba[p00] + wa10 * roiRgba[p10] + wa01 * roiRgba[p01] + wa11 * roiRgba[p11]) *
-        invSumA
-    ),
-    0,
-    255
-  );
-  outRgba[1] = clamp(
-    Math.round(
-      (wa00 * roiRgba[p00 + 1] +
-        wa10 * roiRgba[p10 + 1] +
-        wa01 * roiRgba[p01 + 1] +
-        wa11 * roiRgba[p11 + 1]) *
-        invSumA
-    ),
-    0,
-    255
-  );
-  outRgba[2] = clamp(
-    Math.round(
-      (wa00 * roiRgba[p00 + 2] +
-        wa10 * roiRgba[p10 + 2] +
-        wa01 * roiRgba[p01 + 2] +
-        wa11 * roiRgba[p11 + 2]) *
-        invSumA
-    ),
-    0,
-    255
-  );
-  outRgba[3] = clamp(outA, 0, 255);
 
   if (!roiMask) return 0;
 
@@ -695,53 +710,68 @@ function sampleRoiMasked(
   const a01 = roiRgba[p01 + 3];
   const a11 = roiRgba[p11 + 3];
 
-  const sumA = w00 * a00 + w10 * a10 + w01 * a01 + w11 * a11;
-  const outA = Math.round(sumA);
-  if (outA <= 0) {
-    outRgba[0] = 0;
-    outRgba[1] = 0;
-    outRgba[2] = 0;
-    outRgba[3] = 0;
-    return 0;
+  let outA;
+  let wa00, wa10, wa01, wa11;
+
+  if (a00 === 255 && a10 === 255 && a01 === 255 && a11 === 255) {
+    outRgba[0] = clamp(Math.round(w00 * roiRgba[p00] + w10 * roiRgba[p10] + w01 * roiRgba[p01] + w11 * roiRgba[p11]), 0, 255);
+    outRgba[1] = clamp(Math.round(w00 * roiRgba[p00 + 1] + w10 * roiRgba[p10 + 1] + w01 * roiRgba[p01 + 1] + w11 * roiRgba[p11 + 1]), 0, 255);
+    outRgba[2] = clamp(Math.round(w00 * roiRgba[p00 + 2] + w10 * roiRgba[p10 + 2] + w01 * roiRgba[p01 + 2] + w11 * roiRgba[p11 + 2]), 0, 255);
+    outRgba[3] = 255;
+    outA = 255;
+    wa00 = w00 * 255;
+    wa10 = w10 * 255;
+    wa01 = w01 * 255;
+    wa11 = w11 * 255;
+  } else {
+    const sumA = w00 * a00 + w10 * a10 + w01 * a01 + w11 * a11;
+    outA = Math.round(sumA);
+    if (outA <= 0) {
+      outRgba[0] = 0;
+      outRgba[1] = 0;
+      outRgba[2] = 0;
+      outRgba[3] = 0;
+      return 0;
+    }
+
+    wa00 = w00 * a00;
+    wa10 = w10 * a10;
+    wa01 = w01 * a01;
+    wa11 = w11 * a11;
+
+    const invSumA = 1 / sumA;
+    outRgba[0] = clamp(
+      Math.round(
+        (wa00 * roiRgba[p00] + wa10 * roiRgba[p10] + wa01 * roiRgba[p01] + wa11 * roiRgba[p11]) *
+          invSumA
+      ),
+      0,
+      255
+    );
+    outRgba[1] = clamp(
+      Math.round(
+        (wa00 * roiRgba[p00 + 1] +
+          wa10 * roiRgba[p10 + 1] +
+          wa01 * roiRgba[p01 + 1] +
+          wa11 * roiRgba[p11 + 1]) *
+          invSumA
+      ),
+      0,
+      255
+    );
+    outRgba[2] = clamp(
+      Math.round(
+        (wa00 * roiRgba[p00 + 2] +
+          wa10 * roiRgba[p10 + 2] +
+          wa01 * roiRgba[p01 + 2] +
+          wa11 * roiRgba[p11 + 2]) *
+          invSumA
+      ),
+      0,
+      255
+    );
+    outRgba[3] = clamp(outA, 0, 255);
   }
-
-  const wa00 = w00 * a00;
-  const wa10 = w10 * a10;
-  const wa01 = w01 * a01;
-  const wa11 = w11 * a11;
-
-  const invSumA = 1 / sumA;
-  outRgba[0] = clamp(
-    Math.round(
-      (wa00 * roiRgba[p00] + wa10 * roiRgba[p10] + wa01 * roiRgba[p01] + wa11 * roiRgba[p11]) *
-        invSumA
-    ),
-    0,
-    255
-  );
-  outRgba[1] = clamp(
-    Math.round(
-      (wa00 * roiRgba[p00 + 1] +
-        wa10 * roiRgba[p10 + 1] +
-        wa01 * roiRgba[p01 + 1] +
-        wa11 * roiRgba[p11 + 1]) *
-        invSumA
-    ),
-    0,
-    255
-  );
-  outRgba[2] = clamp(
-    Math.round(
-      (wa00 * roiRgba[p00 + 2] +
-        wa10 * roiRgba[p10 + 2] +
-        wa01 * roiRgba[p01 + 2] +
-        wa11 * roiRgba[p11 + 2]) *
-        invSumA
-    ),
-    0,
-    255
-  );
-  outRgba[3] = clamp(outA, 0, 255);
 
   if (!roiMask) return 0;
 
@@ -903,6 +933,12 @@ function composeDabOntoField({
     if (gy < fieldY0 || gy > fieldY1) {
       roiOffX.fill(0, dstRow, dstRow + srcW);
       roiOffY.fill(0, dstRow, dstRow + srcW);
+      continue;
+    }
+    if (srcX0 >= fieldX0 && srcX1 <= fieldX1) {
+      const fStart = (gy - fieldY0) * fieldW + (srcX0 - fieldX0);
+      roiOffX.set(fieldOffX.subarray(fStart, fStart + srcW), dstRow);
+      roiOffY.set(fieldOffY.subarray(fStart, fStart + srcW), dstRow);
       continue;
     }
     const fRow = (gy - fieldY0) * fieldW;
