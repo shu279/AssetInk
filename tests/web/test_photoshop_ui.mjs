@@ -3,7 +3,7 @@
  * Photoshop-style modern studio UI (Issues #59, #60, #61):
  *
  * 1. Compact SVG arrow/icon contract & tooltip metadata coverage across all major controls.
- * 2. Undo/Redo curved arrow icon preservation + live numeric counter badges.
+ * 2. Undo/Redo arrows and availability without history counts.
  * 3. Rich hover & focus tooltip controller (#ui-tooltip): show/hide, disabled-button hover,
  *    shortcut badge, and strict viewport clamping at Sidecar (1069x744) & narrow (768x600).
  * 4. Panel hide/toggle removal verification (Tab / Shift+Tab pass through without hijacking focus).
@@ -678,40 +678,37 @@ test('The toolbar shows only the current layer name, including after edits and r
 });
 
 // =============================================================================
-// 2. Undo/Redo Curved Arrow Icon Preservation & Count Badges
+// 2. Undo/Redo controls
 // =============================================================================
 
-test('Undo and Redo icon buttons preserve their SVG arrows while updating numeric count badges and tooltips', async () => {
+test('Undo and Redo show arrows without history counts and stay in sync with edits', async () => {
   await withMockStudioApp({ width: 1069, height: 744 }, async ({ app, doc }) => {
-    const btnUndo = doc.getElementById('btn-undo');
-    const btnRedo = doc.getElementById('btn-redo');
-    const undoCount = doc.getElementById('undo-count');
-    const redoCount = doc.getElementById('redo-count');
+    const undo = doc.getElementById('btn-undo');
+    const redo = doc.getElementById('btn-redo');
+    function checkButtons(canUndo, canRedo) {
+      assert.equal(undo.disabled, !canUndo);
+      assert.equal(redo.disabled, !canRedo);
+      for (const [button, title] of [[undo, 'Undo'], [redo, 'Redo']]) {
+        assert.ok(button.querySelector('svg'));
+        assert.equal(button.querySelector('.icon-count-badge'), null);
+        assert.equal(button.textContent.trim(), '');
+        assert.equal(button.getAttribute('data-tooltip-title'), title);
+      }
+    }
 
-    assert.equal(btnUndo.disabled, true);
-    assert.equal(btnRedo.disabled, true);
-    assert.equal(undoCount.classList.contains('is-hidden'), true);
-    assert.equal(redoCount.classList.contains('is-hidden'), true);
-    assert.ok(btnUndo.querySelector('svg'), 'Undo arrow SVG present initially');
-    assert.ok(btnRedo.querySelector('svg'), 'Redo arrow SVG present initially');
-
-    // Push a real undoable history step through CanvasEngine
-    const addRes = app.engine.addLayer();
-    assert.equal(addRes.ok, true);
-    assert.equal(btnUndo.disabled, false);
-    assert.equal(undoCount.textContent, '1');
-    assert.equal(undoCount.classList.contains('is-hidden'), false);
-    assert.ok(btnUndo.querySelector('svg'), 'Undo arrow SVG survives state update');
-    assert.equal(btnUndo.getAttribute('data-tooltip-title'), 'Undo (1)');
-
-    btnUndo.click();
-    assert.equal(btnUndo.disabled, true);
-    assert.equal(btnRedo.disabled, false);
-    assert.equal(undoCount.classList.contains('is-hidden'), true);
-    assert.equal(redoCount.textContent, '1');
-    assert.equal(redoCount.classList.contains('is-hidden'), false);
-    assert.ok(btnRedo.querySelector('svg'), 'Redo arrow SVG survives state update');
-    assert.equal(btnRedo.getAttribute('data-tooltip-title'), 'Redo (1)');
+    checkButtons(false, false);
+    assert.ok(app.engine.addLayer().ok);
+    assert.ok(app.engine.addLayer().ok);
+    checkButtons(true, false);
+    undo.click();
+    checkButtons(true, true);
+    undo.click();
+    checkButtons(false, true);
+    redo.click();
+    checkButtons(true, true);
+    redo.click();
+    checkButtons(true, false);
+    assert.equal(app.layerStore.getLayers().length, 3);
   });
 });
 

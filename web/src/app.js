@@ -97,8 +97,6 @@ export function createAssetInkApp(root = document, options = {}) {
 
   const btnUndo = root.getElementById('btn-undo');
   const btnRedo = root.getElementById('btn-redo');
-  const undoCountEl = root.getElementById('undo-count');
-  const redoCountEl = root.getElementById('redo-count');
   const btnClear = root.getElementById('btn-clear');
 
   const topbarColorBtn = root.getElementById('topbar-color-btn');
@@ -192,31 +190,6 @@ export function createAssetInkApp(root = document, options = {}) {
 
     btnUndo.disabled = !state.history.canUndo;
     btnRedo.disabled = !state.history.canRedo;
-    const undoCount = state.history.undoCount;
-    const redoCount = state.history.redoCount;
-
-    if (undoCountEl) {
-      undoCountEl.textContent = String(undoCount);
-      undoCountEl.classList.toggle('is-hidden', undoCount <= 0);
-    }
-    if (redoCountEl) {
-      redoCountEl.textContent = String(redoCount);
-      redoCountEl.classList.toggle('is-hidden', redoCount <= 0);
-    }
-    setTooltipAttrs(btnUndo, {
-      title: undoCount > 0 ? `Undo (${undoCount})` : 'Undo',
-      desc: 'Revert the last stroke or committed generation',
-      disabledDesc: 'No undo history available',
-      shortcut: '⌘Z',
-      placement: 'bottom',
-    });
-    setTooltipAttrs(btnRedo, {
-      title: redoCount > 0 ? `Redo (${redoCount})` : 'Redo',
-      desc: 'Re-apply the last undone action',
-      disabledDesc: 'No redo history available',
-      shortcut: '⇧⌘Z',
-      placement: 'bottom',
-    });
 
     btnZoomReset.textContent = `${Math.round(state.viewport.zoom * 100)}%`;
 
