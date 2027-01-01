@@ -11,7 +11,12 @@ import { CanvasEngine, TOOLS } from './canvas/engine.js';
 import { createLayersPanel } from './canvas/layersPanel.js';
 import { createPalettePanel, createGlobalPromptPanel } from './canvas/palettePanel.js';
 import { clamp, validateCanvasDimensions } from './canvas/coordinates.js';
-import { initEditorConnection, ProjectSessionCoordinator, WORKSPACE_VIEWS } from './editor/index.js';
+import {
+  initEditorConnection,
+  ProjectSessionCoordinator,
+  WORKSPACE_VIEWS,
+  SAVE_STATUSES,
+} from './editor/index.js';
 import { initStorage, serializeProject, triggerJsonDownload } from './storage/index.js';
 import { ProjectLibraryStore } from './storage/projectLibraryStore.js';
 import { createTooltipController, setTooltipAttrs } from './ui/tooltip.js';
@@ -894,6 +899,7 @@ export function createAssetInkApp(root = document, options = {}) {
   let unsubStudioBridge = null;
   let projectLibrary = null;
   let projectSession = null;
+  let appDestroyed = false;
   let onBrandMenuClick = null;
   let onTopbarRetryClick = null;
   let onTopbarBackupClick = null;
@@ -931,6 +937,7 @@ export function createAssetInkApp(root = document, options = {}) {
       };
     },
     destroy() {
+      appDestroyed = true;
       if (sidebarSyncRafId !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(sidebarSyncRafId);
         sidebarSyncRafId = null;
@@ -1064,56 +1071,30 @@ export function createAssetInkApp(root = document, options = {}) {
   });
 
   let scratchPersistPromise = null;
-  function ensureScratchProjectPersisted() {
-    if (
-      !projectSession ||
-      scratchPersistPromise ||
-      projectSession.activeProjectId ||
-      projectSession.view !== WORKSPACE_VIEWS.EDITOR ||
-      !projectSession.autoSaveEnabled
-    ) {
-      return scratchPersistPromise;
+  let scratchSaving = false;
+  let scratchSaveError = null;
+
+  function resolveEffectiveSaveState(state) {
+    if (!state) return state;
+    if (!state.activeProjectId && scratchSaveError) {
+      return {
+        ...state,
+        saveStatus: SAVE_STATUSES.FAILED,
+        isDirty: true,
+        lastSaveError: { ...scratchSaveError },
+      };
     }
-    scratchPersistPromise = (async () => {
-      try {
-        const existing = await projectLibrary.listProjects();
-        const used = new Set(existing.map((p) => String(p.name || '').trim().toLowerCase()));
-        let resolvedName = 'Untitled Project';
-        if (used.has(resolvedName.toLowerCase())) {
-          for (let i = 2; i < 1000; i += 1) {
-            const candidate = `Untitled Project ${i}`;
-            if (!used.has(candidate.toLowerCase())) {
-              resolvedName = candidate;
-              break;
-            }
-          }
-        }
-        const projectData = serializeProject(app);
-        const created = await projectLibrary.createProject({
-          name: resolvedName,
-          projectData,
-          thumbnailDataUrl: projectSession._captureCurrentThumbnail() || null,
-        });
-        if (projectSession && !projectSession.activeProjectId) {
-          projectSession.attachActiveProject({
-            id: created.id,
-            name: created.name,
-            isDirty: false,
-            view: projectSession.view,
-          });
-          await projectSession.flushAutoSave({ trigger: 'scratch_init' });
-        }
-        return created;
-      } catch {
-        return null;
-      } finally {
-        scratchPersistPromise = null;
-      }
-    })();
-    return scratchPersistPromise;
+    if (!state.activeProjectId && scratchSaving) {
+      return {
+        ...state,
+        saveStatus: SAVE_STATUSES.SAVING,
+      };
+    }
+    return state;
   }
 
-  function syncTopbarProjectUi(state) {
+  function renderTopbarSaveUi(rawState) {
+    const state = resolveEffectiveSaveState(rawState);
     if (!state) return;
     const projName = state.activeProjectName || 'Untitled Project';
     if (activeProjectNameEl) {
@@ -1141,13 +1122,124 @@ export function createAssetInkApp(root = document, options = {}) {
     if (btnTopbarSaveBackup) {
       btnTopbarSaveBackup.classList.toggle('is-hidden', !desc.showRecovery);
     }
+  }
+
+  function syncAllSaveStatusUi() {
+    if (appDestroyed || !projectSession) return;
+    renderTopbarSaveUi(projectSession.getState());
+    if (projectMenu && typeof projectMenu.syncSaveStatus === 'function') {
+      projectMenu.syncSaveStatus();
+    }
+  }
+
+  function ensureScratchProjectPersisted({ isRetry = false } = {}) {
+    if (appDestroyed || !projectSession || projectSession.activeProjectId) {
+      return Promise.resolve({ ok: true, skipped: true });
+    }
+    if (scratchPersistPromise) {
+      return scratchPersistPromise;
+    }
+    if (!isRetry && scratchSaveError) {
+      return Promise.resolve({
+        ok: false,
+        reason: 'save_failed',
+        saveStatus: SAVE_STATUSES.FAILED,
+        error: { ...scratchSaveError },
+      });
+    }
+    if (!isRetry && (projectSession.view !== WORKSPACE_VIEWS.EDITOR || !projectSession.autoSaveEnabled)) {
+      return Promise.resolve({ ok: true, skipped: true });
+    }
+
+    scratchSaving = true;
+    scratchSaveError = null;
+    syncAllSaveStatusUi();
+
+    scratchPersistPromise = (async () => {
+      try {
+        const existing = await projectLibrary.listProjects();
+        const used = new Set(existing.map((p) => String(p.name || '').trim().toLowerCase()));
+        let resolvedName = 'Untitled Project';
+        if (used.has(resolvedName.toLowerCase())) {
+          for (let i = 2; i < 1000; i += 1) {
+            const candidate = `Untitled Project ${i}`;
+            if (!used.has(candidate.toLowerCase())) {
+              resolvedName = candidate;
+              break;
+            }
+          }
+        }
+        const projectData = serializeProject(app);
+        const created = await projectLibrary.createProject({
+          name: resolvedName,
+          projectData,
+          thumbnailDataUrl: projectSession._captureCurrentThumbnail() || null,
+        });
+        scratchSaving = false;
+        scratchSaveError = null;
+        if (appDestroyed || !projectSession) {
+          return { ok: false, reason: 'destroyed' };
+        }
+        if (!projectSession.activeProjectId) {
+          // Attach with isDirty: true so any edits made while createProject() awaited
+          // IndexedDB I/O are guaranteed flushed and saveStatus reaches "saved".
+          projectSession.attachActiveProject({
+            id: created.id,
+            name: created.name,
+            isDirty: true,
+            view: projectSession.view,
+          });
+          return projectSession.flushAutoSave({
+            trigger: isRetry ? 'scratch_retry' : 'scratch_init',
+          });
+        }
+        syncAllSaveStatusUi();
+        return { ok: true, project: created };
+      } catch (err) {
+        scratchSaving = false;
+        scratchSaveError = {
+          code: (err && typeof err.code === 'string' && err.code) || 'AUTO_SAVE_FAILED',
+          message:
+            err && err.message ? String(err.message) : 'Failed to save project to browser storage.',
+        };
+        syncAllSaveStatusUi();
+        return {
+          ok: false,
+          reason: 'save_failed',
+          saveStatus: SAVE_STATUSES.FAILED,
+          error: { ...scratchSaveError },
+          canRetry: true,
+          canExportBackup: true,
+        };
+      } finally {
+        scratchPersistPromise = null;
+      }
+    })();
+    return scratchPersistPromise;
+  }
+
+  function syncTopbarProjectUi(state) {
+    if (!state) return;
+    renderTopbarSaveUi(state);
     if (
       state.view === WORKSPACE_VIEWS.EDITOR &&
       state.isDirty &&
-      !state.activeProjectId
+      !state.activeProjectId &&
+      !scratchSaveError &&
+      !scratchPersistPromise
     ) {
       void ensureScratchProjectPersisted();
     }
+  }
+
+  function retryActiveSave() {
+    if (appDestroyed || !projectSession) {
+      return Promise.resolve({ ok: false, reason: 'destroyed' });
+    }
+    if (!projectSession.activeProjectId) {
+      return ensureScratchProjectPersisted({ isRetry: true });
+    }
+    return projectSession.retryAutoSave();
   }
 
   function exportActiveProjectBackup() {
@@ -1161,13 +1253,25 @@ export function createAssetInkApp(root = document, options = {}) {
   }
 
   async function returnToProjectMenu() {
-    if (!projectSession) return { ok: false, reason: 'destroyed' };
+    if (appDestroyed || !projectSession) return { ok: false, reason: 'destroyed' };
     if (scratchPersistPromise) {
       await scratchPersistPromise;
-    } else if (!projectSession.activeProjectId && projectSession.isDirty) {
+    } else if (!projectSession.activeProjectId && projectSession.isDirty && !scratchSaveError) {
       await ensureScratchProjectPersisted();
     }
-    return projectSession.returnToMenu({ flushPendingAutoSave: true });
+    const res = await projectSession.returnToMenu({ flushPendingAutoSave: true });
+    syncAllSaveStatusUi();
+    if (res && res.ok && projectMenu && projectMenu.element && typeof projectMenu.element.focus === 'function') {
+      projectMenu.element.focus();
+    }
+    if (!projectSession.activeProjectId && scratchSaveError) {
+      return {
+        ...res,
+        saveStatus: SAVE_STATUSES.FAILED,
+        error: { ...scratchSaveError },
+      };
+    }
+    return res;
   }
 
   function returnToEditor() {
@@ -1205,9 +1309,12 @@ export function createAssetInkApp(root = document, options = {}) {
   });
 
   unsubProjectSwitched = projectSession.on('project:switched', ({ projectName } = {}) => {
+    scratchSaving = false;
+    scratchSaveError = null;
     if (app.storage && app.storage.panel && app.storage.panel.inputProjectName && projectName) {
       app.storage.panel.inputProjectName.value = projectName;
     }
+    syncAllSaveStatusUi();
     updateUI(engine.getState());
     scheduleViewportSync('project-switch');
   });
@@ -1216,9 +1323,7 @@ export function createAssetInkApp(root = document, options = {}) {
     void returnToProjectMenu();
   };
   onTopbarRetryClick = () => {
-    if (projectSession) {
-      void projectSession.retryAutoSave();
-    }
+    void retryActiveSave();
   };
   onTopbarBackupClick = () => {
     if (projectSession) {
@@ -1255,6 +1360,8 @@ export function createAssetInkApp(root = document, options = {}) {
     root,
     downloadImpl: options.downloadImpl || null,
     onStopGpu: stopSharedGpu,
+    resolveSaveState: resolveEffectiveSaveState,
+    onRetrySave: retryActiveSave,
     onOpenServerSettings: () => {
       returnToEditor();
       workspaceChrome.setStudioTab(STUDIO_TABS.AI, {

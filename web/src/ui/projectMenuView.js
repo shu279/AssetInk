@@ -358,6 +358,8 @@ export function mountProjectMenuView({
   downloadImpl = null,
   onStopGpu = null,
   onOpenServerSettings = null,
+  resolveSaveState = null,
+  onRetrySave = null,
 } = {}) {
   const doc = (root && (root.ownerDocument || root)) || document;
   const host =
@@ -370,6 +372,7 @@ export function mountProjectMenuView({
     className: 'project-menu-view',
     attrs: {
       role: 'region',
+      tabindex: '-1',
       'aria-label': 'Project Library',
     },
   });
@@ -946,12 +949,14 @@ export function mountProjectMenuView({
   }
 
   function renderSaveStatus(state) {
-    const desc = describeSaveStatus(state);
-    const hasSession = Boolean(state && state.hasActiveEditorSession);
+    const effectiveState =
+      typeof resolveSaveState === 'function' ? resolveSaveState(state) : state;
+    const desc = describeSaveStatus(effectiveState);
+    const hasSession = Boolean(effectiveState && effectiveState.hasActiveEditorSession);
     menuSaveBar.classList.toggle('is-hidden', !hasSession);
     menuSaveBar.className = `menu-save-bar ${desc.cls}${hasSession ? '' : ' is-hidden'}`;
 
-    const activeName = (state && state.activeProjectName) || 'Untitled Project';
+    const activeName = (effectiveState && effectiveState.activeProjectName) || 'Untitled Project';
     menuActiveLabel.textContent = `Active: ${activeName}`;
 
     menuSavePill.className = `save-status-pill ${desc.cls}`;
@@ -1404,7 +1409,9 @@ export function mountProjectMenuView({
     handleExportActiveBackup();
   };
   const onRetrySaveClick = () => {
-    void coordinator.retryAutoSave().then((res) => {
+    const runner =
+      typeof onRetrySave === 'function' ? onRetrySave() : coordinator.retryAutoSave();
+    void Promise.resolve(runner).then((res) => {
       if (res && res.ok) {
         showFeedback('Project saved.');
         return refreshProjects();
@@ -1525,6 +1532,11 @@ export function mountProjectMenuView({
     handleExportProject,
     handleExportActiveBackup,
     handleOpenProject,
+    syncSaveStatus() {
+      if (!destroyed) {
+        renderSaveStatus(coordinator.getState());
+      }
+    },
     isAnyModalOpen() {
       return Boolean(newProjectDialog.open || renameDialog.open || deleteDialog.open);
     },

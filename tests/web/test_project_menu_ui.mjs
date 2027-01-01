@@ -625,6 +625,28 @@ async function withMockProjectMenuApp(
       const set = winListeners.get(type);
       if (set) set.delete(fnListener);
     },
+    dispatchKeyDown(init) {
+      const ev = {
+        type: 'keydown',
+        key: '',
+        code: '',
+        shiftKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        repeat: false,
+        defaultPrevented: false,
+        preventDefault() {
+          this.defaultPrevented = true;
+        },
+        ...init,
+      };
+      const set = winListeners.get('keydown');
+      if (set) {
+        for (const l of [...set]) l(ev);
+      }
+      return ev;
+    },
     matchMedia(query) {
       const maxW = query.match(/max-width:\s*(\d+)px/);
       const matches = maxW ? win.innerWidth <= Number(maxW[1]) : false;
@@ -1357,7 +1379,175 @@ test('Startup Return to Editor auto-persists first edit on Menu return, isolates
 });
 
 // =============================================================================
-// 7. Zero Japanese Runtime Strings Across web/
+// 7. Regression: Startup Scratch Mid-Flight Edit Coalescing & Quota Recovery
+// =============================================================================
+
+test('Startup scratch auto-persistence coalesces mid-flight edits during async createProject and reaches "Saved"', async () => {
+  const baseAdapter = createMemoryProjectLibraryAdapter();
+  let firstPutGate = null;
+  let putCount = 0;
+
+  const controlledAdapter = {
+    ...baseAdapter,
+    async put(record) {
+      putCount += 1;
+      if (putCount === 1 && firstPutGate) {
+        const gate = firstPutGate;
+        firstPutGate = null;
+        gate.notifyEntered();
+        await gate.waitForRelease;
+      }
+      return baseAdapter.put(record);
+    },
+  };
+
+  await withMockProjectMenuApp(
+    { libraryAdapter: controlledAdapter, autoSaveDebounceMs: 25 },
+    async ({ app, doc, libraryStore }) => {
+      let notifyEntered;
+      let releaseFirstPut;
+      const enteredPromise = new Promise((r) => {
+        notifyEntered = r;
+      });
+      const waitForRelease = new Promise((r) => {
+        releaseFirstPut = r;
+      });
+      firstPutGate = { notifyEntered, waitForRelease };
+
+      // Enter Editor on fresh startup scratch canvas (activeProjectId === null)
+      doc.getElementById('btn-menu-return-editor').click();
+      assert.equal(app.projectSession.view, WORKSPACE_VIEWS.EDITOR);
+      assert.equal(app.projectSession.activeProjectId, null);
+
+      // Edit #1 triggers initial scratch createProject() and pauses inside adapter.put
+      app.paletteStore.setGlobalPrompt('first stroke prompt');
+      await enteredPromise;
+      assert.equal(doc.getElementById('topbar-save-text').textContent, 'Saving...');
+
+      // Edit #2 arrives mid-flight while createProject() is still awaiting IndexedDB I/O!
+      app.paletteStore.setGlobalPrompt('second stroke mid-flight prompt');
+      app.engine.addLayer();
+
+      // Release createProject() -> attachActiveProject(isDirty: true) + flushAutoSave() MUST save edit #2!
+      releaseFirstPut();
+      await flushMicrotasks();
+
+      assert.ok(app.projectSession.activeProjectId, 'Scratch project attached with persisted ID');
+      assert.equal(app.projectSession.saveStatus, SAVE_STATUSES.SAVED);
+      assert.equal(doc.getElementById('topbar-save-text').textContent, 'Saved');
+
+      const stored = await libraryStore.getProject(app.projectSession.activeProjectId);
+      assert.equal(
+        stored.project.palette.globalPrompt,
+        'second stroke mid-flight prompt',
+        'Mid-flight edit #2 must be persisted rather than silently dropped'
+      );
+      assert.equal(stored.project.layers.length, 2, 'Mid-flight 2nd layer must be persisted');
+    }
+  );
+});
+
+test('Startup scratch QuotaExceededError surfaces "Save failed" (never "Saved") with Retry + Backup on Topbar & Menu, focuses Menu to block hidden shortcuts, and recovers on Retry', async () => {
+  const baseAdapter = createMemoryProjectLibraryAdapter();
+  let shouldFailPut = true;
+  let putAttempts = 0;
+
+  const controlledAdapter = {
+    ...baseAdapter,
+    async put(record) {
+      putAttempts += 1;
+      if (shouldFailPut) {
+        const err = new Error('Storage quota exceeded');
+        err.name = 'QuotaExceededError';
+        throw err;
+      }
+      return baseAdapter.put(record);
+    },
+  };
+
+  await withMockProjectMenuApp(
+    { libraryAdapter: controlledAdapter, autoSaveDebounceMs: 25 },
+    async ({ app, doc, win, libraryStore, downloads }) => {
+      const topbarSaveText = doc.getElementById('topbar-save-text');
+      const topbarSavePill = doc.getElementById('topbar-save-pill');
+      const btnTopbarRetry = doc.getElementById('btn-topbar-save-retry');
+      const btnTopbarBackup = doc.getElementById('btn-topbar-save-backup');
+      const menuSaveText = doc.getElementById('menu-save-text');
+      const menuSavePill = doc.getElementById('menu-save-pill');
+      const btnMenuRetry = doc.getElementById('btn-menu-save-retry');
+      const btnMenuBackup = doc.getElementById('btn-menu-save-backup');
+
+      // 1. Enter Editor on startup scratch canvas and edit while storage throws QuotaExceededError
+      doc.getElementById('btn-menu-return-editor').click();
+      app.paletteStore.setGlobalPrompt('unsaved scratch artwork');
+      await flushMicrotasks();
+
+      assert.equal(app.projectSession.activeProjectId, null);
+      assert.equal(topbarSaveText.textContent, 'Save failed');
+      assert.notEqual(topbarSaveText.textContent, 'Saved');
+      assert.equal(topbarSavePill.getAttribute('data-save-status'), 'failed');
+      assert.equal(btnTopbarRetry.classList.contains('is-hidden'), false);
+      assert.equal(btnTopbarBackup.classList.contains('is-hidden'), false);
+      assert.equal(menuSaveText.textContent, 'Save failed');
+      assert.equal(menuSavePill.getAttribute('data-save-status'), 'failed');
+      assert.equal(btnMenuRetry.classList.contains('is-hidden'), false);
+      assert.equal(btnMenuBackup.classList.contains('is-hidden'), false);
+
+      // Additional edit while failed must NOT spam infinite failing createProject() retries
+      const attemptsAfterFirstFail = putAttempts;
+      app.engine.addLayer();
+      await flushMicrotasks();
+      assert.equal(putAttempts, attemptsAfterFirstFail, 'No auto-retry loop while scratch save is failed');
+      assert.equal(topbarSaveText.textContent, 'Save failed');
+
+      // Backup export succeeds offline even while activeProjectId is null and storage fails
+      btnTopbarBackup.click();
+      assert.equal(downloads.length, 1);
+      const backupObj = JSON.parse(downloads[0].jsonText);
+      assert.equal(backupObj.palette.globalPrompt, 'unsaved scratch artwork');
+      assert.equal(backupObj.layers.length, 2);
+
+      // 2. Click top-left brand icon -> opens Main Menu, keeps Save failed visible, focuses #project-menu-view
+      //    so hidden Editor shortcuts (like Tab) do NOT fire behind the Main Menu!
+      const returnRes = await app.returnToProjectMenu();
+      assert.equal(returnRes.saveStatus, SAVE_STATUSES.FAILED);
+      assert.equal(doc.activeElement, doc.getElementById('project-menu-view'));
+      assert.equal(menuSaveText.textContent, 'Save failed');
+      assert.equal(btnMenuRetry.classList.contains('is-hidden'), false);
+      assert.equal(btnMenuBackup.classList.contains('is-hidden'), false);
+
+      // Dispatch Tab while focused inside #project-menu-view -> Editor chrome MUST NOT toggle underneath
+      const tabEv = win.dispatchKeyDown({ key: 'Tab', code: 'Tab' });
+      assert.equal(tabEv.defaultPrevented, false, 'Tab must not toggle hidden Editor chrome when Main Menu has focus');
+      assert.equal(app.isChromeHidden(), false);
+
+      // 3. Free storage and click Main Menu Retry -> saves scratch project, transitions to Saved, renders card!
+      shouldFailPut = false;
+      btnMenuRetry.click();
+      await flushMicrotasks();
+
+      assert.ok(app.projectSession.activeProjectId, 'Retry persisted scratch project with real ID');
+      assert.equal(app.projectSession.saveStatus, SAVE_STATUSES.SAVED);
+      assert.equal(topbarSaveText.textContent, 'Saved');
+      assert.equal(menuSaveText.textContent, 'Saved');
+      assert.equal(btnTopbarRetry.classList.contains('is-hidden'), true);
+      assert.equal(btnTopbarBackup.classList.contains('is-hidden'), true);
+      assert.equal(btnMenuRetry.classList.contains('is-hidden'), true);
+      assert.equal(btnMenuBackup.classList.contains('is-hidden'), true);
+
+      const list = await libraryStore.listProjects();
+      assert.equal(list.length, 1);
+      assert.equal(list[0].name, 'Untitled Project');
+      const stored = await libraryStore.getProject(list[0].id);
+      assert.equal(stored.project.palette.globalPrompt, 'unsaved scratch artwork');
+      assert.equal(stored.project.layers.length, 2);
+      assert.equal(doc.getElementById('project-card-grid').querySelectorAll('.project-card').length, 1);
+    }
+  );
+});
+
+// =============================================================================
+// 8. Zero Japanese Runtime Strings Across web/
 // =============================================================================
 
 test('All runtime web/ files (HTML, CSS, JS) and rendered Main Menu DOM contain zero Japanese runtime strings', async () => {

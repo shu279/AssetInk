@@ -2251,6 +2251,10 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   display: none;
 }
 
+.project-menu-view:focus {
+  outline: none;
+}
+
 .project-menu-header {
   flex-shrink: 0;
   background: var(--bg-surface);
