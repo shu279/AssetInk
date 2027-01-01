@@ -835,7 +835,10 @@ test('The object list scrolls with its add button and both lists keep labelled p
       if (listId === 'material-list') {
         assert.ok(list.parentNode.classList.contains('material-list-scroll'));
         assert.equal(siblings.at(-1), button);
-        assert.match(readText(STYLES_CSS_PATH), /\.material-list-scroll\s*\{[^}]*overflow-y:\s*auto\b/);
+        const scrollRule = readText(STYLES_CSS_PATH).match(/\.material-list-scroll\s*\{([^}]*)\}/)[1];
+        assert.match(scrollRule, /flex:\s*0 0 110px/);
+        assert.match(scrollRule, /overflow-y:\s*auto\b/);
+        assert.match(scrollRule, /overscroll-behavior-y:\s*contain\b/);
       }
       assert.equal(siblings[siblings.indexOf(list) + 1], button);
       assert.equal(button.textContent, '+');
@@ -847,6 +850,25 @@ test('The object list scrolls with its add button and both lists keep labelled p
     }
     assert.equal(title.textContent, 'Object');
     assert.equal(countLabel.textContent, '3 / 16');
+  });
+});
+
+test('Adding an object reveals its row without scrolling to the trailing plus or moving the sidebar', async () => {
+  await withMockStudioApp({}, async ({ doc }) => {
+    const sidebar = doc.getElementById('inspector-sidebar');
+    const list = doc.getElementById('material-list');
+    const scroller = list.parentNode;
+    const add = doc.getElementById('btn-material-add');
+    sidebar.scrollTop = 15;
+    scroller._rect.height = 110;
+    list._rectProvider = () => ({ height: list.children.length * 38 - 4 });
+    for (const top of [0, 38, 76]) {
+      add.focus();
+      add.click();
+      assert.equal(scroller.scrollTop, top);
+      assert.equal(sidebar.scrollTop, 15);
+      assert.equal(doc.activeElement, list.children.at(-1).querySelector('.material-name'));
+    }
   });
 });
 
