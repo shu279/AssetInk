@@ -58,6 +58,7 @@ export class ManualFinishController {
     layerStore = null,
     paletteStore = null,
     connectionManager,
+    generationSettings = null,
     lassoTool = null,
     decodePng = decodePngBase64,
     createCanvas = defaultCreateCanvas,
@@ -72,6 +73,11 @@ export class ManualFinishController {
     this._layerStore = layerStore || engine.layerStore;
     this._paletteStore = paletteStore || engine.paletteStore || this._layerStore.paletteStore || null;
     this._conn = connectionManager;
+    this._generationSettings =
+      generationSettings ||
+      (typeof connectionManager.getGenerationSettings === 'function'
+        ? connectionManager.getGenerationSettings()
+        : null);
     this._lasso = lassoTool;
     this._decodePng = decodePng;
     this._createCanvas = createCanvas;
@@ -385,8 +391,15 @@ export class ManualFinishController {
     if (apiInput.reference_image && refSupported) {
       payload.reference_image = apiInput.reference_image;
     }
-    if (settings) {
-      payload.settings = { ...settings };
+    const resolvedSettings =
+      this._generationSettings &&
+      typeof this._generationSettings.buildRequestSettings === 'function'
+        ? this._generationSettings.buildRequestSettings('finish', settings)
+        : settings
+          ? { ...settings }
+          : undefined;
+    if (resolvedSettings) {
+      payload.settings = resolvedSettings;
     }
     if (mock) {
       payload.mock = { ...mock };

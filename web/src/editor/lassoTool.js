@@ -1,21 +1,29 @@
 /**
- * Lasso Region Selection Tool for AssetInk (Issue #13).
+ * Region Selection Tools for AssetInk (Issues #13 & #71):
+ * Freehand Lasso (`L`) and Rectangular Marquee (`M`).
  *
  * Design guarantees:
  * - Works via PointerEvent (Apple Pencil over Sidecar, Mac mouse, trackpad) + getCoalescedEvents().
- * - Captures pointer events on `engine.viewportElement` in capture phase while active so brush/eraser
- *   strokes never fire accidentally, while preserving Space+drag and middle-button pan & wheel zoom.
- * - Converts all coordinates via `engine.screenToCanvas(clientX, clientY)` so tracing while zoomed
+ * - Captures pointer events on `engine.viewportElement` in capture phase while active so brush/eraser/
+ *   fill strokes never fire accidentally, while preserving Space+drag and middle-button pan & wheel zoom.
+ * - Converts all coordinates via `engine.screenToCanvas(clientX, clientY)` so selecting while zoomed
  *   and panned maps to exact canvas pixel coordinates invariant under zoom, pan, resize, and DPR.
- * - Rasterizes the closed polygon onto an exact `(width, height)` canonical binary RGBA PNG mask:
- *   inside = (255, 255, 255, 255), outside = (0, 0, 0, 0), strictly separate from `materials[]`.
- * - Exposes `getRegionMaskCanvas()`, `exportRegionMaskPngBase64()`, and
- *   `importRegionMaskFromPngBase64()` for #13 finish generation and #14/#15 save/load/export.
+ * - Both `'lasso'` and `'rect'` modes rasterize onto the exact same `(width, height)` canonical
+ *   binary RGBA PNG mask: inside = (255, 255, 255, 255), outside = (0, 0, 0, 0), strictly separate
+ *   from `materials[]`.
+ * - Switching from Rect/Lasso (`M`/`L`) to Paint Bucket (`G`), Brush (`B`), Eraser (`E`), or Pan (`H`)
+ *   preserves the active selection mask so Paint Bucket fills or partial AI finishes work seamlessly.
+ * - Supports Photoshop deselect (`Cmd+D` / `Ctrl+D`), `Esc`, and `#btn-lasso-clear`.
  */
 
 import { decodePngBase64 } from '../canvas/layerStore.js';
 import { exportRegionMaskPngBase64 } from '../canvas/semanticMask.js';
 import { setTooltipAttrs } from '../ui/tooltip.js';
+
+export const SELECTION_MODES = Object.freeze({
+  LASSO: 'lasso',
+  RECT: 'rect',
+});
 
 function defaultCreateCanvas(width, height) {
   const canvas = document.createElement('canvas');
@@ -29,6 +37,12 @@ function isTextInputFocused(doc) {
   if (!el) return false;
   const tag = el.tagName;
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(el.isContentEditable);
+}
+
+function isModalDialogOpen(doc) {
+  if (!doc || typeof doc.getElementById !== 'function') return false;
+  const dlg = doc.getElementById('new-canvas-dialog');
+  return Boolean(dlg && dlg.open);
 }
 
 function extractCoalesced(pointerEvent) {
@@ -129,6 +143,93 @@ export function rasterizePolygonToBinaryMask(
 }
 
 /**
+ * Compute a marquee rectangle from drag start/end points in canvas coordinates.
+ * When `constrainSquare` is true (Shift held), constrains to a square using `max(|dx|, |dy|)`
+ * anchored at `start`, matching Photoshop's Rectangular Marquee behavior.
+ */
+export function computeMarqueeRect(start, end, { constrainSquare = false } = {}) {
+  if (!start || !end) {
+    return { x: 0, y: 0, width: 0, height: 0 };
+  }
+  let dx = Number(end.x) - Number(start.x);
+  let dy = Number(end.y) - Number(start.y);
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) {
+    return { x: 0, y: 0, width: 0, height: 0 };
+  }
+  if (constrainSquare) {
+    const side = Math.max(Math.abs(dx), Math.abs(dy));
+    dx = (dx < 0 ? -1 : 1) * side;
+    dy = (dy < 0 ? -1 : 1) * side;
+  }
+  const endX = Number(start.x) + dx;
+  const endY = Number(start.y) + dy;
+  const x0 = Math.min(Number(start.x), endX);
+  const y0 = Math.min(Number(start.y), endY);
+  const x1 = Math.max(Number(start.x), endX);
+  const y1 = Math.max(Number(start.y), endY);
+  return { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+}
+
+/**
+ * Rasterize a canvas-space rectangle `{ x, y, width, height }` onto an exact `(width, height)`
+ * canonical binary RGBA mask canvas (inside=(255,255,255,255), outside=(0,0,0,0)).
+ */
+export function rasterizeRectToBinaryMask(
+  rect,
+  width,
+  height,
+  { createCanvas = defaultCreateCanvas } = {}
+) {
+  const canvas = createCanvas(width, height);
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  ctx.clearRect(0, 0, width, height);
+
+  if (!rect) {
+    return { canvas, pixelCount: 0, bounds: null };
+  }
+
+  const rx0 = Math.min(Number(rect.x), Number(rect.x) + Number(rect.width));
+  const ry0 = Math.min(Number(rect.y), Number(rect.y) + Number(rect.height));
+  const rx1 = Math.max(Number(rect.x), Number(rect.x) + Number(rect.width));
+  const ry1 = Math.max(Number(rect.y), Number(rect.y) + Number(rect.height));
+
+  if (!Number.isFinite(rx0) || !Number.isFinite(ry0) || !Number.isFinite(rx1) || !Number.isFinite(ry1)) {
+    return { canvas, pixelCount: 0, bounds: null };
+  }
+
+  const x0 = Math.max(0, Math.min(width, Math.round(rx0)));
+  const y0 = Math.max(0, Math.min(height, Math.round(ry0)));
+  const x1 = Math.max(0, Math.min(width, Math.round(rx1)));
+  const y1 = Math.max(0, Math.min(height, Math.round(ry1)));
+  const rw = x1 - x0;
+  const rh = y1 - y0;
+
+  if (rw <= 0 || rh <= 0) {
+    return { canvas, pixelCount: 0, bounds: null };
+  }
+
+  const img = ctx.createImageData(width, height);
+  const data = img.data;
+  for (let y = y0; y < y1; y += 1) {
+    const rowOff = y * width * 4;
+    for (let x = x0; x < x1; x += 1) {
+      const p = rowOff + x * 4;
+      data[p] = 255;
+      data[p + 1] = 255;
+      data[p + 2] = 255;
+      data[p + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+
+  return {
+    canvas,
+    pixelCount: rw * rh,
+    bounds: { x: x0, y: y0, width: rw, height: rh },
+  };
+}
+
+/**
  * Clone a mask canvas into an independent offscreen canvas snapshot.
  */
 export function cloneMaskCanvas(sourceCanvas, { createCanvas = defaultCreateCanvas } = {}) {
@@ -162,12 +263,19 @@ export class LassoTool {
     this._doc = (root && (root.ownerDocument || root)) || (typeof document !== 'undefined' ? document : null);
 
     this.active = false;
+    this.mode = SELECTION_MODES.LASSO;
+    this.selectionShape = null;
     this.isTracing = false;
     this._activePointerId = null;
     this._toolWhenActivated = engine.tool;
     this._savedCursorPreview = engine.showCursorPreview;
 
     this.points = [];
+    this._prevPointsBeforeTrace = null;
+    this._rectStart = null;
+    this._rectCurrent = null;
+    this._rectConstrainSquare = false;
+    this._liveRect = null;
     this.maskCanvas = null;
     this.maskPixelCount = 0;
     this.maskBounds = null;
@@ -187,6 +295,7 @@ export class LassoTool {
     this._onPointerCancel = (e) => this._handlePointerCancel(e);
     this._onWindowBlur = () => this._interruptTrace('window-blur');
     this._onKeyDown = (e) => this._handleKeyDown(e);
+    this._onKeyUp = (e) => this._handleKeyUp(e);
     this._onToolRailClick = (e) => {
       if (!this.active) return;
       const target = e.target && typeof e.target.closest === 'function' ? e.target.closest('.tool-btn[data-tool]') : null;
@@ -207,6 +316,7 @@ export class LassoTool {
       window.addEventListener('pointercancel', this._onPointerCancel, true);
       window.addEventListener('blur', this._onWindowBlur);
       window.addEventListener('keydown', this._onKeyDown);
+      window.addEventListener('keyup', this._onKeyUp);
     }
 
     if (this._root && typeof this._root.addEventListener === 'function') {
@@ -232,8 +342,16 @@ export class LassoTool {
   _registerOverlay() {
     this._engine.setOverlayRenderer(this._overlayId, (ctx, { viewport }) => {
       const hasMask = Boolean(this.maskCanvas && this.maskPixelCount > 0);
-      const hasLive = this.isTracing && this.points.length >= 2;
-      if (!hasMask && !hasLive) return;
+      const hasLiveRect = Boolean(
+        this.isTracing &&
+          this.mode === SELECTION_MODES.RECT &&
+          this._liveRect &&
+          (this._liveRect.width > 0 || this._liveRect.height > 0)
+      );
+      const hasLiveLasso = Boolean(
+        this.isTracing && this.mode === SELECTION_MODES.LASSO && this.points.length >= 2
+      );
+      if (!hasMask && !hasLiveRect && !hasLiveLasso) return;
 
       const invZoom = 1 / Math.max(0.2, viewport.zoom || 1);
       const lineW = Math.max(1, 1.5 * invZoom);
@@ -246,8 +364,32 @@ export class LassoTool {
         ctx.drawImage(this._tintCanvas, 0, 0);
       }
 
-      // Draw crisp double-contrast dashed outline in exact canvas pixel space
-      if (this.points.length >= 2) {
+      // Live Rectangular Marquee drag outline (crisp double-contrast dashed rectangle)
+      if (hasLiveRect) {
+        const r = this._liveRect;
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.85)';
+        ctx.lineWidth = lineW * 1.8;
+        ctx.setLineDash([]);
+        ctx.strokeRect(r.x, r.y, r.width, r.height);
+
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = lineW;
+        ctx.setLineDash([dashLen, dashLen]);
+        ctx.strokeRect(r.x, r.y, r.width, r.height);
+      } else if (!this.isTracing && hasMask && this.selectionShape === SELECTION_MODES.RECT && this.maskBounds) {
+        // Committed Rectangular Marquee outline (double-contrast marching-ants style rectangle)
+        const b = this.maskBounds;
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.85)';
+        ctx.lineWidth = lineW * 1.8;
+        ctx.setLineDash([]);
+        ctx.strokeRect(b.x, b.y, b.width, b.height);
+
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = lineW;
+        ctx.setLineDash([dashLen, dashLen]);
+        ctx.strokeRect(b.x, b.y, b.width, b.height);
+      } else if (this.points.length >= 2) {
+        // Freehand Lasso outline (live trace or committed polygon)
         ctx.beginPath();
         ctx.moveTo(this.points[0].x, this.points[0].y);
         for (let i = 1; i < this.points.length; i += 1) {
@@ -278,8 +420,13 @@ export class LassoTool {
           ctx.stroke();
         }
       } else if (hasMask && this.maskBounds) {
-        // Imported mask without polygon vertices: draw crisp bounds frame
+        // Imported mask without polygon vertices: draw crisp double-contrast bounds frame
         const b = this.maskBounds;
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.85)';
+        ctx.lineWidth = lineW * 1.8;
+        ctx.setLineDash([]);
+        ctx.strokeRect(b.x, b.y, b.width, b.height);
+
         ctx.strokeStyle = '#38bdf8';
         ctx.lineWidth = lineW;
         ctx.setLineDash([dashLen, dashLen]);
@@ -307,12 +454,42 @@ export class LassoTool {
   }
 
   _handleKeyDown(e) {
-    if (this._destroyed || isTextInputFocused(this._doc)) return;
-    if (e.metaKey || e.ctrlKey || e.altKey) return;
-    const key = e.key.toLowerCase();
+    if (this._destroyed || isTextInputFocused(this._doc) || isModalDialogOpen(this._doc)) return;
+
+    // Live Shift square-constraint toggle while dragging a Rectangular Marquee
+    if (e.key === 'Shift' && this.isTracing && this.mode === SELECTION_MODES.RECT && this._rectStart && this._rectCurrent) {
+      this._rectConstrainSquare = true;
+      this._liveRect = computeMarqueeRect(this._rectStart, this._rectCurrent, {
+        constrainSquare: true,
+      });
+      this._engine.scheduleRender();
+      return;
+    }
+
+    const key = String(e.key || '').toLowerCase();
+    const mod = Boolean(e.metaKey || e.ctrlKey);
+
+    // Photoshop Deselect: Cmd+D / Ctrl+D
+    if (mod && !e.altKey && !e.shiftKey && key === 'd') {
+      if (this.isTracing) {
+        e.preventDefault();
+        this._interruptTrace('escape');
+      } else if (this.hasSelection()) {
+        e.preventDefault();
+        this.clearSelection();
+      } else if (this.active) {
+        e.preventDefault();
+      }
+      return;
+    }
+
+    if (mod || e.altKey) return;
+
     if (key === 'l') {
-      this.activate();
-    } else if (key === 'b' || key === 'e' || key === 'h') {
+      this.activate(SELECTION_MODES.LASSO);
+    } else if (key === 'm') {
+      this.activate(SELECTION_MODES.RECT);
+    } else if (key === 'b' || key === 'e' || key === 'g' || key === 'h') {
       if (this.active) this.deactivate();
     } else if (key === 'escape') {
       if (this.isTracing) {
@@ -325,10 +502,21 @@ export class LassoTool {
     }
   }
 
+  _handleKeyUp(e) {
+    if (this._destroyed) return;
+    if (e.key === 'Shift' && this.isTracing && this.mode === SELECTION_MODES.RECT && this._rectStart && this._rectCurrent) {
+      this._rectConstrainSquare = false;
+      this._liveRect = computeMarqueeRect(this._rectStart, this._rectCurrent, {
+        constrainSquare: false,
+      });
+      this._engine.scheduleRender();
+    }
+  }
+
   _shouldInterceptPointer(e) {
     if (!this.active || this._destroyed) return false;
     if (e.target !== this._engine.displayCanvas && !this.isTracing) return false;
-    // Allow Space+drag and middle-mouse pan even while Lasso tool is active!
+    // Allow Space+drag and middle-mouse pan even while a selection tool is active!
     if (!this.isTracing && (this._engine.getState().spacePan || e.button === 1)) {
       return false;
     }
@@ -346,9 +534,22 @@ export class LassoTool {
     this._engine.syncViewportSize('lasso-pointerdown-dpr-check');
 
     const pt = this._engine.screenToCanvas(e.clientX, e.clientY);
+    this._prevPointsBeforeTrace = this.points.map((p) => ({ x: p.x, y: p.y }));
     this.isTracing = true;
     this._activePointerId = e.pointerId;
-    this.points = [{ x: pt.x, y: pt.y }];
+
+    if (this.mode === SELECTION_MODES.RECT) {
+      this._rectStart = { x: pt.x, y: pt.y };
+      this._rectCurrent = { x: pt.x, y: pt.y };
+      this._rectConstrainSquare = Boolean(e.shiftKey);
+      this._liveRect = { x: pt.x, y: pt.y, width: 0, height: 0 };
+    } else {
+      this._rectStart = null;
+      this._rectCurrent = null;
+      this._rectConstrainSquare = false;
+      this._liveRect = null;
+      this.points = [{ x: pt.x, y: pt.y }];
+    }
 
     if (typeof this._engine.displayCanvas.setPointerCapture === 'function' && Number.isFinite(e.pointerId)) {
       try {
@@ -369,6 +570,20 @@ export class LassoTool {
     e.stopPropagation();
 
     const samples = extractCoalesced(e);
+    if (this.mode === SELECTION_MODES.RECT) {
+      const last = samples[samples.length - 1];
+      const pt = this._engine.screenToCanvas(last.clientX, last.clientY);
+      this._rectCurrent = { x: pt.x, y: pt.y };
+      if (typeof e.shiftKey === 'boolean') {
+        this._rectConstrainSquare = e.shiftKey;
+      }
+      this._liveRect = computeMarqueeRect(this._rectStart, this._rectCurrent, {
+        constrainSquare: this._rectConstrainSquare,
+      });
+      this._engine.scheduleRender();
+      return;
+    }
+
     for (const sample of samples) {
       const pt = this._engine.screenToCanvas(sample.clientX, sample.clientY);
       const prev = this.points[this.points.length - 1];
@@ -389,16 +604,34 @@ export class LassoTool {
     e.stopPropagation();
 
     const pt = this._engine.screenToCanvas(e.clientX, e.clientY);
-    const prev = this.points[this.points.length - 1];
-    if (!prev || Math.hypot(pt.x - prev.x, pt.y - prev.y) >= 0.25) {
-      this.points.push({ x: pt.x, y: pt.y });
-    }
-
     const pid = this._activePointerId;
     this.isTracing = false;
     this._activePointerId = null;
     this._releaseCaptureSafe(pid);
 
+    if (this.mode === SELECTION_MODES.RECT) {
+      this._rectCurrent = { x: pt.x, y: pt.y };
+      if (typeof e.shiftKey === 'boolean') {
+        this._rectConstrainSquare = e.shiftKey;
+      }
+      const rect = computeMarqueeRect(this._rectStart, this._rectCurrent, {
+        constrainSquare: this._rectConstrainSquare,
+      });
+      this._prevPointsBeforeTrace = null;
+      this._rectStart = null;
+      this._rectCurrent = null;
+      this._rectConstrainSquare = false;
+      this._liveRect = null;
+      this._commitRect(rect);
+      return;
+    }
+
+    const prev = this.points[this.points.length - 1];
+    if (!prev || Math.hypot(pt.x - prev.x, pt.y - prev.y) >= 0.25) {
+      this.points.push({ x: pt.x, y: pt.y });
+    }
+
+    this._prevPointsBeforeTrace = null;
     this._commitPolygon(this.points);
   }
 
@@ -408,19 +641,46 @@ export class LassoTool {
     this._interruptTrace('pointercancel');
   }
 
-  _interruptTrace(_reason) {
+  _interruptTrace(reason) {
     if (!this.isTracing) return;
     const pid = this._activePointerId;
+    const prevPoints = this._prevPointsBeforeTrace;
+    this._prevPointsBeforeTrace = null;
     this.isTracing = false;
     this._activePointerId = null;
     this._releaseCaptureSafe(pid);
-    if (this.points.length >= 3) {
+
+    if (this.mode === SELECTION_MODES.RECT) {
+      const liveRect = this._liveRect;
+      this._rectStart = null;
+      this._rectCurrent = null;
+      this._rectConstrainSquare = false;
+      this._liveRect = null;
+      if (reason !== 'escape' && liveRect && liveRect.width > 0 && liveRect.height > 0) {
+        this._commitRect(liveRect);
+      } else {
+        this._emitState();
+        this._engine.scheduleRender();
+      }
+      return;
+    }
+
+    if (reason !== 'escape' && this.points.length >= 3) {
       this._commitPolygon(this.points);
     } else {
-      this.points = [];
+      this.points = Array.isArray(prevPoints) ? prevPoints : [];
       this._emitState();
       this._engine.scheduleRender();
     }
+  }
+
+  _rectBoundsToPoints(b) {
+    return [
+      { x: b.x, y: b.y },
+      { x: b.x + b.width, y: b.y },
+      { x: b.x + b.width, y: b.y + b.height },
+      { x: b.x, y: b.y + b.height },
+    ];
   }
 
   _releaseCaptureSafe(pointerId) {
@@ -438,6 +698,35 @@ export class LassoTool {
     }
   }
 
+  _commitRect(rect) {
+    const { canvas, pixelCount, bounds } = rasterizeRectToBinaryMask(
+      rect,
+      this._layerStore.width,
+      this._layerStore.height,
+      { createCanvas: this._createCanvas }
+    );
+
+    if (pixelCount === 0) {
+      this.points = [];
+      this.selectionShape = null;
+      this.maskCanvas = null;
+      this.maskPixelCount = 0;
+      this.maskBounds = null;
+      this._tintCanvas = null;
+    } else {
+      this.selectionShape = SELECTION_MODES.RECT;
+      this.points = this._rectBoundsToPoints(bounds);
+      this.maskCanvas = canvas;
+      this.maskPixelCount = pixelCount;
+      this.maskBounds = bounds;
+      this._rebuildTintCanvas();
+    }
+
+    this._emitState();
+    this._engine.render();
+    return { ok: pixelCount > 0, pixelCount, bounds };
+  }
+
   _commitPolygon(points) {
     const { canvas, pixelCount, bounds } = rasterizePolygonToBinaryMask(
       points,
@@ -448,11 +737,13 @@ export class LassoTool {
 
     if (pixelCount === 0) {
       this.points = [];
+      this.selectionShape = null;
       this.maskCanvas = null;
       this.maskPixelCount = 0;
       this.maskBounds = null;
       this._tintCanvas = null;
     } else {
+      this.selectionShape = SELECTION_MODES.LASSO;
       this.points = points.map((p) => ({ x: p.x, y: p.y }));
       this.maskCanvas = canvas;
       this.maskPixelCount = pixelCount;
@@ -465,15 +756,47 @@ export class LassoTool {
     return { ok: pixelCount > 0, pixelCount, bounds };
   }
 
-  activate() {
-    if (this._destroyed || this.active) return;
+  setMode(mode) {
+    const nextMode = mode === SELECTION_MODES.RECT ? SELECTION_MODES.RECT : SELECTION_MODES.LASSO;
+    if (this.mode === nextMode) return this.mode;
+    if (this.isTracing) {
+      this._interruptTrace('mode-switch');
+    }
+    this.mode = nextMode;
+    this._emitState();
+    this._engine.scheduleRender();
+    return this.mode;
+  }
+
+  getMode() {
+    return this.mode;
+  }
+
+  activate(mode = SELECTION_MODES.LASSO) {
+    if (this._destroyed) return;
+    const nextMode = mode === SELECTION_MODES.RECT ? SELECTION_MODES.RECT : SELECTION_MODES.LASSO;
+    if (this.active) {
+      if (this.mode !== nextMode) {
+        this.setMode(nextMode);
+      }
+      return;
+    }
     this._engine.interruptActiveStroke('lasso-activate');
     this._toolWhenActivated = this._engine.tool;
     this._savedCursorPreview = this._engine.showCursorPreview;
     this._engine.showCursorPreview = false;
+    this.mode = nextMode;
     this.active = true;
     this._emitState();
     this._engine.scheduleRender();
+  }
+
+  activateLasso() {
+    this.activate(SELECTION_MODES.LASSO);
+  }
+
+  activateRect() {
+    this.activate(SELECTION_MODES.RECT);
   }
 
   deactivate() {
@@ -485,9 +808,13 @@ export class LassoTool {
     this._engine.scheduleRender();
   }
 
-  toggle() {
-    if (this.active) this.deactivate();
-    else this.activate();
+  toggle(mode = SELECTION_MODES.LASSO) {
+    const nextMode = mode === SELECTION_MODES.RECT ? SELECTION_MODES.RECT : SELECTION_MODES.LASSO;
+    if (this.active && this.mode === nextMode) {
+      this.deactivate();
+    } else {
+      this.activate(nextMode);
+    }
   }
 
   isActive() {
@@ -508,9 +835,21 @@ export class LassoTool {
     return this._commitPolygon(normalized);
   }
 
+  /**
+   * Programmatically set a rectangular marquee selection in exact canvas pixel coordinates.
+   */
+  setRect(rect) {
+    return this._commitRect(rect);
+  }
+
   clearSelection() {
-    const hadAny = Boolean(this.maskCanvas || this.points.length > 0);
+    const hadAny = Boolean(this.maskCanvas || this.points.length > 0 || this._liveRect);
     this.points = [];
+    this.selectionShape = null;
+    this._rectStart = null;
+    this._rectCurrent = null;
+    this._rectConstrainSquare = false;
+    this._liveRect = null;
     this.maskCanvas = null;
     this.maskPixelCount = 0;
     this.maskBounds = null;
@@ -564,11 +903,13 @@ export class LassoTool {
 
     this.points = [];
     if (pixelCount === 0) {
+      this.selectionShape = null;
       this.maskCanvas = null;
       this.maskPixelCount = 0;
       this.maskBounds = null;
       this._tintCanvas = null;
     } else {
+      this.selectionShape = 'imported';
       this.maskCanvas = canvas;
       this.maskPixelCount = pixelCount;
       this.maskBounds = bounds;
@@ -583,6 +924,8 @@ export class LassoTool {
   getState() {
     return {
       active: this.active,
+      mode: this.mode,
+      selectionShape: this.selectionShape,
       isTracing: this.isTracing,
       hasSelection: this.hasSelection(),
       pointCount: this.points.length,
@@ -623,6 +966,7 @@ export class LassoTool {
       window.removeEventListener('pointercancel', this._onPointerCancel, true);
       window.removeEventListener('blur', this._onWindowBlur);
       window.removeEventListener('keydown', this._onKeyDown);
+      window.removeEventListener('keyup', this._onKeyUp);
     }
     if (this._root && typeof this._root.removeEventListener === 'function') {
       this._root.removeEventListener('click', this._onToolRailClick, true);
@@ -635,7 +979,8 @@ export class LassoTool {
 }
 
 /**
- * Mount the Lasso tool button and Clear Selection button into the `toolRail` extension slot.
+ * Mount the Rectangular Marquee (`M`), Freehand Lasso (`L`), and Clear Selection buttons
+ * into the `toolRail` extension slot.
  */
 export function mountLassoToolButton({ app, lassoTool, root = document }) {
   const doc = (root && (root.ownerDocument || root)) || document;
@@ -644,6 +989,40 @@ export function mountLassoToolButton({ app, lassoTool, root = document }) {
   wrap.className = 'editor-lasso-rail-wrap';
   wrap.id = 'editor-lasso-rail-wrap';
 
+  const svgNS = 'http://www.w3.org/2000/svg';
+
+  const btnRect = doc.createElement('button');
+  btnRect.id = 'tool-rect-select';
+  btnRect.className = 'tool-btn';
+  btnRect.type = 'button';
+  btnRect.setAttribute('aria-pressed', 'false');
+  setTooltipAttrs(btnRect, {
+    title: 'Rectangular Marquee',
+    desc: 'Drag a rectangular selection (hold Shift for a square) for Paint Bucket fill or partial AI finish',
+    shortcut: 'M',
+    placement: 'right',
+  });
+
+  const rectSvg = doc.createElementNS(svgNS, 'svg');
+  rectSvg.setAttribute('viewBox', '0 0 24 24');
+  rectSvg.setAttribute('width', '18');
+  rectSvg.setAttribute('height', '18');
+  rectSvg.setAttribute('aria-hidden', 'true');
+  const rectEl = doc.createElementNS(svgNS, 'rect');
+  rectEl.setAttribute('x', '4');
+  rectEl.setAttribute('y', '5');
+  rectEl.setAttribute('width', '16');
+  rectEl.setAttribute('height', '14');
+  rectEl.setAttribute('rx', '1.5');
+  rectEl.setAttribute('fill', 'none');
+  rectEl.setAttribute('stroke', 'currentColor');
+  rectEl.setAttribute('stroke-width', '1.85');
+  rectEl.setAttribute('stroke-linecap', 'round');
+  rectEl.setAttribute('stroke-linejoin', 'round');
+  rectEl.setAttribute('stroke-dasharray', '3 2.5');
+  rectSvg.appendChild(rectEl);
+  btnRect.appendChild(rectSvg);
+
   const btnLasso = doc.createElement('button');
   btnLasso.id = 'tool-lasso';
   btnLasso.className = 'tool-btn';
@@ -651,12 +1030,11 @@ export function mountLassoToolButton({ app, lassoTool, root = document }) {
   btnLasso.setAttribute('aria-pressed', 'false');
   setTooltipAttrs(btnLasso, {
     title: 'Lasso Selection',
-    desc: 'Trace a region to target partial finish generation',
+    desc: 'Trace a freehand region for Paint Bucket fill or partial AI finish',
     shortcut: 'L',
     placement: 'right',
   });
 
-  const svgNS = 'http://www.w3.org/2000/svg';
   const svg = doc.createElementNS(svgNS, 'svg');
   svg.setAttribute('viewBox', '0 0 24 24');
   svg.setAttribute('width', '18');
@@ -676,6 +1054,42 @@ export function mountLassoToolButton({ app, lassoTool, root = document }) {
   svg.appendChild(path);
   btnLasso.appendChild(svg);
 
+  const btnDelete = doc.createElement('button');
+  btnDelete.id = 'btn-lasso-delete';
+  btnDelete.className = 'btn btn-icon btn-xs btn-subtle editor-lasso-clear-btn';
+  btnDelete.type = 'button';
+  btnDelete.disabled = true;
+  setTooltipAttrs(btnDelete, {
+    title: 'Delete Selection',
+    desc: 'Erase pixels inside the active selection to transparent',
+    disabledDesc: 'No active selection to delete',
+    shortcut: 'Del / ⌫',
+    placement: 'right',
+  });
+
+  const delSvg = doc.createElementNS(svgNS, 'svg');
+  delSvg.setAttribute('viewBox', '0 0 24 24');
+  delSvg.setAttribute('width', '14');
+  delSvg.setAttribute('height', '14');
+  delSvg.setAttribute('fill', 'none');
+  delSvg.setAttribute('stroke', 'currentColor');
+  delSvg.setAttribute('stroke-width', '1.9');
+  delSvg.setAttribute('stroke-linecap', 'round');
+  delSvg.setAttribute('stroke-linejoin', 'round');
+  delSvg.setAttribute('aria-hidden', 'true');
+  for (const d of [
+    'M3 6h18',
+    'M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6',
+    'M10 11v6',
+    'M14 11v6',
+    'M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2',
+  ]) {
+    const p = doc.createElementNS(svgNS, 'path');
+    p.setAttribute('d', d);
+    delSvg.appendChild(p);
+  }
+  btnDelete.appendChild(delSvg);
+
   const btnClear = doc.createElement('button');
   btnClear.id = 'btn-lasso-clear';
   btnClear.className = 'btn btn-icon btn-xs btn-subtle editor-lasso-clear-btn';
@@ -683,9 +1097,9 @@ export function mountLassoToolButton({ app, lassoTool, root = document }) {
   btnClear.disabled = true;
   setTooltipAttrs(btnClear, {
     title: 'Clear Selection',
-    desc: 'Clear the current lasso selection mask',
+    desc: 'Deselect the current marquee or lasso selection mask',
     disabledDesc: 'No active selection to clear',
-    shortcut: 'Esc',
+    shortcut: '⌘D',
     placement: 'right',
   });
 
@@ -706,11 +1120,24 @@ export function mountLassoToolButton({ app, lassoTool, root = document }) {
   clearSvg.appendChild(clearP2);
   btnClear.appendChild(clearSvg);
 
+  wrap.appendChild(btnRect);
   wrap.appendChild(btnLasso);
+  wrap.appendChild(btnDelete);
   wrap.appendChild(btnClear);
 
+  btnRect.addEventListener('click', () => {
+    lassoTool.toggle(SELECTION_MODES.RECT);
+  });
+
   btnLasso.addEventListener('click', () => {
-    lassoTool.toggle();
+    lassoTool.toggle(SELECTION_MODES.LASSO);
+  });
+
+  btnDelete.addEventListener('click', () => {
+    const targetEngine = (app && app.engine) || lassoTool._engine;
+    if (targetEngine && typeof targetEngine.deleteSelectionPixels === 'function') {
+      targetEngine.deleteSelectionPixels(lassoTool.getRegionMaskCanvas());
+    }
   });
 
   btnClear.addEventListener('click', () => {
@@ -718,8 +1145,14 @@ export function mountLassoToolButton({ app, lassoTool, root = document }) {
   });
 
   function syncRailHighlight(st) {
-    btnLasso.classList.toggle('is-active', st.active);
-    btnLasso.setAttribute('aria-pressed', String(st.active));
+    const isRectActive = Boolean(st.active && st.mode === SELECTION_MODES.RECT);
+    const isLassoActive = Boolean(st.active && st.mode === SELECTION_MODES.LASSO);
+
+    btnRect.classList.toggle('is-active', isRectActive);
+    btnRect.setAttribute('aria-pressed', String(isRectActive));
+    btnLasso.classList.toggle('is-active', isLassoActive);
+    btnLasso.setAttribute('aria-pressed', String(isLassoActive));
+    btnDelete.disabled = !st.hasSelection;
     btnClear.disabled = !st.hasSelection;
 
     if (root && typeof root.querySelectorAll === 'function') {
@@ -753,7 +1186,9 @@ export function mountLassoToolButton({ app, lassoTool, root = document }) {
 
   return {
     element: wrap,
+    btnRect,
     btnLasso,
+    btnDelete,
     btnClear,
     destroy() {
       unsub();
