@@ -29,6 +29,7 @@ AssetInk のブラウザ描画画面（`web/`）と画像生成サーバー（�
 | `GET` | `/capabilities` | 対応モード・設定上限・解像度制限・機能フラグの照会 | 共通（`#4`・`#9`） |
 | `POST` | `/generate` | プレビューまたは仕上げの画像を生成する | 共通（`#4`・`#9`・`#11`） |
 | `POST` | `/jobs/{request_id}/cancel` | 待機中または実行中の生成を `request_id` 指定で停止する | 共通（`#4`・`#9`） |
+| `POST` | `/stream/reset` | StreamDiffusion 連続プレビューの内部状態（潜在キュー・履歴）を初期化する | GPU サーバー（`#108`） |
 | `GET` | `/_mock/state` | テスト用サーバーの現在設定と直近ジョブ一覧を取得する | テスト用のみ（`#4`） |
 | `POST` | `/_mock/config` | テスト用サーバーの既定遅延・同時実行数・ヘルス状態を変更する | テスト用のみ（`#4`） |
 | `POST` | `/_mock/reset` | テスト用サーバーの設定を初期化し実行中ジョブを停止する | テスト用のみ（`#4`） |
@@ -83,7 +84,7 @@ AssetInk のブラウザ描画画面（`web/`）と画像生成サーバー（�
 
 ## `GET /capabilities`
 
-サーバーが対応する生成モード（`preview`・`finish`）とパラメータの既定値・許容範囲を返す。あわせて、解像度制限やネガティブプロンプト・全体参考画像・素材別参考画像（`features.supports_per_material_reference`・`materials.supports_per_material_reference`）・マスク・シルエット整形（`silhouette_mode` / `features.silhouette_refinement`）・内部透過モード（`interior_alpha_mode` / `interior_alpha_modes`）・小領域クロップ精細化（`crop_detail_mode` / `crop_detail_modes` / `features.crop_detail_refinement`）・レイアウト誘導オブジェクト合成（`synthesis_mode` / `synthesis_modes` / `features.layout_guided_synthesis`）の対応状況も通知する。`preview` で高速化モデル（LCM や SD-Turbo など）を使いネガティブプロンプトを反映できない場合、サーバーは `modes.preview.supports_negative_prompt` を `false` に設定する。クライアント画面はその値を見て利用者へ通知できる。
+サーバーが対応する生成モード（`preview`・`finish`、および `--enable-stream-preview` 有効時の `stream_preview`）とパラメータの既定値・許容範囲を返す。あわせて、解像度制限やネガティブプロンプト・全体参考画像・素材別参考画像（`features.supports_per_material_reference`・`materials.supports_per_material_reference`）・マスク・シルエット整形（`silhouette_mode` / `features.silhouette_refinement`）・内部透過モード（`interior_alpha_mode` / `interior_alpha_modes`）・小領域クロップ精細化（`crop_detail_mode` / `crop_detail_modes` / `features.crop_detail_refinement`）・レイアウト誘導オブジェクト合成（`synthesis_mode` / `synthesis_modes` / `features.layout_guided_synthesis`）・StreamDiffusion 連続プレビュー（`features.stream_diffusion`・`stream_preview`・`modes.stream_preview`）の対応状況も通知する。既定（`--enable-stream-preview` 無効）では `features.stream_diffusion: false` を返し、`stream_preview` を省略する。クライアントはその値を見て条件 B（低遅延 SDXL プレビュー）へフォールバックする。`--enable-stream-preview` 有効時は `features.stream_diffusion: true`、`stream_preview: { "supported": true, "supports_reset": true, "similarity_skip_enabled": false, ... }`、および `modes.stream_preview` を返す。`preview` で高速化モデル（LCM や SD-Turbo など）を使いネガティブプロンプトを反映できない場合、サーバーは `modes.preview.supports_negative_prompt` を `false` に設定する。クライアント画面はその値を見て利用者へ通知できる。
 
 ### 応答例（`200 OK`）
 
@@ -178,7 +179,8 @@ AssetInk のブラウザ描画画面（`web/`）と画像生成サーバー（�
     "supports_per_material_reference": true,
     "interior_alpha_translucency": true,
     "crop_detail_refinement": true,
-    "layout_guided_synthesis": true
+    "layout_guided_synthesis": true,
+    "stream_diffusion": false
   }
 }
 ```
@@ -194,7 +196,9 @@ AssetInk のブラウザ描画画面（`web/`）と画像生成サーバー（�
 | `request_id` | string | 必須 | リクエスト単位の一意 ID。応答とキャンセル API に引き継ぐ |
 | `layer_id` | string | 必須 | 対象レイヤーの ID（例: `layer_01`） |
 | `edit_revision` | integer | 必須 | レイヤーの編集版番号（0 以上の整数）。応答へそのまま返す |
-| `mode` | string | 必須 | `"preview"` または `"finish"` |
+| `mode` | string | 必須 | `"preview"`、`"finish"`、または（`--enable-stream-preview` 有効時のみ）`"stream_preview"`（無効時は `422 UNSUPPORTED_MODE`） |
+| `phase` | string | 任意 | StreamDiffusion 連続プレビュー用のフェーズ指定（`"stroke_stream"` / `"pen_up_final"` / `"poll_5s"` / `"settings_update"`）。`--enable-stream-preview` 有効時のみ受理し、無効時は `422 UNSUPPORTED_SETTING`。`"pen_up_final"` 指定時は内部ストリーム状態を自動初期化し、フル VAE の高精細プレビューで確定引き渡しを行う |
+| `stream_mode` | string | 任意 | StreamDiffusion 連続プレビューの実行方式指定（`"stream_diffusion"` / `"low_latency_sdxl"` / `"high_detail_preview"`）。`--enable-stream-preview` 有効時のみ受理し、`mode: "preview"` と `stream_mode: "stream_diffusion"` の組でも条件 C の Stream Batch 推論を起動する。複数素材・参考画像・投げ縄マスクなど非対応条件を含む場合は条件 B へ自動フォールバックし、`applied_settings.stream_preview_applied: false`・`stream_fallback_reason`・`similarity_skip_enabled: false` を返す |
 | `image_png_base64` | string | 必須 | 入力画像の 8 bit RGBA PNG（生の Base64 文字列） |
 | `global_prompt` | string | 任意 | 全体に適用する画風・雰囲気プロンプト（既定 `""`） |
 | `negative_prompt` | string | 任意 | 全体で避けたい要素のプロンプト（既定 `""`） |
@@ -323,6 +327,22 @@ AssetInk のブラウザ描画画面（`web/`）と画像生成サーバー（�
 ```
 
 すでに停止済みのジョブに対する再実行は冪等に HTTP `200`（`previous_state: "cancelled"`）を返す。すでに完了または失敗したジョブには `409 JOB_ALREADY_FINISHED`、存在しない ID には `404 JOB_NOT_FOUND` を返す。
+
+## `POST /stream/reset`
+
+GPU サーバー上の StreamDiffusion 連続プレビュー（Issue `#108`）の内部状態（潜在キュー・フレーム履歴）を初期化する。プロジェクト切替・レイヤー切替・停止・切断時に呼び出し、直前のストローク状態が次の生成へ混入するのを防ぐ。本文は空、`{}`、または任意の `{ "reason": "project_switch", "clear_prompt_cache": false }` を受け付ける。なお、モード切替・ジョブキャンセル・CUDA OOM 発生時にもサーバー側で自動的に初期化される。
+
+### 応答例（`200 OK`）
+
+```json
+{
+  "api_version": "0.1.0",
+  "status": "reset",
+  "stream_epoch": 1,
+  "cleared_slots": 2,
+  "reason": "http_reset"
+}
+```
 
 ## エラー応答スキーマと具体例
 

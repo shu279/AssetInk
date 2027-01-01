@@ -120,6 +120,7 @@ class GpuServerRuntime:
         self._worker_thread: threading.Thread | None = None
 
         engine_presets = getattr(engine, "presets", None)
+        enable_stream_preview = bool(getattr(engine, "enable_stream_preview", False))
         if capabilities is not None:
             self.capabilities = capabilities
         elif engine_presets is not None:
@@ -131,6 +132,7 @@ class GpuServerRuntime:
                 interior_alpha_mode=getattr(engine, "interior_alpha_mode", "preserve"),
                 crop_detail_mode=getattr(engine, "crop_detail_mode", "off"),
                 synthesis_mode=getattr(engine, "synthesis_mode", "standard"),
+                enable_stream_preview=enable_stream_preview,
             )
         else:
             self.capabilities = default_mock_capabilities(
@@ -138,6 +140,7 @@ class GpuServerRuntime:
                 mock_fault_injection=False,
                 crop_detail_mode=getattr(engine, "crop_detail_mode", "off"),
                 synthesis_mode=getattr(engine, "synthesis_mode", "standard"),
+                enable_stream_preview=enable_stream_preview,
             )
         self.cors_policy = cors_policy or CorsPolicy()
         self._log_sink = log_sink or _default_log_sink
@@ -355,7 +358,41 @@ class GpuServerRuntime:
         assert job.response is not None and job.encoded_b64 is not None
         return job.response, job.encoded_b64
 
+    def reset_stream_state(
+        self,
+        *,
+        reason: str = "http_reset",
+        clear_prompt_cache: bool = False,
+    ) -> dict[str, Any]:
+        """Reset resident stream preview pipeline state (Issue #108)."""
+        reset_fn = getattr(self._engine, "reset_stream_state", None)
+        if callable(reset_fn):
+            result = reset_fn(reason=reason, clear_prompt_cache=clear_prompt_cache)
+        else:
+            result = {}
+        if isinstance(result, dict):
+            stream_epoch = int(result.get("stream_epoch", result.get("epoch", 0)))
+            cleared_slots = int(result.get("cleared_slots", 0))
+        else:
+            stream_epoch = int(getattr(result, "epoch", 0))
+            cleared_slots = int(getattr(result, "cleared_slots", 0))
+        self.emit_log(
+            "stream_state_reset",
+            reason=reason,
+            stream_epoch=stream_epoch,
+            cleared_slots=cleared_slots,
+            clear_prompt_cache=bool(clear_prompt_cache),
+        )
+        return {
+            "api_version": API_VERSION,
+            "status": "reset",
+            "stream_epoch": stream_epoch,
+            "cleared_slots": cleared_slots,
+            "reason": reason,
+        }
+
     def cancel_job(self, request_id: str) -> dict[str, Any]:
+        should_reset_stream = False
         with self._cond:
             job = self._jobs.get(request_id)
             if job is None:
@@ -388,16 +425,17 @@ class GpuServerRuntime:
                     request_id=request_id,
                 )
                 job.done_event.set()
+                should_reset_stream = job.req.wants_stream_preview and self._active_job is None
                 self._cond.notify_all()
                 self.emit_log("job_cancelled", request_id=request_id, previous_state="queued")
-                return {
+                result = {
                     "api_version": API_VERSION,
                     "request_id": request_id,
                     "status": "cancelled",
                     "previous_state": "queued",
                     "cancelled": True,
                 }
-            if job.state == "running":
+            elif job.state == "running":
                 job.state = "cancelled"
                 job.cancel_event.set()
                 self._cond.notify_all()
@@ -409,7 +447,7 @@ class GpuServerRuntime:
                     "previous_state": "running",
                     "cancelled": True,
                 }
-            if job.state == "cancelled":
+            elif job.state == "cancelled":
                 return {
                     "api_version": API_VERSION,
                     "request_id": request_id,
@@ -417,13 +455,19 @@ class GpuServerRuntime:
                     "previous_state": "cancelled",
                     "cancelled": True,
                 }
-            raise ApiError(
-                409,
-                "JOB_ALREADY_FINISHED",
-                f"Job '{request_id}' has already finished with state '{job.state}'",
-                details={"status": job.state, "cancelled": False},
-                request_id=request_id,
-            )
+            else:
+                raise ApiError(
+                    409,
+                    "JOB_ALREADY_FINISHED",
+                    f"Job '{request_id}' has already finished with state '{job.state}'",
+                    details={"status": job.state, "cancelled": False},
+                    request_id=request_id,
+                )
+        if should_reset_stream:
+            reset_fn = getattr(self._engine, "reset_stream_state", None)
+            if callable(reset_fn):
+                reset_fn(reason="job_cancelled_queued")
+        return result
 
     def _worker_loop(self) -> None:
         while True:
@@ -466,7 +510,7 @@ class GpuServerRuntime:
                     raise JobCancelledError("Cancelled before encoding response")
 
                 t_encode = time.perf_counter()
-                encode_level = 1 if job.req.mode == "preview" else 6
+                encode_level = 1 if job.req.mode in ("preview", "stream_preview") else 6
                 encoded_b64 = output.image.to_base64(compress_level=encode_level)
                 encode_ms = (time.perf_counter() - t_encode) * 1000.0
                 total_ms = (time.perf_counter() - job.t_request_start) * 1000.0
@@ -701,6 +745,42 @@ def make_gpu_handler(runtime: GpuServerRuntime) -> type[BaseHTTPRequestHandler]:
                     self._send_json(200, response.to_dict(image_png_base64=encoded_b64))
                     return
 
+                if path == "/stream/reset":
+                    raw_len = self.headers.get("Content-Length")
+                    if raw_len is not None and raw_len.strip() not in ("", "0"):
+                        payload = self._read_json_body()
+                        if not isinstance(payload, dict):
+                            raise ApiError(
+                                400,
+                                "INVALID_JSON",
+                                "Request body must be a JSON object",
+                            )
+                    else:
+                        self._drain_optional_body()
+                        payload = {}
+                    raw_reason = payload.get("reason", "http_reset")
+                    if not isinstance(raw_reason, str) or not raw_reason.strip():
+                        raise ApiError(
+                            400,
+                            "INVALID_FIELD_TYPE",
+                            "Field 'reason' must be a non-empty string",
+                            details={"field": "reason"},
+                        )
+                    raw_clear_cache = payload.get("clear_prompt_cache", False)
+                    if not isinstance(raw_clear_cache, bool):
+                        raise ApiError(
+                            400,
+                            "INVALID_FIELD_TYPE",
+                            "Field 'clear_prompt_cache' must be a boolean",
+                            details={"field": "clear_prompt_cache"},
+                        )
+                    result = runtime.reset_stream_state(
+                        reason=raw_reason.strip()[:128],
+                        clear_prompt_cache=raw_clear_cache,
+                    )
+                    self._send_json(200, result)
+                    return
+
                 if path.startswith("/jobs/") and path.endswith("/cancel"):
                     parts = path.split("/")
                     if len(parts) == 4 and parts[2]:
@@ -884,6 +964,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Disable SDXL prompt embedding LRU cache",
     )
     parser.add_argument(
+        "--enable-stream-preview",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in SDXL + LCM-LoRA StreamDiffusion continuous preview mode (Issue #108). "
+            "Disabled by default so /capabilities reports features.stream_diffusion=false "
+            "and mode='stream_preview' returns HTTP 422 UNSUPPORTED_MODE."
+        ),
+    )
+    parser.add_argument(
         "--allow-origin",
         action="append",
         default=[],
@@ -922,6 +1012,7 @@ def main(argv: list[str] | None = None) -> int:
         interior_alpha_mode=args.interior_alpha_mode,
         crop_detail_mode=args.crop_detail_mode,
         synthesis_mode=args.synthesis_mode,
+        enable_stream_preview=args.enable_stream_preview,
     )
     engine = create_engine_from_config(engine_cfg)
     runtime = GpuServerRuntime(

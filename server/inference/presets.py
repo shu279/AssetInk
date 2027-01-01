@@ -193,8 +193,9 @@ def build_capabilities_from_presets(
     interior_alpha_mode: str = "preserve",
     crop_detail_mode: str = "off",
     synthesis_mode: str = "standard",
+    enable_stream_preview: bool = False,
 ) -> dict[str, Any]:
-    """Build GET /capabilities dynamically reflecting Issue #8/#11/#70/#76/#77/#79/#86 presets and toggles."""
+    """Build GET /capabilities dynamically reflecting Issue #8/#11/#70/#76/#77/#79/#86/#108 presets and toggles."""
     caps = default_mock_capabilities(
         server_kind=server_kind,
         mock_fault_injection=mock_fault_injection,
@@ -202,6 +203,7 @@ def build_capabilities_from_presets(
         interior_alpha_mode=interior_alpha_mode,
         crop_detail_mode=crop_detail_mode,
         synthesis_mode=synthesis_mode,
+        enable_stream_preview=enable_stream_preview,
     )
     ref_supported = presets.reference_style.method != "disabled"
 
@@ -239,6 +241,25 @@ def build_capabilities_from_presets(
         }
         mode_entry["recommended_limits"] = copy.deepcopy(mp.recommended_limits)
 
+    if enable_stream_preview and "stream_preview" in caps["modes"]:
+        sp_entry = caps["modes"]["stream_preview"]
+        sp_entry["label"] = "SDXL + LCM-LoRA StreamDiffusion preview"
+        sp_entry["scheduler"] = presets.preview.scheduler
+        sp_entry["lcm_lora_enabled"] = presets.preview.lcm_lora_enabled
+        sp_entry["supports_negative_prompt"] = presets.preview.supports_negative_prompt
+        sp_entry["supports_multi_material"] = False
+        sp_entry["supports_reference_image"] = False
+        sp_entry["supports_per_material_reference"] = False
+        sp_entry["supports_region_mask"] = False
+        sp_entry["supports_material_masks"] = False
+        sp_entry["supports_controlnet"] = False
+        sp_entry["accepts_stream_tags"] = True
+        sp_entry["similarity_skip_enabled"] = False
+        sp_entry["fallback_mode"] = "preview"
+        sp_entry["defaults"] = copy.deepcopy(caps["modes"]["preview"]["defaults"])
+        sp_entry["limits"] = copy.deepcopy(caps["modes"]["preview"]["limits"])
+        sp_entry["recommended_limits"] = copy.deepcopy(presets.preview.recommended_limits)
+
     caps["reference_image"]["supported"] = ref_supported
     caps["reference_image"]["per_material_supported"] = ref_supported
     caps["reference_image"]["method"] = presets.reference_style.method
@@ -256,4 +277,5 @@ def build_capabilities_from_presets(
     caps["features"]["interior_alpha_translucency"] = True
     caps["features"]["crop_detail_refinement"] = True
     caps["features"]["layout_guided_synthesis"] = True
+    caps["features"]["stream_diffusion"] = bool(enable_stream_preview)
     return caps

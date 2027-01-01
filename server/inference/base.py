@@ -106,6 +106,9 @@ class InferenceEngineConfig:
     interior_alpha_mode: str = "preserve"  # "preserve" | "lace_mesh" | "tinted_glass" | "auto"
     crop_detail_mode: str = "off"  # "off" | "auto" | "force"
     synthesis_mode: str = "standard"  # "standard" | "layout_guided"
+    enable_stream_preview: bool = False
+    stream_t_index_list: tuple[int, ...] = (23, 34, 45)
+    stream_cfg_type: str = "initialize"
 
 
 @dataclass(frozen=True)
@@ -202,6 +205,13 @@ class InferenceEngine(Protocol):
         *,
         cancel_event: threading.Event,
     ) -> InferenceOutput: ...
+
+    def reset_stream_state(
+        self,
+        reason: str = "manual_reset",
+        *,
+        clear_prompt_cache: bool = False,
+    ) -> dict[str, Any]: ...
 
 
 def _composite_rgba_over_rgb_numpy(
