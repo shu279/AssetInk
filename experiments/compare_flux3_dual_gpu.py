@@ -2,7 +2,7 @@
 """Controlled reproducible 1-GPU vs 2-GPU FLUX 3 comparison CLI (Issue #159).
 
 Implements the exact Issue #159 comparison plan comparing current single-GPU SDXL
-against single-GPU and Dual-GPU (2x H100) FLUX 3 Image Klein across all 3 canonical
+against single-GPU and Dual-GPU (NVIDIA A100/H100) FLUX 3 Image Klein across all 3 canonical
 AssetInk scenes, 3 global Style Reference conditions (NO per-material reference!),
 3 seeds, and blinded qualitative export:
 
@@ -21,7 +21,7 @@ Global Style Reference conditions (strictly global-only, per #155/#156/#159):
   - `replaced_global_ref`: replaced with Global Style Reference image B (cool crisp
     ink-and-watercolor style) verifying cache invalidation & zero residual bleed
 
-H100 Local Tracks:
+Local GPU Tracks:
   - `sdxl_1gpu_baseline`: SDXL resident single-GPU baseline (sequential preview + finish)
   - `flux3_1gpu`: FLUX 3 Klein on 1 GPU (`gpu0` sequential preview / high-detail / finish)
   - `flux3_2gpu_concurrent`: FLUX 3 Klein on 2 GPUs (`gpu0` live preview + `gpu1`
@@ -33,18 +33,21 @@ H100 Local Tracks:
 External API Comparison:
   - Kept strictly separate in `manifest["external_api_comparison"]` (default placeholder
     for `bfl/flux-3.1-image` with `external_transmission_blocked_by_default=True`,
-    NEVER mixed into H100 measurements and NEVER sending network traffic).
+    NEVER mixed into local GPU measurements and NEVER sending network traffic).
 
 Usage:
+    # Pre-flight read-only gated-repo access check (before booting any GPU VM):
+    python3 -B experiments/compare_flux3_dual_gpu.py --check-access
+
     # Fast CPU dry-run verification (real_gpu_verified=False, zero GPU/network):
     PYTHONDONTWRITEBYTECODE=1 python3 -B experiments/compare_flux3_dual_gpu.py \
         --dry-run --size 64 --seeds 42,101,202 \
         --output-dir /tmp/flux3-dual-dryrun
 
-    # Real 2x H100 GCE comparison (in dedicated .venv-flux3):
+    # Real 2x GPU GCE comparison (in dedicated .venv-flux3):
     .venv-flux3/bin/python experiments/compare_flux3_dual_gpu.py \
         --backend diffusers --device cuda --dtype bf16 --size 1024 \
-        --seeds 42,101,202 --output-dir experiments/runs/issue159-h100-2gpu
+        --seeds 42,101,202 --output-dir experiments/runs/issue159-gpu-2gpu
 """
 
 from __future__ import annotations
@@ -64,6 +67,8 @@ import sys
 import threading
 import time
 from typing import Any, Sequence
+import urllib.error
+import urllib.request
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -118,7 +123,8 @@ VALID_TRACKS: tuple[str, ...] = (
     "flux3_2gpu_concurrent",
     "flux3_2gpu_object_shard",
 )
-VALID_BACKENDS: tuple[str, ...] = ("dry-run", "stub", "diffusers")
+VALID_BACKENDS: tuple[str, ...] = ("dry-run", "stub", "diffusers", "flux3")
+VALID_ASSET_VERDICTS: tuple[str, ...] = ("usable_as_is", "needs_touchup", "unusable")
 
 DEFAULT_SDXL_LCM_LORA_REPO = "latent-consistency/lcm-lora-sdxl"
 DEFAULT_SDXL_TINY_VAE_REPO = "madebyollin/taesdxl"
@@ -829,6 +835,355 @@ def build_blind_contact_sheet(
     return RgbaImage(width=sheet_w, height=sheet_h, pixels=bytes(buf))
 
 
+def _build_mock_game_backdrop(width: int, height: int) -> RgbaImage:
+    """Deterministic mock/provisional 2D game backdrop when no real screenshot is supplied."""
+    buf = bytearray(width * height * 4)
+    horizon_y = max(1, int(height * 0.58))
+    for y in range(height):
+        for x in range(width):
+            o4 = (y * width + x) * 4
+            if y < horizon_y:
+                # Warm evening sky gradient
+                t = y / float(horizon_y)
+                r = int(68 + 54 * t)
+                g = int(88 + 58 * t)
+                b = int(124 + 38 * t)
+            else:
+                # Subtle tiled game floor
+                tile = (((x // 8) + (y // 8)) % 2 == 0)
+                base = 52 if tile else 44
+                r = base + 12
+                g = base + 8
+                b = base
+            buf[o4] = r
+            buf[o4 + 1] = g
+            buf[o4 + 2] = b
+            buf[o4 + 3] = 255
+    return RgbaImage(width=width, height=height, pixels=bytes(buf))
+
+
+def _blit_rgba_over(
+    dst: bytearray,
+    dst_w: int,
+    dst_h: int,
+    src: RgbaImage,
+    dx: int,
+    dy: int,
+) -> None:
+    sp = src.pixels
+    for y in range(src.height):
+        py = dy + y
+        if py < 0 or py >= dst_h:
+            continue
+        for x in range(src.width):
+            px = dx + x
+            if px < 0 or px >= dst_w:
+                continue
+            so = (y * src.width + x) * 4
+            do = (py * dst_w + px) * 4
+            a = sp[so + 3]
+            inv = 255 - a
+            dst[do] = (sp[so] * a + dst[do] * inv + 127) // 255
+            dst[do + 1] = (sp[so + 1] * a + dst[do + 1] * inv + 127) // 255
+            dst[do + 2] = (sp[so + 2] * a + dst[do + 2] * inv + 127) // 255
+            dst[do + 3] = 255
+
+
+def build_asset_eval_panel(
+    asset_img: RgbaImage,
+    *,
+    tile_size: int = 64,
+    pad: int = 8,
+    header_h: int = 16,
+    game_bg_image: RgbaImage | None = None,
+) -> RgbaImage:
+    """Build 4-column evaluation panel:
+    [Raw Generated | Post-Transparency on Light | Post-Transparency on Dark | Game-Size Display].
+    Game-Size Display shows 1x + downscaled game-sprite preview on real or mock backdrop.
+    """
+    cols = 4
+    panel_w = pad + cols * (tile_size + pad)
+    panel_h = pad + header_h + tile_size + pad
+    buf = bytearray(panel_w * panel_h * 4)
+    for i in range(0, len(buf), 4):
+        buf[i : i + 4] = bytes((24, 30, 42, 255))
+
+    game_label = "GAME BG" if game_bg_image is not None else "MOCK GAME"
+    headers = ("RAW GEN", "ON LIGHT", "ON DARK", game_label)
+    thumb = _resize_nearest_rgba(asset_img, tile_size, tile_size)
+    tp = thumb.pixels
+
+    for col_idx, label in enumerate(headers):
+        tx = pad + col_idx * (tile_size + pad)
+        ty = pad + header_h
+        _draw_text_5x7(buf, panel_w, panel_h, label[:10], tx, pad + 3)
+
+        if col_idx == 0:
+            # Raw generated RGB (alpha ignored / forced opaque so hidden halo/bg is visible)
+            for y in range(tile_size):
+                for x in range(tile_size):
+                    so = (y * tile_size + x) * 4
+                    do = ((ty + y) * panel_w + (tx + x)) * 4
+                    buf[do] = tp[so]
+                    buf[do + 1] = tp[so + 1]
+                    buf[do + 2] = tp[so + 2]
+                    buf[do + 3] = 255
+        elif col_idx == 1:
+            # Post-transparency over light surface
+            for y in range(tile_size):
+                for x in range(tile_size):
+                    so = (y * tile_size + x) * 4
+                    do = ((ty + y) * panel_w + (tx + x)) * 4
+                    a = tp[so + 3]
+                    bg = 244 if (((x // 6) + (y // 6)) % 2 == 0) else 226
+                    inv = 255 - a
+                    buf[do] = (tp[so] * a + bg * inv + 127) // 255
+                    buf[do + 1] = (tp[so + 1] * a + bg * inv + 127) // 255
+                    buf[do + 2] = (tp[so + 2] * a + bg * inv + 127) // 255
+                    buf[do + 3] = 255
+        elif col_idx == 2:
+            # Post-transparency over dark surface
+            for y in range(tile_size):
+                for x in range(tile_size):
+                    so = (y * tile_size + x) * 4
+                    do = ((ty + y) * panel_w + (tx + x)) * 4
+                    a = tp[so + 3]
+                    bg = 26 if (((x // 6) + (y // 6)) % 2 == 0) else 38
+                    inv = 255 - a
+                    buf[do] = (tp[so] * a + bg * inv + 127) // 255
+                    buf[do + 1] = (tp[so + 1] * a + bg * inv + 127) // 255
+                    buf[do + 2] = (tp[so + 2] * a + bg * inv + 127) // 255
+                    buf[do + 3] = 255
+        else:
+            # Game-Size Display: 1x + downscaled game-sprite preview on backdrop
+            backdrop = (
+                _resize_nearest_rgba(game_bg_image, tile_size, tile_size)
+                if game_bg_image is not None
+                else _build_mock_game_backdrop(tile_size, tile_size)
+            )
+            bp = backdrop.pixels
+            for y in range(tile_size):
+                for x in range(tile_size):
+                    so = (y * tile_size + x) * 4
+                    do = ((ty + y) * panel_w + (tx + x)) * 4
+                    buf[do : do + 4] = bp[so : so + 4]
+
+            # 1x-scaled main sprite (left/center) + downscaled game-sprite (bottom-right)
+            main_sz = max(16, int(tile_size * 0.56))
+            sprite_sz = max(12, tile_size // 4)
+            main_sprite = _resize_nearest_rgba(asset_img, main_sz, main_sz)
+            small_sprite = _resize_nearest_rgba(asset_img, sprite_sz, sprite_sz)
+            _blit_rgba_over(buf, panel_w, panel_h, main_sprite, tx + 2, ty + max(2, (tile_size - main_sz) // 2))
+            _blit_rgba_over(
+                buf,
+                panel_w,
+                panel_h,
+                small_sprite,
+                tx + tile_size - sprite_sz - 2,
+                ty + tile_size - sprite_sz - 2,
+            )
+
+    return RgbaImage(width=panel_w, height=panel_h, pixels=bytes(buf))
+
+
+def count_alpha_fringe_pixels(img: RgbaImage) -> int:
+    """Count fully transparent pixels (alpha == 0) that still carry non-zero RGB halo."""
+    px = img.pixels
+    fringe = 0
+    for i in range(0, len(px), 4):
+        if px[i + 3] == 0 and (px[i] != 0 or px[i + 1] != 0 or px[i + 2] != 0):
+            fringe += 1
+    return fringe
+
+
+def classify_asset_verdict(
+    *,
+    status: str,
+    accepted: bool,
+    output_present: bool,
+    outside_lasso_changed: int = 0,
+    lace_hole_mismatches: int = 0,
+    alpha_fringe_pixels: int = 0,
+    touchup_reasons: Sequence[str] = (),
+) -> tuple[str, list[str]]:
+    """Classify an asset sample into usable_as_is | needs_touchup | unusable.
+
+    `needs_touchup` is strictly NOT counted as a usable pass.
+    """
+    reasons: list[str] = []
+    if status != "completed" or not accepted or not output_present:
+        reasons.append(f"generation_not_accepted(status={status},accepted={accepted})")
+    if outside_lasso_changed > 0:
+        reasons.append(f"outside_lasso_changed_pixels={outside_lasso_changed}")
+    if lace_hole_mismatches > 0:
+        reasons.append(f"lace_transparent_hole_mismatches={lace_hole_mismatches}")
+    if reasons:
+        return "unusable", reasons
+
+    if alpha_fringe_pixels > 0:
+        reasons.append(f"alpha_fringe_pixels={alpha_fringe_pixels}")
+    for r in touchup_reasons:
+        if r:
+            reasons.append(str(r))
+    if reasons:
+        return "needs_touchup", reasons
+
+    return "usable_as_is", []
+
+
+def summarize_verdict_ledger(entries: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate per-asset verdicts across ALL samples (never cherry-picking).
+
+    `usable_pass_count` counts ONLY `usable_as_is`; `needs_touchup` is excluded.
+    """
+    total = len(entries)
+    usable_as_is = sum(1 for e in entries if e["verdict"] == "usable_as_is")
+    needs_touchup = sum(1 for e in entries if e["verdict"] == "needs_touchup")
+    unusable = sum(1 for e in entries if e["verdict"] == "unusable")
+
+    by_subject: dict[str, dict[str, Any]] = {}
+    for entry in entries:
+        subj = str(entry["fixture_id"])
+        bucket = by_subject.setdefault(
+            subj,
+            {
+                "subject": subj,
+                "total_samples": 0,
+                "usable_as_is_count": 0,
+                "needs_touchup_count": 0,
+                "unusable_count": 0,
+                "usable_pass_count": 0,
+                "failures": [],
+                "samples": [],
+            },
+        )
+        bucket["total_samples"] += 1
+        v = entry["verdict"]
+        if v == "usable_as_is":
+            bucket["usable_as_is_count"] += 1
+            bucket["usable_pass_count"] += 1
+        elif v == "needs_touchup":
+            bucket["needs_touchup_count"] += 1
+            bucket["failures"].append(
+                {
+                    "track_id": entry["track_id"],
+                    "ref_condition": entry["ref_condition"],
+                    "seed": entry["seed"],
+                    "verdict": v,
+                    "reasons": list(entry.get("reasons", [])),
+                }
+            )
+        else:
+            bucket["unusable_count"] += 1
+            bucket["failures"].append(
+                {
+                    "track_id": entry["track_id"],
+                    "ref_condition": entry["ref_condition"],
+                    "seed": entry["seed"],
+                    "verdict": v,
+                    "reasons": list(entry.get("reasons", [])),
+                }
+            )
+        bucket["samples"].append(entry)
+
+    return {
+        "schema_version": "1.0",
+        "verdict_values": list(VALID_ASSET_VERDICTS),
+        "needs_touchup_counts_as_pass": False,
+        "total_samples": total,
+        "usable_as_is_count": usable_as_is,
+        "needs_touchup_count": needs_touchup,
+        "unusable_count": unusable,
+        "usable_pass_count": usable_as_is,
+        "usable_pass_rate": round(usable_as_is / float(total), 4) if total > 0 else 0.0,
+        "by_subject": by_subject,
+        "entries": list(entries),
+    }
+
+
+def format_hardware_label(*, is_real_gpu: bool, gpu_device_name: str) -> str:
+    """Return honest hardware label for report headings (never hardcode H100)."""
+    if not is_real_gpu:
+        return "CPU dry-run"
+    cleaned = str(gpu_device_name or "").strip()
+    return cleaned if cleaned else "CUDA GPU"
+
+
+def probe_hf_model_access(model_id: str, *, timeout_s: float = 10.0) -> dict[str, Any]:
+    """Read-only check whether a Hugging Face model repo is accessible.
+
+    Never accepts gated-repo terms or fabricates access. Explicitly surfaces
+    HTTP 401/403 GatedRepo errors before any paid GPU VM is launched.
+    """
+    if os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in ("1", "true", "yes"):
+        return {
+            "accessible": False,
+            "http_status": None,
+            "gated": False,
+            "error_code": "OfflineMode",
+            "message": f"HF_HUB_OFFLINE is enabled; cannot probe remote access for '{model_id}'.",
+        }
+
+    url = f"https://huggingface.co/{model_id}/resolve/main/model_index.json"
+    headers = {"User-Agent": "assetink-hf-access-probe/1.0"}
+    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token.strip()}"
+
+    req = urllib.request.Request(url, headers=headers, method="HEAD")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            status = getattr(resp, "status", 200)
+            return {
+                "accessible": True,
+                "http_status": int(status) if status is not None else 200,
+                "gated": False,
+                "error_code": None,
+                "message": f"Repository '{model_id}' is accessible.",
+            }
+    except urllib.error.HTTPError as exc:
+        code = int(exc.code)
+        x_err = ""
+        try:
+            x_err = str(exc.headers.get("X-Error-Code") or exc.headers.get("x-error-code") or "")
+        except Exception:
+            x_err = ""
+        if code in (401, 403):
+            return {
+                "accessible": False,
+                "http_status": code,
+                "gated": True,
+                "error_code": "GatedRepo",
+                "message": (
+                    f"Access denied (HTTP {code} {x_err or 'GatedRepo'}) for '{model_id}'. "
+                    "Accept model terms manually on Hugging Face and provide a read-only HF_TOKEN."
+                ),
+            }
+        if code == 404:
+            return {
+                "accessible": False,
+                "http_status": 404,
+                "gated": False,
+                "error_code": "RepoNotFound",
+                "message": f"Repository '{model_id}' not found (HTTP 404).",
+            }
+        return {
+            "accessible": False,
+            "http_status": code,
+            "gated": False,
+            "error_code": f"HTTPError_{code}",
+            "message": f"HTTP {code} while probing '{model_id}'.",
+        }
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return {
+            "accessible": False,
+            "http_status": None,
+            "gated": False,
+            "error_code": "NetworkError",
+            "message": f"Network error while probing '{model_id}': {exc}",
+        }
+
+
 # ---------------------------------------------------------------------------
 # Engine factory & HF revision provenance helpers
 # ---------------------------------------------------------------------------
@@ -846,7 +1201,7 @@ def _build_track_scheduler(
     step_delay_ms: int,
     concurrent_finish_delay_ms: int,
 ) -> DualGpuInferenceScheduler:
-    is_gpu = backend == "diffusers"
+    is_gpu = backend in ("diffusers", "flux3")
     if track_id == "sdxl_1gpu_baseline":
         if is_gpu:
             eng0: InferenceEngine = DiffusersInferenceEngine(
@@ -1265,6 +1620,7 @@ def run_flux3_dual_gpu_comparison(
     local_files_only: bool = False,
     step_delay_ms: int = 0,
     concurrent_finish_delay_ms: int = 6,
+    game_bg_image: str | Path | None = None,
     output_dir: str | Path,
     command_line: str = "",
 ) -> dict[str, Any]:
@@ -1276,7 +1632,7 @@ def run_flux3_dual_gpu_comparison(
     if dtype not in VALID_DTYPES:
         raise ValueError(f"Unsupported dtype '{dtype}'")
 
-    is_real_gpu = backend == "diffusers"
+    is_real_gpu = backend in ("diffusers", "flux3")
     if is_real_gpu:
         # Honest runtime & GPU check before writing anything
         if device.strip().lower() == "cpu":
@@ -1298,6 +1654,21 @@ def run_flux3_dual_gpu_comparison(
                 raise RuntimeError(
                     f"Second GPU cuda:1 unavailable: {avail1.missing_reason}"
                 )
+        if not local_files_only and (backend == "flux3" or any("flux3" in t for t in tracks)):
+            access = probe_hf_model_access(flux3_model_id)
+            if not access["accessible"]:
+                raise RuntimeError(
+                    f"Pre-flight Hugging Face access check failed for '{flux3_model_id}': "
+                    f"{access['error_code']} (HTTP {access['http_status']}): {access['message']}"
+                )
+
+    game_bg_rgba: RgbaImage | None = None
+    if game_bg_image is not None:
+        bg_path = Path(game_bg_image)
+        if not bg_path.is_file():
+            raise FileNotFoundError(f"Game background image not found: {bg_path}")
+        game_bg_rgba = RgbaImage.from_png_bytes(bg_path.read_bytes())
+    game_backdrop_kind = "real_game_screenshot" if game_bg_rgba is not None else "mock_provisional_backdrop"
 
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1360,6 +1731,7 @@ def run_flux3_dual_gpu_comparison(
     track_reports: dict[str, Any] = {}
     all_request_correlations: dict[str, Any] = {}
     contact_panels: list[tuple[str, RgbaImage]] = []
+    verdict_entries: list[dict[str, Any]] = []
 
     for track_id in tracks:
         blind_id = track_to_blind[track_id]
@@ -1539,9 +1911,10 @@ def run_flux3_dual_gpu_comparison(
                         elif res_during.status == "failed":
                             failure_count += 1
 
-                        # Save blinded output PNGs for seed[0] of each fixture & ref_condition
+                        # Save blinded output PNGs & 4-panel eval sheet for seed[0] of each fixture & ref_condition
                         blind_finish_rel: str | None = None
                         blind_preview_rel: str | None = None
+                        eval_panel_rel: str | None = None
                         preview_to_finish_l1: float | None = None
                         if res_finish.output is not None and res_live.output is not None:
                             preview_to_finish_l1 = compute_mean_l1_rgba(
@@ -1551,11 +1924,57 @@ def run_flux3_dual_gpu_comparison(
                             if res_finish.output is not None:
                                 blind_finish_rel = f"blinded/{blind_id}/{fid}_{ref_cond}_seed{seed}_finish.png"
                                 _record_png(blind_finish_rel, res_finish.output.image)
+                                eval_panel_img = build_asset_eval_panel(
+                                    res_finish.output.image,
+                                    tile_size=min(128, max(48, size)),
+                                    game_bg_image=game_bg_rgba,
+                                )
+                                eval_panel_rel = f"blinded/{blind_id}/{fid}_{ref_cond}_seed{seed}_eval_panel.png"
+                                _record_png(eval_panel_rel, eval_panel_img)
                                 if contact_sample_img is None:
                                     contact_sample_img = res_finish.output.image
                             if res_during.output is not None:
                                 blind_preview_rel = f"blinded/{blind_id}/{fid}_{ref_cond}_seed{seed}_live_preview.png"
                                 _record_png(blind_preview_rel, res_during.output.image)
+
+                        # Record per-asset verdict for ALL samples (never cherry-picking)
+                        outside_changed = 0
+                        hole_mismatches = 0
+                        fringe_px = 0
+                        if res_finish.output is not None:
+                            outside_changed = count_outside_mask_changes(
+                                scene.base_image,
+                                res_finish.output.image,
+                                scene.lasso_mask_weights,
+                            )
+                            if scene.lace_hole_indices:
+                                hole_mismatches = count_transparent_hole_mismatches(
+                                    res_finish.output.image,
+                                    scene.lace_hole_indices,
+                                )
+                            fringe_px = count_alpha_fringe_pixels(res_finish.output.image)
+                        verdict, verdict_reasons = classify_asset_verdict(
+                            status=res_finish.status,
+                            accepted=res_finish.accepted,
+                            output_present=res_finish.output is not None,
+                            outside_lasso_changed=outside_changed,
+                            lace_hole_mismatches=hole_mismatches,
+                            alpha_fringe_pixels=fringe_px,
+                        )
+                        verdict_entries.append(
+                            {
+                                "track_id": track_id,
+                                "blind_id": blind_id,
+                                "fixture_id": fid,
+                                "ref_condition": ref_cond,
+                                "seed": seed,
+                                "request_id": res_finish.request_id,
+                                "verdict": verdict,
+                                "reasons": verdict_reasons,
+                                "blinded_finish_png": blind_finish_rel,
+                                "eval_panel_png": eval_panel_rel,
+                            }
+                        )
 
                         for res_obj in (res_live, res_hd, res_finish, res_during):
                             all_request_correlations[res_obj.request_id] = {
@@ -1590,6 +2009,9 @@ def run_flux3_dual_gpu_comparison(
                                 "shard_material_map": res_finish.shard_material_map,
                                 "blinded_finish_png": blind_finish_rel,
                                 "blinded_live_preview_png": blind_preview_rel,
+                                "eval_panel_png": eval_panel_rel,
+                                "verdict": verdict,
+                                "verdict_reasons": verdict_reasons,
                             }
                         )
 
@@ -1670,7 +2092,7 @@ def run_flux3_dual_gpu_comparison(
         loaded_revisions=loaded_revisions,
     )
 
-    # Strictly separate External API placeholder (never mixed into H100 tracks!)
+    # Strictly separate External API placeholder (never mixed into local GPU tracks!)
     external_api_comparison = {
         "strictly_separate_from_h100_measurements": True,
         "external_transmission_blocked_by_default": True,
@@ -1687,12 +2109,18 @@ def run_flux3_dual_gpu_comparison(
                 "latencies": None,
                 "notes": (
                     "Placeholder for Issue #159 finish-quality comparison. "
-                    "Kept strictly separate from local H100 benchmarks; no prompt or "
+                    "Kept strictly separate from local GPU benchmarks; no prompt or "
                     "image data is transmitted externally."
                 ),
             }
         ],
     }
+
+    hardware_label = format_hardware_label(
+        is_real_gpu=is_real_gpu,
+        gpu_device_name=gpu_device_name,
+    )
+    verdict_ledger = summarize_verdict_ledger(verdict_entries)
 
     manifest: dict[str, Any] = {
         "schema_version": "1.0",
@@ -1701,13 +2129,15 @@ def run_flux3_dual_gpu_comparison(
         "command_line": command_line,
         "execution_mode": execution_mode,
         "real_gpu_verified": is_real_gpu,
+        "hardware_label": hardware_label,
+        "game_backdrop_kind": game_backdrop_kind,
         "disclaimer": (
             None
             if is_real_gpu
             else (
                 "CPU stub dry-run ONLY (real_gpu_verified=False). Verifies Dual-GPU "
                 "scheduling, concurrency overlap, failover, blinding, and RGBA/lasso "
-                "invariants — NOT real H100 FLUX 3 image quality or GPU latency."
+                "invariants — NOT real GPU FLUX 3 image quality or GPU latency."
             )
         ),
         "backend": "stub" if not is_real_gpu else "diffusers",
@@ -1728,8 +2158,10 @@ def run_flux3_dual_gpu_comparison(
             "blind_seed": blind_seed,
             "per_material_reference_supported": False,
             "high_detail_preview_auto_commit": False,
+            "game_bg_image": str(game_bg_image) if game_bg_image is not None else None,
         },
         "h100_tracks": track_reports,
+        "verdict_ledger": verdict_ledger,
         "external_api_comparison": external_api_comparison,
         "invariants": invariants,
         "request_id_correlation": all_request_correlations,
@@ -1746,15 +2178,48 @@ def run_flux3_dual_gpu_comparison(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
 
-    # Emit concise reproducible summary.md
+    summary_text = render_summary_markdown(manifest, tracks=tracks)
+    (out_dir / "summary.md").write_text(summary_text, encoding="utf-8")
+
+    return manifest
+
+
+def render_summary_markdown(
+    manifest: dict[str, Any],
+    *,
+    tracks: Sequence[str] | None = None,
+) -> str:
+    """Render reproducible summary.md using actual detected hardware labels (never hardcoded H100)."""
+    is_real_gpu = bool(manifest.get("real_gpu_verified", False))
+    execution_mode = manifest.get("execution_mode", "dry_run")
+    gpu_device_name = str(manifest.get("gpu_device_name", "CPU"))
+    hardware_label = str(
+        manifest.get("hardware_label")
+        or format_hardware_label(is_real_gpu=is_real_gpu, gpu_device_name=gpu_device_name)
+    )
+    dtype = manifest.get("dtype", "bf16")
+    flux3_model_id = manifest.get("model_id", DEFAULT_FLUX3_MODEL_ID)
+    model_revision = manifest.get("model_revision")
+    sdxl_model_id = manifest.get("sdxl_model_id", DEFAULT_SDXL_MODEL_ID)
+    cfg = manifest.get("config", {})
+    size = cfg.get("size", DEFAULT_SIZE)
+    seeds = cfg.get("seeds", [])
+    ref_conditions = cfg.get("ref_conditions", [])
+    track_reports = manifest.get("h100_tracks", {})
+    ordered_tracks = list(tracks) if tracks is not None else list(track_reports.keys())
+    invariants = manifest.get("invariants", {})
+    verdict_ledger = manifest.get("verdict_ledger", {})
+    game_backdrop_kind = manifest.get("game_backdrop_kind", "mock_provisional_backdrop")
+
     summary_lines = [
-        "# Issue #159 FLUX 3 & Dual-GPU (2x H100) Controlled Comparison",
+        f"# Issue #159 FLUX 3 & Dual-GPU ({hardware_label}) Controlled Comparison",
         "",
         f"- **Execution Mode**: `{execution_mode}` (`real_gpu_verified={manifest['real_gpu_verified']}`)",
-        f"- **Device**: `{gpu_device_name}` (`dtype={dtype}`)",
+        f"- **Hardware Label**: `{hardware_label}` (`device={gpu_device_name}`, `dtype={dtype}`)",
         f"- **FLUX 3 Model**: `{flux3_model_id}` (`model_revision={model_revision}`)",
         f"- **SDXL Baseline**: `{sdxl_model_id}`",
         f"- **Canvas**: `{size}x{size}` | **Seeds**: `{list(seeds)}` | **Ref Conditions**: `{list(ref_conditions)}`",
+        f"- **Game-Size Backdrop**: `{game_backdrop_kind}`",
         f"- **Git SHA**: `{manifest['git_sha']}` (dirty=`{manifest['git_dirty']}`)",
         "",
     ]
@@ -1763,20 +2228,20 @@ def run_flux3_dual_gpu_comparison(
             [
                 "> [!NOTE]",
                 "> CPU dry-run (`real_gpu_verified=False`): verifies Dual-GPU concurrency, "
-                "failover, blinding, and pixel invariants only — not real H100 image quality or speed.",
+                "failover, blinding, and pixel invariants only — not real GPU image quality or speed.",
                 "",
             ]
         )
 
     summary_lines.extend(
         [
-            "## H100 Track Summary",
+            f"## {hardware_label} Track Summary",
             "",
             "| Track | GPUs | Overlap Detected | Max Overlap (ms) | Warm Preview Med/p95 (ms) | Warm During-Finish Preview Med/p95 (ms) | Warm High-Detail Med/p95 (ms) | Warm Finish Med/p95 (ms) | Failures |",
             "| --- | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
     )
-    for tid in tracks:
+    for tid in ordered_tracks:
         tr = track_reports[tid]
         lat = tr["latencies"]
         conc = tr["concurrency"]
@@ -1788,6 +2253,26 @@ def run_flux3_dual_gpu_comparison(
             f"{lat['pen_up_to_high_detail_preview_warm']['median_ms']}/{lat['pen_up_to_high_detail_preview_warm']['p95_ms']} | "
             f"{lat['finish_warm']['median_ms']}/{lat['finish_warm']['p95_ms']} | "
             f"{tr['counts']['failure_count']} |"
+        )
+
+    summary_lines.extend(
+        [
+            "",
+            "## Per-Asset Verdict Ledger (All Samples)",
+            "",
+            f"- **Total Samples**: `{verdict_ledger.get('total_samples', 0)}`",
+            f"- **Usable As-Is (Pass)**: `{verdict_ledger.get('usable_as_is_count', 0)}` (`usable_pass_rate={verdict_ledger.get('usable_pass_rate', 0.0)}`)",
+            f"- **Needs Touch-Up (Non-Pass)**: `{verdict_ledger.get('needs_touchup_count', 0)}` (`needs_touchup_counts_as_pass=False`)",
+            f"- **Unusable**: `{verdict_ledger.get('unusable_count', 0)}`",
+            "",
+            "| Subject | Total | Usable As-Is (Pass) | Needs Touch-Up (Non-Pass) | Unusable | Failures |",
+            "| --- | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for subj, sb in verdict_ledger.get("by_subject", {}).items():
+        summary_lines.append(
+            f"| `{subj}` | {sb['total_samples']} | {sb['usable_as_is_count']} | "
+            f"{sb['needs_touchup_count']} | {sb['unusable_count']} | {len(sb['failures'])} |"
         )
 
     summary_lines.extend(
@@ -1807,14 +2292,12 @@ def run_flux3_dual_gpu_comparison(
             "",
             "## External API Comparison (Strictly Separate)",
             "",
-            "- `flux_3_1_image_api` (`bfl/flux-3.1-image`): `not_executed_placeholder` "
-            "(no external network transmission; excluded from H100 track metrics).",
+            f"- `flux_3_1_image_api` (`bfl/flux-3.1-image`): `not_executed_placeholder` "
+            f"(no external network transmission; excluded from `{hardware_label}` track metrics).",
             "",
         ]
     )
-    (out_dir / "summary.md").write_text("\n".join(summary_lines), encoding="utf-8")
-
-    return manifest
+    return "\n".join(summary_lines)
 
 
 def _parse_csv_list(raw: str, allowed: Sequence[str], label: str) -> tuple[str, ...]:
@@ -1920,8 +2403,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Per-step delay in ms on gpu1 stub during dry-run concurrent-overlap probe (default: 6).",
     )
     parser.add_argument(
+        "--check-access",
+        action="store_true",
+        help="Read-only pre-flight check of Hugging Face gated-repo access for --flux3-model-id, then exit.",
+    )
+    parser.add_argument(
+        "--game-bg-image",
+        default=None,
+        help="Optional PNG path for real game-world backdrop in Game-Size Display panels.",
+    )
+    parser.add_argument(
         "--output-dir",
-        required=True,
+        required=False,
+        default=None,
         help="Directory to write manifest.json, summary.md, blinded/, blind_key.json, and PNGs.",
     )
     return parser
@@ -1930,6 +2424,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+
+    if args.check_access:
+        access = probe_hf_model_access(args.flux3_model_id)
+        print(json.dumps({"model_id": args.flux3_model_id, **access}, ensure_ascii=False))
+        return 0 if access["accessible"] else 2
+
+    if not args.output_dir:
+        parser.error("--output-dir is required unless --check-access is set")
 
     eff_backend = "dry-run" if args.dry_run else args.backend
     eff_device = "cpu" if eff_backend in ("dry-run", "stub") else args.device
@@ -1958,6 +2460,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             local_files_only=args.local_files_only,
             step_delay_ms=max(0, args.step_delay_ms),
             concurrent_finish_delay_ms=max(0, args.concurrent_finish_delay_ms),
+            game_bg_image=args.game_bg_image,
             output_dir=args.output_dir,
             command_line=cmd_line,
         )
