@@ -11,10 +11,12 @@ import { CanvasEngine, TOOLS } from './canvas/engine.js';
 import { createLayersPanel } from './canvas/layersPanel.js';
 import { createPalettePanel, createGlobalPromptPanel } from './canvas/palettePanel.js';
 import { clamp, validateCanvasDimensions } from './canvas/coordinates.js';
-import { initEditorConnection } from './editor/index.js';
-import { initStorage } from './storage/index.js';
+import { initEditorConnection, ProjectSessionCoordinator, WORKSPACE_VIEWS } from './editor/index.js';
+import { initStorage, serializeProject, triggerJsonDownload } from './storage/index.js';
+import { ProjectLibraryStore } from './storage/projectLibraryStore.js';
 import { createTooltipController, setTooltipAttrs } from './ui/tooltip.js';
 import { createWorkspaceChrome, STUDIO_TABS } from './ui/workspaceChrome.js';
+import { mountProjectMenuView, describeSaveStatus } from './ui/projectMenuView.js';
 
 const QUICK_SWATCHES = [
   '#2B6CB0', // cobalt
@@ -60,7 +62,7 @@ function isNarrowViewport() {
   );
 }
 
-export function createAssetInkApp(root = document) {
+export function createAssetInkApp(root = document, options = {}) {
   const doc = (root && (root.ownerDocument || root)) || document;
   const appEl = root.getElementById('app');
   const displayCanvas = root.getElementById('display-canvas');
@@ -77,6 +79,14 @@ export function createAssetInkApp(root = document) {
   const tooltip = createTooltipController({ root });
 
   // UI elements
+  const btnProjectMenu = root.getElementById('btn-project-menu');
+  const activeProjectNameEl = root.getElementById('active-project-name');
+  const topbarSaveStatus = root.getElementById('topbar-save-status');
+  const topbarSavePill = root.getElementById('topbar-save-pill');
+  const topbarSaveText = root.getElementById('topbar-save-text');
+  const btnTopbarSaveRetry = root.getElementById('btn-topbar-save-retry');
+  const btnTopbarSaveBackup = root.getElementById('btn-topbar-save-backup');
+  const projectMenuSlot = root.getElementById('project-menu-slot');
   const docBadge = root.getElementById('doc-badge');
   const layerBadge = root.getElementById('layer-badge');
   const statusChip = root.getElementById('canvas-status-chip');
@@ -732,9 +742,18 @@ export function createAssetInkApp(root = document) {
     }
   });
 
+  let projectMenu = null;
+
   // Keyboard shortcuts
   function handleKeyDown(e) {
-    if (newCanvasDialog.open || isTextInputFocused(doc)) return;
+    const menuDialogOpen = Boolean(projectMenu && projectMenu.isAnyModalOpen());
+    const focusInMenu = Boolean(
+      doc &&
+        doc.activeElement &&
+        typeof doc.activeElement.closest === 'function' &&
+        doc.activeElement.closest('#project-menu-view')
+    );
+    if (newCanvasDialog.open || menuDialogOpen || isTextInputFocused(doc) || focusInMenu) return;
 
     const mod = e.metaKey || e.ctrlKey;
 
@@ -870,6 +889,15 @@ export function createAssetInkApp(root = document) {
   const globalPromptPanel = createGlobalPromptPanel(engine);
 
   let unsubLassoTool = null;
+  let unsubProjectSession = null;
+  let unsubProjectSwitched = null;
+  let unsubStudioBridge = null;
+  let projectLibrary = null;
+  let projectSession = null;
+  let onBrandMenuClick = null;
+  let onTopbarRetryClick = null;
+  let onTopbarBackupClick = null;
+  let onCanvasActivity = null;
 
   const app = {
     engine,
@@ -915,6 +943,45 @@ export function createAssetInkApp(root = document) {
         }
         narrowMediaQuery = null;
       }
+      if (btnProjectMenu && onBrandMenuClick) {
+        btnProjectMenu.removeEventListener('click', onBrandMenuClick);
+      }
+      if (activeProjectNameEl && onBrandMenuClick) {
+        activeProjectNameEl.removeEventListener('click', onBrandMenuClick);
+      }
+      if (btnTopbarSaveRetry && onTopbarRetryClick) {
+        btnTopbarSaveRetry.removeEventListener('click', onTopbarRetryClick);
+      }
+      if (btnTopbarSaveBackup && onTopbarBackupClick) {
+        btnTopbarSaveBackup.removeEventListener('click', onTopbarBackupClick);
+      }
+      if (displayCanvas && onCanvasActivity) {
+        displayCanvas.removeEventListener('pointerdown', onCanvasActivity);
+      }
+      if (unsubStudioBridge) {
+        unsubStudioBridge();
+        unsubStudioBridge = null;
+      }
+      if (unsubProjectSwitched) {
+        unsubProjectSwitched();
+        unsubProjectSwitched = null;
+      }
+      if (unsubProjectSession) {
+        unsubProjectSession();
+        unsubProjectSession = null;
+      }
+      if (projectMenu) {
+        projectMenu.destroy();
+        projectMenu = null;
+      }
+      if (projectSession) {
+        projectSession.destroy();
+        projectSession = null;
+      }
+      if (projectLibrary && !options.libraryStore) {
+        projectLibrary.close();
+      }
+      projectLibrary = null;
       if (unsubLassoTool) {
         unsubLassoTool();
         unsubLassoTool = null;
@@ -941,7 +1008,7 @@ export function createAssetInkApp(root = document) {
   app.registerPanel('layers', layersPanel.element);
   app.registerPanel('palette', palettePanel.element);
   app.registerPanel('reference', globalPromptPanel.element);
-  initEditorConnection(app, { root });
+  initEditorConnection(app, { root, ...(options.editorOptions || {}) });
   if (app.lassoTool) {
     engine.setSelectionController(app.lassoTool);
     if (typeof app.lassoTool.subscribe === 'function') {
@@ -955,7 +1022,259 @@ export function createAssetInkApp(root = document) {
       });
     }
   }
-  initStorage(app, { root });
+  initStorage(app, { root, ...(options.storageOptions || {}) });
+
+  // --- Main Menu Project Library & GPU-Preserving Session Coordinator (Issue #93) ---
+  projectLibrary =
+    options.libraryStore ||
+    new ProjectLibraryStore({
+      ...(options.libraryAdapter ? { adapter: options.libraryAdapter } : {}),
+      ...(options.now ? { now: () => new Date(options.now()) } : {}),
+    });
+
+  const initialView =
+    options.initialView === WORKSPACE_VIEWS.EDITOR
+      ? WORKSPACE_VIEWS.EDITOR
+      : WORKSPACE_VIEWS.MENU;
+
+  projectSession = new ProjectSessionCoordinator({
+    libraryStore: projectLibrary,
+    app,
+    connectionManager: app.connectionManager,
+    generationSettings: app.generationSettings,
+    autoPreview: app.autoPreview,
+    manualFinish: app.manualFinish,
+    studioSession: options.studioSession || null,
+    initialView,
+    ...(options.decodePng ? { decodePng: options.decodePng } : {}),
+    ...(options.autoSaveDebounceMs !== undefined
+      ? { autoSaveDebounceMs: options.autoSaveDebounceMs }
+      : {}),
+    ...(options.autoSaveEnabled !== undefined
+      ? { autoSaveEnabled: options.autoSaveEnabled }
+      : {}),
+    ...(options.now ? { now: options.now } : {}),
+  });
+
+  projectSession.attachActiveProject({
+    id: null,
+    name: 'Untitled Project',
+    isDirty: false,
+    view: initialView,
+  });
+
+  let scratchPersistPromise = null;
+  function ensureScratchProjectPersisted() {
+    if (
+      !projectSession ||
+      scratchPersistPromise ||
+      projectSession.activeProjectId ||
+      projectSession.view !== WORKSPACE_VIEWS.EDITOR ||
+      !projectSession.autoSaveEnabled
+    ) {
+      return scratchPersistPromise;
+    }
+    scratchPersistPromise = (async () => {
+      try {
+        const existing = await projectLibrary.listProjects();
+        const used = new Set(existing.map((p) => String(p.name || '').trim().toLowerCase()));
+        let resolvedName = 'Untitled Project';
+        if (used.has(resolvedName.toLowerCase())) {
+          for (let i = 2; i < 1000; i += 1) {
+            const candidate = `Untitled Project ${i}`;
+            if (!used.has(candidate.toLowerCase())) {
+              resolvedName = candidate;
+              break;
+            }
+          }
+        }
+        const projectData = serializeProject(app);
+        const created = await projectLibrary.createProject({
+          name: resolvedName,
+          projectData,
+          thumbnailDataUrl: projectSession._captureCurrentThumbnail() || null,
+        });
+        if (projectSession && !projectSession.activeProjectId) {
+          projectSession.attachActiveProject({
+            id: created.id,
+            name: created.name,
+            isDirty: false,
+            view: projectSession.view,
+          });
+          await projectSession.flushAutoSave({ trigger: 'scratch_init' });
+        }
+        return created;
+      } catch {
+        return null;
+      } finally {
+        scratchPersistPromise = null;
+      }
+    })();
+    return scratchPersistPromise;
+  }
+
+  function syncTopbarProjectUi(state) {
+    if (!state) return;
+    const projName = state.activeProjectName || 'Untitled Project';
+    if (activeProjectNameEl) {
+      activeProjectNameEl.textContent = projName;
+    }
+    const desc = describeSaveStatus(state);
+    if (topbarSaveStatus) {
+      topbarSaveStatus.className = `save-status-group ${desc.cls}`;
+    }
+    if (topbarSavePill) {
+      topbarSavePill.className = `save-status-pill ${desc.cls}`;
+      topbarSavePill.setAttribute('data-save-status', desc.status);
+      setTooltipAttrs(topbarSavePill, {
+        title: desc.tooltipTitle,
+        desc: desc.tooltipDesc,
+        placement: 'bottom',
+      });
+    }
+    if (topbarSaveText) {
+      topbarSaveText.textContent = desc.text;
+    }
+    if (btnTopbarSaveRetry) {
+      btnTopbarSaveRetry.classList.toggle('is-hidden', !desc.showRecovery);
+    }
+    if (btnTopbarSaveBackup) {
+      btnTopbarSaveBackup.classList.toggle('is-hidden', !desc.showRecovery);
+    }
+    if (
+      state.view === WORKSPACE_VIEWS.EDITOR &&
+      state.isDirty &&
+      !state.activeProjectId
+    ) {
+      void ensureScratchProjectPersisted();
+    }
+  }
+
+  function exportActiveProjectBackup() {
+    const backup = projectSession.exportActiveProjectBackupJson({ pretty: true });
+    if (typeof options.downloadImpl === 'function') {
+      options.downloadImpl(backup.jsonText, backup.filename);
+    } else {
+      triggerJsonDownload(backup.jsonText, backup.filename, { doc });
+    }
+    return backup;
+  }
+
+  async function returnToProjectMenu() {
+    if (!projectSession) return { ok: false, reason: 'destroyed' };
+    if (scratchPersistPromise) {
+      await scratchPersistPromise;
+    } else if (!projectSession.activeProjectId && projectSession.isDirty) {
+      await ensureScratchProjectPersisted();
+    }
+    return projectSession.returnToMenu({ flushPendingAutoSave: true });
+  }
+
+  function returnToEditor() {
+    if (!projectSession) return { ok: false, reason: 'destroyed' };
+    const res = projectSession.returnToEditor();
+    if (res && res.ok) {
+      scheduleViewportSync('return-to-editor');
+    }
+    return res;
+  }
+
+  async function stopSharedGpu() {
+    const res = await projectSession.stopGpuSession({ reason: 'manual' });
+    if (
+      !options.studioSession &&
+      app.editor &&
+      app.editor.studioBridge &&
+      app.editor.studioBridge.isAvailable()
+    ) {
+      app.editor.studioBridge.stop({ reason: 'manual' });
+    }
+    return res;
+  }
+
+  if (!options.studioSession && app.editor && app.editor.studioBridge) {
+    unsubStudioBridge = app.editor.studioBridge.subscribe((snap) => {
+      if (snap && projectSession) {
+        projectSession.syncStudioSnapshot(snap);
+      }
+    });
+  }
+
+  unsubProjectSession = projectSession.subscribe((state) => {
+    syncTopbarProjectUi(state);
+  });
+
+  unsubProjectSwitched = projectSession.on('project:switched', ({ projectName } = {}) => {
+    if (app.storage && app.storage.panel && app.storage.panel.inputProjectName && projectName) {
+      app.storage.panel.inputProjectName.value = projectName;
+    }
+    updateUI(engine.getState());
+    scheduleViewportSync('project-switch');
+  });
+
+  onBrandMenuClick = () => {
+    void returnToProjectMenu();
+  };
+  onTopbarRetryClick = () => {
+    if (projectSession) {
+      void projectSession.retryAutoSave();
+    }
+  };
+  onTopbarBackupClick = () => {
+    if (projectSession) {
+      exportActiveProjectBackup();
+    }
+  };
+  onCanvasActivity = () => {
+    if (projectSession && projectSession.view === WORKSPACE_VIEWS.EDITOR) {
+      projectSession.recordUserActivity('draw');
+    }
+  };
+
+  if (btnProjectMenu) {
+    btnProjectMenu.addEventListener('click', onBrandMenuClick);
+  }
+  if (activeProjectNameEl) {
+    activeProjectNameEl.addEventListener('click', onBrandMenuClick);
+  }
+  if (btnTopbarSaveRetry) {
+    btnTopbarSaveRetry.addEventListener('click', onTopbarRetryClick);
+  }
+  if (btnTopbarSaveBackup) {
+    btnTopbarSaveBackup.addEventListener('click', onTopbarBackupClick);
+  }
+  if (displayCanvas) {
+    displayCanvas.addEventListener('pointerdown', onCanvasActivity);
+  }
+
+  projectMenu = mountProjectMenuView({
+    app,
+    libraryStore: projectLibrary,
+    coordinator: projectSession,
+    container: projectMenuSlot,
+    root,
+    downloadImpl: options.downloadImpl || null,
+    onStopGpu: stopSharedGpu,
+    onOpenServerSettings: () => {
+      returnToEditor();
+      workspaceChrome.setStudioTab(STUDIO_TABS.AI, {
+        openSidebar: true,
+        toggleIfSame: false,
+        reason: 'menu-server-settings',
+      });
+    },
+  });
+
+  syncTopbarProjectUi(projectSession.getState());
+
+  app.projectLibrary = projectLibrary;
+  app.projectSession = projectSession;
+  app.projectMenu = projectMenu;
+  app.openProjectMenu = returnToProjectMenu;
+  app.returnToProjectMenu = returnToProjectMenu;
+  app.returnToEditor = returnToEditor;
+  app.exportActiveProjectBackup = exportActiveProjectBackup;
+  app.stopSharedGpu = stopSharedGpu;
 
   return app;
 }
