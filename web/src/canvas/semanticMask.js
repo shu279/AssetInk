@@ -63,8 +63,18 @@ export class SemanticMaskBuffer {
   }
 
   hasAnyAssigned() {
-    for (let i = 0; i < this.data.length; i += 1) {
-      if (this.data[i] !== 0) return true;
+    const data = this.data;
+    const len = data.length;
+    // Align to 32-bit (2-pixel) words for 2x faster scanning of large empty/sparse buffers
+    const u32Len = len >>> 1;
+    if (u32Len > 0) {
+      const u32 = new Uint32Array(data.buffer, data.byteOffset, u32Len);
+      for (let i = 0; i < u32Len; i += 1) {
+        if (u32[i] !== 0) return true;
+      }
+    }
+    if ((len & 1) !== 0 && data[len - 1] !== 0) {
+      return true;
     }
     return false;
   }
@@ -114,13 +124,33 @@ export class SemanticMaskBuffer {
     const src = strokeImageData.data;
     const comp = postCompositeImageData ? postCompositeImageData.data : null;
     const tag = maskIndex & 0xffff;
-    for (let row = 0; row < rect.height; row += 1) {
-      const dstRowOffset = (rect.y + row) * this.width + rect.x;
-      const srcRowOffset = row * rect.width * 4;
-      for (let col = 0; col < rect.width; col += 1) {
-        const aIdx = srcRowOffset + col * 4 + 3;
-        if (src[aIdx] > 0 && (!comp || comp[aIdx] > 0)) {
-          this.data[dstRowOffset + col] = tag;
+    const width = this.width;
+    const data = this.data;
+    const rectWidth = rect.width;
+    const rectHeight = rect.height;
+    const rectX = rect.x;
+    const rectY = rect.y;
+
+    if (comp) {
+      for (let row = 0; row < rectHeight; row += 1) {
+        const dstRowOffset = (rectY + row) * width + rectX;
+        let aIdx = row * rectWidth * 4 + 3;
+        for (let col = 0; col < rectWidth; col += 1) {
+          if (src[aIdx] > 0 && comp[aIdx] > 0) {
+            data[dstRowOffset + col] = tag;
+          }
+          aIdx += 4;
+        }
+      }
+    } else {
+      for (let row = 0; row < rectHeight; row += 1) {
+        const dstRowOffset = (rectY + row) * width + rectX;
+        let aIdx = row * rectWidth * 4 + 3;
+        for (let col = 0; col < rectWidth; col += 1) {
+          if (src[aIdx] > 0) {
+            data[dstRowOffset + col] = tag;
+          }
+          aIdx += 4;
         }
       }
     }
@@ -132,13 +162,21 @@ export class SemanticMaskBuffer {
    */
   applyEraseComposite(rect, postCompositeImageData) {
     const src = postCompositeImageData.data;
-    for (let row = 0; row < rect.height; row += 1) {
-      const dstRowOffset = (rect.y + row) * this.width + rect.x;
-      const srcRowOffset = row * rect.width * 4;
-      for (let col = 0; col < rect.width; col += 1) {
-        if (src[srcRowOffset + col * 4 + 3] === 0) {
-          this.data[dstRowOffset + col] = 0;
+    const width = this.width;
+    const data = this.data;
+    const rectWidth = rect.width;
+    const rectHeight = rect.height;
+    const rectX = rect.x;
+    const rectY = rect.y;
+
+    for (let row = 0; row < rectHeight; row += 1) {
+      const dstRowOffset = (rectY + row) * width + rectX;
+      let aIdx = row * rectWidth * 4 + 3;
+      for (let col = 0; col < rectWidth; col += 1) {
+        if (src[aIdx] === 0) {
+          data[dstRowOffset + col] = 0;
         }
+        aIdx += 4;
       }
     }
   }
@@ -148,8 +186,23 @@ export class SemanticMaskBuffer {
    */
   getPresentMaskIndices() {
     const present = new Set();
-    for (let i = 0; i < this.data.length; i += 1) {
-      const v = this.data[i];
+    const data = this.data;
+    const len = data.length;
+    const u32Len = len >>> 1;
+    if (u32Len > 0) {
+      const u32 = new Uint32Array(data.buffer, data.byteOffset, u32Len);
+      for (let i = 0; i < u32Len; i += 1) {
+        const val32 = u32[i];
+        if (val32 !== 0) {
+          const lo = val32 & 0xffff;
+          const hi = val32 >>> 16;
+          if (lo !== 0) present.add(lo);
+          if (hi !== 0) present.add(hi);
+        }
+      }
+    }
+    if ((len & 1) !== 0) {
+      const v = data[len - 1];
       if (v !== 0) present.add(v);
     }
     return present;
@@ -168,14 +221,16 @@ export class SemanticMaskBuffer {
    * inside = (255, 255, 255, 255), outside = (0, 0, 0, 0).
    */
   buildBinaryMaskRgba(maskIndex) {
-    const rgba = new Uint8ClampedArray(this.width * this.height * 4);
-    for (let i = 0; i < this.data.length; i += 1) {
-      if (this.data[i] === maskIndex) {
-        const p = i * 4;
-        rgba[p] = 255;
-        rgba[p + 1] = 255;
-        rgba[p + 2] = 255;
-        rgba[p + 3] = 255;
+    const data = this.data;
+    const len = data.length;
+    const rgba = new Uint8ClampedArray(len * 4);
+    // 0xFFFFFFFF in Uint32Array (LE) corresponds to (255, 255, 255, 255) in Uint8ClampedArray
+    const rgba32 = new Uint32Array(rgba.buffer);
+    const target = maskIndex & 0xffff;
+
+    for (let i = 0; i < len; i += 1) {
+      if (data[i] === target) {
+        rgba32[i] = 0xffffffff;
       }
     }
     return rgba;
@@ -206,24 +261,26 @@ export class SemanticMaskBuffer {
    */
   renderDiagnosticOverlay(canvas, alpha = 115) {
     const ctx = canvas.getContext('2d');
-    const rgba = new Uint8ClampedArray(this.width * this.height * 4);
+    const data = this.data;
+    const len = data.length;
+    const rgba = new Uint8ClampedArray(len * 4);
+    const rgba32 = new Uint32Array(rgba.buffer);
     const colorCache = new Map();
+    const alphaByte = alpha & 0xff;
 
-    for (let i = 0; i < this.data.length; i += 1) {
-      const idx = this.data[i];
+    for (let i = 0; i < len; i += 1) {
+      const idx = data[i];
       if (idx === 0) continue;
-      let rgb = colorCache.get(idx);
-      if (!rgb) {
+      let packed = colorCache.get(idx);
+      if (packed === undefined) {
         // Golden-angle hue stepping gives visually distinct overlay tints per material index.
         const hue = ((idx - 1) * 137.508) % 360;
-        rgb = hsvToRgb(hue, 0.85, 0.95);
-        colorCache.set(idx, rgb);
+        const rgb = hsvToRgb(hue, 0.85, 0.95);
+        // Little-endian RGBA packing: R | (G << 8) | (B << 16) | (A << 24)
+        packed = ((rgb.r & 0xff) | ((rgb.g & 0xff) << 8) | ((rgb.b & 0xff) << 16) | (alphaByte << 24)) >>> 0;
+        colorCache.set(idx, packed);
       }
-      const p = i * 4;
-      rgba[p] = rgb.r;
-      rgba[p + 1] = rgb.g;
-      rgba[p + 2] = rgb.b;
-      rgba[p + 3] = alpha;
+      rgba32[i] = packed;
     }
     ctx.putImageData(new ImageData(rgba, this.width, this.height), 0, 0);
     return canvas;
@@ -233,17 +290,30 @@ export class SemanticMaskBuffer {
    * Lossless little-endian Uint16 Base64 encoding for Issue #14 project persistence.
    */
   toBase64() {
-    const bytes = new Uint8Array(this.data.length * 2);
-    for (let i = 0; i < this.data.length; i += 1) {
-      const v = this.data[i];
-      bytes[i * 2] = v & 0xff;
-      bytes[i * 2 + 1] = (v >>> 8) & 0xff;
+    const data = this.data;
+    const byteLen = data.byteLength;
+    const u8 = new Uint8Array(data.buffer, data.byteOffset, byteLen);
+
+    if (typeof Buffer !== 'undefined') {
+      return Buffer.from(u8.buffer, u8.byteOffset, byteLen).toString('base64');
     }
-    return uint8ToBase64(bytes);
+    return uint8ToBase64(u8);
   }
 
   static fromBase64(b64, width, height) {
     const buf = new SemanticMaskBuffer(width, height);
+    if (typeof Buffer !== 'undefined') {
+      const nodeBuf = Buffer.from(b64, 'base64');
+      const expectedByteLen = width * height * 2;
+      if (nodeBuf.length !== expectedByteLen) {
+        throw new RangeError(
+          `Serialized semantic mask byte length mismatch (expected ${expectedByteLen}, got ${nodeBuf.length}).`
+        );
+      }
+      const u8Dst = new Uint8Array(buf.data.buffer, buf.data.byteOffset, expectedByteLen);
+      u8Dst.set(nodeBuf);
+      return buf;
+    }
     const bytes = base64ToUint8(b64);
     if (bytes.length !== width * height * 2) {
       throw new RangeError(
