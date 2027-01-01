@@ -92,6 +92,11 @@ export function initEditorConnection(app, options = {}) {
     root,
   });
 
+  // A bookmark can open the controls, but never start a paid session.
+  if (new URLSearchParams(root?.location?.search).get('panel') === 'ai') {
+    app.setStudioTab?.('ai', { openSidebar: true, toggleIfSame: false, reason: 'ai-bookmark' });
+  }
+
   const unmountStudio = mountStudio({
     panel: panels.panelEl, manager, autoPreview, layerStore: app.layerStore,
   });

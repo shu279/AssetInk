@@ -75,8 +75,8 @@ export function mountStudio({ panel, manager, autoPreview, layerStore }) {
   }
 
   function linked() {
-    return endpoint && manager.getSelectedServer()?.id === endpoint
-      && manager.getSelectedServer().url === latest?.url && manager.isConnected();
+    const selected = manager.getSelectedServer();
+    return endpoint && selected?.id === endpoint && selected.url === latest?.url && manager.isConnected();
   }
 
   function display(s) {
@@ -86,7 +86,7 @@ export function mountStudio({ panel, manager, autoPreview, layerStore }) {
     box.hidden = false;
     box.dataset.phase = s.state;
     state.textContent = linked() && ready ? 'Connected' : phases[s.state];
-    by('[data-time]').textContent = duration(s.seconds);
+    by('[data-time]').textContent = (off && s.seconds ? 'Last ' : '') + duration(s.seconds);
     by('[data-cost]').textContent = `≈ $${s.estimatedUsd.toFixed(2)}`;
     prices.textContent = `GPU ≈ $${s.hourlyUsd.toFixed(2)}/h · Disk ≈ $${s.diskMonthlyUsd}/mo`;
     let hint = s.cached ? 'Model disk retained. Storage charges continue.' : 'First setup takes about 10 minutes.';
