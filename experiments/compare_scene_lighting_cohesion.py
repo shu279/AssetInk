@@ -88,9 +88,11 @@ from server.inference.material_reference import (
     prepare_material_reference_isolation_guard,
 )
 from server.inference.regional import composite_regional_rgb
+from server.inference import scene_cohesion as _scene_cohesion_mod
 from server.inference.scene_cohesion import (
     CLIP_MAX_TOKENS,
     SceneCohesionPlan,
+    SceneLightingProfile,
     SceneObjectInput,
     build_scene_cohesion_plan,
     extract_global_reference_cue,
@@ -100,6 +102,16 @@ from server.png_codec import RgbaImage
 WARM_LEFT_GLOBAL_PROMPT = "夕暮れの薬屋。左の窓から暖かい光が差し込む。手描き風のゲーム背景"
 COOL_RIGHT_GLOBAL_PROMPT = "右から冷たい光が差し込む"
 DEFAULT_NEGATIVE_PROMPT = "text, watermark, signature, blurry, lowres, messy background"
+
+DEFAULT_GLOBAL_REFERENCE_WEIGHT = 0.40
+MAX_STYLE_GLOBAL_REFERENCE_WEIGHT = 0.42
+DEFAULT_LIGHTING_PRIOR_STRENGTH = 0.22
+LASSO_FROSTED_CONSISTENCY_MAX_L1 = 20.0
+
+_NONZERO_TO_FF = b"\x00" + b"\xff" * 255
+_ZERO_TO_FF = b"\xff" + b"\x00" * 255
+_EQ255_TO_FF = b"\x00" * 255 + b"\xff"
+_SEMI_MASK_LUT = b"\x00" + b"\x01" * 254 + b"\x00"
 
 BOTTLE_ROUND_ID = "mat_bottle_round"
 BOTTLE_TALL_ID = "mat_bottle_tall"
@@ -238,47 +250,317 @@ def _merge_layers(width: int, height: int, layers: Sequence[RgbaImage]) -> RgbaI
     return RgbaImage(width=width, height=height, pixels=bytes(out))
 
 
-def build_global_reference_image(variant: str, size: int = 64) -> MaterialReferenceSpec:
+def _masks_overlap(mask_a: bytes, mask_b: bytes) -> bool:
+    """Return True iff at least one pixel has both `mask_a[i] > 0` and `mask_b[i] > 0`."""
+    if len(mask_a) != len(mask_b):
+        return True
+    if not mask_a:
+        return False
+    a_bin = int.from_bytes(mask_a.translate(_NONZERO_TO_FF), "little")
+    b_bin = int.from_bytes(mask_b.translate(_NONZERO_TO_FF), "little")
+    return (a_bin & b_bin) != 0
+
+
+def _intersect_masks(mask_a: bytes, mask_b: bytes) -> bytes:
+    """Return `mask_a` zeroed everywhere `mask_b == 0`."""
+    if len(mask_a) != len(mask_b):
+        return mask_a
+    keep_b = int.from_bytes(mask_b.translate(_NONZERO_TO_FF), "little")
+    return (int.from_bytes(mask_a, "little") & keep_b).to_bytes(len(mask_a), "little")
+
+
+def composite_rgba_with_mask(
+    outside_image: RgbaImage,
+    inside_image: RgbaImage,
+    mask: bytes,
+) -> RgbaImage:
+    """Composite `inside_image` inside `mask > 0` over `outside_image` outside `mask == 0`.
+
+    Guarantees:
+    - Pixels where `mask == 0` stay byte-for-byte identical to `outside_image`.
+    - Pixels where `mask == 255` stay byte-for-byte identical to `inside_image`.
+    - Intermediate mask weights `1..254` smoothly blend RGBA channels.
+    - Fully transparent output pixels (`A == 0`) stay canonical `(0, 0, 0, 0)`.
+    """
+    if outside_image.width != inside_image.width or outside_image.height != inside_image.height:
+        raise ValueError(
+            f"Image dimension mismatch: outside={outside_image.width}x{outside_image.height} "
+            f"vs inside={inside_image.width}x{inside_image.height}"
+        )
+    w, h = outside_image.width, outside_image.height
+    n = w * h
+    if len(mask) != n:
+        raise ValueError(f"mask length {len(mask)} does not match {w}x{h} ({n})")
+
+    m_bytes = bytes(mask) if not isinstance(mask, bytes) else mask
+    keep_out = int.from_bytes(m_bytes.translate(_ZERO_TO_FF), "little")
+    keep_in = int.from_bytes(m_bytes.translate(_EQ255_TO_FF), "little")
+    semi_bytes = m_bytes.translate(_SEMI_MASK_LUT)
+    semi_count = semi_bytes.count(1)
+
+    p_out = outside_image.pixels
+    p_in = inside_image.pixels
+    channels: list[bytearray] = []
+    for ch_idx in range(4):
+        oc = p_out[ch_idx::4]
+        ic = p_in[ch_idx::4]
+        merged = bytearray(
+            ((int.from_bytes(oc, "little") & keep_out) | (int.from_bytes(ic, "little") & keep_in)).to_bytes(
+                n, "little"
+            )
+        )
+        if semi_count > 0:
+            pos = semi_bytes.find(1, 0)
+            while pos != -1:
+                mv = m_bytes[pos]
+                inv = 255 - mv
+                merged[pos] = (oc[pos] * inv + ic[pos] * mv + 127) // 255
+                pos = semi_bytes.find(1, pos + 1)
+        channels.append(merged)
+
+    alpha_bytes = bytes(channels[3])
+    if b"\x00" in alpha_bytes:
+        keep_alpha = int.from_bytes(alpha_bytes.translate(_NONZERO_TO_FF), "little")
+        for ch_idx in range(3):
+            channels[ch_idx] = bytearray(
+                (int.from_bytes(bytes(channels[ch_idx]), "little") & keep_alpha).to_bytes(
+                    n, "little"
+                )
+            )
+
+    out = bytearray(n * 4)
+    out[0::4] = channels[0]
+    out[1::4] = channels[1]
+    out[2::4] = channels[2]
+    out[3::4] = channels[3]
+    return RgbaImage(width=w, height=h, pixels=bytes(out))
+
+
+def _fallback_apply_directional_lighting_sketch_hint(
+    rgb_bytes: bytes,
+    width: int,
+    height: int,
+    masks: Mapping[str, bytes],
+    bboxes: Mapping[str, tuple[int, int, int, int]],
+    lighting: SceneLightingProfile,
+    *,
+    strength: float = DEFAULT_LIGHTING_PRIOR_STRENGTH,
+) -> bytes:
+    """Pure-stdlib local fallback matching `scene_cohesion.apply_directional_lighting_sketch_hint`.
+
+    Applies a gentle directional luminance + color-temperature ramp strictly inside
+    masked object interiors when `lighting.direction_explicit` or
+    `lighting.temperature_explicit` is True, leaving unmasked pixels byte-identical.
+    """
+    expected = width * height * 3
+    if len(rgb_bytes) != expected:
+        raise ValueError(
+            f"rgb_bytes length {len(rgb_bytes)} does not match {width}x{height} RGB ({expected})"
+        )
+    if strength <= 0.0:
+        return rgb_bytes
+    if not (lighting.direction_explicit or lighting.temperature_explicit):
+        return rgb_bytes
+    if lighting.light_direction == "ambient" and lighting.light_temperature == "neutral":
+        return rgb_bytes
+
+    eff_strength = max(0.0, min(1.0, float(strength)))
+    apply_dir = bool(lighting.direction_explicit and lighting.light_direction != "ambient")
+    apply_temp = bool(
+        lighting.temperature_explicit and lighting.light_temperature in ("warm", "cool")
+    )
+    if not apply_dir and not apply_temp:
+        return rgb_bytes
+
+    lx, ly = lighting.light_vector_2d
+    lr, lg, lb = lighting.light_color_rgb
+    out = bytearray(rgb_bytes)
+    visited = bytearray(width * height)
+
+    for oid, mask in masks.items():
+        bbox = bboxes.get(oid)
+        if not mask or not bbox or len(mask) != width * height:
+            continue
+        bx0, by0, bx1, by1 = bbox
+        bx0 = max(0, min(width, bx0))
+        by0 = max(0, min(height, by0))
+        bx1 = max(bx0, min(width, bx1))
+        by1 = max(by0, min(height, by1))
+        bw = max(1, bx1 - bx0)
+        bh = max(1, by1 - by0)
+
+        for y in range(by0, by1):
+            row = y * width
+            ny = ((y - by0 + 0.5) / float(bh)) * 2.0 - 1.0
+            for x in range(bx0, bx1):
+                idx = row + x
+                if mask[idx] == 0 or visited[idx]:
+                    continue
+                visited[idx] = 1
+                nx = ((x - bx0 + 0.5) / float(bw)) * 2.0 - 1.0
+
+                off3 = idx * 3
+                r = float(rgb_bytes[off3])
+                g = float(rgb_bytes[off3 + 1])
+                b = float(rgb_bytes[off3 + 2])
+
+                proj = 0.0
+                if apply_dir:
+                    proj = max(-1.0, min(1.0, nx * lx + ny * ly * 0.5))
+                    luma_factor = 1.0 + proj * (eff_strength * 1.10)
+                    r *= luma_factor
+                    g *= luma_factor
+                    b *= luma_factor
+
+                if apply_temp:
+                    lit_factor = (0.65 + 0.35 * proj) if apply_dir else 0.75
+                    tint_mix = min(0.28, eff_strength * 0.50 * lit_factor)
+                    r = r * (1.0 - tint_mix) + lr * tint_mix
+                    g = g * (1.0 - tint_mix) + lg * tint_mix
+                    b = b * (1.0 - tint_mix) + lb * tint_mix
+                    delta_t = eff_strength * 24.0 * lit_factor
+                    if lighting.light_temperature == "warm":
+                        r += delta_t
+                        b -= delta_t * 0.75
+                    elif lighting.light_temperature == "cool":
+                        r -= delta_t * 0.75
+                        b += delta_t
+
+                out[off3] = _clamp8(r)
+                out[off3 + 1] = _clamp8(g)
+                out[off3 + 2] = _clamp8(b)
+
+    return bytes(out)
+
+
+def apply_lighting_sketch_prior(
+    rgb_bytes: bytes,
+    width: int,
+    height: int,
+    masks: Mapping[str, bytes],
+    bboxes: Mapping[str, tuple[int, int, int, int]],
+    lighting: SceneLightingProfile,
+    *,
+    strength: float = DEFAULT_LIGHTING_PRIOR_STRENGTH,
+    region_mask_weights: bytes | None = None,
+) -> bytes:
+    """Apply directional luminance + warmth sketch prior strictly inside object masks.
+
+    Delegates to `server.inference.scene_cohesion.apply_directional_lighting_sketch_hint`
+    when available, falling back seamlessly to `_fallback_apply_directional_lighting_sketch_hint`.
+    When `region_mask_weights` is provided, restricts the prior to pixels inside the lasso
+    so already-rendered objects outside the lasso are never double-lit.
+    """
+    if strength <= 0.0:
+        return rgb_bytes
+    if not (lighting.direction_explicit or lighting.temperature_explicit):
+        return rgb_bytes
+    if lighting.light_direction == "ambient" and lighting.light_temperature == "neutral":
+        return rgb_bytes
+
+    effective_masks: Mapping[str, bytes]
+    if region_mask_weights is not None:
+        scoped: dict[str, bytes] = {}
+        for oid, m in masks.items():
+            if not m or not _masks_overlap(m, region_mask_weights):
+                continue
+            scoped[oid] = _intersect_masks(m, region_mask_weights)
+        if not scoped:
+            return rgb_bytes
+        effective_masks = scoped
+    else:
+        effective_masks = masks
+
+    fn = getattr(_scene_cohesion_mod, "apply_directional_lighting_sketch_hint", None)
+    if callable(fn):
+        return fn(
+            rgb_bytes,
+            width,
+            height,
+            effective_masks,
+            bboxes,
+            lighting,
+            strength=strength,
+        )
+    return _fallback_apply_directional_lighting_sketch_hint(
+        rgb_bytes,
+        width,
+        height,
+        effective_masks,
+        bboxes,
+        lighting,
+        strength=strength,
+    )
+
+
+def build_global_reference_image(
+    variant: str,
+    size: int = 64,
+    *,
+    weight: float = DEFAULT_GLOBAL_REFERENCE_WEIGHT,
+) -> MaterialReferenceSpec:
     """Build deterministic Global Style Reference A or B with distinct border backgrounds.
 
-    The distinct outer border (dark forest green for A, vivid magenta for B) lets us
-    verify that NO reference background leaks onto the transparent apothecary canvas.
+    Uses strict InstantStyle `style`-only mode at a calibrated conservative default weight
+    (`0.40`) and clean organic painterly brushwork washes (warm golden brushwork for A vs
+    cool blue-slate painterly wash for B) with ZERO geometric chevron or stripe motifs,
+    while keeping distinct outer borders (dark forest green for A, vivid magenta for B) to
+    prove 0-pixel background leak onto the transparent apothecary canvas.
     """
     if variant not in ("A", "B"):
         raise ValueError(f"Unsupported reference variant {variant!r}; expected 'A' or 'B'")
+
+    eff_weight = float(weight)
+    rec_fn = getattr(_scene_cohesion_mod, "recommended_global_reference_weight", None)
+    if callable(rec_fn):
+        eff_weight = float(rec_fn(eff_weight, mode="style"))
+    else:
+        eff_weight = max(0.0, min(MAX_STYLE_GLOBAL_REFERENCE_WEIGHT, eff_weight))
+
     px = bytearray(size * size * 4)
     border = max(4, size // 6)
+    inner_span = float(max(1, size - 2 * border))
     for y in range(size):
+        v = ((y - border + 0.5) / inner_span) * 2.0 - 1.0
         for x in range(size):
             off = (y * size + x) * 4
             in_border = x < border or x >= size - border or y < border or y >= size - border
             if variant == "A":
                 if in_border:
-                    # Distinct dark green checkerboard background (must never leak!)
-                    checker = 14 if ((x // 4 + y // 4) % 2 == 0) else 0
-                    r, g, b = 18 + checker, 78 + checker, 34 + checker
+                    # Distinct dark forest-green border background (must never leak!)
+                    r, g, b = 20, 82, 36
                 else:
-                    # Warm golden painterly interior with high-contrast brush strokes
-                    nx = (x - size * 0.5) / float(max(1, size * 0.35))
-                    ny = (y - size * 0.5) / float(max(1, size * 0.35))
-                    wave = math.sin(nx * 5.0 + ny * 2.0) * 28.0
-                    glow = max(0.0, 1.0 - math.hypot(nx + 0.3, ny + 0.2)) * 60.0
-                    r = _clamp8(212 + wave * 0.6 + glow * 0.7)
-                    g = _clamp8(152 + wave * 0.5 + glow * 0.5)
-                    b = _clamp8(88 + wave * 0.3 + glow * 0.2)
+                    # Warm golden-amber painterly brushwork palette (organic, zero geometric stripes)
+                    u = ((x - border + 0.5) / inner_span) * 2.0 - 1.0
+                    grad = -0.35 * u - 0.25 * v
+                    glow = max(0.0, 1.0 - math.hypot(u + 0.25, v + 0.20) * 0.75)
+                    brush = (
+                        math.sin(u * 2.1 + 0.7 * math.cos(v * 1.9))
+                        * math.cos(v * 2.3 - 0.6 * math.sin(u * 1.7))
+                        * 10.0
+                    )
+                    grain = (((x * 19 + y * 37) & 15) - 7.5) * 0.45
+                    r = _clamp8(216.0 + 18.0 * grad + 22.0 * glow + brush * 0.9 + grain)
+                    g = _clamp8(158.0 + 16.0 * grad + 18.0 * glow + brush * 0.7 + grain * 0.8)
+                    b = _clamp8(90.0 + 10.0 * grad + 8.0 * glow + brush * 0.4 + grain * 0.6)
             else:
                 if in_border:
                     # Distinct bright magenta border background (must never leak!)
-                    checker = 18 if ((x // 4 + y // 4) % 2 == 0) else 0
-                    r, g, b = 220 - checker, 24 + checker, 196 - checker
+                    r, g, b = 216, 28, 192
                 else:
-                    # Cool indigo-slate gouache interior with crisp diagonal strokes
-                    nx = (x - size * 0.5) / float(max(1, size * 0.35))
-                    ny = (y - size * 0.5) / float(max(1, size * 0.35))
-                    stripe = math.cos((nx - ny) * 6.5) * 32.0
-                    r = _clamp8(92 + stripe * 0.4)
-                    g = _clamp8(136 + stripe * 0.5)
-                    b = _clamp8(214 + stripe * 0.6)
+                    # Cool blue-slate painterly wash (organic, zero diagonal chevrons/stripes)
+                    u = ((x - border + 0.5) / inner_span) * 2.0 - 1.0
+                    grad = 0.35 * u - 0.25 * v
+                    bloom = max(0.0, 1.0 - math.hypot(u - 0.25, v + 0.15) * 0.75)
+                    wash = (
+                        math.cos(u * 1.9 - 0.6 * math.sin(v * 2.1))
+                        * math.sin(v * 1.8 + 0.7 * math.cos(u * 1.5))
+                        * 10.0
+                    )
+                    grain = (((x * 23 + y * 41) & 15) - 7.5) * 0.45
+                    r = _clamp8(88.0 + 12.0 * grad + 10.0 * bloom + wash * 0.5 + grain * 0.6)
+                    g = _clamp8(136.0 + 16.0 * grad + 16.0 * bloom + wash * 0.7 + grain * 0.8)
+                    b = _clamp8(204.0 + 18.0 * grad + 20.0 * bloom + wash * 0.9 + grain)
             px[off] = r
             px[off + 1] = g
             px[off + 2] = b
@@ -286,7 +568,7 @@ def build_global_reference_image(variant: str, size: int = 64) -> MaterialRefere
     return MaterialReferenceSpec(
         image=RgbaImage(width=size, height=size, pixels=bytes(px)),
         mode="style",
-        weight=0.6,
+        weight=eff_weight,
     )
 
 
@@ -523,6 +805,8 @@ class SceneCohesionBackend(Protocol):
         mode: str = "preview",
         global_reference: MaterialReferenceSpec | None = None,
         region_mask_weights: bytes | None = None,
+        preserve_outside_image: RgbaImage | None = None,
+        lighting_prior_strength: float = DEFAULT_LIGHTING_PRIOR_STRENGTH,
     ) -> RenderPassResult: ...
 
 
@@ -587,6 +871,8 @@ class StubSceneCohesionBackend:
         mode: str = "preview",
         global_reference: MaterialReferenceSpec | None = None,
         region_mask_weights: bytes | None = None,
+        preserve_outside_image: RgbaImage | None = None,
+        lighting_prior_strength: float = DEFAULT_LIGHTING_PRIOR_STRENGTH,
     ) -> RenderPassResult:
         t0 = time.perf_counter()
         w, h = base_image.width, base_image.height
@@ -690,7 +976,8 @@ class StubSceneCohesionBackend:
                     out_rgb[off3 + 1] = _clamp8(g)
                     out_rgb[off3 + 2] = _clamp8(b)
 
-        final_rgba = compose_output_rgba(base_image, bytes(out_rgb), region_mask_weights)
+        outside_base = preserve_outside_image if preserve_outside_image is not None else base_image
+        final_rgba = compose_output_rgba(outside_base, bytes(out_rgb), region_mask_weights)
         wall_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         eff_steps = max(1, int(round(steps * strength)))
         return RenderPassResult(
@@ -1170,6 +1457,8 @@ class DiffusersSceneCohesionBackend:
         mode: str = "preview",
         global_reference: MaterialReferenceSpec | None = None,
         region_mask_weights: bytes | None = None,
+        preserve_outside_image: RgbaImage | None = None,
+        lighting_prior_strength: float = DEFAULT_LIGHTING_PRIOR_STRENGTH,
     ) -> RenderPassResult:
         if self._pipe is None:
             raise RuntimeError("DiffusersSceneCohesionBackend.load() must be called before render_scene().")
@@ -1179,6 +1468,17 @@ class DiffusersSceneCohesionBackend:
         t0 = time.perf_counter()
         bg_rgb = (255, 255, 255)
         rgb_in = composite_rgba_over_rgb(base_image, bg_rgb)
+        if lighting_prior_strength > 0.0:
+            rgb_in = apply_lighting_sketch_prior(
+                rgb_in,
+                base_image.width,
+                base_image.height,
+                masks,
+                bboxes,
+                plan.lighting,
+                strength=lighting_prior_strength,
+                region_mask_weights=region_mask_weights,
+            )
         padded_rgb, pad_w, pad_h = pad_rgb_to_multiple(rgb_in, base_image.width, base_image.height, 8)
         pil_in = pil_mod.frombytes("RGB", (pad_w, pad_h), padded_rgb)
 
@@ -1247,6 +1547,13 @@ class DiffusersSceneCohesionBackend:
                 out_pil = out_pil.convert("RGB")
             return crop_rgb(out_pil.tobytes(), pad_w, pad_h, base_image.width, base_image.height)
 
+        active_object_items = [
+            (oid, obj_cond, m)
+            for oid, obj_cond in plan.objects.items()
+            for m in (masks.get(oid),)
+            if m and (region_mask_weights is None or _masks_overlap(m, region_mask_weights))
+        ]
+
         regional_passes: list[tuple[bytes, bytes]] = []
         if guard is not None and global_reference is not None:
             resolved_ref = ResolvedRegionReference(
@@ -1284,10 +1591,7 @@ class DiffusersSceneCohesionBackend:
                         ip_was_loaded = True
                     ip_kw = self._align_ip_adapter_kwargs(ctx.call_kwargs())
                     ip_active = bool(ctx.active)
-                    for oid, obj_cond in plan.objects.items():
-                        m = masks.get(oid)
-                        if not m:
-                            continue
+                    for _, obj_cond, m in active_object_items:
                         reg_rgb = _invoke_one(
                             obj_cond.compiled_prompt,
                             obj_cond.compiled_negative_prompt,
@@ -1300,10 +1604,7 @@ class DiffusersSceneCohesionBackend:
             cleaned_up = bool(ctx.cleaned_up) and (not ip_was_loaded or guard.cleanup_count >= 1)
             self._ip_adapter_cleanup_ok = self._ip_adapter_cleanup_ok and cleaned_up
         else:
-            for oid, obj_cond in plan.objects.items():
-                m = masks.get(oid)
-                if not m:
-                    continue
+            for _, obj_cond, m in active_object_items:
                 reg_rgb = _invoke_one(
                     obj_cond.compiled_prompt,
                     obj_cond.compiled_negative_prompt,
@@ -1318,7 +1619,8 @@ class DiffusersSceneCohesionBackend:
             fallback_rgb=rgb_in,
             feather_radius=1,
         )
-        final_rgba = compose_output_rgba(base_image, merged_rgb, region_mask_weights)
+        outside_base = preserve_outside_image if preserve_outside_image is not None else base_image
+        final_rgba = compose_output_rgba(outside_base, merged_rgb, region_mask_weights)
 
         peak_alloc_mb = round(int(torch_mod.cuda.max_memory_allocated(0)) / (1024.0 * 1024.0), 2)
         peak_resv_mb = round(int(torch_mod.cuda.max_memory_reserved(0)) / (1024.0 * 1024.0), 2)
@@ -1616,6 +1918,7 @@ def run_scene_lighting_cohesion_comparison(
     steps: int = 8,
     strength: float = 0.55,
     guidance_scale: float = 5.0,
+    lighting_prior_strength: float = DEFAULT_LIGHTING_PRIOR_STRENGTH,
     mode: str = "preview",
     output_dir: str | Path | None = None,
     command_line: str = "",
@@ -1628,6 +1931,10 @@ def run_scene_lighting_cohesion_comparison(
         raise ValueError(f"steps must be in [1, 100], got {steps}")
     if not (0.05 <= strength <= 1.0):
         raise ValueError(f"strength must be in [0.05, 1.0], got {strength}")
+    if not (0.0 <= lighting_prior_strength <= 1.0):
+        raise ValueError(
+            f"lighting_prior_strength must be in [0.0, 1.0], got {lighting_prior_strength}"
+        )
 
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_dir = (
@@ -1727,6 +2034,7 @@ def run_scene_lighting_cohesion_comparison(
         guidance_scale=guidance_scale,
         mode=mode,
         global_reference=None,
+        lighting_prior_strength=lighting_prior_strength,
     )
     res_cool_right = runner.render_scene(
         fixture.image,
@@ -1739,6 +2047,7 @@ def run_scene_lighting_cohesion_comparison(
         guidance_scale=guidance_scale,
         mode=mode,
         global_reference=None,
+        lighting_prior_strength=lighting_prior_strength,
     )
     res_frosted = runner.render_scene(
         fixture.image,
@@ -1751,9 +2060,18 @@ def run_scene_lighting_cohesion_comparison(
         guidance_scale=guidance_scale,
         mode=mode,
         global_reference=None,
+        lighting_prior_strength=lighting_prior_strength,
+    )
+    # Composite clean unshaded sketch inside the lasso mask over `res_warm_left.image`
+    # so `LASSO B2` never double-amplifies glossy clear-glass contrast while preserving
+    # `res_warm_left.image` with strictly 0 changed pixels outside `lasso_bottle_tall_mask`.
+    lasso_seed_image = composite_rgba_with_mask(
+        res_warm_left.image,
+        fixture.image,
+        fixture.lasso_bottle_tall_mask,
     )
     res_frosted_lasso = runner.render_scene(
-        res_warm_left.image,
+        lasso_seed_image,
         fixture.masks,
         fixture.bboxes,
         plan_frosted,
@@ -1764,6 +2082,8 @@ def run_scene_lighting_cohesion_comparison(
         mode="finish",
         global_reference=None,
         region_mask_weights=fixture.lasso_bottle_tall_mask,
+        preserve_outside_image=res_warm_left.image,
+        lighting_prior_strength=lighting_prior_strength,
     )
     # Scenario (d): Global Style Reference A -> replaced with B -> cleared (no residual leak!)
     res_ref_a = runner.render_scene(
@@ -1777,6 +2097,7 @@ def run_scene_lighting_cohesion_comparison(
         guidance_scale=guidance_scale,
         mode=mode,
         global_reference=fixture.reference_a,
+        lighting_prior_strength=lighting_prior_strength,
     )
     res_ref_b = runner.render_scene(
         fixture.image,
@@ -1789,6 +2110,7 @@ def run_scene_lighting_cohesion_comparison(
         guidance_scale=guidance_scale,
         mode=mode,
         global_reference=fixture.reference_b,
+        lighting_prior_strength=lighting_prior_strength,
     )
     res_ref_cleared = runner.render_scene(
         fixture.image,
@@ -1801,6 +2123,7 @@ def run_scene_lighting_cohesion_comparison(
         guidance_scale=guidance_scale,
         mode=mode,
         global_reference=None,
+        lighting_prior_strength=lighting_prior_strength,
     )
 
     scenario_items: tuple[tuple[str, str, str, RenderPassResult, SceneCohesionPlan, RgbaImage], ...] = (
@@ -1860,6 +2183,7 @@ def run_scene_lighting_cohesion_comparison(
     m_warm = scenarios_manifest["warm_left_no_ref"]["object_metrics"]
     m_cool = scenarios_manifest["cool_right_no_ref"]["object_metrics"]
     m_frost = scenarios_manifest["single_bottle_frosted"]["object_metrics"]
+    m_lasso = scenarios_manifest["single_bottle_frosted_lasso"]["object_metrics"]
 
     # (a) & (b): Directional lighting reversal & warmth shift + base-hue & placement preservation
     directional_shift: dict[str, Any] = {}
@@ -1923,6 +2247,9 @@ def run_scene_lighting_cohesion_comparison(
     inside_lasso_l1, inside_lasso_changed = compute_region_l1_rgba(
         res_warm_left.image, res_frosted_lasso.image, fixture.masks[BOTTLE_TALL_ID]
     )
+    lasso_frosted_consistency_l1, lasso_frosted_consistency_changed = compute_region_l1_rgba(
+        res_frosted.image, res_frosted_lasso.image, fixture.masks[BOTTLE_TALL_ID]
+    )
     frosted_comparison = {
         "bottle_tall_frosted_vs_clear_l1": frosted_b2_l1,
         "bottle_tall_changed_pixels": frosted_b2_px,
@@ -1932,6 +2259,7 @@ def run_scene_lighting_cohesion_comparison(
         "wood_shelf_changed_pixels": frosted_shelf_px,
         "bottle_tall_clear_p98_minus_p50": m_warm[BOTTLE_TALL_ID]["p98_minus_p50_luma"],
         "bottle_tall_frosted_p98_minus_p50": m_frost[BOTTLE_TALL_ID]["p98_minus_p50_luma"],
+        "bottle_tall_lasso_p98_minus_p50": m_lasso[BOTTLE_TALL_ID]["p98_minus_p50_luma"],
         "frosted_more_diffused_than_clear": bool(
             m_frost[BOTTLE_TALL_ID]["p98_minus_p50_luma"] < m_warm[BOTTLE_TALL_ID]["p98_minus_p50_luma"]
         ),
@@ -1942,6 +2270,11 @@ def run_scene_lighting_cohesion_comparison(
         "lasso_finish_outside_changed_pixels": outside_lasso_changed,
         "lasso_finish_inside_bottle_tall_l1": inside_lasso_l1,
         "lasso_finish_inside_bottle_tall_changed_pixels": inside_lasso_changed,
+        "lasso_frosted_consistency_l1": lasso_frosted_consistency_l1,
+        "lasso_frosted_consistency_changed_pixels": lasso_frosted_consistency_changed,
+        "lasso_frosted_no_contrast_blowout": bool(
+            lasso_frosted_consistency_l1 <= LASSO_FROSTED_CONSISTENCY_MAX_L1
+        ),
     }
 
     # (d) Global Style Reference A -> replaced with B -> cleared (zero residual & zero bg leak)
@@ -1983,6 +2316,8 @@ def run_scene_lighting_cohesion_comparison(
             s["alpha_mismatched_pixels"] for s in scenarios_manifest.values()
         ),
         "lasso_outside_changed_pixels": outside_lasso_changed,
+        "lasso_frosted_consistency_l1": lasso_frosted_consistency_l1,
+        "lasso_frosted_no_contrast_blowout": frosted_comparison["lasso_frosted_no_contrast_blowout"],
         "zero_residual_ref_leak_after_clear": global_ref_comparison["zero_residual_leak_after_clear"],
         "ip_adapter_cleanup_verified": bool(runner.ip_adapter_cleanup_verified),
         "all_objects_direction_reversed_warm_to_cool": all(
@@ -2023,6 +2358,7 @@ def run_scene_lighting_cohesion_comparison(
         "steps": steps,
         "strength": strength,
         "guidance_scale": guidance_scale,
+        "lighting_prior_strength": lighting_prior_strength,
         "mode": mode,
         "clip_token_budget": CLIP_MAX_TOKENS,
         **_git_info(),
@@ -2060,7 +2396,7 @@ def run_scene_lighting_cohesion_comparison(
         f"- **Backend / Device**: `{runner.backend_name}` on `{runner.gpu_device_name}` (`device={runner.device}`)",
         f"- **Model / Revision**: `{manifest['model_id']}` (`revision={manifest['model_revision']}`)",
         f"- **Auxiliary Model Revisions**: `{json.dumps(manifest['auxiliary_model_revisions'], ensure_ascii=False)}`",
-        f"- **Canvas / Seed / Steps**: `{fixture.size}x{fixture.size}`, `seed={seed}`, `steps={steps}`, `strength={strength}`",
+        f"- **Canvas / Seed / Steps**: `{fixture.size}x{fixture.size}`, `seed={seed}`, `steps={steps}`, `strength={strength}`, `lighting_prior_strength={lighting_prior_strength}`",
         f"- **Peak VRAM (MB)**: allocated=`{manifest['peak_vram_allocated_mb']}`, reserved=`{manifest['peak_vram_reserved_mb']}`",
         f"- **Git SHA**: `{manifest['git_sha']}` (`dirty={manifest['git_dirty']}`)",
         f"- **Contact Sheet**: `{artifacts['contact_sheet_png']['path']}` (`sha256={artifacts['contact_sheet_png']['sha256'][:12]}...`)",
@@ -2085,6 +2421,7 @@ def run_scene_lighting_cohesion_comparison(
             f"- Transparent background changed pixels (max across all scenarios): `{invariants['max_transparent_bg_changed_pixels']}`",
             f"- Straight alpha mismatched pixels (max across all scenarios): `{invariants['max_alpha_mismatched_pixels']}`",
             f"- Frosted lasso finish outside-lasso changed pixels: `{invariants['lasso_outside_changed_pixels']}`",
+            f"- Frosted lasso vs full frosted consistency inside Bottle #2 (L1): `{invariants['lasso_frosted_consistency_l1']:.4f}` (`no_contrast_blowout={invariants['lasso_frosted_no_contrast_blowout']}`)",
             f"- Global Reference A -> B -> Clear zero residual leak: `{invariants['zero_residual_ref_leak_after_clear']}`",
             f"- IP-Adapter try/finally cleanup verified: `{invariants['ip_adapter_cleanup_verified']}`",
             "",
@@ -2171,6 +2508,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Classifier-free guidance scale. Default: 5.0.",
     )
     parser.add_argument(
+        "--lighting-prior-strength",
+        type=float,
+        default=DEFAULT_LIGHTING_PRIOR_STRENGTH,
+        help=(
+            "Strength (0.0..1.0) of the directional luminance + warmth sketch prior applied "
+            "strictly inside object masks before img2img when lighting direction or temperature "
+            f"is explicit (0.0 disables). Default: {DEFAULT_LIGHTING_PRIOR_STRENGTH}."
+        ),
+    )
+    parser.add_argument(
         "--mode",
         choices=("preview", "finish"),
         default="preview",
@@ -2220,6 +2567,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             steps=args.steps,
             strength=args.strength,
             guidance_scale=args.guidance_scale,
+            lighting_prior_strength=args.lighting_prior_strength,
             mode=args.mode,
             output_dir=args.output_dir,
             command_line=cmd_str,
