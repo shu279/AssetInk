@@ -321,7 +321,7 @@ test('Responsive media queries cover Sidecar (1069x744) and narrow windows (1024
       assert.ok(stageW >= 700, `${vp.name}: canvas stage width (${stageW}px) should stay spacious (>= 700px)`);
     }
 
-    // All 7 tool-rail controls (Brush, Eraser, Paint Bucket, Pan, Rect Marquee, Lasso, Clear Selection)
+    // All 8 tool-rail controls (Brush, Eraser, Paint Bucket, Pan, Rect Marquee, Lasso, Delete Selection, Clear Selection)
     // plus bottom swatch indicator fit comfortably in workspace height at Sidecar & narrow viewports
     const toolBtnH = parsePx(toolBtn.get('min-height'), 36);
     const clearBtnH = parsePx(lassoClear.get('min-height'), 24);
@@ -330,7 +330,7 @@ test('Responsive media queries cover Sidecar (1069x744) and narrow windows (1024
     const statusBarH = 26;
     const swatchWidgetH = 60;
     const availableWorkspaceH = vp.height - estimatedTopbarTwoRows - statusBarH;
-    const totalToolRailContentH = 16 + toolBtnH * 6 + railGap * 6 + 12 + clearBtnH + swatchWidgetH;
+    const totalToolRailContentH = 16 + toolBtnH * 6 + railGap * 7 + 12 + clearBtnH * 2 + swatchWidgetH;
     assert.ok(
       totalToolRailContentH < availableWorkspaceH,
       `${vp.name}: tool-rail content (${totalToolRailContentH}px) must fit in workspace (${availableWorkspaceH}px)`
@@ -374,6 +374,7 @@ test('web/index.html IDs are unique, match every getElementById in web/src/app.j
     'layers-panel-slot',
     'palette-panel-slot',
     'generation-panel-slot',
+    'reference-panel-slot',
     'storage-panel-slot',
   ]) {
     assert.ok(htmlIdSet.has(slotId), `Missing extension mount slot #${slotId}`);

@@ -734,6 +734,15 @@ export function createAssetInkApp(root = document) {
       return;
     }
 
+    // Photoshop Delete Selection Pixels: Delete / Backspace erases pixels inside active selection
+    if (!mod && !e.altKey && (e.key === 'Backspace' || e.key === 'Delete')) {
+      if (app.lassoTool && app.lassoTool.hasSelection()) {
+        e.preventDefault();
+        engine.deleteSelectionPixels();
+      }
+      return;
+    }
+
     if (mod || e.altKey) return;
 
     switch (e.key.toLowerCase()) {
@@ -795,6 +804,7 @@ export function createAssetInkApp(root = document) {
     layers: root.getElementById('layers-panel-slot'),
     palette: root.getElementById('palette-panel-slot'),
     generation: root.getElementById('generation-panel-slot'),
+    reference: root.getElementById('reference-panel-slot'),
     storage: root.getElementById('storage-panel-slot'),
   });
 

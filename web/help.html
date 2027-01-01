@@ -351,7 +351,7 @@
       <div class="help-grid">
         <div class="help-tile">
           <strong>Studio Icon Dock (Far Right)</strong>
-          <p>Switch cleanly between four focused panels: Paint &amp; Palette, Layers, AI Generate &amp; Server, and Save &amp; Export. Click an active dock icon again to collapse the sidebar.</p>
+          <p>Switch cleanly between five focused panels: Paint &amp; Palette, Layers, AI Generate &amp; Server, Style Reference, and Save &amp; Export. Click an active dock icon again to collapse the sidebar.</p>
         </div>
         <div class="help-tile">
           <strong>Canvas Focus Mode (<kbd>Tab</kbd>)</strong>
@@ -376,8 +376,8 @@
         <li><strong>Paint Bucket (<kbd>G</kbd>)</strong>: Flood-fills with the active foreground color, opacity, and material mask (Photoshop behavior). With an active selection, clicking inside fills strictly within the selection (clicking outside does nothing). Without a selection, clicking inside an enclosed shape fills only the interior, clicking on open space fills the background, and clicking an existing shape recolors it. Adjust <strong>Fill Tolerance</strong> (<code>0–255</code>, default <code>32</code>) and <strong>Contiguous fill</strong> in the Brush &amp; Fill panel. Press <kbd>⌥Delete</kbd> / <kbd>Alt+Backspace</kbd> to fill the entire selection (or whole canvas) immediately.</li>
         <li><strong>Pen Pressure Size</strong>: When enabled, Apple Pencil and stylus pressure dynamically scales stroke width. Mouse and trackpad strokes always maintain a fixed width.</li>
         <li><strong>Hand / Pan (<kbd>H</kbd> or <kbd>Space + Drag</kbd>)</strong>: Drag to pan across the canvas without switching away from your active drawing tool. Zoom with <kbd>+</kbd>, <kbd>-</kbd>, <kbd>1</kbd> (100% actual pixels), <kbd>0</kbd> (Fit to Screen), or the scroll wheel.</li>
-        <li><strong>Rectangular Marquee (<kbd>M</kbd>)</strong>: Drag from corner to corner to select a rectangular region (hold <kbd>Shift</kbd> while dragging to constrain to a square). Switching to Paint Bucket (<kbd>G</kbd>) or other tools preserves your active selection. Press <kbd>⌘D</kbd> / <kbd>Ctrl+D</kbd>, <kbd>Esc</kbd>, or the clear button to deselect.</li>
-        <li><strong>Lasso Selection (<kbd>L</kbd>)</strong>: Trace a freehand closed polygon region for Paint Bucket fills or partial Manual Finish generation. Press <kbd>⌘D</kbd> / <kbd>Ctrl+D</kbd>, <kbd>Esc</kbd>, or the clear button on the tool rail to deselect.</li>
+        <li><strong>Rectangular Marquee (<kbd>M</kbd>)</strong>: Drag from corner to corner to select a rectangular region (hold <kbd>Shift</kbd> while dragging to constrain to a square). Switching to Paint Bucket (<kbd>G</kbd>) or other tools preserves your active selection. Press <kbd>Delete</kbd> / <kbd>Backspace</kbd> (or click the trash icon) to erase pixels inside the selection, or press <kbd>⌘D</kbd> / <kbd>Ctrl+D</kbd> or <kbd>Esc</kbd> to deselect.</li>
+        <li><strong>Lasso Selection (<kbd>L</kbd>)</strong>: Trace a freehand closed polygon region for Paint Bucket fills, selection deletion (<kbd>Delete</kbd> / <kbd>Backspace</kbd>), or partial Manual Finish generation. Press <kbd>⌘D</kbd> / <kbd>Ctrl+D</kbd>, <kbd>Esc</kbd>, or the clear button on the tool rail to deselect.</li>
         <li><strong>New Canvas</strong>: Specify pixel dimensions between <code>64</code> and <code>4096</code> px. Creating a new canvas clears the current artwork and undo history.</li>
         <li><strong>Pen / Sidecar Diagnostics</strong>: Toggle the waveform icon in the top bar to inspect live pointer type, pressure, tilt, coalesced events, DPR changes, and copy Markdown or JSON telemetry reports.</li>
       </ul>
@@ -402,7 +402,7 @@
         <li><strong>Test Server vs GPU Server</strong>: A local mock server shows <code>No AI (Test)</code> in the top bar and returns simulated results without AI stylization. Connect to a GPU server (or use the local Studio A100 controller when running <code>server.web_server --gpu-project</code>) for real AI generation.</li>
         <li><strong>Auto-Preview vs Manual Generation</strong>: When connected, auto-preview refreshes modified layers every 5 seconds non-destructively. Pausing auto-preview stops background requests while keeping <strong>Manual Finish</strong> and <strong>One-Shot Test</strong> available. Click <strong>Stop</strong> to cancel active or queued server jobs.</li>
         <li><strong>Manual Finish &amp; Commit</strong>: Select <strong>Whole Canvas</strong> or <strong>Inside Lasso</strong>, run finish generation, compare the candidate against your original artwork, and click <strong>Confirm &amp; Apply</strong> to commit in a single undoable step—or <strong>Discard</strong> to leave the canvas untouched.</li>
-        <li><strong>Style Reference Image</strong>: Optionally choose a PNG, JPEG, or WebP reference image and adjust its strength slider. If the connected server does not support reference images, generation automatically uses prompts only.</li>
+        <li><strong>Style Reference Tab (Image Icon)</strong>: Open the dedicated Style Reference tab in the far-right dock to drag and drop (or browse for) a PNG, JPEG, or WebP reference image and adjust its strength slider. If the connected server does not support reference images, generation automatically uses prompts only.</li>
       </ul>
       <div class="help-warn">
         <strong>Stale Candidate Guard:</strong> If you edit or delete a layer while a finish generation is running or awaiting review, that candidate becomes stale and cannot be committed—simply regenerate to apply changes to your latest strokes.
@@ -445,6 +445,7 @@
           <tr><td><kbd>M</kbd></td><td>Rectangular Marquee selection tool (hold <kbd>Shift</kbd> for square)</td></tr>
           <tr><td><kbd>L</kbd></td><td>Lasso Selection tool</td></tr>
           <tr><td><kbd>⌘D</kbd> / <kbd>Ctrl+D</kbd></td><td>Deselect active marquee or lasso selection</td></tr>
+          <tr><td><kbd>Delete</kbd> / <kbd>Backspace</kbd></td><td>Erase pixels inside the active selection to transparent</td></tr>
           <tr><td><kbd>⌥Delete</kbd> / <kbd>Alt+Backspace</kbd></td><td>Fill active selection (or entire canvas) with foreground color</td></tr>
           <tr><td><kbd>Space</kbd> + Drag</td><td>Temporary pan while using any drawing tool</td></tr>
           <tr><td><kbd>[</kbd> / <kbd>]</kbd></td><td>Decrease / increase brush or eraser size by 2 px</td></tr>
