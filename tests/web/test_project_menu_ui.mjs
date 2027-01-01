@@ -1,6 +1,6 @@
 /**
  * Automated Node.js UI verification suite for Issue #93:
- * Live Main Menu Project Library overlay, Auto-Save status pill & failure recovery,
+ * Live Main Menu Project Library overlay, Auto-Save failure recovery,
  * GPU-preserving view/project switching, shared GPU controls, and English-only discipline.
  *
  * Covers:
@@ -11,9 +11,7 @@
  * 2. Top-left AssetInk brand button (#btn-project-menu) -> Main Menu -> project card
  *    preserving live canvas pixels/layers/prompts, flushing pending edits, and triggering
  *    0 GPU disconnects, 0 stops, and 0 starts/reconnects across Menu <-> Editor & project switches.
- * 3. Auto-save status indicator in Editor topbar & Main Menu (`Saving...` -> `Saved`, and
- *    `Save failed` NEVER displaying `Saved`, surfacing inline `Retry` + `Export Project`
- *    backup actions while preserving live canvas artwork and recovering cleanly on retry).
+ * 3. Silent auto-save in the editor and library, with Retry and Export Project on failure.
  * 4. Shared GPU / Studio status (connected / starting / stopped, elapsed time, estimated cost)
  *    & manual Stop GPU button synced identically across Main Menu and Editor's Server tab,
  *    with zero auto-restart on project open or view switch.
@@ -924,7 +922,16 @@ test('Main Menu mounts on startup with Editor underneath and supports New, Open,
 // 2. Top-Left Brand Button -> Main Menu -> project card + 0 GPU Disconnects
 // =============================================================================
 
-test('Only a visited canvas gets an Unsaved card, with no blank project created in storage', async () => {
+function assertSilentAutoSave(doc) {
+  for (const id of ['topbar-save-status', 'menu-save-bar']) {
+    assert.ok(doc.getElementById(id).classList.contains('is-hidden'), id);
+  }
+  for (const id of ['topbar-save-text', 'menu-save-text']) {
+    assert.equal(doc.getElementById(id).textContent, '', id);
+  }
+}
+
+test('A visited canvas has a card without a save label or a blank project in storage', async () => {
   await withMockProjectMenuApp({}, async ({ app, doc, libraryStore }) => {
     const grid = doc.getElementById('project-card-grid');
     const count = doc.getElementById('menu-project-count');
@@ -932,13 +939,14 @@ test('Only a visited canvas gets an Unsaved card, with no blank project created 
     assert.equal(doc.getElementById('btn-menu-export-backup'), null);
     assert.equal(count.textContent, '0 projects');
     assert.ok(doc.getElementById('menu-save-bar').classList.contains('is-hidden'));
-    doc.getElementById('btn-menu-server-settings').click();
-    assert.equal(doc.getElementById('topbar-save-text').textContent, 'Unsaved');
+    app.returnToEditor();
+    assertSilentAutoSave(doc);
     await app.returnToProjectMenu();
     await app.projectMenu.refreshProjects();
     assert.equal(count.textContent, '1 project');
-    assert.equal(grid.querySelector('.project-card-active-badge').textContent, 'Unsaved');
+    assert.equal(grid.querySelector('.project-card-active-badge').textContent, 'Active');
     assert.equal(grid.querySelector('.project-card-name').textContent, 'Untitled Project');
+    assert.equal(grid.querySelector('.project-card-thumb-btn').getAttribute('aria-label'), 'Open Untitled Project');
     assert.equal(grid.querySelector('.project-card-updated'), null);
     assert.ok(doc.getElementById('project-menu-empty').classList.contains('is-hidden'));
     assert.equal((await libraryStore.listProjects()).length, 0);
@@ -963,7 +971,7 @@ test('Only the icon needs a library hint; project names and labeled buttons spea
 
     for (const id of [
       'active-project-name', 'btn-menu-new-project',
-      'btn-menu-import', 'btn-menu-server-settings', 'topbar-save-pill', 'menu-save-pill',
+      'btn-menu-import', 'topbar-save-pill', 'menu-save-pill',
     ]) {
       const control = doc.getElementById(id);
       for (const attr of ['title', 'data-tooltip-title', 'data-tooltip-desc']) {
@@ -1091,10 +1099,10 @@ test('Top-left AssetInk brand icon -> Main Menu -> project card preserves live a
 });
 
 // =============================================================================
-// 3. Auto-Save Status Pill (`Saving...` -> `Saved` & `Save failed` Recovery)
+// 3. Silent auto-save and failure recovery
 // =============================================================================
 
-test('Auto-save indicator shows Saving... -> Saved, and on Save failed NEVER shows Saved while providing Retry + Export Project backup', async () => {
+test('Auto-save stays silent and only shows Retry and Export Project on failure', async () => {
   const baseAdapter = createMemoryProjectLibraryAdapter();
   let shouldFailPut = false;
   let putPauseGate = null;
@@ -1134,7 +1142,7 @@ test('Auto-save indicator shows Saving... -> Saved, and on Save failed NEVER sho
       const btnMenuRetry = doc.getElementById('btn-menu-save-retry');
       const btnMenuBackup = doc.getElementById('btn-menu-save-backup');
 
-      // 1. Observe explicit "Saving..." -> "Saved" transition
+      // 1. Pause a write and check the toolbar before, during, and after saving.
       let notifyEntered;
       let releasePut;
       const enteredPromise = new Promise((r) => {
@@ -1146,20 +1154,20 @@ test('Auto-save indicator shows Saving... -> Saved, and on Save failed NEVER sho
       putPauseGate = { notifyEntered, waitForRelease };
 
       app.paletteStore.setGlobalPrompt('ornate heraldic shield');
+      assertSilentAutoSave(doc);
       const flushPromise = app.projectSession.flushAutoSave({ trigger: 'test_saving_state' });
       await enteredPromise;
 
       assert.equal(app.projectSession.saveStatus, SAVE_STATUSES.SAVING);
-      assert.equal(topbarSaveText.textContent, 'Saving...');
+      assertSilentAutoSave(doc);
       assert.equal(topbarSavePill.getAttribute('data-save-status'), 'saving');
-      assert.equal(menuSaveText.textContent, 'Saving...');
 
       // Release write -> transitions to "Saved"
       releasePut();
       await flushPromise;
 
       assert.equal(app.projectSession.saveStatus, SAVE_STATUSES.SAVED);
-      assert.equal(topbarSaveText.textContent, 'Saved');
+      assertSilentAutoSave(doc);
       assert.equal(topbarSavePill.getAttribute('data-save-status'), 'saved');
       assert.equal(btnTopbarRetry.classList.contains('is-hidden'), true);
       assert.equal(btnTopbarBackup.classList.contains('is-hidden'), true);
@@ -1173,7 +1181,7 @@ test('Auto-save indicator shows Saving... -> Saved, and on Save failed NEVER sho
       assert.equal(app.projectSession.saveStatus, SAVE_STATUSES.FAILED);
 
       assert.equal(topbarSaveText.textContent, 'Save failed');
-      assert.notEqual(topbarSaveText.textContent, 'Saved', 'Topbar must NEVER display Saved when save failed');
+      assert.ok(!doc.getElementById('topbar-save-status').classList.contains('is-hidden'));
       assert.equal(topbarSavePill.getAttribute('data-save-status'), 'failed');
       assert.match(topbarSavePill.getAttribute('data-tooltip-title'), /quota|storage/i);
       assert.equal(doc.getElementById('menu-save-pill').getAttribute('data-tooltip-title'), null);
@@ -1181,7 +1189,7 @@ test('Auto-save indicator shows Saving... -> Saved, and on Save failed NEVER sho
       assert.equal(btnTopbarBackup.classList.contains('is-hidden'), false, 'Topbar Export backup button visible on failure');
 
       assert.equal(menuSaveText.textContent, 'Save failed');
-      assert.notEqual(menuSaveText.textContent, 'Saved', 'Main Menu must NEVER display Saved when save failed');
+      assert.ok(!doc.getElementById('menu-save-bar').classList.contains('is-hidden'));
       assert.equal(btnMenuRetry.classList.contains('is-hidden'), false, 'Main Menu Retry button visible on failure');
       assert.equal(btnMenuBackup.classList.contains('is-hidden'), false, 'Main Menu Export backup button visible on failure');
 
@@ -1205,7 +1213,7 @@ test('Auto-save indicator shows Saving... -> Saved, and on Save failed NEVER sho
       const grid = doc.getElementById('project-card-grid');
       assert.equal(grid.querySelectorAll('.project-card').length, 1);
       assert.equal(grid.querySelector('.project-card').getAttribute('data-project-id'), activeId);
-      assert.equal(grid.querySelector('.project-card-active-badge').textContent, 'Unsaved');
+      assert.equal(grid.querySelector('.project-card-active-badge').textContent, 'Active');
       assert.match(grid.querySelector('.project-card-dims').textContent, /2 layers/);
       assert.equal(grid.querySelector('[data-action="export"]'), null);
       grid.querySelector('.project-card-thumb-btn').click();
@@ -1219,8 +1227,7 @@ test('Auto-save indicator shows Saving... -> Saved, and on Save failed NEVER sho
       await flushMicrotasks();
 
       assert.equal(app.projectSession.saveStatus, SAVE_STATUSES.SAVED);
-      assert.equal(topbarSaveText.textContent, 'Saved');
-      assert.equal(menuSaveText.textContent, 'Saved');
+      assertSilentAutoSave(doc);
       assert.equal(topbarSavePill.getAttribute('data-tooltip-title'), null);
       assert.equal(topbarSavePill.getAttribute('aria-description'), null);
       assert.equal(btnTopbarRetry.classList.contains('is-hidden'), true);
@@ -1302,7 +1309,8 @@ test('Shared GPU status (starting / connected / stopped, elapsed, cost) and Stop
       assert.equal(footer.parentNode, menu);
       assert.ok([...menu.children].indexOf(footer) > [...menu.children].indexOf(body));
       assert.equal(gpuBar.parentNode, footer);
-      assert.equal(footer.querySelector('#btn-menu-server-settings'), doc.getElementById('btn-menu-server-settings'));
+      assert.equal(doc.getElementById('btn-menu-server-settings'), null);
+      assert.ok(doc.getElementById('dock-tab-ai'), 'Server settings remain in the editor');
       assert.equal(footer.querySelector('#btn-menu-gpu-stop'), btnMenuGpuStop);
       assert.equal(btnMenuGpuStop.getAttribute('data-tooltip-placement'), 'top');
 
@@ -1435,9 +1443,9 @@ test('Startup scratch canvas auto-persists first edit on Menu return, isolates i
       },
     },
     async ({ app, doc, libraryStore, advanceClockMs }) => {
-      // Open the scratch canvas through the Server tab, then edit and return to the library.
+      // Edit the scratch canvas and return to the library.
       assert.equal((await libraryStore.listProjects()).length, 0);
-      doc.getElementById('btn-menu-server-settings').click();
+      app.returnToEditor();
       assert.equal(app.projectSession.view, WORKSPACE_VIEWS.EDITOR);
 
       app.paletteStore.setGlobalPrompt('initial scratch sketch');
@@ -1535,14 +1543,14 @@ test('Startup scratch auto-persistence coalesces mid-flight edits during async c
       firstPutGate = { notifyEntered, waitForRelease };
 
       // Enter Editor on fresh startup scratch canvas (activeProjectId === null)
-      doc.getElementById('btn-menu-server-settings').click();
+      app.returnToEditor();
       assert.equal(app.projectSession.view, WORKSPACE_VIEWS.EDITOR);
       assert.equal(app.projectSession.activeProjectId, null);
 
       // Edit #1 triggers initial scratch createProject() and pauses inside adapter.put
       app.paletteStore.setGlobalPrompt('first stroke prompt');
       await enteredPromise;
-      assert.equal(doc.getElementById('topbar-save-text').textContent, 'Saving...');
+      assertSilentAutoSave(doc);
 
       // Edit #2 arrives mid-flight while createProject() is still awaiting IndexedDB I/O!
       app.paletteStore.setGlobalPrompt('second stroke mid-flight prompt');
@@ -1554,7 +1562,7 @@ test('Startup scratch auto-persistence coalesces mid-flight edits during async c
 
       assert.ok(app.projectSession.activeProjectId, 'Scratch project attached with persisted ID');
       assert.equal(app.projectSession.saveStatus, SAVE_STATUSES.SAVED);
-      assert.equal(doc.getElementById('topbar-save-text').textContent, 'Saved');
+      assertSilentAutoSave(doc);
 
       const stored = await libraryStore.getProject(app.projectSession.activeProjectId);
       assert.equal(
@@ -1598,7 +1606,7 @@ test('Startup scratch QuotaExceededError surfaces "Save failed" (never "Saved") 
       const btnMenuBackup = doc.getElementById('btn-menu-save-backup');
 
       // 1. Enter Editor on startup scratch canvas and edit while storage throws QuotaExceededError
-      doc.getElementById('btn-menu-server-settings').click();
+      app.returnToEditor();
       app.paletteStore.setGlobalPrompt('unsaved scratch artwork');
       await flushMicrotasks();
 
@@ -1645,7 +1653,7 @@ test('Startup scratch QuotaExceededError surfaces "Save failed" (never "Saved") 
       const grid = doc.getElementById('project-card-grid');
       assert.equal((await libraryStore.listProjects()).length, 0);
       assert.equal(doc.getElementById('menu-project-count').textContent, '1 project');
-      assert.equal(grid.querySelector('.project-card-active-badge').textContent, 'Unsaved');
+      assert.equal(grid.querySelector('.project-card-active-badge').textContent, 'Active');
       assert.match(grid.querySelector('.project-card-thumb').getAttribute('src'), /^data:image\/png/);
       assert.equal(grid.querySelector('[data-action="delete"]'), null);
       grid.querySelector('.project-card-thumb-btn').click();
@@ -1665,8 +1673,8 @@ test('Startup scratch QuotaExceededError surfaces "Save failed" (never "Saved") 
 
       assert.ok(app.projectSession.activeProjectId, 'Retry persisted scratch project with real ID');
       assert.equal(app.projectSession.saveStatus, SAVE_STATUSES.SAVED);
-      assert.equal(topbarSaveText.textContent, 'Saved');
-      assert.equal(menuSaveText.textContent, 'Saved');
+      assertSilentAutoSave(doc);
+      assert.ok(doc.getElementById('menu-feedback-banner').classList.contains('is-hidden'));
       assert.equal(btnTopbarRetry.classList.contains('is-hidden'), true);
       assert.equal(btnTopbarBackup.classList.contains('is-hidden'), true);
       assert.equal(btnMenuRetry.classList.contains('is-hidden'), true);

@@ -953,10 +953,9 @@ export function createAssetInkApp(root = document, options = {}) {
     }
     const desc = describeSaveStatus(state);
     if (topbarSaveStatus) {
-      topbarSaveStatus.className = `save-status-group ${desc.cls}`;
+      topbarSaveStatus.classList.toggle('is-hidden', !desc.showRecovery);
     }
     if (topbarSavePill) {
-      topbarSavePill.className = `save-status-pill ${desc.cls}`;
       topbarSavePill.setAttribute('data-save-status', desc.status);
       // The library shows the error inline. The compact editor only has room for the status.
       if (desc.errorMessage) {
@@ -1216,14 +1215,6 @@ export function createAssetInkApp(root = document, options = {}) {
     onStopGpu: stopSharedGpu,
     resolveSaveState: resolveEffectiveSaveState,
     onRetrySave: retryActiveSave,
-    onOpenServerSettings: () => {
-      returnToEditor();
-      workspaceChrome.setStudioTab(STUDIO_TABS.AI, {
-        openSidebar: true,
-        toggleIfSame: false,
-        reason: 'menu-server-settings',
-      });
-    },
   });
 
   syncTopbarProjectUi(projectSession.getState());
