@@ -1102,10 +1102,10 @@ test('Regenerate follows Rasterize and requires a connected server and a current
     const [brand] = doc.querySelector('.topbar').children;
     assert.ok(brand.classList.contains('topbar-brand'));
     const utilities = doc.querySelector('.topbar-utilities');
-    const [previewSlot, divider, statusSlot, help] = utilities.children;
+    const [previewSlot, statusSlot, divider, help] = utilities.children;
     assert.equal(previewSlot.id, 'topbar-ext-slot');
-    assert.ok(divider.classList.contains('btn-divider'));
     assert.equal(statusSlot.id, 'topbar-status-slot');
+    assert.ok(divider.classList.contains('btn-divider'));
     assert.equal(help.id, 'btn-help');
     const status = statusSlot.querySelector('#editor-topbar-status');
     assert.ok(status.classList.contains('btn'));
