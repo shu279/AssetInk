@@ -52,7 +52,7 @@ export class HistoryManager {
     };
     this.undoStack.push(entry);
     if (this.undoStack.length > this.maxEntries) {
-      this.undoStack.shift();
+      this.undoStack.splice(0, this.undoStack.length - this.maxEntries);
     }
     this.redoStack.length = 0;
     this._emit('push', entry);
