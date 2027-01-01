@@ -773,6 +773,17 @@ test('Main Menu mounts on startup with Editor underneath and supports New, Open,
     assert.equal(menuView.classList.contains('is-hidden'), true);
     assert.equal(doc.getElementById('active-project-name').textContent, 'Potion');
 
+    // Project dimensions are informational. Only the library creates a fresh canvas.
+    assert.equal(doc.getElementById('btn-new-canvas'), null);
+    assert.equal(doc.getElementById('new-canvas-dialog'), null);
+    const size = doc.getElementById('doc-badge');
+    assert.equal(size.textContent, '512 × 512 px');
+    assert.equal(size.classList.contains('badge-interactive'), false);
+    assert.equal(size.getAttribute('data-tooltip-desc'), null);
+    size.click();
+    assert.equal(app.projectSession.activeProjectId, (await libraryStore.listProjects())[0].id);
+    assert.equal(app.projectMenu.isAnyModalOpen(), false);
+
     // Edit Potion prompt & add a 2nd layer, then return to Main Menu via top-left brand button
     app.paletteStore.setGlobalPrompt('magical glass potion bottle');
     app.engine.addLayer();
@@ -792,6 +803,8 @@ test('Main Menu mounts on startup with Editor underneath and supports New, Open,
     await app.projectMenu.submitNewProject();
     assert.equal(app.projectSession.view, WORKSPACE_VIEWS.EDITOR);
     assert.equal(app.layerStore.width, 256);
+    assert.equal(size.textContent, '256 × 256 px');
+    assert.equal(app.layerStore.getLayers().length, 1);
     assert.equal(app.paletteStore.globalPrompt, '');
 
     await app.returnToProjectMenu();

@@ -31,22 +31,11 @@
           <button id="btn-topbar-save-retry" class="btn btn-xs btn-save-retry is-hidden" type="button" aria-label="Retry Save">Retry</button>
           <button id="btn-topbar-save-backup" class="btn btn-xs btn-save-backup is-hidden" type="button" aria-label="Export .assetink.json">Export .assetink.json</button>
         </div>
-        <span id="doc-badge" class="badge badge-interactive" data-tooltip-title="Canvas Size" data-tooltip-desc="Click to create a new transparent canvas with custom dimensions" data-tooltip-placement="bottom">512 × 512 px</span>
+        <span id="doc-badge" class="badge">512 × 512 px</span>
         <span id="layer-badge" class="badge badge-muted" data-tooltip-title="Active Layer" data-tooltip-desc="Currently selected layer name, ID, and edit revision" data-tooltip-placement="bottom">layer_01 · rev 0</span>
       </div>
 
       <div class="topbar-group topbar-actions" role="toolbar" aria-label="Primary actions">
-        <button id="btn-new-canvas" class="btn btn-icon" type="button" aria-label="New Canvas" data-tooltip-title="New Canvas" data-tooltip-desc="Create a new transparent canvas with custom width and height" data-tooltip-placement="bottom">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-            <polyline points="14 2 14 8 20 8" />
-            <line x1="12" y1="12" x2="12" y2="18" />
-            <line x1="9" y1="15" x2="15" y2="15" />
-          </svg>
-        </button>
-
-        <div class="btn-divider" aria-hidden="true"></div>
-
         <button id="btn-undo" class="btn btn-icon btn-icon-counted" type="button" disabled aria-label="Undo (⌘Z)" data-tooltip-title="Undo" data-tooltip-desc="Revert the last stroke or committed generation" data-tooltip-disabled-desc="No undo history available" data-tooltip-shortcut="⌘Z" data-tooltip-placement="bottom">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polyline points="9 14 4 9 9 4" />
@@ -378,39 +367,6 @@
 
   <!-- Main Menu Project Library Overlay Mount Slot (#93) -->
   <div id="project-menu-slot" class="project-menu-slot"></div>
-
-  <!-- New Transparent Canvas Modal -->
-  <dialog id="new-canvas-dialog" class="modal-dialog">
-    <form id="new-canvas-form" method="dialog" class="modal-form">
-      <h2 class="modal-title">New Transparent Canvas</h2>
-      <p class="modal-desc">64–4096 px · Clears current canvas &amp; history</p>
-
-      <div class="preset-row" id="canvas-presets">
-        <button type="button" class="btn btn-xs preset-btn" data-w="512" data-h="512">512 × 512</button>
-        <button type="button" class="btn btn-xs preset-btn" data-w="768" data-h="768">768 × 768</button>
-        <button type="button" class="btn btn-xs preset-btn" data-w="1024" data-h="1024">1024 × 1024</button>
-        <button type="button" class="btn btn-xs preset-btn" data-w="1024" data-h="768">1024 × 768</button>
-      </div>
-
-      <div class="modal-fields">
-        <label class="field">
-          <span>Width (px)</span>
-          <input id="input-canvas-width" type="number" min="64" max="4096" step="1" value="512" required>
-        </label>
-        <label class="field">
-          <span>Height (px)</span>
-          <input id="input-canvas-height" type="number" min="64" max="4096" step="1" value="512" required>
-        </label>
-      </div>
-
-      <p id="new-canvas-error" class="form-error" role="alert"></p>
-
-      <div class="modal-actions">
-        <button id="btn-cancel-new-canvas" class="btn btn-subtle" type="button">Cancel</button>
-        <button id="btn-confirm-new-canvas" class="btn btn-primary" type="submit">Create</button>
-      </div>
-    </form>
-  </dialog>
 
   <script type="module" src="./src/app.js"></script>
 </body>
