@@ -12,7 +12,7 @@
  *    preserving live canvas pixels/layers/prompts, flushing pending edits, and triggering
  *    0 GPU disconnects, 0 stops, and 0 starts/reconnects across Menu <-> Editor & project switches.
  * 3. Auto-save status indicator in Editor topbar & Main Menu (`Saving...` -> `Saved`, and
- *    `Save failed` NEVER displaying `Saved`, surfacing inline `Retry` + `Export .assetink.json`
+ *    `Save failed` NEVER displaying `Saved`, surfacing inline `Retry` + `Export Project`
  *    backup actions while preserving live canvas artwork and recovering cleanly on retry).
  * 4. Shared GPU / Studio status (connected / starting / stopped, elapsed time, estimated cost)
  *    & manual Stop GPU button synced identically across Main Menu and Editor's Server tab,
@@ -759,6 +759,14 @@ test('Main Menu mounts on startup with Editor underneath and supports New, Open,
     assert.ok(doc.getElementById('inspector-sidebar'), 'Editor sidebar remains mounted underneath');
     assert.equal(emptyState.classList.contains('is-hidden'), false, 'Empty state shown when 0 projects');
 
+    for (const id of ['btn-menu-import', 'btn-empty-import-project', 'storage-btn-load-project']) {
+      assert.equal(doc.getElementById(id).textContent, 'Import Project', id);
+    }
+    for (const id of ['storage-btn-save-project', 'btn-menu-save-backup']) {
+      assert.equal(doc.getElementById(id).textContent, 'Export Project', id);
+    }
+    assert.equal(doc.getElementById('btn-topbar-save-backup').getAttribute('aria-label'), 'Export Project');
+
     // 1. Create Project "Potion" via New Project dialog
     doc.getElementById('btn-menu-new-project').click();
     const newDialog = doc.getElementById('menu-new-project-dialog');
@@ -857,6 +865,9 @@ test('Main Menu mounts on startup with Editor underneath and supports New, Open,
     assert.ok(afterDup.some((p) => p.name === 'Healing Potion Copy'));
 
     // 6. Export `.assetink.json` from card and re-import via Import handler (verify zero secrets)
+    const exportBtn = cardGrid.querySelector(`[data-project-id="${potionId}"]`).querySelector('[data-action="export"]');
+    assert.equal(exportBtn.textContent, 'Export Project');
+    assert.equal(exportBtn.getAttribute('aria-label'), 'Export Project — Healing Potion');
     const expRes = await app.projectMenu.handleExportProject(potionId);
     assert.equal(expRes.ok, true);
     assert.equal(downloads.length, 1);
@@ -1083,7 +1094,7 @@ test('Top-left AssetInk brand icon -> Main Menu -> project card preserves live a
 // 3. Auto-Save Status Pill (`Saving...` -> `Saved` & `Save failed` Recovery)
 // =============================================================================
 
-test('Auto-save indicator shows Saving... -> Saved, and on Save failed NEVER shows Saved while providing Retry + Export .assetink.json backup', async () => {
+test('Auto-save indicator shows Saving... -> Saved, and on Save failed NEVER shows Saved while providing Retry + Export Project backup', async () => {
   const baseAdapter = createMemoryProjectLibraryAdapter();
   let shouldFailPut = false;
   let putPauseGate = null;
@@ -1178,7 +1189,7 @@ test('Auto-save indicator shows Saving... -> Saved, and on Save failed NEVER sho
       assert.equal(app.paletteStore.globalPrompt, 'golden phoenix crest shield');
       assert.equal(app.layerStore.getLayers().length, 2);
 
-      // Clicking topbar Export .assetink.json downloads live artwork backup cleanly even while storage fails
+      // Clicking topbar Export Project downloads live artwork backup cleanly even while storage fails
       btnTopbarBackup.click();
       assert.equal(downloads.length, 1);
       assert.match(downloads[0].filename, /Shield\.assetink\.json$/);

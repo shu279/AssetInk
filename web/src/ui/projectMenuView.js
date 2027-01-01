@@ -10,7 +10,7 @@
  *   and export of saved projects. Unsaved work opens directly from the live canvas.
  * - Displays concise Auto-Save status (`Saving...` / `Saved` / `Save failed`) synced with
  *   `ProjectSessionCoordinator`, never displaying `Saved` on failure, and presenting inline
- *   `Retry` and `Export .assetink.json` backup actions.
+ *   `Retry` and `Export Project` backup actions.
  * - Displays live shared GPU / Studio session status (connected / starting / stopped, elapsed time,
  *   estimated cost, and Stop GPU button) synced 1-to-1 with the Editor's Server tab.
  * - 100% English runtime UI, zero innerHTML injection, zero external dependencies.
@@ -471,14 +471,14 @@ export function mountProjectMenuView({
     attrs: {
       type: 'file',
       accept: '.json,application/json,.assetink.json',
-      'aria-label': 'Import .assetink.json project file',
+      'aria-label': 'Import Project',
     },
   });
 
   const btnImport = createEl(doc, 'button', {
     id: 'btn-menu-import',
     className: 'btn',
-    text: 'Import .assetink.json',
+    text: 'Import Project',
     attrs: { type: 'button' },
   });
 
@@ -547,7 +547,7 @@ export function mountProjectMenuView({
   const btnMenuSaveBackup = createEl(doc, 'button', {
     id: 'btn-menu-save-backup',
     className: 'btn btn-xs btn-save-backup is-hidden',
-    text: 'Export .assetink.json',
+    text: 'Export Project',
     attrs: { type: 'button' },
   });
   menuSaveActions.appendChild(btnMenuSaveRetry);
@@ -616,7 +616,7 @@ export function mountProjectMenuView({
   const btnEmptyImport = createEl(doc, 'button', {
     id: 'btn-empty-import-project',
     className: 'btn',
-    text: 'Import .assetink.json',
+    text: 'Import Project',
     attrs: { type: 'button' },
   });
   emptyActions.appendChild(btnEmptyNew);
@@ -1053,13 +1053,12 @@ export function mountProjectMenuView({
       });
       const btnExport = createEl(doc, 'button', {
         className: 'btn btn-xs btn-subtle',
-        text: 'Export',
+        text: 'Export Project',
         attrs: {
           type: 'button',
           'data-action': 'export',
           'data-project-id': proj.id,
-          'data-tooltip-title': 'Download .assetink.json',
-          'aria-label': `Export ${proj.name} as .assetink.json`,
+          'aria-label': `Export Project — ${proj.name}`,
         },
       });
       const btnDelete = createEl(doc, 'button', {
@@ -1070,8 +1069,11 @@ export function mountProjectMenuView({
 
       cardActions.appendChild(btnRename);
       cardActions.appendChild(btnDuplicate);
-      cardActions.appendChild(btnExport);
-      cardActions.appendChild(btnDelete);
+      // Wrap these together so Delete never occupies a row on its own.
+      const endActions = createEl(doc, 'div', { className: 'project-card-actions-end' });
+      endActions.appendChild(btnExport);
+      endActions.appendChild(btnDelete);
+      cardActions.appendChild(endActions);
 
       btnRename.addEventListener('click', () => {
         openRenameDialog(proj);
@@ -1195,7 +1197,7 @@ export function mountProjectMenuView({
       const msg =
         (res.error && res.error.message) ||
         (res.reason === 'save_failed'
-          ? 'Save failed. Retry or export .assetink.json.'
+          ? 'Save failed. Choose Retry or Export Project.'
           : 'Failed to open project.');
       showFeedback(msg, { isError: true });
       return res;
