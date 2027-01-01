@@ -12,10 +12,246 @@
 import { clamp } from './coordinates.js';
 import { hexToHsv, hsvToHex } from './paletteStore.js';
 import { setTooltipAttrs } from '../ui/tooltip.js';
+import { PROMPT_SUGGESTION_STATUS } from '../editor/promptSuggestionController.js';
+
+const PROMPT_SUGGESTIONS_STYLE_ID = 'assetink-prompt-suggestions-styles';
+const PROMPT_SUGGESTIONS_CSS = `
+.prompt-suggestions {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 4px 0 6px;
+}
+
+.prompt-suggestions.is-hidden,
+.prompt-suggestions[hidden] {
+  display: none !important;
+}
+
+.prompt-suggestions-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: stretch;
+}
+
+.prompt-suggestion-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  min-height: 28px;
+  max-width: 100%;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong, #c8cfd9);
+  background: var(--bg-surface-2, #f1f3f7);
+  color: var(--text, #111827);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  text-align: left;
+  white-space: normal;
+  word-break: break-word;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease, transform 0.08s ease;
+}
+
+.prompt-suggestion-chip:hover:not(:disabled) {
+  background: var(--accent-soft, rgba(37, 99, 235, 0.11));
+  border-color: var(--accent, #2563eb);
+  color: var(--accent-hover, #1d4ed8);
+}
+
+.prompt-suggestion-chip:focus-visible {
+  background: var(--accent-soft, rgba(37, 99, 235, 0.11));
+  border-color: var(--accent, #2563eb);
+  color: var(--accent-hover, #1d4ed8);
+  outline: 2px solid var(--accent-ring, #2563eb);
+  outline-offset: 1px;
+}
+
+.prompt-suggestion-chip:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.prompt-suggestion-chip:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+@media (max-width: 1180px) {
+  .prompt-suggestion-chip {
+    min-height: 30px;
+    padding: 5px 11px;
+  }
+}
+`;
+
+export function ensurePromptSuggestionStyles(doc) {
+  if (!doc || typeof doc.createElement !== 'function') return;
+  if (typeof doc.getElementById === 'function' && doc.getElementById(PROMPT_SUGGESTIONS_STYLE_ID)) {
+    return;
+  }
+  const host = doc.head || doc.body || doc.documentElement;
+  if (!host || typeof host.appendChild !== 'function') return;
+  const styleEl = doc.createElement('style');
+  styleEl.id = PROMPT_SUGGESTIONS_STYLE_ID;
+  styleEl.textContent = PROMPT_SUGGESTIONS_CSS;
+  host.appendChild(styleEl);
+}
+
+export function isPromptSuggestionsSupported(capabilities) {
+  return Boolean(
+    capabilities &&
+    typeof capabilities === 'object' &&
+    capabilities.features &&
+    capabilities.features.prompt_suggestions === true &&
+    !(
+      capabilities.prompt_suggestions &&
+      typeof capabilities.prompt_suggestions === 'object' &&
+      capabilities.prompt_suggestions.supported === false
+    )
+  );
+}
+
+function isDescendantNode(parent, node) {
+  let cur = node;
+  while (cur) {
+    if (cur === parent) return true;
+    cur = cur.parentNode;
+  }
+  return false;
+}
+
+export function createSuggestionChipsContainer(
+  doc,
+  { id, fieldKind, ariaLabel, groupAriaLabel }
+) {
+  const container = doc.createElement('div');
+  container.id = id;
+  container.className = 'prompt-suggestions is-hidden';
+  container.setAttribute('data-field-kind', fieldKind);
+  container.setAttribute('role', 'region');
+  container.setAttribute('aria-label', ariaLabel);
+  container.hidden = true;
+  container.setAttribute('hidden', '');
+  container.setAttribute('aria-hidden', 'true');
+
+  const chipsEl = doc.createElement('div');
+  chipsEl.id = `${id}-chips`;
+  chipsEl.className = 'prompt-suggestions-chips';
+  chipsEl.setAttribute('role', 'group');
+  chipsEl.setAttribute('aria-label', groupAriaLabel);
+  container.appendChild(chipsEl);
+
+  return { container, chipsEl };
+}
+
+export function renderSuggestionChips(
+  containerEl,
+  chipsEl,
+  doc,
+  { suggestions = [], fieldKind = 'material', visible = false, onSelect = null } = {}
+) {
+  if (!containerEl || !chipsEl) return;
+  const cleanItems = Array.isArray(suggestions)
+    ? suggestions.filter((s) => typeof s === 'string' && s.trim().length > 0)
+    : [];
+
+  if (!visible || cleanItems.length === 0) {
+    if (chipsEl.dataset) {
+      chipsEl.dataset.sig = '';
+    }
+    chipsEl.innerHTML = '';
+    containerEl.classList.add('is-hidden');
+    containerEl.hidden = true;
+    containerEl.setAttribute('hidden', '');
+    containerEl.setAttribute('aria-hidden', 'true');
+    return;
+  }
+
+  containerEl.classList.remove('is-hidden');
+  containerEl.hidden = false;
+  containerEl.removeAttribute('hidden');
+  containerEl.setAttribute('aria-hidden', 'false');
+
+  const nextSig = `${fieldKind}|${cleanItems.join('\u0000')}`;
+  if (chipsEl.dataset && chipsEl.dataset.sig === nextSig && chipsEl.children.length === cleanItems.length) {
+    return;
+  }
+
+  chipsEl.innerHTML = '';
+  if (chipsEl.dataset) {
+    chipsEl.dataset.sig = nextSig;
+  }
+
+  cleanItems.forEach((phrase, index) => {
+    const btn = doc.createElement('button');
+    btn.type = 'button';
+    btn.className = 'prompt-suggestion-chip';
+    btn.textContent = phrase;
+    btn.setAttribute('data-field-kind', fieldKind);
+    btn.setAttribute('data-suggestion-index', String(index));
+    btn.setAttribute('aria-label', `Append suggestion: ${phrase}`);
+    setTooltipAttrs(btn, {
+      title: 'Append Suggestion',
+      desc: `Tap to append "${phrase}" to the prompt`,
+      placement: 'top',
+    });
+
+    btn.addEventListener('pointerdown', (e) => {
+      if (e && typeof e.preventDefault === 'function') {
+        e.preventDefault();
+      }
+    });
+
+    btn.addEventListener('click', (e) => {
+      if (e && typeof e.preventDefault === 'function') e.preventDefault();
+      if (typeof onSelect === 'function') {
+        onSelect(index, phrase);
+      }
+    });
+
+    btn.addEventListener('keydown', (e) => {
+      if (!e) return;
+      if (e.key === 'Enter' || e.key === ' ' || e.code === 'Space') {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        if (typeof e.stopPropagation === 'function') e.stopPropagation();
+        if (!e.repeat && typeof onSelect === 'function') {
+          onSelect(index, phrase);
+        }
+      }
+    });
+
+    btn.addEventListener('keyup', (e) => {
+      if (!e) return;
+      if (e.key === ' ' || e.code === 'Space') {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        if (typeof e.stopPropagation === 'function') e.stopPropagation();
+      }
+    });
+
+    chipsEl.appendChild(btn);
+  });
+}
+
+export function attachPalettePromptSuggestions(root, options = {}) {
+  if (!root || typeof root.getElementById !== 'function') {
+    return () => {};
+  }
+  const section = root.getElementById('object-palette-panel');
+  if (section && typeof section._assetInkAttachPromptSuggestions === 'function') {
+    return section._assetInkAttachPromptSuggestions(options);
+  }
+  return () => {};
+}
 
 export function createGlobalPromptPanel(engine) {
   const paletteStore = engine.paletteStore;
   const doc = (engine && engine.displayCanvas && engine.displayCanvas.ownerDocument) || document;
+  ensurePromptSuggestionStyles(doc);
 
   const globalSection = doc.createElement('section');
   globalSection.className = 'panel palette-global-panel';
@@ -38,6 +274,13 @@ export function createGlobalPromptPanel(engine) {
   globalPromptWrap.appendChild(globalPromptLabel);
   globalPromptWrap.appendChild(globalPromptInput);
 
+  const globalSuggest = createSuggestionChipsContainer(doc, {
+    id: 'global-prompt-suggestions',
+    fieldKind: 'global',
+    ariaLabel: 'Global prompt suggestions',
+    groupAriaLabel: 'Global prompt suggestion chips',
+  });
+
   const negPromptWrap = doc.createElement('label');
   negPromptWrap.className = 'palette-field';
   const negPromptLabel = doc.createElement('span');
@@ -52,6 +295,7 @@ export function createGlobalPromptPanel(engine) {
 
   globalSection.appendChild(globalTitle);
   globalSection.appendChild(globalPromptWrap);
+  globalSection.appendChild(globalSuggest.container);
   globalSection.appendChild(negPromptWrap);
 
   // Japanese IME composition-safe + change fallback text wiring
@@ -119,9 +363,18 @@ export function createGlobalPromptPanel(engine) {
   };
 }
 
-export function createPalettePanel(engine, { includeGlobalPrompts = true } = {}) {
+export function createPalettePanel(
+  engine,
+  {
+    includeGlobalPrompts = true,
+    promptSuggestions = null,
+    connectionManager = null,
+    getProjectContext = null,
+  } = {}
+) {
   const paletteStore = engine.paletteStore;
   const doc = (engine && engine.displayCanvas && engine.displayCanvas.ownerDocument) || document;
+  ensurePromptSuggestionStyles(doc);
 
   const wrapper = doc.createElement('div');
   wrapper.className = 'palette-stack';
@@ -205,6 +458,13 @@ export function createPalettePanel(engine, { includeGlobalPrompts = true } = {})
   promptInput.rows = 2;
   promptField.appendChild(promptLabel);
   promptField.appendChild(promptInput);
+
+  const matSuggest = createSuggestionChipsContainer(doc, {
+    id: 'material-prompt-suggestions',
+    fieldKind: 'material',
+    ariaLabel: 'Material prompt suggestions',
+    groupAriaLabel: 'Material prompt suggestion chips',
+  });
 
   // Interactive SV Panel + Hue Slider
   const pickerBlock = doc.createElement('div');
@@ -299,6 +559,7 @@ export function createPalettePanel(engine, { includeGlobalPrompts = true } = {})
 
   editor.appendChild(nameField);
   editor.appendChild(promptField);
+  editor.appendChild(matSuggest.container);
   editor.appendChild(pickerBlock);
   editor.appendChild(opacityBlock);
 
@@ -519,6 +780,189 @@ export function createPalettePanel(engine, { includeGlobalPrompts = true } = {})
   // Material text input wiring (Japanese IME composition-safe + change fallback)
   let nameComposing = false;
   let promptComposing = false;
+  let promptFocused = false;
+  let suggestionController = null;
+  let suggestionConnManager = null;
+  let suggestionGetProjectContext = null;
+  let unsubSuggestionController = null;
+  let unsubSuggestionConn = null;
+  let lastCommittedNameTriggerKey = null;
+  let lastReadyMaterialSnapshot = null;
+  let lastMaterialAppliedCount = -1;
+
+  function isMaterialSuggestionsEnabled() {
+    if (!suggestionController) return false;
+    if (suggestionConnManager) {
+      return (
+        Boolean(
+          typeof suggestionConnManager.isConnected === 'function' &&
+            suggestionConnManager.isConnected()
+        ) && isPromptSuggestionsSupported(suggestionConnManager.capabilities)
+      );
+    }
+    return true;
+  }
+
+  function readLiveProjectContext(fallbackState = null) {
+    if (typeof suggestionGetProjectContext === 'function') {
+      const ctx = suggestionGetProjectContext();
+      if (ctx && typeof ctx === 'object') {
+        return {
+          projectId: ctx.projectId ?? null,
+          projectSwitchEpoch: Number.isInteger(ctx.projectSwitchEpoch) ? ctx.projectSwitchEpoch : 0,
+        };
+      }
+    }
+    return {
+      projectId: fallbackState ? fallbackState.projectId ?? null : null,
+      projectSwitchEpoch:
+        fallbackState && Number.isInteger(fallbackState.projectSwitchEpoch)
+          ? fallbackState.projectSwitchEpoch
+          : 0,
+    };
+  }
+
+  function buildMaterialSuggestionContext() {
+    const active = paletteStore.getActiveMaterial();
+    const state = suggestionController ? suggestionController.getState() : null;
+    const proj = readLiveProjectContext(state);
+    return {
+      fieldKind: 'material',
+      materialId: active ? active.id : null,
+      materialName: active ? (nameInput.value.trim() || active.name || '') : '',
+      currentText: promptInput.value,
+      globalStyle: paletteStore.globalPrompt || '',
+      projectId: proj.projectId,
+      projectSwitchEpoch: proj.projectSwitchEpoch,
+    };
+  }
+
+  function handleMaterialChipSelect(index) {
+    if (!suggestionController || !isMaterialSuggestionsEnabled()) return;
+    const active = paletteStore.getActiveMaterial();
+    if (!active) return;
+    const ctx = buildMaterialSuggestionContext();
+    const res = suggestionController.selectSuggestion(index, ctx);
+    if (res && res.applied) {
+      lastReadyMaterialSnapshot = null;
+      promptInput.value = res.nextText;
+      engine.updateMaterial(active.id, { prompt: res.nextText });
+    }
+  }
+
+  function renderMaterialSuggestions(stateInput = null) {
+    const state =
+      stateInput || (suggestionController ? suggestionController.getState() : null);
+    const active = paletteStore.getActiveMaterial();
+    const enabled = isMaterialSuggestionsEnabled();
+    const proj = readLiveProjectContext(state);
+
+    if (
+      state &&
+      state.status === PROMPT_SUGGESTION_STATUS.READY &&
+      state.fieldKind === 'material' &&
+      active &&
+      state.materialId === active.id &&
+      state.stats &&
+      state.stats.responsesApplied !== lastMaterialAppliedCount
+    ) {
+      lastMaterialAppliedCount = state.stats.responsesApplied;
+      lastReadyMaterialSnapshot = {
+        materialId: active.id,
+        materialName: nameInput.value.trim() || active.name || '',
+        text: promptInput.value,
+        projectId: proj.projectId,
+        projectSwitchEpoch: proj.projectSwitchEpoch,
+      };
+    }
+
+    const projectMatches = Boolean(
+      state &&
+        state.projectId === proj.projectId &&
+        state.projectSwitchEpoch === proj.projectSwitchEpoch
+    );
+    const snapshotMatches = Boolean(
+      lastReadyMaterialSnapshot &&
+        active &&
+        lastReadyMaterialSnapshot.materialId === active.id &&
+        lastReadyMaterialSnapshot.materialName === (nameInput.value.trim() || active.name || '') &&
+        lastReadyMaterialSnapshot.text === promptInput.value &&
+        lastReadyMaterialSnapshot.projectId === proj.projectId &&
+        lastReadyMaterialSnapshot.projectSwitchEpoch === proj.projectSwitchEpoch
+    );
+
+    const visible = Boolean(
+      enabled &&
+        state &&
+        state.supported !== false &&
+        state.status === PROMPT_SUGGESTION_STATUS.READY &&
+        state.fieldKind === 'material' &&
+        active &&
+        state.materialId === active.id &&
+        !promptComposing &&
+        !state.isComposing &&
+        projectMatches &&
+        snapshotMatches &&
+        Array.isArray(state.suggestions) &&
+        state.suggestions.length === 3
+    );
+
+    renderSuggestionChips(matSuggest.container, matSuggest.chipsEl, doc, {
+      suggestions: visible ? state.suggestions : [],
+      fieldKind: 'material',
+      visible,
+      onSelect: handleMaterialChipSelect,
+    });
+  }
+
+  function detachPromptSuggestions() {
+    if (unsubSuggestionController) {
+      unsubSuggestionController();
+      unsubSuggestionController = null;
+    }
+    if (unsubSuggestionConn) {
+      unsubSuggestionConn();
+      unsubSuggestionConn = null;
+    }
+    suggestionController = null;
+    suggestionConnManager = null;
+    suggestionGetProjectContext = null;
+    lastCommittedNameTriggerKey = null;
+    lastReadyMaterialSnapshot = null;
+    lastMaterialAppliedCount = -1;
+    renderMaterialSuggestions(null);
+  }
+
+  function attachPromptSuggestions({
+    promptSuggestions: nextController = null,
+    connectionManager: nextConnManager = null,
+    getProjectContext: nextGetProjectContext = null,
+  } = {}) {
+    detachPromptSuggestions();
+    suggestionController = nextController || null;
+    suggestionConnManager = nextConnManager || null;
+    suggestionGetProjectContext =
+      typeof nextGetProjectContext === 'function' ? nextGetProjectContext : null;
+
+    if (suggestionController && typeof suggestionController.subscribe === 'function') {
+      unsubSuggestionController = suggestionController.subscribe((st) => {
+        renderMaterialSuggestions(st);
+      });
+    }
+    if (suggestionConnManager && typeof suggestionConnManager.subscribe === 'function') {
+      unsubSuggestionConn = suggestionConnManager.subscribe(() => {
+        if (!isMaterialSuggestionsEnabled()) {
+          lastCommittedNameTriggerKey = null;
+          lastReadyMaterialSnapshot = null;
+        }
+        renderMaterialSuggestions();
+      });
+    }
+    renderMaterialSuggestions();
+    return detachPromptSuggestions;
+  }
+
+  section._assetInkAttachPromptSuggestions = attachPromptSuggestions;
 
   const commitMaterialName = () => {
     const active = paletteStore.getActiveMaterial();
@@ -533,29 +977,140 @@ export function createPalettePanel(engine, { includeGlobalPrompts = true } = {})
     }
   };
 
+  function triggerMaterialNameSuggestions() {
+    commitMaterialName();
+    if (!suggestionController || !isMaterialSuggestionsEnabled()) {
+      renderMaterialSuggestions();
+      return;
+    }
+    const active = paletteStore.getActiveMaterial();
+    if (!active || !nameInput.value.trim()) return;
+    const ctx = buildMaterialSuggestionContext();
+    const connEpoch =
+      suggestionConnManager && typeof suggestionConnManager.getConnectionEpoch === 'function'
+        ? suggestionConnManager.getConnectionEpoch()
+        : 0;
+    const key = `${connEpoch}|${ctx.projectSwitchEpoch}|${ctx.materialId}|${ctx.materialName}|${ctx.currentText}`;
+    const st = suggestionController.getState();
+    if (
+      lastCommittedNameTriggerKey === key &&
+      st.fieldKind === 'material' &&
+      st.materialId === ctx.materialId &&
+      (st.status === PROMPT_SUGGESTION_STATUS.LOADING ||
+        st.status === PROMPT_SUGGESTION_STATUS.READY)
+    ) {
+      return;
+    }
+    lastCommittedNameTriggerKey = key;
+    lastReadyMaterialSnapshot = null;
+    suggestionController.handleMaterialNameCommitted(ctx, { immediate: true });
+  }
+
   nameInput.addEventListener('compositionstart', () => {
     nameComposing = true;
   });
   nameInput.addEventListener('compositionend', () => {
     nameComposing = false;
+    lastCommittedNameTriggerKey = null;
     commitMaterialName();
   });
   nameInput.addEventListener('input', (e) => {
     if (nameComposing || (e && e.isComposing)) return;
+    lastCommittedNameTriggerKey = null;
     commitMaterialName();
+    renderMaterialSuggestions();
   });
-  nameInput.addEventListener('change', commitMaterialName);
+  nameInput.addEventListener('keydown', (e) => {
+    if (!e || nameComposing || e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter') {
+      triggerMaterialNameSuggestions();
+    }
+  });
+  nameInput.addEventListener('change', () => {
+    triggerMaterialNameSuggestions();
+  });
+  const handleNameBlur = () => {
+    if (nameComposing) return;
+    triggerMaterialNameSuggestions();
+  };
+  nameInput.addEventListener('blur', handleNameBlur);
+  nameInput.addEventListener('focusout', handleNameBlur);
+
+  const handlePromptFocus = () => {
+    if (promptFocused) return;
+    promptFocused = true;
+    if (!suggestionController || !isMaterialSuggestionsEnabled()) {
+      renderMaterialSuggestions();
+      return;
+    }
+    const active = paletteStore.getActiveMaterial();
+    if (!active) return;
+    const ctx = buildMaterialSuggestionContext();
+    const st = suggestionController.getState();
+    const alreadyCurrent =
+      st.fieldKind === 'material' &&
+      st.materialId === ctx.materialId &&
+      (st.status === PROMPT_SUGGESTION_STATUS.READY ||
+        st.status === PROMPT_SUGGESTION_STATUS.LOADING) &&
+      lastReadyMaterialSnapshot &&
+      lastReadyMaterialSnapshot.materialId === ctx.materialId &&
+      lastReadyMaterialSnapshot.text === ctx.currentText &&
+      lastReadyMaterialSnapshot.materialName === ctx.materialName &&
+      lastReadyMaterialSnapshot.projectSwitchEpoch === ctx.projectSwitchEpoch;
+    if (alreadyCurrent) return;
+    suggestionController.handleFieldOpen(ctx, { immediate: true });
+  };
+
+  const handlePromptBlur = (e) => {
+    if (!promptFocused) return;
+    promptFocused = false;
+    if (!suggestionController) return;
+    const related = e && e.relatedTarget;
+    if (related && isDescendantNode(matSuggest.container, related)) {
+      return;
+    }
+    suggestionController.handleFieldBlur();
+  };
+
+  promptInput.addEventListener('focus', handlePromptFocus);
+  promptInput.addEventListener('focusin', handlePromptFocus);
+  promptInput.addEventListener('blur', handlePromptBlur);
+  promptInput.addEventListener('focusout', handlePromptBlur);
 
   promptInput.addEventListener('compositionstart', () => {
     promptComposing = true;
+    lastReadyMaterialSnapshot = null;
+    if (suggestionController && isMaterialSuggestionsEnabled()) {
+      suggestionController.handleCompositionStart(buildMaterialSuggestionContext());
+    } else {
+      renderMaterialSuggestions();
+    }
   });
   promptInput.addEventListener('compositionend', () => {
     promptComposing = false;
     commitMaterialPrompt();
+    lastReadyMaterialSnapshot = null;
+    if (suggestionController && isMaterialSuggestionsEnabled()) {
+      suggestionController.handleCompositionEnd(buildMaterialSuggestionContext());
+    } else {
+      renderMaterialSuggestions();
+    }
   });
   promptInput.addEventListener('input', (e) => {
-    if (promptComposing || (e && e.isComposing)) return;
+    if (promptComposing) {
+      if (suggestionController && isMaterialSuggestionsEnabled()) {
+        suggestionController.handleInputChange(buildMaterialSuggestionContext());
+      }
+      return;
+    }
+    if (e && e.isComposing) return;
     commitMaterialPrompt();
+    lastReadyMaterialSnapshot = null;
+    if (suggestionController && isMaterialSuggestionsEnabled()) {
+      suggestionController.handleInputChange(buildMaterialSuggestionContext());
+    } else {
+      renderMaterialSuggestions();
+    }
   });
   promptInput.addEventListener('change', commitMaterialPrompt);
 
@@ -665,12 +1220,29 @@ export function createPalettePanel(engine, { includeGlobalPrompts = true } = {})
     const materialSwitched = active.id !== lastMaterialId;
     if (materialSwitched || forceSync) {
       pendingAddFromPicker = null;
+      lastCommittedNameTriggerKey = null;
+      lastReadyMaterialSnapshot = null;
     }
     if ((materialSwitched || forceSync || doc.activeElement !== nameInput) && nameInput.value !== active.name) {
       nameInput.value = active.name;
     }
     if ((materialSwitched || forceSync || doc.activeElement !== promptInput) && promptInput.value !== active.prompt) {
       promptInput.value = active.prompt;
+    }
+    if (
+      materialSwitched &&
+      lastMaterialId !== null &&
+      suggestionController &&
+      !forceSync &&
+      suggestionController.getState().fieldKind === 'material'
+    ) {
+      suggestionController.handleMaterialSwitch(active.id, {
+        materialName: active.name,
+        currentText: active.prompt,
+        globalStyle: paletteStore.globalPrompt || '',
+      });
+    } else if (suggestionController) {
+      renderMaterialSuggestions();
     }
 
     if (materialSwitched || active.color !== lastColorHex) {
@@ -735,10 +1307,21 @@ export function createPalettePanel(engine, { includeGlobalPrompts = true } = {})
   });
   render();
 
+  if (promptSuggestions) {
+    attachPromptSuggestions({
+      promptSuggestions,
+      connectionManager,
+      getProjectContext,
+    });
+  }
+
   return {
     element: wrapper,
+    attachPromptSuggestions,
     destroy() {
       pendingAddFromPicker = null;
+      detachPromptSuggestions();
+      delete section._assetInkAttachPromptSuggestions;
       if (feedbackTimer) clearTimeout(feedbackTimer);
       unsubPalette();
       unsubEngine();

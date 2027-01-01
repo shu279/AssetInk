@@ -12,6 +12,14 @@ import { ERROR_KINDS } from '../api/client.js';
 import { CONNECTION_STATES, isTestServer } from './connectionManager.js';
 import { FINISH_SCOPES, COMPARE_MODES } from './manualFinishController.js';
 import { stripPngDataUrlPrefix } from '../canvas/layerStore.js';
+import {
+  ensurePromptSuggestionStyles,
+  isPromptSuggestionsSupported,
+  createSuggestionChipsContainer,
+  renderSuggestionChips,
+  attachPalettePromptSuggestions,
+} from '../canvas/palettePanel.js';
+import { PROMPT_SUGGESTION_STATUS } from './promptSuggestionController.js';
 import { setTooltipAttrs } from '../ui/tooltip.js';
 
 const SERVER_STATUS_LABELS = Object.freeze({
@@ -314,10 +322,13 @@ export function mountEditorPanels({
   manualFinish = null,
   paletteStore = null,
   generationSettings = null,
+  promptSuggestions = null,
+  getProjectContext = null,
   root = document,
 }) {
   const doc = (root && (root.ownerDocument || root)) || document;
   ensureGlobalRefSlotStyles(doc);
+  ensurePromptSuggestionStyles(doc);
   const genSettings =
     generationSettings ||
     (manager && typeof manager.getGenerationSettings === 'function'
@@ -2484,6 +2495,9 @@ export function mountEditorPanels({
             state.capabilities.modes.stream_preview.supported === true)
       );
       capChipsEl.appendChild(createCapChip(doc, 'StreamDiffusion', supportsStreamDiff));
+      capChipsEl.appendChild(
+        createCapChip(doc, 'Prompt Suggestions', isPromptSuggestionsSupported(state.capabilities))
+      );
       capChipsEl.appendChild(createCapChip(doc, 'Cancel', Boolean(feat.cancellation)));
       capChipsEl.classList.remove('is-hidden');
 
@@ -2665,6 +2679,313 @@ export function mountEditorPanels({
     renderReferenceState();
   }
 
+  // --- Issue #158 Prompt Suggestions UI Wiring (Material Prompt + Global Prompt; Negative Prompt strictly excluded) ---
+  const suggestionCleanups = [];
+  if (promptSuggestions) {
+    const detachMatSuggestions = attachPalettePromptSuggestions(root, {
+      promptSuggestions,
+      connectionManager: manager,
+      getProjectContext,
+    });
+    if (typeof detachMatSuggestions === 'function') {
+      suggestionCleanups.push(detachMatSuggestions);
+    }
+
+    const globalPromptInput =
+      root && typeof root.getElementById === 'function'
+        ? root.getElementById('input-global-prompt')
+        : null;
+    let globalSuggestContainer =
+      root && typeof root.getElementById === 'function'
+        ? root.getElementById('global-prompt-suggestions')
+        : null;
+    let globalSuggestChipsEl =
+      root && typeof root.getElementById === 'function'
+        ? root.getElementById('global-prompt-suggestions-chips')
+        : null;
+
+    if (globalPromptInput && !globalSuggestContainer) {
+      const created = createSuggestionChipsContainer(doc, {
+        id: 'global-prompt-suggestions',
+        fieldKind: 'global',
+        ariaLabel: 'Global prompt suggestions',
+        groupAriaLabel: 'Global prompt suggestion chips',
+      });
+      globalSuggestContainer = created.container;
+      globalSuggestChipsEl = created.chipsEl;
+      const hostParent =
+        (globalPromptInput.parentNode && globalPromptInput.parentNode.parentNode) ||
+        globalPromptInput.parentNode;
+      if (hostParent && typeof hostParent.appendChild === 'function') {
+        hostParent.appendChild(globalSuggestContainer);
+        suggestionCleanups.push(() => {
+          if (globalSuggestContainer.parentNode === hostParent) {
+            hostParent.removeChild(globalSuggestContainer);
+          }
+        });
+      }
+    }
+
+    if (globalPromptInput && globalSuggestContainer && globalSuggestChipsEl) {
+      let globalSuggestComposing = false;
+      let globalPromptFocused = false;
+      let lastReadyGlobalSnapshot = null;
+      let lastGlobalAppliedCount = -1;
+
+      const isGlobalSuggestionsEnabled = () =>
+        Boolean(manager.isConnected() && isPromptSuggestionsSupported(manager.capabilities));
+
+      const readLiveGlobalProjectContext = () => {
+        if (typeof getProjectContext === 'function') {
+          const ctx = getProjectContext();
+          if (ctx && typeof ctx === 'object') {
+            return {
+              projectId: ctx.projectId ?? null,
+              projectSwitchEpoch: Number.isInteger(ctx.projectSwitchEpoch)
+                ? ctx.projectSwitchEpoch
+                : 0,
+            };
+          }
+        }
+        return { projectId: null, projectSwitchEpoch: 0 };
+      };
+
+      const buildGlobalSuggestionContext = () => {
+        const proj = readLiveGlobalProjectContext();
+        return {
+          fieldKind: 'global',
+          currentText: globalPromptInput.value,
+          projectId: proj.projectId,
+          projectSwitchEpoch: proj.projectSwitchEpoch,
+        };
+      };
+
+      const handleGlobalChipSelect = (index) => {
+        if (panelDestroyed || !isGlobalSuggestionsEnabled()) return;
+        const ctx = buildGlobalSuggestionContext();
+        const res = promptSuggestions.selectSuggestion(index, ctx);
+        if (res && res.applied) {
+          lastReadyGlobalSnapshot = null;
+          globalPromptInput.value = res.nextText;
+          if (paletteStore && typeof paletteStore.setGlobalPrompt === 'function') {
+            paletteStore.setGlobalPrompt(res.nextText);
+          }
+        }
+      };
+
+      const renderGlobalSuggestions = (stateInput = null) => {
+        if (panelDestroyed) return;
+        const state = stateInput || promptSuggestions.getState();
+        const enabled = isGlobalSuggestionsEnabled();
+        const proj = readLiveGlobalProjectContext();
+
+        if (
+          state &&
+          state.status === PROMPT_SUGGESTION_STATUS.READY &&
+          state.fieldKind === 'global' &&
+          state.stats &&
+          state.stats.responsesApplied !== lastGlobalAppliedCount
+        ) {
+          lastGlobalAppliedCount = state.stats.responsesApplied;
+          lastReadyGlobalSnapshot = {
+            text: globalPromptInput.value,
+            projectId: proj.projectId,
+            projectSwitchEpoch: proj.projectSwitchEpoch,
+          };
+        }
+
+        const projectMatches = Boolean(
+          state &&
+            state.projectId === proj.projectId &&
+            state.projectSwitchEpoch === proj.projectSwitchEpoch
+        );
+        const snapshotMatches = Boolean(
+          lastReadyGlobalSnapshot &&
+            lastReadyGlobalSnapshot.text === globalPromptInput.value &&
+            lastReadyGlobalSnapshot.projectId === proj.projectId &&
+            lastReadyGlobalSnapshot.projectSwitchEpoch === proj.projectSwitchEpoch
+        );
+
+        const visible = Boolean(
+          enabled &&
+            state &&
+            state.supported !== false &&
+            state.status === PROMPT_SUGGESTION_STATUS.READY &&
+            state.fieldKind === 'global' &&
+            !globalSuggestComposing &&
+            !state.isComposing &&
+            projectMatches &&
+            snapshotMatches &&
+            Array.isArray(state.suggestions) &&
+            state.suggestions.length === 3
+        );
+
+        renderSuggestionChips(globalSuggestContainer, globalSuggestChipsEl, doc, {
+          suggestions: visible ? state.suggestions : [],
+          fieldKind: 'global',
+          visible,
+          onSelect: handleGlobalChipSelect,
+        });
+      };
+
+      const triggerGlobalFieldOpen = ({ onlyIfEmpty = false } = {}) => {
+        if (panelDestroyed || !isGlobalSuggestionsEnabled()) {
+          renderGlobalSuggestions();
+          return;
+        }
+        const currentText = globalPromptInput.value;
+        if (onlyIfEmpty && currentText.trim() !== '') return;
+        const ctx = buildGlobalSuggestionContext();
+        const st = promptSuggestions.getState();
+        const alreadyCurrent =
+          st.fieldKind === 'global' &&
+          (st.status === PROMPT_SUGGESTION_STATUS.READY ||
+            st.status === PROMPT_SUGGESTION_STATUS.LOADING) &&
+          lastReadyGlobalSnapshot &&
+          lastReadyGlobalSnapshot.text === ctx.currentText &&
+          lastReadyGlobalSnapshot.projectId === ctx.projectId &&
+          lastReadyGlobalSnapshot.projectSwitchEpoch === ctx.projectSwitchEpoch;
+        if (alreadyCurrent) return;
+        promptSuggestions.handleFieldOpen(ctx, { immediate: true });
+      };
+
+      const onGlobalFocus = () => {
+        if (globalPromptFocused) return;
+        globalPromptFocused = true;
+        triggerGlobalFieldOpen({ onlyIfEmpty: false });
+      };
+      const onGlobalBlur = (e) => {
+        if (!globalPromptFocused) return;
+        globalPromptFocused = false;
+        const related = e && e.relatedTarget;
+        if (related && isDescendantOf(globalSuggestContainer, related)) {
+          return;
+        }
+        promptSuggestions.handleFieldBlur();
+      };
+      const onGlobalCompStart = () => {
+        globalSuggestComposing = true;
+        lastReadyGlobalSnapshot = null;
+        if (isGlobalSuggestionsEnabled()) {
+          promptSuggestions.handleCompositionStart(buildGlobalSuggestionContext());
+        } else {
+          renderGlobalSuggestions();
+        }
+      };
+      const onGlobalCompEnd = () => {
+        globalSuggestComposing = false;
+        lastReadyGlobalSnapshot = null;
+        if (isGlobalSuggestionsEnabled()) {
+          promptSuggestions.handleCompositionEnd(buildGlobalSuggestionContext());
+        } else {
+          renderGlobalSuggestions();
+        }
+      };
+      const onGlobalInput = (e) => {
+        if (globalSuggestComposing) {
+          if (isGlobalSuggestionsEnabled()) {
+            promptSuggestions.handleInputChange(buildGlobalSuggestionContext());
+          }
+          return;
+        }
+        if (e && e.isComposing) return;
+        lastReadyGlobalSnapshot = null;
+        if (isGlobalSuggestionsEnabled()) {
+          promptSuggestions.handleInputChange(buildGlobalSuggestionContext());
+        } else {
+          renderGlobalSuggestions();
+        }
+      };
+
+      globalPromptInput.addEventListener('focus', onGlobalFocus);
+      globalPromptInput.addEventListener('focusin', onGlobalFocus);
+      globalPromptInput.addEventListener('blur', onGlobalBlur);
+      globalPromptInput.addEventListener('focusout', onGlobalBlur);
+      globalPromptInput.addEventListener('compositionstart', onGlobalCompStart);
+      globalPromptInput.addEventListener('compositionend', onGlobalCompEnd);
+      globalPromptInput.addEventListener('input', onGlobalInput);
+      suggestionCleanups.push(() => {
+        globalPromptInput.removeEventListener('focus', onGlobalFocus);
+        globalPromptInput.removeEventListener('focusin', onGlobalFocus);
+        globalPromptInput.removeEventListener('blur', onGlobalBlur);
+        globalPromptInput.removeEventListener('focusout', onGlobalBlur);
+        globalPromptInput.removeEventListener('compositionstart', onGlobalCompStart);
+        globalPromptInput.removeEventListener('compositionend', onGlobalCompEnd);
+        globalPromptInput.removeEventListener('input', onGlobalInput);
+      });
+
+      const dockRefTabBtn =
+        root && typeof root.getElementById === 'function'
+          ? root.getElementById('dock-tab-reference')
+          : null;
+      if (dockRefTabBtn) {
+        const onDockRefTabClick = () => {
+          if (!app || typeof app.isSidebarOpen !== 'function' || app.isSidebarOpen()) {
+            triggerGlobalFieldOpen({ onlyIfEmpty: true });
+          }
+        };
+        dockRefTabBtn.addEventListener('click', onDockRefTabClick);
+        suggestionCleanups.push(() => {
+          dockRefTabBtn.removeEventListener('click', onDockRefTabClick);
+        });
+      }
+
+      if (app && typeof app.setStudioTab === 'function') {
+        const origSetStudioTab = app.setStudioTab;
+        const wrappedSetStudioTab = (tab, opts) => {
+          const result = origSetStudioTab(tab, opts);
+          if (
+            !panelDestroyed &&
+            tab === 'reference' &&
+            (!app || typeof app.isSidebarOpen !== 'function' || app.isSidebarOpen())
+          ) {
+            triggerGlobalFieldOpen({ onlyIfEmpty: true });
+          }
+          return result;
+        };
+        app.setStudioTab = wrappedSetStudioTab;
+        suggestionCleanups.push(() => {
+          if (app.setStudioTab === wrappedSetStudioTab) {
+            app.setStudioTab = origSetStudioTab;
+          }
+        });
+      }
+
+      const unsubPromptSuggest = promptSuggestions.subscribe((st) => {
+        renderGlobalSuggestions(st);
+      });
+      const unsubGlobalConn = manager.subscribe(() => {
+        if (!isGlobalSuggestionsEnabled()) {
+          lastReadyGlobalSnapshot = null;
+        }
+        renderGlobalSuggestions();
+      });
+      const unsubGlobalPalette = paletteStore
+        ? paletteStore.subscribe((event) => {
+            if (event && (event.type === 'palette:restore' || event.type === 'global:prompt')) {
+              if (event.type === 'palette:restore') {
+                lastReadyGlobalSnapshot = null;
+              }
+              renderGlobalSuggestions();
+            }
+          })
+        : null;
+
+      suggestionCleanups.push(() => {
+        unsubPromptSuggest();
+        unsubGlobalConn();
+        if (unsubGlobalPalette) unsubGlobalPalette();
+        renderSuggestionChips(globalSuggestContainer, globalSuggestChipsEl, doc, {
+          suggestions: [],
+          fieldKind: 'global',
+          visible: false,
+        });
+      });
+
+      renderGlobalSuggestions();
+    }
+  }
+
   // Mount via app.registerPanel extension hooks
   const unmountFns = [];
   if (app && typeof app.registerPanel === 'function') {
@@ -2688,6 +3009,10 @@ export function mountEditorPanels({
       refLoadSeq += 1;
       thumbRenderSeq += 1;
       if (metricsFeedbackTimer) clearTimeout(metricsFeedbackTimer);
+      for (const cleanup of suggestionCleanups) {
+        cleanup();
+      }
+      suggestionCleanups.length = 0;
       unsub();
       if (unsubGenSettings) unsubGenSettings();
       if (unsubAutoPreview) unsubAutoPreview();

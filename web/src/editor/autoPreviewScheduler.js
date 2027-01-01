@@ -244,6 +244,11 @@ export class AutoPreviewScheduler {
     this._stopEpoch = 0;
     this._layerTrackers = new Map();
 
+    // Input suggestion typing hold (Issue #158)
+    this._inputSuggestionHold = false;
+    this._inputSuggestionHoldReason = null;
+    this._heldPendingDispatch = false;
+
     // Telemetry counters & ring buffer (#16 handoff)
     this._counters = {
       ticks: 0,
@@ -254,6 +259,7 @@ export class AutoPreviewScheduler {
       failed: 0,
       coalesced_ticks: 0,
       skipped_paused: 0,
+      skipped_input_hold: 0,
       skipped_disconnected: 0,
       skipped_layer_off: 0,
       skipped_unchanged: 0,
@@ -340,6 +346,7 @@ export class AutoPreviewScheduler {
         this._layerTrackers.delete(existingId);
       }
     }
+    this._heldPendingDispatch = false;
     this._emitState();
   }
 
@@ -378,6 +385,9 @@ export class AutoPreviewScheduler {
             tracker.lastFailedNonRetryableKey = null;
             if (tracker.inFlight) {
               tracker.needsLatestDispatch = true;
+            }
+            if (this._inputSuggestionHold && layer.autoPreviewEnabled && layer.editRevision > 0) {
+              this._heldPendingDispatch = true;
             }
             this._emitState();
             return;
@@ -431,6 +441,9 @@ export class AutoPreviewScheduler {
                 if (tracker.inFlight) {
                   tracker.needsLatestDispatch = true;
                 }
+                if (this._inputSuggestionHold && layer.autoPreviewEnabled) {
+                  this._heldPendingDispatch = true;
+                }
               }
               anyChanged = true;
             }
@@ -466,6 +479,9 @@ export class AutoPreviewScheduler {
                 tracker.lastEditAtMs = now;
                 if (tracker.inFlight) {
                   tracker.needsLatestDispatch = true;
+                }
+                if (this._inputSuggestionHold && layer.autoPreviewEnabled) {
+                  this._heldPendingDispatch = true;
                 }
               }
               anyChanged = true;
@@ -558,6 +574,9 @@ export class AutoPreviewScheduler {
       this._unsubs.push(
         this._conn.on('disconnect', () => {
           if (this._destroyed) return;
+          this._inputSuggestionHold = false;
+          this._inputSuggestionHoldReason = null;
+          this._heldPendingDispatch = false;
           for (const tracker of this._layerTrackers.values()) {
             tracker.guardEpoch += 1;
             tracker.inFlight = null;
@@ -583,6 +602,7 @@ export class AutoPreviewScheduler {
   }
 
   _handleDocumentReset() {
+    this._heldPendingDispatch = false;
     for (const tracker of this._layerTrackers.values()) {
       tracker.guardEpoch += 1;
       tracker.inFlight = null;
@@ -633,6 +653,98 @@ export class AutoPreviewScheduler {
     return this._running;
   }
 
+  isInputSuggestionHeld() {
+    return this._inputSuggestionHold;
+  }
+
+  _hasAnyDirtyLayer() {
+    for (const layer of this._layerStore.getLayers()) {
+      if (!layer.autoPreviewEnabled || layer.editRevision === 0) continue;
+      const tracker = this._getOrCreateTracker(layer);
+      if (tracker.inFlight) continue;
+      const fp = this._computeFingerprint(layer);
+      const currentKey = makeLayerVersionKey(layer.editRevision, fp);
+      if (
+        tracker.lastCompletedKey !== currentKey &&
+        tracker.lastFailedNonRetryableKey !== currentKey
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Hold or release automatic preview dispatches while typing/selecting prompt suggestions
+   * (Issue #158).
+   *
+   * Guarantees:
+   * - While held, postpones NEW auto-preview dispatches without cancelling any in-flight
+   *   manual finish job or altering `connectionManager.autoPreviewPaused`.
+   * - When released, coalesces pending edits to ONLY the latest per-layer state and NEVER
+   *   auto-resumes if the user manually paused/disabled auto-preview.
+   */
+  setInputSuggestionHold(held, { reason = null, shouldResumeAutoPreview = true } = {}) {
+    if (this._destroyed) {
+      return { held: false, reason: 'destroyed', dispatched: [] };
+    }
+
+    const nextHeld = Boolean(held);
+    if (nextHeld) {
+      this._inputSuggestionHold = true;
+      this._inputSuggestionHoldReason =
+        typeof reason === 'string' && reason ? reason : 'typing';
+      this._emitState();
+      return {
+        held: true,
+        reason: this._inputSuggestionHoldReason,
+        dispatched: [],
+      };
+    }
+
+    if (!this._inputSuggestionHold) {
+      return {
+        held: false,
+        reason: typeof reason === 'string' ? reason : null,
+        dispatched: [],
+      };
+    }
+
+    const hadPending = this._heldPendingDispatch;
+    this._inputSuggestionHold = false;
+    this._inputSuggestionHoldReason = null;
+    this._heldPendingDispatch = false;
+    this._emitState();
+
+    const suppressFlushReasons = new Set([
+      'disconnect',
+      'project_switch',
+      'destroy',
+      'user_disabled_auto_preview',
+    ]);
+    const canFlush =
+      shouldResumeAutoPreview !== false &&
+      !suppressFlushReasons.has(reason) &&
+      !this._conn.isAutoPreviewPaused() &&
+      this._conn.isGeneratable() &&
+      this._dispatchOnResume;
+
+    if (canFlush && (hadPending || this._hasAnyDirtyLayer())) {
+      const tickRes = this.tick({ reason: 'input_hold_release' });
+      return {
+        held: false,
+        reason: typeof reason === 'string' ? reason : null,
+        dispatched: tickRes.dispatched,
+      };
+    }
+
+    return {
+      held: false,
+      reason: typeof reason === 'string' ? reason : null,
+      dispatched: [],
+    };
+  }
+
   /**
    * Evaluate all layers (1..MAX_LAYERS) and dispatch auto-preview requests ONLY for
    * enabled layers whose drawing or relevant settings changed since last preview.
@@ -647,6 +759,22 @@ export class AutoPreviewScheduler {
     if (this._conn.isAutoPreviewPaused()) {
       this._counters.skipped_paused += 1;
       return { reason, dispatched: [], skipped: [{ reason: 'auto_preview_paused' }], promises: [] };
+    }
+
+    if (this._inputSuggestionHold && reason !== 'manual_trigger') {
+      this._heldPendingDispatch = true;
+      this._counters.skipped_input_hold += 1;
+      return {
+        reason,
+        dispatched: [],
+        skipped: [
+          {
+            reason: 'input_suggestion_hold',
+            holdReason: this._inputSuggestionHoldReason,
+          },
+        ],
+        promises: [],
+      };
     }
 
     if (!this._conn.isGeneratable()) {
@@ -862,6 +990,10 @@ export class AutoPreviewScheduler {
         this._conn.isAutoPreviewPaused() ||
         !this._conn.isGeneratable()
       ) {
+        return;
+      }
+      if (this._inputSuggestionHold) {
+        this._heldPendingDispatch = true;
         return;
       }
       // Only trigger coalesced follow-up if the layer still exists, wasn't stopped/deleted, and is dirty.
@@ -1191,6 +1323,7 @@ export class AutoPreviewScheduler {
       clock_source: 'client:performance.now + server:monotonic (never cross-subtracted)',
       running: this._running,
       paused: this._conn.isAutoPreviewPaused(),
+      input_suggestion_hold: this._inputSuggestionHold,
       settings_version: this.settingsVersion,
       in_flight_layers: Array.from(this._layerTrackers.values())
         .filter((t) => Boolean(t.inFlight))
@@ -1266,6 +1399,8 @@ export class AutoPreviewScheduler {
       running: this._running,
       intervalMs: this.intervalMs,
       paused: this._conn.isAutoPreviewPaused(),
+      inputSuggestionHold: this._inputSuggestionHold,
+      inputSuggestionHoldReason: this._inputSuggestionHoldReason,
       generatable: this._conn.isGeneratable(),
       settingsVersion: this.settingsVersion,
       inFlightCount,
@@ -1293,6 +1428,9 @@ export class AutoPreviewScheduler {
   destroy() {
     if (this._destroyed) return;
     this._destroyed = true;
+    this._inputSuggestionHold = false;
+    this._inputSuggestionHoldReason = null;
+    this._heldPendingDispatch = false;
     this.stop();
     for (const unsub of this._unsubs) {
       unsub();
