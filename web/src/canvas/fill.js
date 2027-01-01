@@ -148,6 +148,9 @@ function buildAaFringeMask({
   };
 }
 
+// Reusable stack buffer for scanline flood-fill across calls to prevent GC pressure.
+let sharedFillStack = new Int32Array(16384);
+
 /**
  * Compute the flood-fill mask for a Paint Bucket click at `(seedX, seedY)`.
  *
@@ -229,27 +232,18 @@ export function computeFloodFillMask({
   const seedPG = compositeData[seedP + 1] * seedA;
   const seedPB = compositeData[seedP + 2] * seedA;
 
-  const matchesPixel = (idx) => {
-    if (regionMaskData && regionMaskData[idx * 4 + 3] < 128) return false;
-    return pixelMatchesPremultipliedTolerance(
-      compositeData,
-      idx,
-      seedPR,
-      seedPG,
-      seedPB,
-      seedA,
-      tol,
-      tol255
-    );
-  };
-
   if (!contiguous) {
     // Global non-contiguous match across the canvas (no active selection).
     for (let y = 0; y < height; y += 1) {
       const rowOff = y * width;
       for (let x = 0; x < width; x += 1) {
         const idx = rowOff + x;
-        if (matchesPixel(idx)) {
+        const p = idx << 2;
+        const a = compositeData[p + 3];
+        if (Math.abs(a - seedA) <= tol &&
+            Math.abs(compositeData[p] * a - seedPR) <= tol255 &&
+            Math.abs(compositeData[p + 1] * a - seedPG) <= tol255 &&
+            Math.abs(compositeData[p + 2] * a - seedPB) <= tol255) {
           mask[idx] = 1;
           filledCount += 1;
           if (x < minX) minX = x;
@@ -260,69 +254,235 @@ export function computeFloodFillMask({
       }
     }
   } else {
-    // Fast iterative 4-connected scanline flood-fill.
-    let stack = new Int32Array(Math.max(256, (width + height) * 4));
+    // Fast iterative 4-connected scanline flood-fill with reusable Int32Array stack.
+    let stack = sharedFillStack;
     let sp = 0;
-    const pushSpan = (x, y) => {
-      if (sp + 2 > stack.length) {
-        const next = new Int32Array(stack.length * 2);
-        next.set(stack);
-        stack = next;
-      }
-      stack[sp] = x;
-      stack[sp + 1] = y;
-      sp += 2;
-    };
 
-    pushSpan(sx, sy);
+    stack[0] = sx;
+    stack[1] = sy;
+    sp = 2;
 
-    while (sp > 0) {
-      const y = stack[sp - 1];
-      let x = stack[sp - 2];
-      sp -= 2;
+    if (regionMaskData) {
+      while (sp > 0) {
+        const y = stack[--sp];
+        let x = stack[--sp];
 
-      const rowOff = y * width;
-      if (mask[rowOff + x] || !matchesPixel(rowOff + x)) continue;
+        const rowOff = y * width;
+        let idx = rowOff + x;
+        if (mask[idx] || regionMaskData[(idx << 2) + 3] < 128) continue;
 
-      while (x > 0 && !mask[rowOff + x - 1] && matchesPixel(rowOff + x - 1)) {
-        x -= 1;
-      }
-
-      let spanAbove = false;
-      let spanBelow = false;
-      const aboveRow = rowOff - width;
-      const belowRow = rowOff + width;
-
-      while (x < width && !mask[rowOff + x] && matchesPixel(rowOff + x)) {
-        const idx = rowOff + x;
-        mask[idx] = 1;
-        filledCount += 1;
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
-
-        if (y > 0) {
-          const mAbove = !mask[aboveRow + x] && matchesPixel(aboveRow + x);
-          if (!spanAbove && mAbove) {
-            pushSpan(x, y - 1);
-            spanAbove = true;
-          } else if (spanAbove && !mAbove) {
-            spanAbove = false;
-          }
+        let p = idx << 2;
+        let a = compositeData[p + 3];
+        if (Math.abs(a - seedA) > tol ||
+            Math.abs(compositeData[p] * a - seedPR) > tol255 ||
+            Math.abs(compositeData[p + 1] * a - seedPG) > tol255 ||
+            Math.abs(compositeData[p + 2] * a - seedPB) > tol255) {
+          continue;
         }
 
-        if (y + 1 < height) {
-          const mBelow = !mask[belowRow + x] && matchesPixel(belowRow + x);
-          if (!spanBelow && mBelow) {
-            pushSpan(x, y + 1);
-            spanBelow = true;
-          } else if (spanBelow && !mBelow) {
-            spanBelow = false;
+        // Scan left
+        while (x > 0) {
+          const prevIdx = idx - 1;
+          if (mask[prevIdx] || regionMaskData[(prevIdx << 2) + 3] < 128) break;
+          const prevP = prevIdx << 2;
+          const pa = compositeData[prevP + 3];
+          if (Math.abs(pa - seedA) > tol ||
+              Math.abs(compositeData[prevP] * pa - seedPR) > tol255 ||
+              Math.abs(compositeData[prevP + 1] * pa - seedPG) > tol255 ||
+              Math.abs(compositeData[prevP + 2] * pa - seedPB) > tol255) {
+            break;
           }
+          x -= 1;
+          idx -= 1;
         }
 
-        x += 1;
+        let spanAbove = false;
+        let spanBelow = false;
+        const aboveRow = rowOff - width;
+        const belowRow = rowOff + width;
+
+        while (x < width && !mask[idx] && regionMaskData[(idx << 2) + 3] >= 128) {
+          p = idx << 2;
+          a = compositeData[p + 3];
+          if (Math.abs(a - seedA) > tol ||
+              Math.abs(compositeData[p] * a - seedPR) > tol255 ||
+              Math.abs(compositeData[p + 1] * a - seedPG) > tol255 ||
+              Math.abs(compositeData[p + 2] * a - seedPB) > tol255) {
+            break;
+          }
+
+          mask[idx] = 1;
+          filledCount += 1;
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+
+          if (y > 0) {
+            const abIdx = aboveRow + x;
+            let mAbove = false;
+            if (!mask[abIdx] && regionMaskData[(abIdx << 2) + 3] >= 128) {
+              const abP = abIdx << 2;
+              const abA = compositeData[abP + 3];
+              mAbove = (Math.abs(abA - seedA) <= tol &&
+                        Math.abs(compositeData[abP] * abA - seedPR) <= tol255 &&
+                        Math.abs(compositeData[abP + 1] * abA - seedPG) <= tol255 &&
+                        Math.abs(compositeData[abP + 2] * abA - seedPB) <= tol255);
+            }
+            if (!spanAbove && mAbove) {
+              if (sp + 2 > stack.length) {
+                const next = new Int32Array(stack.length * 2);
+                next.set(stack);
+                stack = next;
+                sharedFillStack = stack;
+              }
+              stack[sp++] = x;
+              stack[sp++] = y - 1;
+              spanAbove = true;
+            } else if (spanAbove && !mAbove) {
+              spanAbove = false;
+            }
+          }
+
+          if (y + 1 < height) {
+            const blIdx = belowRow + x;
+            let mBelow = false;
+            if (!mask[blIdx] && regionMaskData[(blIdx << 2) + 3] >= 128) {
+              const blP = blIdx << 2;
+              const blA = compositeData[blP + 3];
+              mBelow = (Math.abs(blA - seedA) <= tol &&
+                        Math.abs(compositeData[blP] * blA - seedPR) <= tol255 &&
+                        Math.abs(compositeData[blP + 1] * blA - seedPG) <= tol255 &&
+                        Math.abs(compositeData[blP + 2] * blA - seedPB) <= tol255);
+            }
+            if (!spanBelow && mBelow) {
+              if (sp + 2 > stack.length) {
+                const next = new Int32Array(stack.length * 2);
+                next.set(stack);
+                stack = next;
+                sharedFillStack = stack;
+              }
+              stack[sp++] = x;
+              stack[sp++] = y + 1;
+              spanBelow = true;
+            } else if (spanBelow && !mBelow) {
+              spanBelow = false;
+            }
+          }
+
+          x += 1;
+          idx += 1;
+        }
+      }
+    } else {
+      while (sp > 0) {
+        const y = stack[--sp];
+        let x = stack[--sp];
+
+        const rowOff = y * width;
+        let idx = rowOff + x;
+        if (mask[idx]) continue;
+
+        let p = idx << 2;
+        let a = compositeData[p + 3];
+        if (Math.abs(a - seedA) > tol ||
+            Math.abs(compositeData[p] * a - seedPR) > tol255 ||
+            Math.abs(compositeData[p + 1] * a - seedPG) > tol255 ||
+            Math.abs(compositeData[p + 2] * a - seedPB) > tol255) {
+          continue;
+        }
+
+        // Scan left
+        while (x > 0 && !mask[idx - 1]) {
+          const prevP = (idx - 1) << 2;
+          const pa = compositeData[prevP + 3];
+          if (Math.abs(pa - seedA) > tol ||
+              Math.abs(compositeData[prevP] * pa - seedPR) > tol255 ||
+              Math.abs(compositeData[prevP + 1] * pa - seedPG) > tol255 ||
+              Math.abs(compositeData[prevP + 2] * pa - seedPB) > tol255) {
+            break;
+          }
+          x -= 1;
+          idx -= 1;
+        }
+
+        let spanAbove = false;
+        let spanBelow = false;
+        const aboveRow = rowOff - width;
+        const belowRow = rowOff + width;
+
+        while (x < width && !mask[idx]) {
+          p = idx << 2;
+          a = compositeData[p + 3];
+          if (Math.abs(a - seedA) > tol ||
+              Math.abs(compositeData[p] * a - seedPR) > tol255 ||
+              Math.abs(compositeData[p + 1] * a - seedPG) > tol255 ||
+              Math.abs(compositeData[p + 2] * a - seedPB) > tol255) {
+            break;
+          }
+
+          mask[idx] = 1;
+          filledCount += 1;
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+
+          if (y > 0) {
+            const abIdx = aboveRow + x;
+            let mAbove = false;
+            if (!mask[abIdx]) {
+              const abP = abIdx << 2;
+              const abA = compositeData[abP + 3];
+              mAbove = (Math.abs(abA - seedA) <= tol &&
+                        Math.abs(compositeData[abP] * abA - seedPR) <= tol255 &&
+                        Math.abs(compositeData[abP + 1] * abA - seedPG) <= tol255 &&
+                        Math.abs(compositeData[abP + 2] * abA - seedPB) <= tol255);
+            }
+            if (!spanAbove && mAbove) {
+              if (sp + 2 > stack.length) {
+                const next = new Int32Array(stack.length * 2);
+                next.set(stack);
+                stack = next;
+                sharedFillStack = stack;
+              }
+              stack[sp++] = x;
+              stack[sp++] = y - 1;
+              spanAbove = true;
+            } else if (spanAbove && !mAbove) {
+              spanAbove = false;
+            }
+          }
+
+          if (y + 1 < height) {
+            const blIdx = belowRow + x;
+            let mBelow = false;
+            if (!mask[blIdx]) {
+              const blP = blIdx << 2;
+              const blA = compositeData[blP + 3];
+              mBelow = (Math.abs(blA - seedA) <= tol &&
+                        Math.abs(compositeData[blP] * blA - seedPR) <= tol255 &&
+                        Math.abs(compositeData[blP + 1] * blA - seedPG) <= tol255 &&
+                        Math.abs(compositeData[blP + 2] * blA - seedPB) <= tol255);
+            }
+            if (!spanBelow && mBelow) {
+              if (sp + 2 > stack.length) {
+                const next = new Int32Array(stack.length * 2);
+                next.set(stack);
+                stack = next;
+                sharedFillStack = stack;
+              }
+              stack[sp++] = x;
+              stack[sp++] = y + 1;
+              spanBelow = true;
+            } else if (spanBelow && !mBelow) {
+              spanBelow = false;
+            }
+          }
+
+          x += 1;
+          idx += 1;
+        }
       }
     }
   }
