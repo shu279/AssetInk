@@ -1,25 +1,31 @@
 /**
- * End-to-End Frontend UI, Persistence, Selective Auto-Preview, and API-Payload Wiring
- * Test Suite for Issue #79 (Per-Material Reference Images).
+ * End-to-End Frontend Verification Suite for Issue #156 Part A:
+ * Removal of Object Palette Material Reference UI, Retirement of Per-Material
+ * Reference Transmission, and Backward-Compatible Legacy Project Preservation.
  *
  * Covers:
- * 1. 3 independent materials (wood, metal, lace) assigned distinct reference images, modes,
- *    and strengths via Object Palette UI (direct RGBA PNG + FileReader JPEG/WebP conversion),
- *    switching sync, and modifying/clearing lace without touching wood or metal.
- * 2. Same-color collision immunity, rename immunity, delete cleanup, PaletteStore events,
- *    and idempotent scoped style injection (<style id="assetink-material-ref-styles">).
- * 3. Selective per-layer auto-preview invalidation (mat_lace layer re-triggers; wood-only
- *    and metal-only layers do NOT), mid-flight stale response rejection + coalescing, and
- *    /preview + /finish materials[].reference ({ image_png_base64, mode, weight }) delivery.
- * 4. Unsupported server guard (/capabilities features.supports_per_material_reference: false
- *    and legacy absent flag): concise UI notice badge, omitted per-material reference, and
- *    strict zero pollution of global reference_image.
- * 5. Lossless .assetink.json save/reload (per-material + global refs), atomic corrupt-PNG
- *    rejection, legacy v1 .assetink.json backward compatibility, and ProjectLibraryStore
- *    allowlist preservation + secret stripping.
- * 6. Zero Japanese runtime strings in all modified web/ files.
+ * 1. Object Palette (`createPalettePanel`) renders ZERO Material Reference DOM
+ *    controls (`#material-ref-block`, file input, thumbnail, Upload Image, Clear,
+ *    Strength, Mode, unsupported-server warning badge, `· Ref` list badge) and
+ *    injects ZERO `#assetink-material-ref-styles` stylesheets — offline, online,
+ *    and even when opening legacy projects with saved per-material references.
+ * 2. Auto-Preview, Stream Preview (Mode B & C), Test Send, and Manual Finish
+ *    NEVER send `materials[].reference` or `materials[].reference_image` in
+ *    `/generate` payloads (even when a server advertises legacy support), NEVER
+ *    emit blocked-reference warnings, and NEVER repurpose saved per-material
+ *    images as the global Style Reference (`reference_image`).
+ * 3. Legacy saved `material.reference` data has ZERO impact on
+ *    `computeLayerSettingsFingerprint`, `AutoPreviewScheduler` dirtying, or
+ *    `StreamPreviewController` Condition C -> B compatibility fallback; and
+ *    `StreamPreviewController` reacts to `interiorAlphaMode`, `cropDetailMode`,
+ *    and `synthesisMode` updates alongside `strength`.
+ * 4. Old `.assetink.json` projects containing saved `palette.materialReferences`
+ *    or inline `materials[].reference` open, save, and round-trip cleanly via
+ *    `PaletteStore`, `projectFormat.js`, `projectStorage.js`, and
+ *    `ProjectLibraryStore` without deleting saved data or leaking to global ref.
+ * 5. Zero Japanese runtime strings in all modified `web/` files.
  *
- * Run with: /usr/local/bin/node --test tests/web/test_material_reference_ui.mjs
+ * Run with: node --test tests/web/test_material_reference_ui.mjs
  */
 
 import test from 'node:test';
@@ -665,7 +671,15 @@ const { CanvasEngine } = await import('../../web/src/canvas/engine.js');
 const { PaletteStore } = await import('../../web/src/canvas/paletteStore.js');
 const { createPalettePanel } = await import('../../web/src/canvas/palettePanel.js');
 const { ConnectionManager } = await import('../../web/src/editor/connectionManager.js');
-const { AutoPreviewScheduler } = await import('../../web/src/editor/autoPreviewScheduler.js');
+const {
+  AutoPreviewScheduler,
+  computeLayerSettingsFingerprint,
+} = await import('../../web/src/editor/autoPreviewScheduler.js');
+const {
+  StreamPreviewController,
+  STREAM_PREVIEW_MODES,
+} = await import('../../web/src/editor/streamPreviewController.js');
+const { GenerationSettingsStore } = await import('../../web/src/editor/generationSettingsStore.js');
 const { ManualFinishController } = await import('../../web/src/editor/manualFinishController.js');
 const {
   serializeProjectToJson,
@@ -789,7 +803,18 @@ function makeMockServerFetch({
       default_weight: 0.6,
     },
     materials: { supported: true, max_materials: 16 },
-    features,
+    stream_diffusion: {
+      supported: true,
+      supports_multi_material: false,
+      supports_reference_image: false,
+      supports_per_material_reference: false,
+      supports_negative_prompt: true,
+      accepts_stream_tags: true,
+    },
+    features: {
+      ...features,
+      stream_diffusion: true,
+    },
   };
 
   const fetchImpl = async (url, init = {}) => {
@@ -842,562 +867,215 @@ function makeMockServerFetch({
 }
 
 // =============================================================================
-// 3. Test Cases
+// 3. Test Cases (Issue #156 Part A)
 // =============================================================================
 
-test('1. 3 independent materials (wood, metal, lace) in Object Palette UI: upload, strength, mode, switching, replace, clear, and style dedupe', async () => {
+test('1. Object Palette omits ALL Material Reference DOM controls, injected CSS, and Ref badges (offline, online, & with legacy saved data)', async () => {
+  const mockServer = makeMockServerFetch({ supportsPerMaterialReference: false });
   const h = createHarness();
-  const events = [];
-  const unsub = h.paletteStore.subscribe((ev) => events.push(ev.type));
+  const conn = new ConnectionManager({
+    engine: h.engine,
+    fetchImpl: mockServer.fetchImpl,
+    storage: null,
+  });
 
   try {
-    // Scoped <style id="assetink-material-ref-styles"> injected exactly once even if panel mounts twice
-    const secondPanel = createPalettePanel(h.engine, { includeGlobalPrompts: false });
-    const styleEls = document.head.querySelectorAll('#assetink-material-ref-styles');
-    assert.equal(styleEls.length, 1, 'Material reference stylesheet must be injected once');
-    secondPanel.destroy();
+    // Attach legacy per-material reference data in PaletteStore & connect to an unsupported server
+    h.paletteStore.setMaterialReference('mat_wood', {
+      image_png_base64: WOOD_PNG,
+      mode: 'texture',
+      weight: 0.75,
+    });
+    const secondPanel = createPalettePanel(h.engine, {
+      includeGlobalPrompts: false,
+      connectionManager: conn,
+    });
+    await conn.connect();
+    h.engine.selectMaterial('mat_wood');
 
-    const addLace = h.engine.addMaterial({
+    const forbiddenIds = [
+      'material-ref-block',
+      'material-ref-status',
+      'material-ref-unsupported-badge',
+      'input-material-ref-file',
+      'material-ref-thumb-wrap',
+      'material-ref-thumb',
+      'btn-material-ref-upload',
+      'btn-material-ref-clear',
+      'material-ref-controls',
+      'input-material-ref-weight',
+      'material-ref-weight-value',
+      'input-material-ref-mode',
+    ];
+    for (const panelEl of [h.panel.element, secondPanel.element]) {
+      for (const id of forbiddenIds) {
+        assert.equal(panelEl.querySelector(`#${id}`), null, `#${id} must not exist in Object Palette DOM`);
+      }
+      const fileInputs = panelEl
+        .querySelectorAll('input')
+        .filter((inp) => inp.type === 'file');
+      assert.equal(fileInputs.length, 0, 'Object Palette must contain zero file inputs');
+
+      const allText = panelEl
+        .querySelectorAll('span')
+        .concat(panelEl.querySelectorAll('button'), panelEl.querySelectorAll('div'))
+        .map((n) => n.textContent || '')
+        .join(' ');
+      assert.equal(/Material Reference/i.test(allText), false, 'Must not render Material Reference label');
+      assert.equal(/Upload Image|Replace Image/i.test(allText), false, 'Must not render Upload/Replace Image button');
+      assert.equal(/Per-material reference unsupported/i.test(allText), false, 'Must not render unsupported warning badge');
+      assert.equal(/· Ref\b/.test(allText), false, 'Material list row must not render · Ref badge');
+    }
+
+    assert.equal(
+      document.head.querySelector('#assetink-material-ref-styles'),
+      null,
+      'Must not inject #assetink-material-ref-styles stylesheet'
+    );
+    secondPanel.destroy();
+  } finally {
+    conn.destroy();
+    h.cleanup();
+  }
+});
+
+test('2. Auto-Preview, Stream Preview, Test Send, and Manual Finish NEVER send per-material reference fields or leak them to global reference_image', async () => {
+  const h = createHarness();
+  const mockServer = makeMockServerFetch({
+    supportsPerMaterialReference: true,
+    referenceImageSupported: true,
+  });
+  const conn = new ConnectionManager({
+    engine: h.engine,
+    fetchImpl: mockServer.fetchImpl,
+    storage: null,
+  });
+  const scheduler = new AutoPreviewScheduler({
+    engine: h.engine,
+    connectionManager: conn,
+    autoStart: false,
+  });
+  const manualFinish = new ManualFinishController({
+    engine: h.engine,
+    connectionManager: conn,
+  });
+  const streamCtrl = new StreamPreviewController({
+    engine: h.engine,
+    connectionManager: conn,
+    mode: STREAM_PREVIEW_MODES.STREAM_DIFFUSION,
+    autoStart: false,
+  });
+
+  try {
+    const blockedEvents = [];
+    conn.on('material:reference:blocked', (ev) => blockedEvents.push(ev));
+
+    const connRes = await conn.connect();
+    assert.equal(connRes.ok, true);
+    assert.equal(conn.supportsPerMaterialReference(), false, 'Per-material ref transmission is retired');
+
+    h.engine.addMaterial({
       id: 'mat_lace',
       name: 'Floral Lace',
       prompt: 'delicate floral lace trim',
       color: '#FFD4D4',
     });
-    assert.equal(addLace.ok, true);
-
-    const fileInput = h.panel.element.querySelector('#input-material-ref-file');
-    const uploadBtn = h.panel.element.querySelector('#btn-material-ref-upload');
-    const clearBtn = h.panel.element.querySelector('#btn-material-ref-clear');
-    const thumbWrap = h.panel.element.querySelector('#material-ref-thumb-wrap');
-    const thumbImg = h.panel.element.querySelector('#material-ref-thumb');
-    const weightSlider = h.panel.element.querySelector('#input-material-ref-weight');
-    const weightValue = h.panel.element.querySelector('#material-ref-weight-value');
-    const modeSelect = h.panel.element.querySelector('#input-material-ref-mode');
-
-    // Assign wood reference via PNG file picker & set strength=0.75, mode=texture
-    h.engine.selectMaterial('mat_wood');
-    assert.equal(uploadBtn.textContent, 'Upload Image');
-    assert.equal(clearBtn.disabled, true);
-    assert.equal(thumbWrap.classList.contains('is-hidden'), true);
-
-    fileInput.files = [makePngFile('wood.png', WOOD_PNG)];
-    fileInput.dispatchEvent({ type: 'change' });
-    await flushMicrotasks();
-
-    assert.equal(h.paletteStore.getMaterialReference('mat_wood').image_png_base64, WOOD_PNG);
-    assert.equal(thumbWrap.classList.contains('is-hidden'), false);
-    assert.equal(thumbImg.src, `data:image/png;base64,${WOOD_PNG}`);
-    assert.equal(uploadBtn.textContent, 'Replace Image');
-    assert.equal(clearBtn.disabled, false);
-
-    weightSlider.value = '0.75';
-    weightSlider.dispatchEvent({ type: 'input' });
-    assert.equal(h.paletteStore.getMaterialReference('mat_wood').weight, 0.75);
-    assert.equal(weightValue.textContent, '0.75');
-
-    // Assign metal reference via PNG file picker & set strength=0.40, mode=style
-    h.engine.selectMaterial('mat_metal');
-    assert.equal(thumbWrap.classList.contains('is-hidden'), true, 'Switching to unassigned metal hides thumb');
-    fileInput.files = [makePngFile('metal.png', METAL_PNG)];
-    fileInput.dispatchEvent({ type: 'change' });
-    await flushMicrotasks();
-
-    weightSlider.value = '0.40';
-    weightSlider.dispatchEvent({ type: 'input' });
-    modeSelect.value = 'style';
-    modeSelect.dispatchEvent({ type: 'change' });
-
-    // Assign lace reference via JPEG file (canvas RGBA PNG conversion) then replace with LACE_A_PNG
-    h.engine.selectMaterial('mat_lace');
-    fileInput.files = [makeFakeJpegFile('lace.jpg')];
-    fileInput.dispatchEvent({ type: 'change' });
-    await flushMicrotasks();
-    assert.ok(
-      h.paletteStore.getMaterialReference('mat_lace').image_png_base64.length > 20,
-      'JPEG upload converts cleanly to 8-bit RGBA PNG Base64'
-    );
-
-    modeSelect.value = 'pattern';
-    modeSelect.dispatchEvent({ type: 'change' });
-    weightSlider.value = '0.88';
-    weightSlider.dispatchEvent({ type: 'input' });
-
-    // Replace lace image -> preserves lace mode ('pattern') and weight (0.88)!
-    fileInput.files = [makePngFile('lace_a.png', LACE_A_PNG)];
-    fileInput.dispatchEvent({ type: 'change' });
-    await flushMicrotasks();
-    assert.deepEqual(h.paletteStore.getMaterialReference('mat_lace'), {
-      image_png_base64: LACE_A_PNG,
-      mode: 'pattern',
-      weight: 0.88,
-    });
-
-    const woodRevBefore = h.paletteStore.getMaterialReferenceRevision('mat_wood');
-    const metalRevBefore = h.paletteStore.getMaterialReferenceRevision('mat_metal');
-
-    // Switch across all 3 materials and assert UI reflects each material's own thumb/strength/mode
-    h.engine.selectMaterial('mat_wood');
-    assert.equal(thumbImg.src, `data:image/png;base64,${WOOD_PNG}`);
-    assert.equal(weightSlider.value, '0.75');
-    assert.equal(modeSelect.value, 'texture');
-
-    h.engine.selectMaterial('mat_metal');
-    assert.equal(thumbImg.src, `data:image/png;base64,${METAL_PNG}`);
-    assert.equal(weightSlider.value, '0.40');
-    assert.equal(modeSelect.value, 'style');
-
-    h.engine.selectMaterial('mat_lace');
-    assert.equal(thumbImg.src, `data:image/png;base64,${LACE_A_PNG}`);
-    assert.equal(weightSlider.value, '0.88');
-    assert.equal(modeSelect.value, 'pattern');
-
-    // Modify & clear lace -> wood and metal remain 100% untouched!
-    weightSlider.value = '0.52';
-    weightSlider.dispatchEvent({ type: 'input' });
-    assert.equal(h.paletteStore.getMaterialReference('mat_lace').weight, 0.52);
-
-    clearBtn.click();
-    assert.equal(h.paletteStore.getMaterialReference('mat_lace'), null);
-    assert.equal(thumbWrap.classList.contains('is-hidden'), true);
-    assert.equal(uploadBtn.textContent, 'Upload Image');
-    assert.equal(clearBtn.disabled, true);
-
-    assert.deepEqual(h.paletteStore.getMaterialReference('mat_wood'), {
-      image_png_base64: WOOD_PNG,
-      mode: 'texture',
-      weight: 0.75,
-    });
-    assert.deepEqual(h.paletteStore.getMaterialReference('mat_metal'), {
-      image_png_base64: METAL_PNG,
-      mode: 'style',
-      weight: 0.4,
-    });
-    assert.equal(h.paletteStore.getMaterialReferenceRevision('mat_wood'), woodRevBefore);
-    assert.equal(h.paletteStore.getMaterialReferenceRevision('mat_metal'), metalRevBefore);
-
-    // Events emitted cleanly
-    assert.ok(events.includes('palette:material-reference'));
-    assert.ok(events.includes('palette:change'));
-
-    // Deleting a material cleans up its attached reference cleanly
-    h.engine.deleteMaterial('mat_metal');
-    assert.equal(h.paletteStore.getMaterialReference('mat_metal'), null);
-    assert.equal(h.paletteStore.getMaterialReferenceRegistry().has('mat_metal'), false);
-    assert.equal(h.paletteStore.getMaterialReference('mat_wood').image_png_base64, WOOD_PNG);
-  } finally {
-    unsub();
-    h.cleanup();
-  }
-});
-
-test('2. Same-color collision immunity and rename immunity in PaletteStore + UI', async () => {
-  const h = createHarness();
-  try {
-    // Add second material sharing exact #8B5A2B hex color with mat_wood
-    const leatherAdd = h.engine.addMaterial({
-      id: 'mat_leather',
-      name: 'Brown Leather',
-      prompt: 'stitched brown leather grip',
-      color: '#8B5A2B',
-    });
-    assert.equal(leatherAdd.ok, true);
-    assert.equal(
-      h.paletteStore.getMaterial('mat_wood').color,
-      h.paletteStore.getMaterial('mat_leather').color
-    );
-
-    const fileInput = h.panel.element.querySelector('#input-material-ref-file');
-    const thumbImg = h.panel.element.querySelector('#material-ref-thumb');
-    const weightSlider = h.panel.element.querySelector('#input-material-ref-weight');
-    const nameInput = h.panel.element.querySelector('#input-material-name');
-
-    // Attach distinct references to each same-color material via UI
-    h.engine.selectMaterial('mat_wood');
-    fileInput.files = [makePngFile('wood.png', WOOD_PNG)];
-    fileInput.dispatchEvent({ type: 'change' });
-    await flushMicrotasks();
-    weightSlider.value = '0.70';
-    weightSlider.dispatchEvent({ type: 'input' });
-
-    h.engine.selectMaterial('mat_leather');
-    fileInput.files = [makePngFile('leather.png', LEATHER_PNG)];
-    fileInput.dispatchEvent({ type: 'change' });
-    await flushMicrotasks();
-    weightSlider.value = '0.35';
-    weightSlider.dispatchEvent({ type: 'input' });
-
-    // Verify zero collision despite identical #8B5A2B hex color
-    h.engine.selectMaterial('mat_wood');
-    assert.equal(thumbImg.src, `data:image/png;base64,${WOOD_PNG}`);
-    assert.equal(weightSlider.value, '0.70');
-
-    h.engine.selectMaterial('mat_leather');
-    assert.equal(thumbImg.src, `data:image/png;base64,${LEATHER_PNG}`);
-    assert.equal(weightSlider.value, '0.35');
-
-    // Rename mat_wood via UI input -> reference, weight, revision, and thumb stay 100% preserved
-    h.engine.selectMaterial('mat_wood');
-    const revBeforeRename = h.paletteStore.getMaterialReferenceRevision('mat_wood');
-    nameInput.value = 'Aged Oak Handle';
-    nameInput.dispatchEvent({ type: 'input', isComposing: false });
-
-    assert.equal(h.paletteStore.getMaterial('mat_wood').name, 'Aged Oak Handle');
-    assert.equal(h.paletteStore.getMaterialReference('mat_wood').image_png_base64, WOOD_PNG);
-    assert.equal(h.paletteStore.getMaterialReference('mat_wood').weight, 0.7);
-    assert.equal(h.paletteStore.getMaterialReferenceRevision('mat_wood'), revBeforeRename);
-    assert.equal(thumbImg.src, `data:image/png;base64,${WOOD_PNG}`);
-    assert.equal(h.paletteStore.getMaterialReference('mat_leather').image_png_base64, LEATHER_PNG);
-  } finally {
-    h.cleanup();
-  }
-});
-
-test('3. Selective per-layer auto-preview invalidation, stale response rejection, and /preview + /finish materials[].reference payloads', async () => {
-  const h = createHarness();
-  const mockServer = makeMockServerFetch({
-    supportsPerMaterialReference: true,
-    delayMode: 'none',
-  });
-  const conn = new ConnectionManager({
-    engine: h.engine,
-    fetchImpl: mockServer.fetchImpl,
-    storage: null,
-  });
-  const scheduler = new AutoPreviewScheduler({
-    engine: h.engine,
-    connectionManager: conn,
-    autoStart: false,
-  });
-  const manualFinish = new ManualFinishController({
-    engine: h.engine,
-    connectionManager: conn,
-  });
-
-  try {
-    const connRes = await conn.connect();
-    assert.equal(connRes.ok, true);
-    assert.equal(conn.supportsPerMaterialReference(), true);
-
-    const laceAdd = h.engine.addMaterial({
-      id: 'mat_lace',
-      name: 'Floral Lace',
-      prompt: 'floral lace pattern',
-      color: '#FFD4D4',
-    });
-    assert.equal(laceAdd.ok, true);
 
     const woodMat = h.paletteStore.getMaterial('mat_wood');
-    const metalMat = h.paletteStore.getMaterial('mat_metal');
     const laceMat = h.paletteStore.getMaterial('mat_lace');
-
-    // Layer 1: wood ONLY; Layer 2: metal ONLY; Layer 3: wood + lace
     const l1 = h.layerStore.getActiveLayer();
     paintMaterialRect(h.layerStore, l1.id, woodMat, 4, 4, 24, 24);
+    paintMaterialRect(h.layerStore, l1.id, laceMat, 32, 32, 24, 24);
 
-    const l2 = h.engine.addLayer({ name: 'Metal Layer' }).layer;
-    paintMaterialRect(h.layerStore, l2.id, metalMat, 32, 4, 24, 24);
-
-    const l3 = h.engine.addLayer({ name: 'Lace Layer' }).layer;
-    paintMaterialRect(h.layerStore, l3.id, woodMat, 4, 34, 20, 20);
-    paintMaterialRect(h.layerStore, l3.id, laceMat, 28, 34, 28, 20);
-
-    // Attach references to wood and lace (leave metal unassigned)
-    h.paletteStore.setMaterialReference('mat_wood', {
-      image_png_base64: WOOD_PNG,
-      mode: 'texture',
-      weight: 0.72,
-    });
-    h.paletteStore.setMaterialReference('mat_lace', {
-      image_png_base64: LACE_A_PNG,
-      mode: 'pattern',
-      weight: 0.85,
-    });
-
-    // Tick 1: initial dispatch for all 3 layers
-    const t1 = scheduler.tick({ reason: 'interval' });
-    assert.equal(t1.dispatched.length, 3);
-    const r1 = await Promise.all(t1.promises);
-    assert.ok(r1.every((x) => x.outcome === 'applied'));
-    assert.equal(mockServer.captured.length, 3);
-
-    // Verify /preview payload wire contract: materials[].reference = { image_png_base64, mode, weight }
-    const l2Payload = mockServer.captured.find((p) => p.layer_id === l2.id);
-    const l3Payload = mockServer.captured.find((p) => p.layer_id === l3.id);
-    assert.equal(l2Payload.materials.length, 1);
-    assert.equal('reference' in l2Payload.materials[0], false, 'Unassigned metal omits reference key');
-    assert.equal('reference_image' in l2Payload.materials[0], false);
-
-    const l3Wood = l3Payload.materials.find((m) => m.id === 'mat_wood');
-    const l3Lace = l3Payload.materials.find((m) => m.id === 'mat_lace');
-    assert.deepEqual(l3Wood.reference, {
-      image_png_base64: WOOD_PNG,
-      mode: 'texture',
-      weight: 0.72,
-    });
-    assert.deepEqual(l3Lace.reference, {
-      image_png_base64: LACE_A_PNG,
-      mode: 'pattern',
-      weight: 0.85,
-    });
-    assert.equal('reference_image' in l3Lace, false, 'Must not send duplicate reference_image alongside reference');
-
-    // Replace mat_lace reference -> ONLY l3 (lace layer) invalidates & dispatches!
-    mockServer.captured.length = 0;
-    h.paletteStore.setMaterialReference('mat_lace', {
-      image_png_base64: LACE_B_PNG,
-      mode: 'pattern',
-      weight: 0.85,
-    });
-    const t2 = scheduler.tick({ reason: 'interval' });
-    assert.deepEqual(
-      t2.dispatched.map((d) => d.layerId),
-      [l3.id],
-      'Replacing lace ref must trigger ONLY the layer using mat_lace'
-    );
-    await Promise.all(t2.promises);
-    assert.equal(mockServer.captured.length, 1);
-    assert.equal(
-      mockServer.captured[0].materials.find((m) => m.id === 'mat_lace').reference.image_png_base64,
-      LACE_B_PNG
-    );
-
-    // Adjust mat_lace weight -> ONLY l3 dispatches!
-    mockServer.captured.length = 0;
-    h.paletteStore.setMaterialReferenceWeight('mat_lace', 0.45);
-    const t3 = scheduler.tick({ reason: 'interval' });
-    assert.deepEqual(t3.dispatched.map((d) => d.layerId), [l3.id]);
-    await Promise.all(t3.promises);
-    assert.equal(
-      mockServer.captured[0].materials.find((m) => m.id === 'mat_lace').reference.weight,
-      0.45
-    );
-
-    // Clear mat_lace reference -> ONLY l3 dispatches and omits lace reference!
-    mockServer.captured.length = 0;
-    h.paletteStore.clearMaterialReference('mat_lace');
-    const t4 = scheduler.tick({ reason: 'interval' });
-    assert.deepEqual(t4.dispatched.map((d) => d.layerId), [l3.id]);
-    await Promise.all(t4.promises);
-    const clearedLaceEntry = mockServer.captured[0].materials.find((m) => m.id === 'mat_lace');
-    assert.equal('reference' in clearedLaceEntry, false);
-    assert.equal(
-      mockServer.captured[0].materials.find((m) => m.id === 'mat_wood').reference.image_png_base64,
-      WOOD_PNG
-    );
-
-    // Manual /finish payload also overlays materials[].reference cleanly
-    h.paletteStore.setMaterialReference('mat_lace', {
-      image_png_base64: LACE_A_PNG,
-      mode: 'pattern',
-      weight: 0.9,
-    });
-    mockServer.captured.length = 0;
-    const finRes = await manualFinish.generateFinish({ layerId: l3.id });
-    assert.equal(finRes.status, 'ready');
-    assert.equal(mockServer.captured.length, 1);
-    assert.equal(mockServer.captured[0].mode, 'finish');
-    assert.deepEqual(
-      mockServer.captured[0].materials.find((m) => m.id === 'mat_lace').reference,
-      { image_png_base64: LACE_A_PNG, mode: 'pattern', weight: 0.9 }
-    );
-  } finally {
-    manualFinish.destroy();
-    scheduler.destroy();
-    conn.destroy();
-    h.cleanup();
-  }
-});
-
-test('4. Mid-flight per-material reference replacement rejects stale pre-change preview and coalesces latest reference', async () => {
-  const h = createHarness();
-  const mockServer = makeMockServerFetch({
-    supportsPerMaterialReference: true,
-    delayMode: 'manual',
-  });
-  const conn = new ConnectionManager({
-    engine: h.engine,
-    fetchImpl: mockServer.fetchImpl,
-    storage: null,
-  });
-  const scheduler = new AutoPreviewScheduler({
-    engine: h.engine,
-    connectionManager: conn,
-    autoStart: false,
-  });
-
-  try {
-    await conn.connect();
-    const laceAdd = h.engine.addMaterial({
-      id: 'mat_lace',
-      name: 'Lace',
-      prompt: 'lace',
-      color: '#FFD4D4',
-    });
-    assert.equal(laceAdd.ok, true);
-    const l1 = h.layerStore.getActiveLayer();
-    paintMaterialRect(h.layerStore, l1.id, h.paletteStore.getMaterial('mat_lace'), 8, 8, 32, 32);
-
-    h.paletteStore.setMaterialReference('mat_lace', {
-      image_png_base64: LACE_A_PNG,
-      mode: 'pattern',
-      weight: 0.8,
-    });
-
-    // Dispatch request #1 with LACE_A_PNG
-    const t1 = scheduler.tick({ reason: 'interval' });
-    assert.equal(t1.dispatched.length, 1);
-    assert.equal(mockServer.captured.length, 1);
-    assert.equal(
-      mockServer.captured[0].materials[0].reference.image_png_base64,
-      LACE_A_PNG
-    );
-
-    // Replace reference with LACE_B_PNG while request #1 is STILL in-flight
-    h.paletteStore.setMaterialReference('mat_lace', {
-      image_png_base64: LACE_B_PNG,
-      mode: 'pattern',
-      weight: 0.8,
-    });
-
-    // Resolve stale request #1 -> MUST be rejected as stale_settings & auto-dispatch request #2!
-    mockServer.releaseNext();
-    const [res1] = await Promise.all(t1.promises);
-    assert.equal(res1.outcome, 'discarded_stale');
-    assert.equal(res1.reason, 'stale_settings');
-
-    assert.equal(mockServer.captured.length, 2, 'Coalesced follow-up dispatched immediately');
-    assert.equal(
-      mockServer.captured[1].materials[0].reference.image_png_base64,
-      LACE_B_PNG
-    );
-
-    mockServer.releaseNext();
-    await flushMicrotasks();
-    const snap = scheduler.getMetricsSnapshot();
-    assert.equal(snap.counters.discarded_stale, 1);
-    assert.equal(snap.counters.applied, 1);
-  } finally {
-    scheduler.destroy();
-    conn.destroy();
-    h.cleanup();
-  }
-});
-
-test('5. Unsupported server (/capabilities supports_per_material_reference: false & absent): UI shows concise notice, payload omits per-material ref, global reference_image NEVER polluted', async () => {
-  // Mount PalettePanel BEFORE ConnectionManager (exact live app.js initialization order!)
-  const h = createHarness();
-  const unsupportedMock = makeMockServerFetch({
-    supportsPerMaterialReference: false,
-    includeFeatureFlag: true,
-    referenceImageSupported: true,
-  });
-  const supportedMock = makeMockServerFetch({
-    supportsPerMaterialReference: true,
-    includeFeatureFlag: true,
-    referenceImageSupported: true,
-  });
-  const legacyMock = makeMockServerFetch({
-    includeFeatureFlag: false,
-    referenceImageSupported: true,
-  });
-
-  const activeMockRef = { current: unsupportedMock };
-  const routingFetch = (url, init) => activeMockRef.current.fetchImpl(url, init);
-
-  const conn = new ConnectionManager({
-    engine: h.engine,
-    fetchImpl: routingFetch,
-    storage: null,
-  });
-  const scheduler = new AutoPreviewScheduler({
-    engine: h.engine,
-    connectionManager: conn,
-    autoStart: false,
-  });
-  const manualFinish = new ManualFinishController({
-    engine: h.engine,
-    connectionManager: conn,
-  });
-
-  try {
-    const warnBadge = h.panel.element.querySelector('#material-ref-unsupported-badge');
-    // Offline: notice badge stays hidden
-    assert.equal(warnBadge.classList.contains('is-hidden'), true);
-
-    const woodMat = h.paletteStore.getMaterial('mat_wood');
-    const l1 = h.layerStore.getActiveLayer();
-    paintMaterialRect(h.layerStore, l1.id, woodMat, 8, 8, 32, 32);
-
+    // Populate legacy saved per-material references (global reference_image remains null!)
     h.paletteStore.setMaterialReference('mat_wood', {
       image_png_base64: WOOD_PNG,
       mode: 'texture',
       weight: 0.75,
     });
+    h.paletteStore.setMaterialReference('mat_lace', {
+      image_png_base64: LACE_A_PNG,
+      mode: 'pattern',
+      weight: 0.85,
+    });
 
-    // Connect to server with supports_per_material_reference: false (global reference_image = null)
-    const blockedEvents = [];
-    conn.on('material:reference:blocked', (ev) => blockedEvents.push(ev));
-
-    const c1 = await conn.connect();
-    assert.equal(c1.ok, true);
-    assert.equal(conn.supportsPerMaterialReference(), false);
-    assert.equal(warnBadge.classList.contains('is-hidden'), false, 'Unsupported server shows concise notice');
-    assert.match(warnBadge.textContent, /unsupported/i);
-    assert.match(warnBadge.textContent, /not applied globally/i);
-
-    // /preview payload omits per-material reference AND never pollutes global reference_image!
+    // 2a. Auto-preview payload omits per-material reference AND does NOT populate global reference_image
     const t1 = scheduler.tick({ reason: 'interval' });
+    assert.equal(t1.dispatched.length, 1);
     await Promise.all(t1.promises);
-    assert.equal(unsupportedMock.captured.length, 1);
-    const prevPayload = unsupportedMock.captured[0];
-    assert.equal('reference' in prevPayload.materials[0], false);
-    assert.equal('reference_image' in prevPayload.materials[0], false);
-    assert.equal(prevPayload.reference_image, undefined, 'Global reference_image must NEVER be polluted');
-    assert.equal(blockedEvents.length, 1);
-    assert.deepEqual(blockedEvents[0].blockedMaterialIds, ['mat_wood']);
-    assert.equal(blockedEvents[0].promotesToGlobal, false);
 
-    // With explicit global reference set, /finish keeps ONLY global reference and omits per-material ref
+    // 2b. Manual test send payload omits per-material reference AND keeps global reference_image absent
+    await conn.sendTestSketch({ layerId: l1.id, mode: 'preview' });
+
+    // 2c. Manual finish payload omits per-material reference AND keeps global reference_image absent
+    const fin1 = await manualFinish.generateFinish({ layerId: l1.id });
+    assert.equal(fin1.status, 'ready');
+    await manualFinish.cancelCandidate();
+
+    // 2d. StreamPreviewController Mode C/B dispatch omits per-material reference AND keeps global reference_image absent
+    const l2 = h.engine.addLayer({ name: 'Stream Layer' }).layer;
+    paintMaterialRect(h.layerStore, l2.id, woodMat, 8, 8, 24, 24);
+    streamCtrl.start();
+    streamCtrl.notifyStrokeStart({ layerId: l2.id, tool: 'brush' });
+    paintMaterialRect(h.layerStore, l2.id, woodMat, 12, 12, 16, 16);
+    await streamCtrl.waitForIdle();
+    streamCtrl.notifyStrokeEnd({ layerId: l2.id, tool: 'brush' });
+    await streamCtrl.waitForIdle();
+    streamCtrl.stop();
+
+    assert.ok(mockServer.captured.length >= 5, `Expected >=5 captured payloads, got ${mockServer.captured.length}`);
+    for (const payload of mockServer.captured) {
+      assert.equal(
+        payload.reference_image,
+        undefined,
+        `Legacy per-material ref must NEVER leak into global reference_image (${payload.request_id})`
+      );
+      for (const mat of payload.materials || []) {
+        assert.equal('reference' in mat, false, `materials[${mat.id}] must omit reference`);
+        assert.equal('reference_image' in mat, false, `materials[${mat.id}] must omit reference_image`);
+      }
+    }
+
+    // 2e. Explicit global Style Reference is preserved verbatim while per-material refs stay omitted
+    mockServer.captured.length = 0;
     h.paletteStore.setReferenceImage({
       image_png_base64: GLOBAL_PNG,
       mode: 'style',
       weight: 0.6,
     });
-    await manualFinish.generateFinish({ layerId: l1.id });
-    assert.equal(unsupportedMock.captured.length, 2);
-    const finPayload = unsupportedMock.captured[1];
-    assert.equal('reference' in finPayload.materials[0], false);
-    assert.equal(
-      finPayload.reference_image.image_png_base64,
-      GLOBAL_PNG,
-      'Global reference_image must stay strictly the global image, never replaced by mat_wood'
-    );
-
-    // Legacy server omitting features.supports_per_material_reference defaults safely to false
-    activeMockRef.current = legacyMock;
-    await conn.reconnect();
-    assert.equal(conn.supportsPerMaterialReference(), false);
-    assert.equal(warnBadge.classList.contains('is-hidden'), false);
-
-    // Reconnect to server supporting per-material references -> warning hides & payload includes reference
-    activeMockRef.current = supportedMock;
-    await conn.reconnect();
-    assert.equal(conn.supportsPerMaterialReference(), true);
-    assert.equal(warnBadge.classList.contains('is-hidden'), true);
-
-    await manualFinish.generateFinish({ layerId: l1.id });
-    assert.equal(supportedMock.captured.length, 1);
-    assert.deepEqual(supportedMock.captured[0].materials[0].reference, {
-      image_png_base64: WOOD_PNG,
-      mode: 'texture',
-      weight: 0.75,
+    const fin2 = await manualFinish.generateFinish({ layerId: l1.id });
+    assert.equal(fin2.status, 'ready');
+    assert.equal(mockServer.captured.length, 1);
+    assert.deepEqual(mockServer.captured[0].reference_image, {
+      image_png_base64: GLOBAL_PNG,
+      mode: 'style',
+      weight: 0.6,
     });
-    assert.equal(supportedMock.captured[0].reference_image.image_png_base64, GLOBAL_PNG);
+    for (const mat of mockServer.captured[0].materials) {
+      assert.equal('reference' in mat, false);
+      assert.equal('reference_image' in mat, false);
+    }
 
-    // Disconnect -> notice badge hides offline
-    conn.disconnect();
-    assert.equal(warnBadge.classList.contains('is-hidden'), true);
+    // 2f. applyMaterialReferencesToPayload strips any synthetic legacy reference keys on materials[]
+    const stripped = conn.applyMaterialReferencesToPayload({
+      reference_image: { image_png_base64: GLOBAL_PNG, mode: 'style', weight: 0.6 },
+      materials: [
+        {
+          id: 'mat_wood',
+          reference: { image_png_base64: WOOD_PNG, mode: 'texture', weight: 0.7 },
+          reference_image: { image_png_base64: WOOD_PNG, mode: 'texture', weight: 0.7 },
+        },
+      ],
+    });
+    assert.equal('reference' in stripped.payload.materials[0], false);
+    assert.equal('reference_image' in stripped.payload.materials[0], false);
+    assert.equal(stripped.payload.reference_image.image_png_base64, GLOBAL_PNG);
+    assert.deepEqual(stripped.warnings, []);
+    assert.deepEqual(stripped.blockedMaterialIds, []);
+    assert.equal(blockedEvents.length, 0, 'Must not emit blocked warnings for legacy saved refs');
+    assert.deepEqual(conn.getState().lastMaterialReferenceWarnings, []);
   } finally {
+    streamCtrl.destroy();
     manualFinish.destroy();
     scheduler.destroy();
     conn.destroy();
@@ -1405,7 +1083,88 @@ test('5. Unsupported server (/capabilities supports_per_material_reference: fals
   }
 });
 
-test('6. Lossless .assetink.json save/reload, legacy v1 backward-compat load, corrupt-PNG atomic guard, and ProjectLibraryStore allowlist preservation', async () => {
+test('3. Legacy saved material.reference does NOT affect Auto-Preview fingerprint or trigger StreamPreview Condition C -> B fallback', async () => {
+  const h = createHarness();
+  const mockServer = makeMockServerFetch({ supportsPerMaterialReference: true });
+  const genSettings = new GenerationSettingsStore();
+  const conn = new ConnectionManager({
+    engine: h.engine,
+    generationSettings: genSettings,
+    fetchImpl: mockServer.fetchImpl,
+    storage: null,
+  });
+  const scheduler = new AutoPreviewScheduler({
+    engine: h.engine,
+    connectionManager: conn,
+    generationSettings: genSettings,
+    autoStart: false,
+  });
+  const streamCtrl = new StreamPreviewController({
+    engine: h.engine,
+    connectionManager: conn,
+    generationSettings: genSettings,
+    mode: STREAM_PREVIEW_MODES.STREAM_DIFFUSION,
+    autoStart: false,
+  });
+
+  try {
+    await conn.connect();
+    const woodMat = h.paletteStore.getMaterial('mat_wood');
+    const l1 = h.layerStore.getActiveLayer();
+    paintMaterialRect(h.layerStore, l1.id, woodMat, 6, 6, 24, 24);
+
+    // Initial tick applies cleanly
+    const t1 = scheduler.tick({ reason: 'interval' });
+    assert.equal(t1.dispatched.length, 1);
+    await Promise.all(t1.promises);
+
+    const fpBefore = computeLayerSettingsFingerprint(l1, h.paletteStore, genSettings);
+    const verBefore = scheduler.settingsVersion;
+    const streamVerBefore = streamCtrl.settingsVersion;
+
+    // Adding, adjusting, and clearing legacy per-material references has ZERO effect on fingerprint or dirty state
+    h.paletteStore.setMaterialReference('mat_wood', {
+      image_png_base64: WOOD_PNG,
+      mode: 'texture',
+      weight: 0.72,
+    });
+    assert.equal(computeLayerSettingsFingerprint(l1, h.paletteStore, genSettings), fpBefore);
+    assert.equal(scheduler.settingsVersion, verBefore);
+    assert.equal(streamCtrl.settingsVersion, streamVerBefore);
+
+    h.paletteStore.setMaterialReferenceWeight('mat_wood', 0.45);
+    h.paletteStore.setMaterialReferenceMode('mat_wood', 'pattern');
+    assert.equal(computeLayerSettingsFingerprint(l1, h.paletteStore, genSettings), fpBefore);
+    assert.equal(scheduler.tick({ reason: 'interval' }).dispatched.length, 0);
+
+    // StreamPreviewController Condition C stays compatible (NO Condition C -> B fallback!)
+    const compatWithLegacyRef = streamCtrl.getCompatibility(l1);
+    assert.equal(compatWithLegacyRef.compatible, true);
+    assert.equal(compatWithLegacyRef.effectiveMode, STREAM_PREVIEW_MODES.STREAM_DIFFUSION);
+    assert.equal(compatWithLegacyRef.fallbackReason, null);
+    assert.equal(compatWithLegacyRef.conditioning.hasPerMaterialReference, false);
+
+    h.paletteStore.clearMaterialReference('mat_wood');
+    assert.equal(computeLayerSettingsFingerprint(l1, h.paletteStore, genSettings), fpBefore);
+    assert.equal(scheduler.tick({ reason: 'interval' }).dispatched.length, 0);
+
+    // Meanwhile, StreamPreviewController DOES respond to interiorAlphaMode, cropDetailMode, and synthesisMode changes
+    const v0 = streamCtrl.settingsVersion;
+    genSettings.setInteriorAlphaMode('auto');
+    assert.equal(streamCtrl.settingsVersion, v0 + 1);
+    genSettings.setCropDetailMode('auto');
+    assert.equal(streamCtrl.settingsVersion, v0 + 2);
+    genSettings.setSynthesisMode('layout_guided');
+    assert.equal(streamCtrl.settingsVersion, v0 + 3);
+  } finally {
+    streamCtrl.destroy();
+    scheduler.destroy();
+    conn.destroy();
+    h.cleanup();
+  }
+});
+
+test('4. Backward compatibility: legacy .assetink.json projects with saved material.reference open & save losslessly without leaking to global Style Reference', async () => {
   const h = createHarness();
   const mockServer = makeMockServerFetch({ supportsPerMaterialReference: true });
   const conn = new ConnectionManager({
@@ -1430,7 +1189,7 @@ test('6. Lossless .assetink.json save/reload, legacy v1 backward-compat load, co
   try {
     await conn.connect();
 
-    // Build 3-material scene with per-material refs AND a separate global style reference
+    // Build a legacy project containing saved per-material references and NO global Style Reference
     h.engine.addMaterial({
       id: 'mat_lace',
       name: 'Floral Lace',
@@ -1441,11 +1200,12 @@ test('6. Lossless .assetink.json save/reload, legacy v1 backward-compat load, co
     paintMaterialRect(h.layerStore, l1.id, h.paletteStore.getMaterial('mat_wood'), 4, 4, 24, 24);
     paintMaterialRect(h.layerStore, l1.id, h.paletteStore.getMaterial('mat_lace'), 32, 32, 24, 24);
 
-    h.paletteStore.setReferenceImage({
-      image_png_base64: GLOBAL_PNG,
-      mode: 'style',
-      weight: 0.65,
-    });
+    // Add custom swatches to mat_wood to also verify end-to-end .assetink.json swatch order persistence (#154)
+    h.engine.addMaterialPaletteColor('mat_wood', '#2A9D8F');
+    h.engine.addMaterialPaletteColor('mat_wood', '#E76F51');
+    const expectedWoodSwatches = ['#8B5A2B', '#C19A6B', '#5C3A1E', '#2A9D8F', '#E76F51'];
+    assert.deepEqual(h.paletteStore.getMaterial('mat_wood').paletteColors, expectedWoodSwatches);
+
     h.paletteStore.setMaterialReference('mat_wood', {
       image_png_base64: WOOD_PNG,
       mode: 'texture',
@@ -1462,7 +1222,7 @@ test('6. Lossless .assetink.json save/reload, legacy v1 backward-compat load, co
       weight: 0.88,
     });
 
-    // 6a. Direct PaletteStore.toJSON() / fromJSON() round-trip
+    // 4a. PaletteStore.toJSON() / fromJSON() preserves saved material.reference untouched
     const directJson = JSON.stringify(h.paletteStore.toJSON());
     const clonedPalette = PaletteStore.fromJSON(JSON.parse(directJson));
     assert.deepEqual(clonedPalette.getMaterialReference('mat_wood'), {
@@ -1480,16 +1240,17 @@ test('6. Lossless .assetink.json save/reload, legacy v1 backward-compat load, co
       mode: 'pattern',
       weight: 0.88,
     });
-    assert.equal(clonedPalette.referenceImage.image_png_base64, GLOBAL_PNG);
+    assert.equal(clonedPalette.referenceImage, null, 'Saved per-material refs must never populate global referenceImage');
 
-    // 6b. Full .assetink.json save -> wipe -> atomic reload
-    const savedJson = serializeProjectToJson(app, { savedAt: '2027-01-01T00:00:00.000Z' });
-    const parsedSaved = JSON.parse(savedJson);
-    assert.ok(parsedSaved.palette.materialReferences, 'Serialized project includes palette.materialReferences');
+    // 4b. Full .assetink.json save -> wipe -> reload preserves legacy per-material refs untouched
+    const savedNoGlobalJson = serializeProjectToJson(app, { savedAt: '2027-01-01T00:00:00.000Z' });
+    const parsedSaved = JSON.parse(savedNoGlobalJson);
+    assert.ok(parsedSaved.palette.materialReferences, 'Serialized project preserves palette.materialReferences');
     assert.deepEqual(
       Object.keys(parsedSaved.palette.materialReferences.byMaterialId).sort(),
       ['mat_lace', 'mat_metal', 'mat_wood']
     );
+    assert.equal(parsedSaved.palette.referenceImage, null);
 
     // Wipe live state completely
     h.engine.newDocument(64, 64);
@@ -1497,13 +1258,23 @@ test('6. Lossless .assetink.json save/reload, legacy v1 backward-compat load, co
     h.paletteStore.clearMaterialReference('mat_wood');
     h.paletteStore.clearMaterialReference('mat_metal');
     h.paletteStore.clearMaterialReference('mat_lace');
-    assert.equal(h.paletteStore.getMaterialReference('mat_lace'), null);
 
-    // Reload saved project
+    // Reload saved legacy project
     mockServer.captured.length = 0;
-    const loadRes = await loadProjectIntoApp(app, savedJson);
+    const loadRes = await loadProjectIntoApp(app, savedNoGlobalJson);
     assert.equal(loadRes.ok, true, `Reload failed: ${loadRes.message || ''}`);
     assert.equal(loadRes.summary.materialReferenceCount, 3);
+    assert.deepEqual(h.paletteStore.getMaterial('mat_wood').paletteColors, expectedWoodSwatches);
+    h.engine.selectMaterial('mat_wood');
+    const reloadedSwatches = h.panel.element.querySelector('#material-swatches');
+    assert.deepEqual(
+      reloadedSwatches.querySelectorAll('.material-swatch-btn').map((b) => b.style.backgroundColor),
+      expectedWoodSwatches
+    );
+    assert.equal(
+      reloadedSwatches.children[reloadedSwatches.children.length - 1].id,
+      'btn-add-material-color'
+    );
     assert.deepEqual(h.paletteStore.getMaterialReference('mat_wood'), {
       image_png_base64: WOOD_PNG,
       mode: 'texture',
@@ -1519,23 +1290,35 @@ test('6. Lossless .assetink.json save/reload, legacy v1 backward-compat load, co
       mode: 'pattern',
       weight: 0.88,
     });
-    assert.equal(h.paletteStore.referenceImage.image_png_base64, GLOBAL_PNG);
+    assert.equal(
+      h.paletteStore.referenceImage,
+      null,
+      'Loading legacy project must NOT repurpose saved per-material images as global Style Reference'
+    );
 
     // Loading a project NEVER auto-triggers generation
-    const postLoadTick = scheduler.tick({ reason: 'interval' });
-    assert.equal(postLoadTick.dispatched.length, 0);
+    assert.equal(scheduler.tick({ reason: 'interval' }).dispatched.length, 0);
     assert.equal(mockServer.captured.length, 0);
 
-    // UI immediately reflects restored active material's reference
-    h.engine.selectMaterial('mat_lace');
-    assert.equal(
-      h.panel.element.querySelector('#material-ref-thumb').src,
-      `data:image/png;base64,${LACE_A_PNG}`
-    );
-    assert.equal(h.panel.element.querySelector('#input-material-ref-weight').value, '0.88');
+    // Subsequent edit + auto-preview on loaded legacy project sends 0 per-material refs & 0 global ref
+    paintMaterialRect(h.layerStore, l1.id, h.paletteStore.getMaterial('mat_wood'), 8, 8, 12, 12);
+    const afterEditTick = scheduler.tick({ reason: 'interval' });
+    assert.equal(afterEditTick.dispatched.length, 1);
+    await Promise.all(afterEditTick.promises);
+    assert.equal(mockServer.captured.length, 1);
+    assert.equal(mockServer.captured[0].reference_image, undefined);
+    for (const mat of mockServer.captured[0].materials) {
+      assert.equal('reference' in mat, false);
+      assert.equal('reference_image' in mat, false);
+    }
 
-    // 6c. Corrupt per-material reference PNG is rejected atomically without mutating live state
-    const corruptObj = JSON.parse(savedJson);
+    // Re-saving after editing still preserves legacy saved per-material references intact!
+    const resavedObj = JSON.parse(serializeProjectToJson(app, { savedAt: '2027-01-01T00:05:00.000Z' }));
+    assert.deepEqual(resavedObj.palette.materialReferences, parsedSaved.palette.materialReferences);
+    assert.equal(h.panel.element.querySelector('#material-ref-block'), null);
+
+    // 4c. Corrupt per-material reference PNG is rejected atomically without mutating live state
+    const corruptObj = JSON.parse(savedNoGlobalJson);
     corruptObj.palette.materialReferences.byMaterialId.mat_lace.image_png_base64 =
       `data:image/png;base64,${LACE_A_PNG}`;
     const corruptLoad = await loadProjectIntoApp(app, JSON.stringify(corruptObj));
@@ -1547,34 +1330,33 @@ test('6. Lossless .assetink.json save/reload, legacy v1 backward-compat load, co
       'Live palette must stay intact after rejected corrupt load'
     );
 
-    // 6d. Legacy v1 .assetink.json lacking palette.materialReferences loads cleanly
-    const legacyV1Obj = JSON.parse(savedJson);
+    // 4d. Legacy v1 .assetink.json lacking palette.materialReferences loads cleanly & preserves global ref
+    const legacyV1Obj = JSON.parse(savedNoGlobalJson);
     delete legacyV1Obj.palette.materialReferences;
+    legacyV1Obj.palette.referenceImage = {
+      image_png_base64: GLOBAL_PNG,
+      mode: 'style',
+      weight: 0.65,
+    };
     const legacyCheck = validateAndParseProject(JSON.stringify(legacyV1Obj));
     assert.equal(legacyCheck.ok, true);
     const legacyLoad = await loadProjectIntoApp(app, JSON.stringify(legacyV1Obj));
     assert.equal(legacyLoad.ok, true, `Legacy v1 load failed: ${legacyLoad.message || ''}`);
     assert.equal(legacyLoad.summary.materialReferenceCount, 0);
     assert.equal(h.paletteStore.getMaterialReference('mat_wood'), null);
-    assert.equal(h.paletteStore.getMaterialReference('mat_metal'), null);
-    assert.equal(h.paletteStore.getMaterialReference('mat_lace'), null);
-    assert.equal(
-      h.paletteStore.referenceImage.image_png_base64,
-      GLOBAL_PNG,
-      'Legacy v1 global referenceImage must remain intact'
-    );
+    assert.equal(h.paletteStore.referenceImage.image_png_base64, GLOBAL_PNG);
 
-    // 6e. ProjectLibraryStore preserves sanitized palette.materialReferences while stripping secrets
+    // 4e. ProjectLibraryStore preserves saved palette.materialReferences while stripping secrets
     const library = new ProjectLibraryStore({
       adapter: createMemoryProjectLibraryAdapter(),
     });
-    const dirtyProject = JSON.parse(savedJson);
+    const dirtyProject = JSON.parse(savedNoGlobalJson);
     dirtyProject.serverUrl = 'http://127.0.0.1:18000';
     dirtyProject.palette.materialReferences.byMaterialId.mat_lace.authToken = 'secret-token-xyz';
     dirtyProject.palette.materialReferences.byMaterialId.mat_lace.extraUnknown = 'strip-me';
 
     const created = await library.createProject({
-      name: 'Material Ref Prop',
+      name: 'Legacy Material Ref Prop',
       projectData: dirtyProject,
     });
     const loadedRecord = await library.getProject(created.id);
@@ -1586,15 +1368,6 @@ test('6. Lossless .assetink.json save/reload, legacy v1 backward-compat load, co
         image_png_base64: LACE_A_PNG,
         mode: 'pattern',
         weight: 0.88,
-      },
-      'ProjectLibraryStore must preserve allowlisted materialReferences and strip non-allowlisted keys'
-    );
-    assert.deepEqual(
-      canonicalProject.palette.materialReferences.byMaterialId.mat_wood,
-      {
-        image_png_base64: WOOD_PNG,
-        mode: 'texture',
-        weight: 0.72,
       }
     );
     const exportedJson = await library.exportProjectFileJson(created.id);
@@ -1607,17 +1380,15 @@ test('6. Lossless .assetink.json save/reload, legacy v1 backward-compat load, co
     const dupLoaded = await library.getProject(duplicated.id);
     assert.deepEqual(
       JSON.parse(dupLoaded.projectJson).palette.materialReferences,
-      reParsed.palette.materialReferences,
-      'ProjectLibraryStore.duplicateProject must preserve per-material references losslessly'
+      reParsed.palette.materialReferences
     );
     const imported = await library.importProjectFileJson(exportedJson.jsonText, {
-      name: 'Re-imported Material Ref Prop',
+      name: 'Re-imported Legacy Material Ref Prop',
     });
     const impLoaded = await library.getProject(imported.id);
     assert.deepEqual(
       JSON.parse(impLoaded.projectJson).palette.materialReferences,
-      reParsed.palette.materialReferences,
-      'ProjectLibraryStore.importProjectFileJson must preserve per-material references losslessly'
+      reParsed.palette.materialReferences
     );
   } finally {
     scheduler.destroy();
@@ -1626,15 +1397,17 @@ test('6. Lossless .assetink.json save/reload, legacy v1 backward-compat load, co
   }
 });
 
-test('7. Zero Japanese runtime strings in all Issue #79 modified web/ files', () => {
+test('5. Zero Japanese runtime strings in all Issue #154 / #156 modified web/ files', () => {
   const jpRe = /[\u3040-\u30ff\u4e00-\u9fff]/;
   const zeroJpEntireFile = [
     'web/src/canvas/paletteStore.js',
     'web/src/canvas/palettePanel.js',
     'web/src/editor/autoPreviewScheduler.js',
+    'web/src/editor/streamPreviewController.js',
     'web/src/storage/projectFormat.js',
     'web/src/storage/projectStorage.js',
     'web/src/storage/projectLibraryStore.js',
+    'web/styles.css',
   ];
   for (const rel of zeroJpEntireFile) {
     const content = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
@@ -1644,7 +1417,6 @@ test('7. Zero Japanese runtime strings in all Issue #79 modified web/ files', ()
       `${rel} must contain zero Japanese characters`
     );
   }
-  // Strip block/line comments when verifying runtime strings in connectionManager.js
   const connSrc = fs
     .readFileSync(path.join(REPO_ROOT, 'web/src/editor/connectionManager.js'), 'utf8')
     .replace(/\/\*[\s\S]*?\*\//g, '')

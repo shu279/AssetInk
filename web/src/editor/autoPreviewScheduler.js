@@ -19,7 +19,6 @@
  */
 
 import { decodePngBase64 } from '../canvas/layerStore.js';
-import { computeMaterialReferenceFingerprint } from '../canvas/materialReferenceHelper.js';
 import { generateRequestId } from '../api/client.js';
 
 export const DEFAULT_INTERVAL_MS = 5000;
@@ -142,18 +141,11 @@ export function computeLayerSettingsFingerprint(layer, paletteStore, generationS
     }
   }
 
-  const matRefRegistry =
-    typeof paletteStore.getMaterialReferenceRegistry === 'function'
-      ? paletteStore.getMaterialReferenceRegistry()
-      : null;
-  const matRefFp = computeMaterialReferenceFingerprint(presentMaterials, matRefRegistry);
-
   const fpObj = {
     g: paletteStore.globalPrompt || '',
     n: paletteStore.negativePrompt || '',
     r: refSig,
     m: matSigs,
-    mr: matRefFp,
     gs: strengthOverride,
   };
   if (interiorAlphaMode !== null) {
@@ -419,7 +411,6 @@ export class AutoPreviewScheduler {
             'global:prompt',
             'global:negative',
             'global:reference',
-            'palette:material-reference',
             'material:update',
             'material:delete',
             'palette:restore',

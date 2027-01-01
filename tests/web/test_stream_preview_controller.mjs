@@ -1984,16 +1984,19 @@ test('6. Condition C cleanly falls back to Condition B when /capabilities or con
     });
     assert.equal(ctrlCond.getCompatibility(layer).fallbackReason, 'reference_image_unsupported');
 
-    // 4) Clear global reference, add per-material reference -> fallback (per_material_reference_unsupported)
+    // 4) Clear global reference, add legacy per-material reference -> stays compatible with Condition C (Issue #156)
     harnessCond.paletteStore.setReferenceImage(null);
     harnessCond.paletteStore.setMaterialReference(mats[0].id, {
       image_png_base64: makeSolidPngBase64(64, 64, [150, 100, 60, 255]),
       mode: 'texture',
       weight: 0.7,
     });
-    assert.equal(ctrlCond.getCompatibility(layer).fallbackReason, 'per_material_reference_unsupported');
+    const compatLegacyMatRef = ctrlCond.getCompatibility(layer);
+    assert.equal(compatLegacyMatRef.compatible, true);
+    assert.equal(compatLegacyMatRef.fallbackReason, null);
+    assert.equal(ctrlCond.getEffectiveMode(layer), STREAM_PREVIEW_MODES.STREAM_DIFFUSION);
 
-    // 5) Clear per-material reference, set negative prompt -> fallback (negative_prompt_unsupported)
+    // 5) Clear legacy per-material reference, set negative prompt -> fallback (negative_prompt_unsupported)
     harnessCond.paletteStore.clearMaterialReference(mats[0].id);
     harnessCond.paletteStore.setNegativePrompt('blurry, watermark');
     assert.equal(ctrlCond.getCompatibility(layer).fallbackReason, 'negative_prompt_unsupported');

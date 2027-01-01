@@ -1,5 +1,5 @@
 /**
- * Self-contained Object Palette, SV+Hue Color Picker, and Global Style Prompts UI (Issues #6, #91).
+ * Self-contained Object Palette, SV+Hue Color Picker, and Global Style Prompts UI (Issues #6, #91, #154, #156).
  *
  * `createGlobalPromptPanel(engine)` mounts `#global-prompt-panel` (Global Prompt + Negative Prompt)
  * independently into the Global Prompt studio tab so Palette opens directly on Object Palette
@@ -10,152 +10,8 @@
  */
 
 import { clamp } from './coordinates.js';
-import { stripPngDataUrlPrefix } from './layerStore.js';
-import {
-  DEFAULT_MATERIAL_REFERENCE_MODE,
-  DEFAULT_MATERIAL_REFERENCE_WEIGHT,
-  VALID_MATERIAL_REFERENCE_MODES,
-  inspectMaterialReferencePngBase64,
-} from './materialReferenceHelper.js';
 import { hexToHsv, hsvToHex } from './paletteStore.js';
 import { setTooltipAttrs } from '../ui/tooltip.js';
-
-const MATERIAL_REF_STYLE_ID = 'assetink-material-ref-styles';
-const MATERIAL_REF_MAX_SIDE = 1024;
-const MATERIAL_REF_CSS = `
-.material-ref-block {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding-top: 8px;
-  border-top: 1px solid var(--border, #e5e7eb);
-}
-.material-ref-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  font-size: 11px;
-}
-.material-ref-title {
-  font-weight: 600;
-  color: var(--text-primary, #1f2937);
-}
-.material-ref-status {
-  color: var(--text-muted, #6b7280);
-  font-family: var(--font-mono, monospace);
-  font-size: 10px;
-}
-.material-ref-warning {
-  padding: 5px 7px;
-  border-radius: 6px;
-  border: 1px solid #f59e0b;
-  background: #fffbeb;
-  color: #92400e;
-  font-size: 10.5px;
-  line-height: 1.35;
-}
-.material-ref-body {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.material-ref-thumb-wrap {
-  width: 40px;
-  height: 40px;
-  flex: 0 0 40px;
-  border-radius: 6px;
-  overflow: hidden;
-  border: 1px solid var(--border, #e5e7eb);
-  background: #f8f9fa;
-}
-.material-ref-thumb {
-  width: 100%;
-  height: 100%;
-  display: block;
-  object-fit: cover;
-}
-.material-ref-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex: 1 1 auto;
-  min-width: 0;
-}
-.material-ref-actions .btn {
-  flex: 1 1 auto;
-  white-space: nowrap;
-}
-.material-ref-controls {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.material-ref-strength-row,
-.material-ref-mode-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11px;
-  color: var(--text-secondary, #4b5563);
-}
-.material-ref-strength-row input[type="range"] {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-.material-ref-weight-value {
-  min-width: 30px;
-  text-align: right;
-  font-family: var(--font-mono, monospace);
-  font-size: 11px;
-  color: var(--text-primary, #1f2937);
-}
-.material-ref-mode-select {
-  flex: 1 1 auto;
-  min-width: 0;
-  font-size: 11px;
-  padding: 2px 6px;
-  border-radius: 6px;
-  border: 1px solid var(--border, #d1d5db);
-  background: #ffffff;
-  color: var(--text-primary, #1f2937);
-}
-`;
-
-function ensureMaterialRefStyles(doc) {
-  if (!doc || typeof doc.createElement !== 'function') return;
-  if (typeof doc.getElementById === 'function' && doc.getElementById(MATERIAL_REF_STYLE_ID)) {
-    return;
-  }
-  const host = doc.head || doc.body || doc.documentElement;
-  if (!host || typeof host.appendChild !== 'function') return;
-  const styleEl = doc.createElement('style');
-  styleEl.id = MATERIAL_REF_STYLE_ID;
-  styleEl.textContent = MATERIAL_REF_CSS;
-  host.appendChild(styleEl);
-}
-
-function bytesToBase64(bytes) {
-  if (typeof Buffer !== 'undefined') {
-    return Buffer.from(bytes).toString('base64');
-  }
-  let bin = '';
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
-  }
-  return globalThis.btoa(bin);
-}
-
-function isSupportedMaterialRefFile(file) {
-  if (!file || typeof file !== 'object') return false;
-  const type = String(file.type || '').toLowerCase();
-  if (type === 'image/png' || type === 'image/jpeg' || type === 'image/webp') {
-    return true;
-  }
-  const name = String(file.name || '').toLowerCase();
-  return /\.(png|jpe?g|webp)$/.test(name);
-}
 
 export function createGlobalPromptPanel(engine) {
   const paletteStore = engine.paletteStore;
@@ -263,13 +119,9 @@ export function createGlobalPromptPanel(engine) {
   };
 }
 
-export function createPalettePanel(
-  engine,
-  { includeGlobalPrompts = true, connectionManager = null } = {}
-) {
+export function createPalettePanel(engine, { includeGlobalPrompts = true } = {}) {
   const paletteStore = engine.paletteStore;
   const doc = (engine && engine.displayCanvas && engine.displayCanvas.ownerDocument) || document;
-  ensureMaterialRefStyles(doc);
 
   const wrapper = doc.createElement('div');
   wrapper.className = 'palette-stack';
@@ -393,19 +245,18 @@ export function createPalettePanel(
   const hsvReadout = doc.createElement('code');
   hsvReadout.id = 'hsv-hex-readout';
   hsvReadout.textContent = '#8B5A2B';
+  colorInfoRow.appendChild(colorChip);
+  colorInfoRow.appendChild(hsvReadout);
+
   const addSwatchBtn = doc.createElement('button');
   addSwatchBtn.type = 'button';
   addSwatchBtn.id = 'btn-add-material-color';
-  addSwatchBtn.className = 'btn btn-xs';
-  addSwatchBtn.textContent = '+ Add Color';
+  addSwatchBtn.className = 'material-swatch-add-btn';
+  addSwatchBtn.textContent = '+';
   setTooltipAttrs(addSwatchBtn, {
     title: 'Add Color',
-    disabledDesc: 'Pick a new color first',
     placement: 'top',
   });
-  colorInfoRow.appendChild(colorChip);
-  colorInfoRow.appendChild(hsvReadout);
-  colorInfoRow.appendChild(addSwatchBtn);
 
   const matSwatches = doc.createElement('div');
   matSwatches.className = 'material-swatches';
@@ -446,133 +297,10 @@ export function createPalettePanel(
   opacityBlock.appendChild(opacityHead);
   opacityBlock.appendChild(opacitySlider);
 
-  // Per-Material Reference Image Block (Issue #79)
-  const refBlock = doc.createElement('div');
-  refBlock.className = 'material-ref-block';
-  refBlock.id = 'material-ref-block';
-
-  const refHeader = doc.createElement('div');
-  refHeader.className = 'material-ref-header';
-  const refTitle = doc.createElement('span');
-  refTitle.className = 'material-ref-title';
-  refTitle.textContent = 'Material Reference';
-  const refStatus = doc.createElement('span');
-  refStatus.className = 'material-ref-status';
-  refStatus.id = 'material-ref-status';
-  refStatus.textContent = 'None';
-  refHeader.appendChild(refTitle);
-  refHeader.appendChild(refStatus);
-
-  const refUnsupportedBadge = doc.createElement('div');
-  refUnsupportedBadge.className = 'material-ref-warning is-hidden';
-  refUnsupportedBadge.id = 'material-ref-unsupported-badge';
-  refUnsupportedBadge.setAttribute('role', 'status');
-  refUnsupportedBadge.setAttribute('aria-live', 'polite');
-  refUnsupportedBadge.textContent =
-    'Per-material reference unsupported by this server (not applied globally).';
-
-  const refFileInput = doc.createElement('input');
-  refFileInput.type = 'file';
-  refFileInput.id = 'input-material-ref-file';
-  refFileInput.className = 'is-hidden';
-  refFileInput.setAttribute('accept', 'image/png,image/jpeg,image/webp');
-
-  const refBody = doc.createElement('div');
-  refBody.className = 'material-ref-body';
-
-  const refThumbWrap = doc.createElement('div');
-  refThumbWrap.className = 'material-ref-thumb-wrap is-hidden';
-  refThumbWrap.id = 'material-ref-thumb-wrap';
-  const refThumbImg = doc.createElement('img');
-  refThumbImg.id = 'material-ref-thumb';
-  refThumbImg.className = 'material-ref-thumb';
-  refThumbImg.setAttribute('alt', 'Material reference preview');
-  refThumbWrap.appendChild(refThumbImg);
-
-  const refActions = doc.createElement('div');
-  refActions.className = 'material-ref-actions';
-  const refUploadBtn = doc.createElement('button');
-  refUploadBtn.type = 'button';
-  refUploadBtn.id = 'btn-material-ref-upload';
-  refUploadBtn.className = 'btn btn-xs';
-  refUploadBtn.textContent = 'Upload Image';
-  setTooltipAttrs(refUploadBtn, {
-    title: 'Material Reference Image',
-    desc: 'Assign or replace a texture/pattern reference image for this material only',
-    placement: 'left',
-  });
-  const refClearBtn = doc.createElement('button');
-  refClearBtn.type = 'button';
-  refClearBtn.id = 'btn-material-ref-clear';
-  refClearBtn.className = 'btn btn-xs btn-subtle';
-  refClearBtn.textContent = 'Clear';
-  refClearBtn.disabled = true;
-  refActions.appendChild(refUploadBtn);
-  refActions.appendChild(refClearBtn);
-
-  refBody.appendChild(refThumbWrap);
-  refBody.appendChild(refActions);
-
-  const refControls = doc.createElement('div');
-  refControls.className = 'material-ref-controls is-hidden';
-  refControls.id = 'material-ref-controls';
-
-  const refStrengthRow = doc.createElement('div');
-  refStrengthRow.className = 'material-ref-strength-row';
-  const refStrengthLabel = doc.createElement('label');
-  refStrengthLabel.htmlFor = 'input-material-ref-weight';
-  refStrengthLabel.textContent = 'Strength';
-  const refWeightSlider = doc.createElement('input');
-  refWeightSlider.type = 'range';
-  refWeightSlider.id = 'input-material-ref-weight';
-  refWeightSlider.min = '0';
-  refWeightSlider.max = '1';
-  refWeightSlider.step = '0.01';
-  refWeightSlider.value = DEFAULT_MATERIAL_REFERENCE_WEIGHT.toFixed(2);
-  refWeightSlider.disabled = true;
-  refWeightSlider.setAttribute('aria-label', 'Material reference strength');
-  const refWeightValue = doc.createElement('span');
-  refWeightValue.id = 'material-ref-weight-value';
-  refWeightValue.className = 'material-ref-weight-value';
-  refWeightValue.textContent = DEFAULT_MATERIAL_REFERENCE_WEIGHT.toFixed(2);
-  refStrengthRow.appendChild(refStrengthLabel);
-  refStrengthRow.appendChild(refWeightSlider);
-  refStrengthRow.appendChild(refWeightValue);
-
-  const refModeRow = doc.createElement('div');
-  refModeRow.className = 'material-ref-mode-row';
-  const refModeLabel = doc.createElement('label');
-  refModeLabel.htmlFor = 'input-material-ref-mode';
-  refModeLabel.textContent = 'Mode';
-  const refModeSelect = doc.createElement('select');
-  refModeSelect.id = 'input-material-ref-mode';
-  refModeSelect.className = 'material-ref-mode-select';
-  refModeSelect.disabled = true;
-  refModeSelect.setAttribute('aria-label', 'Material reference mode');
-  for (const modeOpt of VALID_MATERIAL_REFERENCE_MODES) {
-    const opt = doc.createElement('option');
-    opt.value = modeOpt;
-    opt.textContent = modeOpt.charAt(0).toUpperCase() + modeOpt.slice(1);
-    refModeSelect.appendChild(opt);
-  }
-  refModeSelect.value = DEFAULT_MATERIAL_REFERENCE_MODE;
-  refModeRow.appendChild(refModeLabel);
-  refModeRow.appendChild(refModeSelect);
-
-  refControls.appendChild(refStrengthRow);
-  refControls.appendChild(refModeRow);
-
-  refBlock.appendChild(refHeader);
-  refBlock.appendChild(refUnsupportedBadge);
-  refBlock.appendChild(refFileInput);
-  refBlock.appendChild(refBody);
-  refBlock.appendChild(refControls);
-
   editor.appendChild(nameField);
   editor.appendChild(promptField);
   editor.appendChild(pickerBlock);
   editor.appendChild(opacityBlock);
-  editor.appendChild(refBlock);
 
   section.appendChild(header);
   section.appendChild(listEl);
@@ -589,9 +317,9 @@ export function createPalettePanel(
   let currentHsv = { h: 28, s: 0.69, v: 0.55 };
   let lastMaterialId = null;
   let lastColorHex = null;
-  let lastRenderedMatRefSrc = '';
   let svDraggingPointerId = null;
-  let destroyed = false;
+  let pendingAddFromPicker = null;
+  let openingPickerFromAdd = false;
 
   const svCtx = svCanvas.getContext('2d');
 
@@ -656,6 +384,7 @@ export function createPalettePanel(
 
   svCanvas.addEventListener('pointerdown', (e) => {
     e.preventDefault();
+    pendingAddFromPicker = null;
     svDraggingPointerId = e.pointerId;
     if (typeof svCanvas.setPointerCapture === 'function') {
       try {
@@ -688,19 +417,103 @@ export function createPalettePanel(
   svCanvas.addEventListener('pointercancel', endSvDrag);
 
   hueSlider.addEventListener('input', () => {
+    pendingAddFromPicker = null;
     currentHsv = { ...currentHsv, h: clamp(Number(hueSlider.value) || 0, 0, 359) };
     drawSvCanvas();
     applyHsvToActiveMaterial();
   });
 
+  function openColorPicker(inputEl) {
+    openingPickerFromAdd = true;
+    try {
+      if (typeof inputEl.showPicker === 'function') {
+        try {
+          inputEl.showPicker();
+          return;
+        } catch {
+          // Fall back to click() when showPicker is unsupported or blocked.
+        }
+      }
+      inputEl.click();
+    } finally {
+      openingPickerFromAdd = false;
+    }
+  }
+
+  function handleAddSwatchAction() {
+    const active = paletteStore.getActiveMaterial();
+    if (!active) return;
+    if (!active.paletteColors.includes(active.color)) {
+      pendingAddFromPicker = null;
+      engine.addMaterialPaletteColor(active.id, active.color);
+      return;
+    }
+    pendingAddFromPicker = {
+      materialId: active.id,
+      previousColor: active.color,
+    };
+    if (colorChip.value.toUpperCase() !== active.color) {
+      colorChip.value = active.color;
+    }
+    openColorPicker(colorChip);
+  }
+
+  const cancelPendingPickerIfDirect = () => {
+    if (!openingPickerFromAdd) {
+      pendingAddFromPicker = null;
+    }
+  };
+  colorChip.addEventListener('pointerdown', cancelPendingPickerIfDirect);
+  colorChip.addEventListener('mousedown', cancelPendingPickerIfDirect);
+  colorChip.addEventListener('keydown', cancelPendingPickerIfDirect);
+  colorChip.addEventListener('click', cancelPendingPickerIfDirect);
+
   colorChip.addEventListener('input', () => {
     const active = paletteStore.getActiveMaterial();
-    if (active) engine.updateMaterial(active.id, { color: colorChip.value });
+    if (!active) return;
+    if (pendingAddFromPicker && pendingAddFromPicker.materialId === active.id) {
+      // Mid-adjustment inside picker opened via '+': never add swatches or clobber selection until confirmed.
+      return;
+    }
+    pendingAddFromPicker = null;
+    engine.updateMaterial(active.id, { color: colorChip.value });
   });
 
-  addSwatchBtn.addEventListener('click', () => {
+  colorChip.addEventListener('change', () => {
     const active = paletteStore.getActiveMaterial();
-    if (active) engine.addMaterialPaletteColor(active.id, active.color);
+    const pending = pendingAddFromPicker;
+    pendingAddFromPicker = null;
+    if (!active) return;
+    if (pending && pending.materialId === active.id) {
+      engine.addMaterialPaletteColor(active.id, colorChip.value);
+      return;
+    }
+    engine.updateMaterial(active.id, { color: colorChip.value });
+  });
+
+  colorChip.addEventListener('cancel', () => {
+    pendingAddFromPicker = null;
+    const active = paletteStore.getActiveMaterial();
+    if (active && colorChip.value.toUpperCase() !== active.color) {
+      colorChip.value = active.color;
+    }
+  });
+
+  addSwatchBtn.addEventListener('click', handleAddSwatchAction);
+  addSwatchBtn.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ' || e.code === 'Space') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!e.repeat) {
+        handleAddSwatchAction();
+      }
+    }
+  });
+  addSwatchBtn.addEventListener('keyup', (e) => {
+    if (e.key === ' ' || e.code === 'Space') {
+      e.preventDefault();
+      e.stopPropagation();
+    }
   });
 
   // Material text input wiring (Japanese IME composition-safe + change fallback)
@@ -763,177 +576,6 @@ export function createPalettePanel(
     engine.setShowSemanticOverlay(overlayCb.checked);
   });
 
-  // Per-Material Reference Image handlers (strictly scoped by active material.id)
-  function applyMaterialReferenceBase64(targetMaterialId, rawB64) {
-    if (destroyed) return { ok: false, reason: 'destroyed' };
-    const existing = paletteStore.getMaterialReference(targetMaterialId);
-    const mode = existing ? existing.mode : DEFAULT_MATERIAL_REFERENCE_MODE;
-    const weight = existing ? existing.weight : DEFAULT_MATERIAL_REFERENCE_WEIGHT;
-    const res = paletteStore.setMaterialReference(targetMaterialId, {
-      image_png_base64: rawB64,
-      mode,
-      weight,
-    });
-    if (!res.ok) {
-      showFeedback('Could not attach reference image. Use a valid PNG, JPEG, or WebP file.', true);
-    } else {
-      showFeedback('');
-    }
-    return res;
-  }
-
-  function decodeDataUrlToRgbaPngBase64(dataUrl) {
-    return new Promise((resolve, reject) => {
-      if (typeof dataUrl !== 'string' || !dataUrl) {
-        reject(new Error('Empty image data URL.'));
-        return;
-      }
-      if (dataUrl.startsWith('data:image/png;base64,')) {
-        const directB64 = stripPngDataUrlPrefix(dataUrl);
-        const check = inspectMaterialReferencePngBase64(directB64, {
-          minSize: 1,
-          maxSize: MATERIAL_REF_MAX_SIDE,
-          requireRgba8Bit: true,
-        });
-        if (check.ok) {
-          resolve(directB64);
-          return;
-        }
-      }
-      if (typeof Image === 'undefined') {
-        reject(new Error('Image decoding is unavailable in this environment.'));
-        return;
-      }
-      const img = new Image();
-      img.onload = () => {
-        try {
-          const nw = Math.max(1, Number(img.naturalWidth || img.width || 1));
-          const nh = Math.max(1, Number(img.naturalHeight || img.height || 1));
-          const scale = Math.min(1, MATERIAL_REF_MAX_SIDE / Math.max(nw, nh));
-          const w = Math.max(1, Math.round(nw * scale));
-          const h = Math.max(1, Math.round(nh * scale));
-          const cv = doc.createElement('canvas');
-          cv.width = w;
-          cv.height = h;
-          const ctx = cv.getContext('2d');
-          ctx.clearRect(0, 0, w, h);
-          ctx.drawImage(img, 0, 0, w, h);
-          const pngB64 = stripPngDataUrlPrefix(cv.toDataURL('image/png'));
-          resolve(pngB64);
-        } catch (err) {
-          reject(err);
-        }
-      };
-      img.onerror = () => reject(new Error('Failed to decode selected image.'));
-      img.src = dataUrl;
-    });
-  }
-
-  async function loadMaterialReferenceFile(file, targetMaterialId) {
-    if (!file || !targetMaterialId) return;
-    if (!isSupportedMaterialRefFile(file)) {
-      showFeedback('Unsupported file type. Choose a PNG, JPEG, or WebP image.', true);
-      return;
-    }
-
-    const type = String(file.type || '').toLowerCase();
-    const isPng = type === 'image/png' || /\.png$/i.test(String(file.name || ''));
-
-    // Fast path: direct 8-bit RGBA PNG bytes avoid unnecessary re-encoding and work headless.
-    if (isPng && typeof file.arrayBuffer === 'function') {
-      try {
-        const buf = await file.arrayBuffer();
-        const rawB64 = bytesToBase64(new Uint8Array(buf));
-        const check = inspectMaterialReferencePngBase64(rawB64, {
-          minSize: 1,
-          maxSize: MATERIAL_REF_MAX_SIDE,
-          requireRgba8Bit: true,
-        });
-        if (check.ok) {
-          applyMaterialReferenceBase64(targetMaterialId, rawB64);
-          return;
-        }
-      } catch {
-        // Fall through to FileReader + canvas conversion below.
-      }
-    }
-
-    if (typeof FileReader !== 'undefined') {
-      const reader = new FileReader();
-      reader.onload = async () => {
-        const dataUrl = typeof reader.result === 'string' ? reader.result : '';
-        try {
-          const pngB64 = await decodeDataUrlToRgbaPngBase64(dataUrl);
-          applyMaterialReferenceBase64(targetMaterialId, pngB64);
-        } catch {
-          showFeedback('Could not load reference image. Choose a PNG, JPEG, or WebP file.', true);
-        }
-      };
-      reader.onerror = () => {
-        showFeedback('Could not read reference image file.', true);
-      };
-      reader.readAsDataURL(file);
-      return;
-    }
-
-    showFeedback('File reading is not available in this environment.', true);
-  }
-
-  refUploadBtn.addEventListener('click', () => {
-    refFileInput.click();
-  });
-
-  refFileInput.addEventListener('change', () => {
-    const active = paletteStore.getActiveMaterial();
-    const file = refFileInput.files && refFileInput.files[0];
-    if (active && file) {
-      void loadMaterialReferenceFile(file, active.id);
-    }
-    refFileInput.value = '';
-  });
-
-  refClearBtn.addEventListener('click', () => {
-    const active = paletteStore.getActiveMaterial();
-    if (!active) return;
-    paletteStore.clearMaterialReference(active.id);
-  });
-
-  const commitRefWeight = () => {
-    const active = paletteStore.getActiveMaterial();
-    if (!active) return;
-    const val = clamp(Number(refWeightSlider.value), 0, 1);
-    if (Number.isFinite(val)) {
-      paletteStore.setMaterialReferenceWeight(active.id, Math.round(val * 100) / 100);
-    }
-  };
-  refWeightSlider.addEventListener('input', commitRefWeight);
-  refWeightSlider.addEventListener('change', commitRefWeight);
-
-  refModeSelect.addEventListener('change', () => {
-    const active = paletteStore.getActiveMaterial();
-    if (!active) return;
-    paletteStore.setMaterialReferenceMode(active.id, refModeSelect.value);
-  });
-
-  function resolveServerPerMaterialSupport() {
-    if (connectionManager) {
-      const connected =
-        typeof connectionManager.isConnected === 'function'
-          ? connectionManager.isConnected()
-          : Boolean(connectionManager.capabilities);
-      if (connected && connectionManager.capabilities) {
-        return typeof connectionManager.supportsPerMaterialReference === 'function'
-          ? connectionManager.supportsPerMaterialReference()
-          : false;
-      }
-      return null;
-    }
-    if (typeof paletteStore.getServerPerMaterialReferenceSupport === 'function') {
-      return paletteStore.getServerPerMaterialReferenceSupport();
-    }
-    return null;
-  }
-
   let feedbackTimer = null;
   function showFeedback(msg, isError = false) {
     feedbackEl.textContent = msg;
@@ -989,12 +631,7 @@ export function createPalettePanel(
       mName.textContent = mat.name;
       const mMeta = doc.createElement('span');
       mMeta.className = 'material-meta';
-      const hasMatRef =
-        typeof paletteStore.getMaterialReference === 'function' &&
-        Boolean(paletteStore.getMaterialReference(mat.id));
-      mMeta.textContent = hasMatRef
-        ? `${mat.id} · ${mat.color} · ${Math.round(mat.opacity * 100)}% · Ref`
-        : `${mat.id} · ${mat.color} · ${Math.round(mat.opacity * 100)}%`;
+      mMeta.textContent = `${mat.id} · ${mat.color} · ${Math.round(mat.opacity * 100)}%`;
       info.appendChild(mName);
       info.appendChild(mMeta);
 
@@ -1026,6 +663,9 @@ export function createPalettePanel(
     if (!active) return;
 
     const materialSwitched = active.id !== lastMaterialId;
+    if (materialSwitched || forceSync) {
+      pendingAddFromPicker = null;
+    }
     if ((materialSwitched || forceSync || doc.activeElement !== nameInput) && nameInput.value !== active.name) {
       nameInput.value = active.name;
     }
@@ -1046,16 +686,19 @@ export function createPalettePanel(
     }
 
     hueSlider.value = String(Math.round(currentHsv.h) % 360);
-    if (colorChip.value.toUpperCase() !== active.color) colorChip.value = active.color;
+    if (!pendingAddFromPicker && colorChip.value.toUpperCase() !== active.color) {
+      colorChip.value = active.color;
+    }
     hsvReadout.textContent = active.color;
-    addSwatchBtn.disabled = active.paletteColors.includes(active.color);
+    addSwatchBtn.disabled = false;
     drawSvCanvas();
 
     const opPct = Math.round(active.opacity * 100);
     opacitySlider.value = String(opPct);
     opacityNum.value = String(opPct);
 
-    // Multi-color swatches for the active object
+    // Multi-color swatches for the active object + single trailing '+' add button
+    const hadAddFocus = doc.activeElement === addSwatchBtn;
     matSwatches.innerHTML = '';
     for (const hex of active.paletteColors) {
       const btn = doc.createElement('button');
@@ -1070,57 +713,19 @@ export function createPalettePanel(
         placement: 'top',
       });
       btn.addEventListener('click', () => {
+        pendingAddFromPicker = null;
         engine.selectMaterialPaletteColor(active.id, hex);
       });
       btn.addEventListener('contextmenu', (e) => {
         e.preventDefault();
+        pendingAddFromPicker = null;
         engine.removeMaterialPaletteColor(active.id, hex);
       });
       matSwatches.appendChild(btn);
     }
-
-    // Per-Material Reference Image UI synced strictly to active.id
-    const matRef =
-      typeof paletteStore.getMaterialReference === 'function'
-        ? paletteStore.getMaterialReference(active.id)
-        : null;
-    const serverSupport = resolveServerPerMaterialSupport();
-    refUnsupportedBadge.classList.toggle('is-hidden', serverSupport !== false);
-
-    if (matRef && matRef.image_png_base64) {
-      const nextSrc = `data:image/png;base64,${matRef.image_png_base64}`;
-      if (lastRenderedMatRefSrc !== nextSrc) {
-        lastRenderedMatRefSrc = nextSrc;
-        refThumbImg.setAttribute('src', nextSrc);
-        refThumbImg.src = nextSrc;
-      }
-      refThumbWrap.classList.remove('is-hidden');
-      refControls.classList.remove('is-hidden');
-      refUploadBtn.textContent = 'Replace Image';
-      refClearBtn.disabled = false;
-      refWeightSlider.disabled = false;
-      const formattedWeight = matRef.weight.toFixed(2);
-      refWeightSlider.value = formattedWeight;
-      refWeightValue.textContent = formattedWeight;
-      refModeSelect.disabled = false;
-      refModeSelect.value = matRef.mode;
-      refStatus.textContent = `${matRef.mode} · ${formattedWeight}`;
-    } else {
-      if (lastRenderedMatRefSrc !== '') {
-        lastRenderedMatRefSrc = '';
-        refThumbImg.removeAttribute('src');
-      }
-      refThumbWrap.classList.add('is-hidden');
-      refControls.classList.add('is-hidden');
-      refUploadBtn.textContent = 'Upload Image';
-      refClearBtn.disabled = true;
-      refWeightSlider.disabled = true;
-      const defaultWeight = DEFAULT_MATERIAL_REFERENCE_WEIGHT.toFixed(2);
-      refWeightSlider.value = defaultWeight;
-      refWeightValue.textContent = defaultWeight;
-      refModeSelect.disabled = true;
-      refModeSelect.value = DEFAULT_MATERIAL_REFERENCE_MODE;
-      refStatus.textContent = 'None';
+    matSwatches.appendChild(addSwatchBtn);
+    if (hadAddFocus && !pendingAddFromPicker && typeof addSwatchBtn.focus === 'function') {
+      addSwatchBtn.focus();
     }
   }
 
@@ -1128,10 +733,6 @@ export function createPalettePanel(
   const unsubEngine = engine.on('state', () => {
     overlayCb.checked = engine.showSemanticOverlay;
   });
-  const unsubConn =
-    connectionManager && typeof connectionManager.on === 'function'
-      ? connectionManager.on('state', () => render())
-      : null;
   render();
 
   return {
@@ -1141,11 +742,10 @@ export function createPalettePanel(
       colorInfoRow.scrollIntoView?.({ block: 'center' });
     },
     destroy() {
-      destroyed = true;
+      pendingAddFromPicker = null;
       if (feedbackTimer) clearTimeout(feedbackTimer);
       unsubPalette();
       unsubEngine();
-      if (unsubConn) unsubConn();
       if (globalPanel) globalPanel.destroy();
     },
   };

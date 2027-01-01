@@ -17,6 +17,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createAssetInkApp } from '../../web/src/app.js';
+import { serializeProjectToJson } from '../../web/src/storage/projectFormat.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -659,25 +660,62 @@ test('The canvas has no bottom readouts and the toolbar still reflects brush set
   });
 });
 
-test('Object Palette owns brush and fill colors and adds swatches without replacing saved colors', async () => {
+test('Object Palette owns brush and fill colors and uses a trailing + swatch button (#154)', async () => {
+  const css = readText(STYLES_CSS_PATH);
+  assert.match(css, /\.material-swatches\s*\{[^}]*display:\s*flex;[^}]*flex-wrap:\s*wrap;[^}]*gap:\s*7px;/);
+  assert.match(css, /\.material-swatch-btn\s*\{[^}]*width:\s*26px;[^}]*height:\s*26px;[^}]*border-radius:\s*5px;/);
+  assert.match(
+    css,
+    /\.material-swatch-add-btn\s*\{[^}]*width:\s*26px;[^}]*height:\s*26px;[^}]*border-radius:\s*5px;[^}]*background:\s*var\(--bg-surface-2\);/
+  );
+  assert.doesNotMatch(css, /\.material-swatch-add-btn\.is-selected/);
+
   await withMockStudioApp({ width: 1069, height: 744 }, async ({ app, doc }) => {
     const byId = (id) => doc.getElementById(id);
     assert.equal(byId('input-color'), null);
     assert.equal(byId('color-swatches'), null);
     assert.ok(byId('input-size'));
     assert.ok(byId('input-fill-tolerance'));
+
     const picker = byId('input-material-color');
+    const infoRow = doc.querySelector('.hsv-info-row');
+    const matSwatches = byId('material-swatches');
     const add = byId('btn-add-material-color');
-    const swatches = () => byId('material-swatches').querySelectorAll('.material-swatch-btn');
+    const swatches = () => matSwatches.querySelectorAll('.material-swatch-btn');
     const colors = () => swatches().map((btn) => btn.style.backgroundColor);
+
+    // 1. Old '+ Add Color' button next to hex readout is gone; single trailing '+' button lives inside #material-swatches
+    assert.equal(infoRow.querySelector('#btn-add-material-color'), null);
+    assert.equal(matSwatches.querySelectorAll('#btn-add-material-color').length, 1);
+    assert.equal(matSwatches.querySelectorAll('.material-swatch-add-btn').length, 1);
+    assert.equal(matSwatches.children[matSwatches.children.length - 1], add);
+    assert.equal(add.textContent, '+');
+    assert.equal(add.classList.contains('material-swatch-btn'), false);
+    assert.equal(add.classList.contains('is-selected'), false);
+    assert.equal(add.getAttribute('aria-pressed'), null);
+    assert.equal(add.getAttribute('aria-label'), 'Add Color');
+    assert.equal(add.getAttribute('data-tooltip-title'), 'Add Color');
+    assert.equal(add.disabled, false, 'Trailing + button stays enabled even when current color is already registered');
+
+    // Tooltip shows 'Add Color' on hover
+    add._rect = { left: 900, top: 320, width: 26, height: 26, right: 926, bottom: 346 };
+    add.dispatchEvent({ type: 'pointerover', target: add, bubbles: true });
+    assert.equal(app.tooltip.isVisible(), true);
+    assert.equal(doc.getElementById('ui-tooltip-title').textContent, 'Add Color');
+    add.dispatchEvent({ type: 'pointerout', target: add, bubbles: true });
+
     const initial = colors();
     assert.equal(initial.length, 3);
-    assert.equal(add.disabled, true);
+    assert.equal(matSwatches.children.length, 4);
+    assert.equal(matSwatches.querySelectorAll('.is-selected').length, 1);
+    assert.equal(swatches()[0].classList.contains('is-selected'), true);
+
     byId('dock-tab-layers').click();
     byId('topbar-color-btn').click();
     assert.equal(doc.activeElement, picker);
     assert.equal(app.getStudioTab(), 'essentials');
 
+    // 2. Mid-adjustment on Hue slider does NOT add swatches; 1 click on '+' adds unregistered color & moves '+' to end
     app.engine.setTool('fill');
     app.engine.setBrushOpacity(0.45);
     const hue = byId('input-hue-slider');
@@ -688,33 +726,164 @@ test('Object Palette owns brush and fill colors and adds swatches without replac
     }
     const fourth = app.engine.brushColor;
     assert.equal(add.disabled, false);
-    add.click();
-    assert.deepEqual(colors(), [...initial, fourth]);
-    assert.equal(add.disabled, true);
-    add.click();
-    assert.deepEqual(colors(), [...initial, fourth]);
 
+    let pickerClickCount = 0;
+    const origPickerClick = picker.click.bind(picker);
+    picker.click = () => {
+      pickerClickCount += 1;
+      origPickerClick();
+    };
+
+    add.click();
+    assert.equal(pickerClickCount, 0, 'Unregistered color adds in 1 click without opening color picker');
+    assert.deepEqual(colors(), [...initial, fourth]);
+    assert.equal(matSwatches.children.length, 5);
+    assert.equal(matSwatches.children[matSwatches.children.length - 1], add);
+    assert.equal(swatches()[3].classList.contains('is-selected'), true);
+    assert.equal(swatches()[3].getAttribute('aria-pressed'), 'true');
+    assert.equal(add.classList.contains('is-selected'), false);
+    assert.equal(add.disabled, false);
+
+    // 3. Direct color chip input does NOT add swatches mid-adjustment; 1 click on '+' adds it without altering tool/opacity
     picker.value = '#128abc';
     picker.dispatchEvent({ type: 'input' });
     assert.equal(app.engine.brushColor, '#128ABC');
     assert.equal(app.engine.tool, 'fill');
     assert.equal(app.engine.brushOpacity, 0.45);
+    assert.deepEqual(colors(), [...initial, fourth]);
     add.click();
-    const expected = [...initial, fourth, '#128ABC'];
-    assert.deepEqual(colors(), expected);
-    swatches()[1].click();
-    assert.equal(app.engine.brushColor, initial[1]);
+    assert.equal(pickerClickCount, 0);
+    const afterFifth = [...initial, fourth, '#128ABC'];
+    assert.deepEqual(colors(), afterFifth);
+    assert.equal(matSwatches.children[matSwatches.children.length - 1], add);
+    assert.equal(app.engine.tool, 'fill');
     assert.equal(app.engine.brushOpacity, 0.45);
+
+    // 4. Current color IS ALREADY registered -> clicking '+' opens color picker
+    // 4a. Scrubbing input mid-adjustment & cancelling keeps previous selection without adding anything
+    assert.equal(app.engine.brushColor, '#128ABC');
+    add.click();
+    assert.equal(pickerClickCount, 1, 'Registered color opens color picker on + click');
+    for (const dragHex of ['#334455', '#667788', '#99aabb']) {
+      picker.value = dragHex;
+      picker.dispatchEvent({ type: 'input' });
+      assert.deepEqual(colors(), afterFifth, 'Must not add swatches while dragging picker');
+      assert.equal(app.engine.brushColor, '#128ABC', 'Previous selection preserved during uncommitted drag');
+    }
+    picker.dispatchEvent({ type: 'cancel' });
+    assert.deepEqual(colors(), afterFifth);
+    assert.equal(app.engine.brushColor, '#128ABC');
+    assert.equal(picker.value.toUpperCase(), '#128ABC');
+
+    // 4b. Clicking '+' again -> scrubbing -> confirming a NEW color adds it at end & selects it
+    add.click();
+    assert.equal(pickerClickCount, 2);
+    picker.value = '#445566';
+    picker.dispatchEvent({ type: 'input' });
+    assert.deepEqual(colors(), afterFifth);
+    picker.value = '#2a9d8f';
+    picker.dispatchEvent({ type: 'change' });
+    const afterSixth = [...afterFifth, '#2A9D8F'];
+    assert.deepEqual(colors(), afterSixth);
+    assert.equal(app.engine.brushColor, '#2A9D8F');
+    assert.equal(swatches()[5].classList.contains('is-selected'), true);
+    assert.equal(swatches()[5].getAttribute('aria-pressed'), 'true');
+    assert.equal(matSwatches.children[matSwatches.children.length - 1], add);
+    assert.equal(app.engine.tool, 'fill');
+    assert.equal(app.engine.brushOpacity, 0.45);
+
+    // 4c. Clicking '+' again -> confirming an ALREADY-REGISTERED color selects that swatch with zero duplicates
+    add.click();
+    assert.equal(pickerClickCount, 3);
+    picker.value = initial[1].toLowerCase();
+    picker.dispatchEvent({ type: 'change' });
+    assert.deepEqual(colors(), afterSixth, 'Confirming registered color must not create a duplicate');
+    assert.equal(app.engine.brushColor, initial[1]);
+    assert.equal(swatches()[1].classList.contains('is-selected'), true);
     assert.equal(swatches()[1].getAttribute('aria-pressed'), 'true');
     assert.equal(byId('topbar-color-swatch').style.backgroundColor, initial[1]);
 
-    app.engine.selectMaterial('mat_metal');
-    assert.equal(colors().length, 3);
-    app.engine.selectMaterial('mat_wood');
-    assert.deepEqual(colors(), expected);
+    // 5. Keyboard (Enter & Space) and Pen interaction + wrapped row at Sidecar width (1069x744 -> 6 items/row)
+    // 5a. Keyboard Enter adds an unregistered color on the wrapped 2nd row without losing focus
+    picker.click(); // direct picker click cancels any pending add
+    picker.value = '#e76f51';
+    picker.dispatchEvent({ type: 'input' });
+    add.focus();
+    add.dispatchEvent({ type: 'keydown', key: 'Enter', code: 'Enter', repeat: false });
+    const afterSeventh = [...afterSixth, '#E76F51'];
+    assert.deepEqual(colors(), afterSeventh);
+    assert.equal(app.engine.brushColor, '#E76F51');
+    assert.equal(doc.activeElement, add, 'Keyboard focus remains on + after Enter add');
+
+    // 5b. Keyboard Space on registered color opens picker WITHOUT triggering canvas Space-pan
+    const clicksBeforeSpace = pickerClickCount;
+    add.focus();
+    let spaceBubbledToBody = false;
+    const bodySpaceSpy = () => {
+      spaceBubbledToBody = true;
+    };
+    doc.body.addEventListener('keydown', bodySpaceSpy);
+    const spaceAllowed = add.dispatchEvent({ type: 'keydown', key: ' ', code: 'Space', repeat: false });
+    doc.body.removeEventListener('keydown', bodySpaceSpy);
+    assert.equal(spaceAllowed, false, 'Space keydown must call preventDefault()');
+    assert.equal(spaceBubbledToBody, false, 'Space on focused + stops propagation before window pan shortcut');
+    assert.equal(app.engine.getState().spacePan, false, 'Space on focused + must not activate canvas pan');
+    assert.equal(pickerClickCount, clicksBeforeSpace + 1);
+    picker.value = '#264653';
+    picker.dispatchEvent({ type: 'change' });
+    const afterEighth = [...afterSeventh, '#264653'];
+    assert.deepEqual(colors(), afterEighth);
+    assert.equal(app.engine.brushColor, '#264653');
+
+    // 5c. Apple Pencil / Pen tap on wrapped-row '+' adds color cleanly
+    picker.value = '#f4a261';
+    picker.dispatchEvent({ type: 'input' });
+    add.dispatchEvent({ type: 'pointerdown', pointerType: 'pen', pointerId: 7 });
+    add.dispatchEvent({ type: 'pointerup', pointerType: 'pen', pointerId: 7 });
+    add.click();
+    const expectedAll = [...afterEighth, '#F4A261'];
+    assert.deepEqual(colors(), expectedAll);
+    assert.equal(matSwatches.querySelectorAll('#btn-add-material-color').length, 1);
+    assert.equal(matSwatches.children[matSwatches.children.length - 1], add);
+    assert.equal(matSwatches.querySelectorAll('.is-selected').length, 1);
+    assert.equal(add.classList.contains('is-selected'), false);
+
+    // 6. Click-to-select, other-object isolation, right-click-to-delete, and save/reload preservation
+    swatches()[1].click();
     assert.equal(app.engine.brushColor, initial[1]);
+    assert.equal(app.engine.brushOpacity, 0.45);
+    assert.equal(app.engine.tool, 'fill');
+
+    app.engine.selectMaterial('mat_metal');
+    assert.equal(colors().length, 3, 'Other object swatches remain completely untouched');
+    assert.equal(matSwatches.children[matSwatches.children.length - 1], add);
+
+    app.engine.selectMaterial('mat_wood');
+    assert.deepEqual(colors(), expectedAll);
+    assert.equal(app.engine.brushColor, initial[1]);
+
+    // Right-click removes target swatch cleanly
     swatches()[3].dispatchEvent({ type: 'contextmenu' });
-    assert.deepEqual(colors(), [...initial, '#128ABC']);
+    const afterDelete = expectedAll.filter((c) => c !== fourth);
+    assert.deepEqual(colors(), afterDelete);
+
+    // Save -> wipe -> reload preserves exact swatch colors, order, active selection, and trailing '+'
+    const savedJson = serializeProjectToJson(app, { savedAt: '2027-01-01T00:00:00.000Z' });
+    const parsedSaved = JSON.parse(savedJson);
+    const savedWood = parsedSaved.palette.materials.find((m) => m.id === 'mat_wood');
+    assert.deepEqual(savedWood.palette_colors || savedWood.paletteColors, afterDelete);
+    assert.equal(savedWood.color, initial[1]);
+
+    app.paletteStore.updateMaterial('mat_wood', { paletteColors: ['#111111'], color: '#111111' });
+    assert.deepEqual(colors(), ['#111111']);
+
+    app.paletteStore.deserialize(parsedSaved.palette);
+    app.engine.selectMaterial(parsedSaved.palette.activeMaterialId, { switchToBrush: false });
+    assert.deepEqual(colors(), afterDelete);
+    assert.equal(app.engine.brushColor, initial[1]);
+    assert.equal(swatches()[1].classList.contains('is-selected'), true);
+    assert.equal(matSwatches.querySelectorAll('#btn-add-material-color').length, 1);
+    assert.equal(matSwatches.children[matSwatches.children.length - 1], byId('btn-add-material-color'));
   });
 });
 
