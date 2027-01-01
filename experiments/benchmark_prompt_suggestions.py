@@ -1266,14 +1266,14 @@ def run_prompt_suggestion_benchmark(
         input_png_path = out_dir / "input_sketch.png"
         write_png_file(input_png_path, config.size, config.size, sketch_rgba, color_type=6)
 
+        # Trial 0 is the dedicated cold warmup trial when warmup is enabled;
+        # --no-warmup skips trial 0 (cold.trial_count == 0) and records all
+        # 1..repeats trials under warm.
         trial_specs: list[tuple[int, bool]] = []
         if config.warmup:
             trial_specs.append((0, True))
-            for rep in range(1, config.repeats + 1):
-                trial_specs.append((rep, False))
-        else:
-            for rep in range(1, config.repeats + 1):
-                trial_specs.append((rep, False))
+        for rep in range(1, config.repeats + 1):
+            trial_specs.append((rep, False))
 
         representative_steps: list[dict[str, Any]] = []
         condition_preview_rgb: dict[str, bytes] = {}
@@ -1542,7 +1542,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-warmup",
         action="store_true",
-        help="Skip dedicated cold trial 0 (treats repeat 1 as cold)",
+        help=(
+            "Skip dedicated cold warmup trial 0 "
+            "(records all --repeats trials under warm with cold trial_count=0)"
+        ),
     )
     parser.add_argument(
         "--conditions",
