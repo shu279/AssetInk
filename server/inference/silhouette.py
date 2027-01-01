@@ -628,29 +628,29 @@ def _propagate_rgb_outward_fast(
                 cur_h = valid.copy()
                 take_l = (~valid[:, 1:]) & cur_h[:, :-1]
                 if bool(take_l.any()):
-                    r[:, 1:] = _NP.where(take_l, r[:, :-1], r[:, 1:])
-                    g[:, 1:] = _NP.where(take_l, g[:, :-1], g[:, 1:])
-                    b[:, 1:] = _NP.where(take_l, b[:, :-1], b[:, 1:])
+                    r[:, 1:][take_l] = r[:, :-1][take_l]
+                    g[:, 1:][take_l] = g[:, :-1][take_l]
+                    b[:, 1:][take_l] = b[:, :-1][take_l]
                     valid[:, 1:] |= take_l
                 take_r = (~valid[:, :-1]) & cur_h[:, 1:]
                 if bool(take_r.any()):
-                    r[:, :-1] = _NP.where(take_r, r[:, 1:], r[:, :-1])
-                    g[:, :-1] = _NP.where(take_r, g[:, 1:], g[:, :-1])
-                    b[:, :-1] = _NP.where(take_r, b[:, 1:], b[:, :-1])
+                    r[:, :-1][take_r] = r[:, 1:][take_r]
+                    g[:, :-1][take_r] = g[:, 1:][take_r]
+                    b[:, :-1][take_r] = b[:, 1:][take_r]
                     valid[:, :-1] |= take_r
             if height > 1:
                 cur_v = valid.copy()
                 take_u = (~valid[1:, :]) & cur_v[:-1, :]
                 if bool(take_u.any()):
-                    r[1:, :] = _NP.where(take_u, r[:-1, :], r[1:, :])
-                    g[1:, :] = _NP.where(take_u, g[:-1, :], g[1:, :])
-                    b[1:, :] = _NP.where(take_u, b[:-1, :], b[1:, :])
+                    r[1:, :][take_u] = r[:-1, :][take_u]
+                    g[1:, :][take_u] = g[:-1, :][take_u]
+                    b[1:, :][take_u] = b[:-1, :][take_u]
                     valid[1:, :] |= take_u
                 take_d = (~valid[:-1, :]) & cur_v[1:, :]
                 if bool(take_d.any()):
-                    r[:-1, :] = _NP.where(take_d, r[1:, :], r[:-1, :])
-                    g[:-1, :] = _NP.where(take_d, g[1:, :], g[:-1, :])
-                    b[:-1, :] = _NP.where(take_d, b[1:, :], b[:-1, :])
+                    r[:-1, :][take_d] = r[1:, :][take_d]
+                    g[:-1, :][take_d] = g[1:, :][take_d]
+                    b[:-1, :][take_d] = b[1:, :][take_d]
                     valid[:-1, :] |= take_d
             if int(_NP.count_nonzero(valid)) == prev_any:
                 break
@@ -1264,30 +1264,8 @@ def _compute_bg_candidate_01(
     er, eg, eb = bg_rgb
     chroma_bg = max(er, eg, eb) - min(er, eg, eb)
 
-    if _NP is not None:
-        arr = _NP.frombuffer(generated_rgb, dtype=_NP.uint8).reshape(n, 3).astype(_NP.float32)
-        r = arr[:, 0]
-        g = arr[:, 1]
-        b = arr[:, 2]
-        dr = r - float(er)
-        dg = g - float(eg)
-        db = b - float(eb)
-        r_bar = 0.5 * (r + float(er))
-        w_r = 2.0 + r_bar / 256.0
-        w_b = 2.0 + (255.0 - r_bar) / 256.0
-        rgb_d = _NP.sqrt((w_r * dr * dr + 4.0 * dg * dg + w_b * db * db) / 3.0)
-        c_max = _NP.maximum(_NP.maximum(r, g), b)
-        c_min = _NP.minimum(_NP.minimum(r, g), b)
-        chroma_bonus = _NP.maximum(0.0, (c_max - c_min) - float(chroma_bg)) * 0.35
-        dist = rgb_d + chroma_bonus
-        return _NP.where(dist <= bg_low, _NP.uint8(1), _NP.uint8(0)).tobytes()
-
-    # Pure-Python C-speed pre-filter:
-    # - Any pixel with |dr|, |dg|, |db| <= sure_ch AND chroma_bonus small is definite bg.
-    # - Any pixel with max(|dr|, |dg|, |db|) > near_ch is guaranteed NOT bg (since min channel weight >= 2/3 -> sqrt(2/3)*d > bg_low).
-    gen_r = generated_rgb[0::3]
-    gen_g = generated_rgb[1::3]
-    gen_b = generated_rgb[2::3]
+    if bg_low < 0.0:
+        return b"\x00" * n
 
     # Upper bound on single-channel delta that can ever have rgb_d <= bg_low:
     # sqrt(2/3) * d <= bg_low => d <= bg_low * 1.23
@@ -1295,6 +1273,54 @@ def _compute_bg_candidate_01(
     # Lower bound guaranteeing dist <= bg_low even with max chroma diff:
     # rgb_d <= sqrt(3)*d_max and chroma_px <= chroma_bg + 2*d_max => (1.732 + 0.7)*d_max <= bg_low
     sure_ch = max(0, int(math.floor(bg_low / 2.45)))
+
+    if _NP is not None:
+        arr = _NP.frombuffer(generated_rgb, dtype=_NP.uint8).reshape(n, 3)
+        r_u = arr[:, 0]
+        g_u = arr[:, 1]
+        b_u = arr[:, 2]
+        near = (
+            (r_u >= max(0, er - near_ch))
+            & (r_u <= min(255, er + near_ch))
+            & (g_u >= max(0, eg - near_ch))
+            & (g_u <= min(255, eg + near_ch))
+            & (b_u >= max(0, eb - near_ch))
+            & (b_u <= min(255, eb + near_ch))
+        )
+        sure = (
+            (r_u >= max(0, er - sure_ch))
+            & (r_u <= min(255, er + sure_ch))
+            & (g_u >= max(0, eg - sure_ch))
+            & (g_u <= min(255, eg + sure_ch))
+            & (b_u >= max(0, eb - sure_ch))
+            & (b_u <= min(255, eb + sure_ch))
+        )
+        out = sure.astype(_NP.uint8)
+        ambig_idx = _NP.flatnonzero(near & (~sure))
+        if ambig_idx.size > 0:
+            sub = arr[ambig_idx].astype(_NP.float64)
+            r = sub[:, 0]
+            g = sub[:, 1]
+            b = sub[:, 2]
+            dr = r - float(er)
+            dg = g - float(eg)
+            db = b - float(eb)
+            r_bar = 0.5 * (r + float(er))
+            w_r = 2.0 + r_bar / 256.0
+            w_b = 2.0 + (255.0 - r_bar) / 256.0
+            rgb_d = _NP.sqrt((w_r * dr * dr + 4.0 * dg * dg + w_b * db * db) / 3.0)
+            c_max = _NP.maximum(_NP.maximum(r, g), b)
+            c_min = _NP.minimum(_NP.minimum(r, g), b)
+            chroma_bonus = _NP.maximum(0.0, (c_max - c_min) - float(chroma_bg)) * 0.35
+            out[ambig_idx[(rgb_d + chroma_bonus) <= bg_low]] = _NP.uint8(1)
+        return out.tobytes()
+
+    # Pure-Python C-speed pre-filter:
+    # - Any pixel with |dr|, |dg|, |db| <= sure_ch AND chroma_bonus small is definite bg.
+    # - Any pixel with max(|dr|, |dg|, |db|) > near_ch is guaranteed NOT bg (since min channel weight >= 2/3 -> sqrt(2/3)*d > bg_low).
+    gen_r = generated_rgb[0::3]
+    gen_g = generated_rgb[1::3]
+    gen_b = generated_rgb[2::3]
 
     def _lut(center: int, thresh: int) -> bytes:
         return bytes(255 if abs(v - center) <= thresh else 0 for v in range(256))
@@ -1381,14 +1407,15 @@ def _detect_translucent_target_opacity(
                     break
                 nxt_known = cur_known.copy()
                 nxt_val = cur_val.copy()
-                for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                # Match stdlib neighbor tie-break priority: (x-1,y), (x+1,y), (x,y-1), (x,y+1)
+                for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0)):
                     src_y = slice(max(0, -dy), height - max(0, dy))
                     dst_y = slice(max(0, dy), height - max(0, -dy))
                     src_x = slice(max(0, -dx), width - max(0, dx))
                     dst_x = slice(max(0, dx), width - max(0, -dx))
                     take = rem[dst_y, dst_x] & cur_known[src_y, src_x] & (~nxt_known[dst_y, dst_x])
                     if bool(take.any()):
-                        nxt_val[dst_y, dst_x] = _NP.where(take, cur_val[src_y, src_x], nxt_val[dst_y, dst_x])
+                        nxt_val[dst_y, dst_x][take] = cur_val[src_y, src_x][take]
                         nxt_known[dst_y, dst_x] |= take
                 if not bool((nxt_known ^ cur_known).any()):
                     break
@@ -1633,15 +1660,11 @@ def extract_refined_foreground_alpha(
         core_r_arr = _NP.frombuffer(core_roi_ff, dtype=_NP.uint8)
         fg_raw_roi_01 = _NP.where((bg_r_arr == 0) & (env_r_arr > 0), _NP.uint8(1), _NP.uint8(0)).tobytes()
         seed_r_arr = ((bg_r_arr == 0) & (env_r_arr > 0) & (core_r_arr > 0)).reshape(rh_roi, rw_roi)
-        seed_ys, seed_xs = _NP.nonzero(seed_r_arr)
-        fg_seeds: list[tuple[int, int]] = []
-        if seed_ys.size > 0:
-            prev_y = -1
-            prev_x = -2
-            for sy, sx in zip(seed_ys.tolist(), seed_xs.tolist()):
-                if sy != prev_y or sx != prev_x + 1:
-                    fg_seeds.append((sy, sx))
-                prev_y, prev_x = sy, sx
+        run_starts = seed_r_arr.copy()
+        if rw_roi > 1:
+            run_starts[:, 1:] &= ~seed_r_arr[:, :-1]
+        seed_ys, seed_xs = _NP.nonzero(run_starts)
+        fg_seeds: list[tuple[int, int]] = list(zip(seed_ys.tolist(), seed_xs.tolist()))
     else:
         roi_all_m = int.from_bytes(b"\xff" * roi_n, "little")
         fg_raw_roi_i = (
