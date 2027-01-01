@@ -12,6 +12,7 @@ import unittest
 import urllib.error
 from unittest.mock import Mock, patch
 
+from server.gpu_server import build_arg_parser
 from server.studio.gce import Compute, MACHINE, NAME, PLANNER, StudioError, URL, ZONE, create_args
 from server.studio.session import Session
 from server.web_server import AssetInkWebHandler, AssetInkWebServer
@@ -157,6 +158,36 @@ class Safety(unittest.TestCase):
                 opener.open.return_value = _Response(payload)
                 with self.assertRaisesRegex(StudioError, "not an A100 inference server"):
                     cloud.ready()
+
+    def test_prepare_script_studio_defaults_parse_cleanly(self):
+        prepare_path = Path(__file__).resolve().parent.parent.parent / "server" / "studio" / "prepare.sh"
+        prepare_text = prepare_path.read_text(encoding="utf-8")
+        self.assertIn("--host 127.0.0.1 --port 8000", prepare_text)
+        self.assertIn("--backend diffusers", prepare_text)
+        self.assertIn("--dtype bf16", prepare_text)
+        self.assertIn("--presets-path experiments/presets/mvp_inference_presets.json", prepare_text)
+        self.assertIn("--preload-ip-adapter background", prepare_text)
+        self.assertIn("--preview-preset nonlcm_karras_fast", prepare_text)
+        self.assertIn("--enable-texture-prior", prepare_text)
+        self.assertIn('"$@"', prepare_text)
+
+        args = build_arg_parser().parse_args([
+            "--host", "127.0.0.1",
+            "--port", "8000",
+            "--backend", "diffusers",
+            "--dtype", "bf16",
+            "--presets-path", "experiments/presets/mvp_inference_presets.json",
+            "--preload-ip-adapter", "background",
+            "--preview-preset", "nonlcm_karras_fast",
+            "--enable-texture-prior",
+        ])
+        self.assertEqual(args.host, "127.0.0.1")
+        self.assertEqual(args.port, 8000)
+        self.assertEqual(args.backend, "diffusers")
+        self.assertEqual(args.dtype, "bf16")
+        self.assertEqual(args.preload_ip_adapter, "background")
+        self.assertEqual(args.preview_preset, "nonlcm_karras_fast")
+        self.assertTrue(args.enable_texture_prior)
 
 
 class Lifecycle(unittest.TestCase):
