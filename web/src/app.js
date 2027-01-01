@@ -99,9 +99,7 @@ export function createAssetInkApp(root = document, options = {}) {
   const btnTransformApply = root.getElementById('btn-transform-apply');
   const btnTransformCancel = root.getElementById('btn-transform-cancel');
 
-  const btnZoomOut = root.getElementById('btn-zoom-out');
   const btnZoomReset = root.getElementById('btn-zoom-reset');
-  const btnZoomIn = root.getElementById('btn-zoom-in');
   const btnZoomFit = root.getElementById('btn-zoom-fit');
   const btnToggleDiag = root.getElementById('btn-toggle-diagnostics');
 
@@ -344,9 +342,7 @@ export function createAssetInkApp(root = document, options = {}) {
     btnTransformCancel.addEventListener('click', () => engine.cancelTransform());
   }
 
-  btnZoomOut.addEventListener('click', () => engine.zoomOut());
   btnZoomReset.addEventListener('click', () => engine.resetZoom100());
-  btnZoomIn.addEventListener('click', () => engine.zoomIn());
   btnZoomFit.addEventListener('click', () => engine.fitToViewport());
 
   inputSize.addEventListener('input', () => engine.setBrushSize(Number(inputSize.value)));

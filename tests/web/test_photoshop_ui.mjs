@@ -587,8 +587,6 @@ test('All primary topbar, tool-rail, studio-dock, and extension icon buttons car
       'btn-size-inc',
       'btn-transform-cancel',
       'btn-transform-apply',
-      'btn-zoom-out',
-      'btn-zoom-in',
       'btn-zoom-fit',
       'btn-toggle-diagnostics',
       'btn-help',
@@ -644,6 +642,28 @@ test('All primary topbar, tool-rail, studio-dock, and extension icon buttons car
       assert.ok((el.getAttribute('data-tooltip-title') || '').trim().length > 0, `#${id} needs data-tooltip-title`);
       assert.ok((el.getAttribute('data-tooltip-desc') || '').trim().length > 0, `#${id} needs data-tooltip-desc`);
     }
+  });
+});
+
+test('The toolbar keeps the zoom percentage and Fit to Screen without magnifier buttons', async () => {
+  await withMockStudioApp({ width: 1069, height: 744 }, async ({ doc, win }) => {
+    assert.ok(!doc.getElementById('btn-zoom-out'));
+    assert.ok(!doc.getElementById('btn-zoom-in'));
+
+    const zoom = doc.getElementById('btn-zoom-reset');
+    zoom.click();
+    assert.equal(zoom.textContent, '100%');
+    win.dispatchKeyDown({ key: '+' });
+    assert.equal(zoom.textContent, '125%');
+    win.dispatchKeyDown({ key: '-' });
+    assert.equal(zoom.textContent, '100%');
+
+    doc.getElementById('btn-zoom-fit').click();
+    const fitted = zoom.textContent;
+    win.dispatchKeyDown({ key: '1' });
+    assert.equal(zoom.textContent, '100%');
+    win.dispatchKeyDown({ key: '0' });
+    assert.equal(zoom.textContent, fitted);
   });
 });
 
