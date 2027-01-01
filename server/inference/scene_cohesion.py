@@ -1833,6 +1833,13 @@ def apply_directional_lighting_sketch_hint(
 
         bw = float(bx1 - bx0)
         bh = float(by1 - by0)
+        aspect = bh / bw
+        # Smoothly activate cylindrical shading + soft ambient bounce for narrow/tall
+        # objects (e.g. slender glass bottles) so they avoid a harsh central cleft.
+        narrow_blend = min(1.0, max(0.0, (aspect - 1.25) / 0.75))
+        has_lateral = abs(lx) > 0.25
+        shadow_scale = 1.0 - 0.18 * narrow_blend
+        bounce_amp = 0.14 * narrow_blend if has_lateral else 0.0
 
         for y in range(by0, by1):
             row_off = y * width
@@ -1848,15 +1855,23 @@ def apply_directional_lighting_sketch_hint(
                     if direction == "back":
                         radial = math.hypot(nx, ny)
                         dir_proj = max(-1.0, min(1.0, (radial - 0.58) * 1.35 + ny * ly * 0.4))
+                        luma_proj = dir_proj
                     elif direction == "front":
                         radial = math.hypot(nx, ny)
                         dir_proj = max(-1.0, min(1.0, 0.55 - radial * 0.75))
+                        luma_proj = dir_proj
                     else:
-                        dir_proj = max(-1.0, min(1.0, nx * lx + ny * ly))
+                        raw_proj = max(-1.0, min(1.0, nx * lx + ny * ly))
+                        # Smooth cosine/soft-S lighting transition instead of a harsh linear ramp.
+                        dir_proj = 0.5 * raw_proj + 0.5 * math.sin(0.5 * math.pi * raw_proj)
+                        luma_proj = dir_proj * shadow_scale if dir_proj < 0.0 else dir_proj
+                        if bounce_amp > 0.0:
+                            luma_proj = min(1.0, luma_proj + bounce_amp * (1.0 - nx * nx))
                 else:
                     dir_proj = 0.0
+                    luma_proj = 0.0
 
-                luma_delta = luma_amp * dir_proj
+                luma_delta = luma_amp * luma_proj
                 # Stronger illuminant color on lit side, gentler tint in shadow; mean = 0.65
                 temp_weight = (0.35 + 0.60 * (0.5 + 0.5 * dir_proj)) if apply_dir else 0.65
                 dr = luma_delta + temp_r * temp_weight

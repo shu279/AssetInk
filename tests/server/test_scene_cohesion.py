@@ -944,6 +944,79 @@ class TestDirectionalLightingSketchHint(unittest.TestCase):
                 base_rgb, w, h, masks, bboxes, warm_only, strength=float("nan")
             )
 
+    def test_narrow_tall_bottle_horizontal_luminance_smoothness_and_no_central_cleft(
+        self,
+    ) -> None:
+        # Match Wave 4 tall narrow purple glass bottle aspect ratio (~74x255 -> 36x120)
+        w, h = 128, 160
+        bx0, by0, bx1, by1 = 46, 20, 82, 140  # 36x120 (aspect 3.33:1)
+        base_color = (126, 107, 196)
+        base_luma = 0.299 * base_color[0] + 0.587 * base_color[1] + 0.114 * base_color[2]
+
+        rgb = bytearray([240] * (w * h * 3))
+        mask = bytearray(w * h)
+        for y in range(by0, by1):
+            for x in range(bx0, bx1):
+                idx = y * w + x
+                mask[idx] = 255
+                off3 = idx * 3
+                rgb[off3 : off3 + 3] = bytes(base_color)
+
+        masks = {"bottle_tall": bytes(mask)}
+        bboxes = {"bottle_tall": (bx0, by0, bx1, by1)}
+        warm_left = parse_scene_lighting_profile(
+            "夕暮れの薬屋。左の窓から暖かい光が差し込む。手描き風のゲーム背景"
+        )
+        cool_right = parse_scene_lighting_profile("右から冷たい光が差し込む")
+
+        out_wl = apply_directional_lighting_sketch_hint(bytes(rgb), w, h, masks, bboxes, warm_left)
+        out_cr = apply_directional_lighting_sketch_hint(bytes(rgb), w, h, masks, bboxes, cool_right)
+
+        mid_y = (by0 + by1) // 2
+
+        def _scanline_luma(buf: bytes) -> list[float]:
+            vals: list[float] = []
+            for x in range(bx0, bx1):
+                off3 = (mid_y * w + x) * 3
+                r, g, b = buf[off3], buf[off3 + 1], buf[off3 + 2]
+                vals.append(0.299 * r + 0.587 * g + 0.114 * b)
+            return vals
+
+        wl_lumas = _scanline_luma(out_wl)
+        cr_lumas = _scanline_luma(out_cr)
+
+        # Monotonic cylindrical shading from lit edge to shadow edge (no central valley/cleft)
+        for i in range(len(wl_lumas) - 1):
+            self.assertGreaterEqual(wl_lumas[i], wl_lumas[i + 1] - 0.5)
+            self.assertLessEqual(cr_lumas[i], cr_lumas[i + 1] + 0.5)
+
+        # Smooth adjacent pixel steps (no abrupt midpoint drop)
+        max_step_wl = max(abs(wl_lumas[i + 1] - wl_lumas[i]) for i in range(len(wl_lumas) - 1))
+        max_step_cr = max(abs(cr_lumas[i + 1] - cr_lumas[i]) for i in range(len(cr_lumas) - 1))
+        self.assertLess(max_step_wl, 5.0)
+        self.assertLess(max_step_cr, 5.0)
+
+        # Center receives soft cylindrical ambient bounce (never drops into a dark trough)
+        mid_idx = len(wl_lumas) // 2
+        self.assertGreater(wl_lumas[mid_idx], base_luma * 0.95)
+        self.assertGreater(cr_lumas[mid_idx], base_luma * 0.95)
+        self.assertGreater(wl_lumas[mid_idx], wl_lumas[-1] + 15.0)
+        self.assertGreater(cr_lumas[mid_idx], cr_lumas[0] + 15.0)
+
+        # Strong directional polarity & warm-vs-cool chroma shift preserved
+        wl_stats = self._measure_region_rgb_stats(out_wl, w, masks["bottle_tall"], bboxes["bottle_tall"])
+        cr_stats = self._measure_region_rgb_stats(out_cr, w, masks["bottle_tall"], bboxes["bottle_tall"])
+        self.assertGreater(wl_stats["left_minus_right_luma"], 20.0)
+        self.assertLess(cr_stats["left_minus_right_luma"], -20.0)
+        self.assertGreater(wl_stats["mean_r_minus_b"] - cr_stats["mean_r_minus_b"], 20.0)
+
+        # Outside-mask / outside-lasso pixels remain 100% byte-identical
+        for idx in range(w * h):
+            if mask[idx] == 0:
+                off3 = idx * 3
+                self.assertEqual(out_wl[off3 : off3 + 3], rgb[off3 : off3 + 3])
+                self.assertEqual(out_cr[off3 : off3 + 3], rgb[off3 : off3 + 3])
+
 
 class TestRecommendedGlobalReferenceWeight(unittest.TestCase):
     """Tests for `recommended_global_reference_weight` InstantStyle weight capping helper."""
