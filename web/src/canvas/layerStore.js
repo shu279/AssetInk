@@ -218,11 +218,13 @@ export class LayerStore {
   }
 
   /**
-   * Add a new transparent layer (up to maxLayers = 10).
+   * Add a new layer, optionally initialized with placed pixels (up to maxLayers = 10).
    * Attempting to add beyond maxLayers returns { ok: false, reason: 'max_layers_reached' }
    * without touching any existing layer.
    */
-  addLayer({ name, insertAboveActive = true, index = null } = {}) {
+  addLayer({
+    name, insertAboveActive = true, index = null, initialPixels = null, autoPreviewEnabled = true,
+  } = {}) {
     if (this.layers.length >= this.maxLayers) {
       return {
         ok: false,
@@ -234,6 +236,12 @@ export class LayerStore {
 
     const prevActiveLayerId = this.activeLayerId;
     const layer = this._createLayerRecord(name);
+    // Populate the layer before notifying autosave, preview scheduling and history.
+    layer.autoPreviewEnabled = autoPreviewEnabled;
+    if (initialPixels) {
+      layer.drawingCtx.putImageData(initialPixels, 0, 0);
+      layer.editRevision = 1;
+    }
 
     let insertIndex;
     if (Number.isInteger(index)) {

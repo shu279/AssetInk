@@ -11,6 +11,7 @@ import { CanvasEngine, TOOLS } from './canvas/engine.js';
 import { createLayersPanel } from './canvas/layersPanel.js';
 import { createPalettePanel, createGlobalPromptPanel } from './canvas/palettePanel.js';
 import { clamp } from './canvas/coordinates.js';
+import { mountPlaceImage } from './ui/placeImage.js';
 import { mountFinalRender } from './editor/finalRenderPanel.js';
 import {
   initEditorConnection,
@@ -727,6 +728,7 @@ export function createAssetInkApp(root = document, options = {}) {
     },
     destroy() {
       appDestroyed = true;
+      unmountPlaceImage();
       unmountFinalRender();
       hideZoomIndicator();
       if (sidebarSyncRafId !== null && typeof cancelAnimationFrame === 'function') {
@@ -1182,6 +1184,7 @@ export function createAssetInkApp(root = document, options = {}) {
   app.exportActiveProjectBackup = exportActiveProjectBackup;
   app.stopSharedGpu = stopSharedGpu;
   const unmountFinalRender = mountFinalRender(app, root);
+  const unmountPlaceImage = mountPlaceImage(app, root);
 
   return app;
 }
