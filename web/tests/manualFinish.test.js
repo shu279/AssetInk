@@ -654,6 +654,39 @@ test('3. 投げ縄部分確定で範囲外画素・透明部分・別レイヤ�
   }
 });
 
+test('3b. 投げ縄の確定を取り消すと半透明の境界も元の合成画素に戻る', () => {
+  const size = 256;
+  const h = createManualFinishHarness({ width: size, height: size });
+  try {
+    const store = h.engine.layerStore;
+    const layer = store.getActiveLayer();
+    // Exercise rounding at every opacity, including pixels outside the selection.
+    const pixels = new ImageData(new Uint8ClampedArray(size * size * 4), size, size);
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        pixels.data.set([x, 184, 193, y], (y * size + x) * 4);
+      }
+    }
+    layer.drawingCtx.putImageData(pixels, 0, 0);
+    const before = store.getLayerCompositeImageData(layer.id);
+    const mask = document.createElement('canvas');
+    mask.width = mask.height = size;
+    mask.getContext('2d', { willReadFrequently: true }).fillRect(0, 0, size / 2, size);
+    const source = document.createElement('canvas');
+    source.width = source.height = size;
+    source.getContext('2d', { willReadFrequently: true }).fillRect(0, 0, size, size);
+    assert(h.engine.commitLayerGeneration(layer.id, source, { regionMaskCanvas: mask }).ok);
+    const after = store.getLayerCompositeImageData(layer.id);
+    assertEqual(getPixel(after, 0, 0)[3], 255, 'selected pixel committed');
+    h.engine.undo();
+    assertImageDataEqual(store.getLayerCompositeImageData(layer.id), before, 'semi-transparent undo');
+    h.engine.redo();
+    assertImageDataEqual(store.getLayerCompositeImageData(layer.id), after, 'semi-transparent redo');
+  } finally {
+    h.cleanup();
+  }
+});
+
 test('4. 確定の1回Undo/Redo、確定後の描き足し、および消しゴムによる線と確定部分の同時消去', async () => {
   const finishPng = makePngWithRectBase64(64, 64, { x: 10, y: 10, width: 44, height: 44 }, 'rgba(180, 140, 90, 1)');
   const mockFetch = async (url, init = {}) => {
