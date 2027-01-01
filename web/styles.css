@@ -118,25 +118,9 @@ body {
 }
 
 .brand-mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
-  background: #eff6ff;
-  border: 1px solid #bfdbfe;
-  color: #2563eb;
+  display: block;
   flex-shrink: 0;
-}
-
-.brand-name {
-  font-weight: 600;
-  font-size: 13.5px;
-  letter-spacing: -0.01em;
   margin-right: 4px;
-  white-space: nowrap;
-  color: var(--text);
 }
 
 .badge {
@@ -1500,11 +1484,6 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   .topbar .btn-divider {
     height: 16px;
     margin: 0 1px;
-  }
-
-  .brand-name {
-    font-size: 13px;
-    margin-right: 2px;
   }
 
   .badge {

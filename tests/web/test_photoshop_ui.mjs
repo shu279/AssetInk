@@ -1007,6 +1007,33 @@ test('White studio theme, Antigravity font stack (Google Sans Flex / Code), and 
   });
 });
 
+test('The studio and help page share the gear mark and load the app icons', () => {
+  const web = path.dirname(INDEX_HTML_PATH);
+  const studio = readText(INDEX_HTML_PATH);
+  const help = readText(path.join(web, 'help.html'));
+  const brand = buildMockDocumentFromHtml(studio).querySelector('.topbar-brand');
+  const logo = brand.querySelector('img');
+  assert.equal(logo.getAttribute('alt'), 'AssetInk');
+  assert.equal(brand.querySelector('.brand-name'), null);
+  assert.equal(logo.getAttribute('src'), './assets/assetink-gear.svg');
+  assert.ok(fs.existsSync(path.join(web, logo.getAttribute('src'))));
+  const helpLink = buildMockDocumentFromHtml(help).querySelector('.help-brand');
+  assert.equal(helpLink.querySelector('img').getAttribute('src'), logo.getAttribute('src'));
+
+  for (const html of [studio, help]) {
+    for (const rel of ['icon', 'apple-touch-icon', 'manifest']) {
+      const href = html.match(new RegExp('<link rel="' + rel + '"[^>]*href="([^"]+)"'))?.[1];
+      assert.ok(href && fs.existsSync(path.join(web, href)), 'Missing resource for ' + rel);
+    }
+  }
+  const manifest = JSON.parse(readText(path.join(web, 'manifest.webmanifest')));
+  assert.equal(manifest.name, 'AssetInk');
+  for (const icon of manifest.icons) {
+    const png = fs.readFileSync(path.join(web, icon.src));
+    assert.equal(icon.sizes, png.readUInt32BE(16) + 'x' + png.readUInt32BE(20));
+  }
+});
+
 test('Circular ? help button links to English white-theme web/help.html and panels omit verbose hint copy', async () => {
   const helpHtmlPath = path.join(REPO_ROOT, 'web', 'help.html');
   assert.equal(fs.existsSync(helpHtmlPath), true, 'web/help.html must exist');
