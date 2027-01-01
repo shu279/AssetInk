@@ -445,6 +445,61 @@ class TestStreamPreviewLive108(unittest.TestCase):
         out3 = _decode_response_rgba(b3)
         self.assertEqual(out3.get_pixel(0, 0)[3], 0)
 
+    def test_4_duplicate_revision_coalesced_and_final_commit_never_dropped(self) -> None:
+        """Duplicate mid-stroke revision coalesces, while final commit at same revision runs."""
+        buf = _make_canvas(64, 64)
+        _draw_rect(buf, 64, 18, 18, 46, 46, (180, 120, 70, 255))
+        img_b64 = _encode_canvas_b64(buf)
+
+        st1, b1 = _http_json(
+            self._base_url,
+            "POST",
+            "/generate",
+            _make_generate_payload(
+                request_id="coal-1",
+                image_b64=img_b64,
+                layer_id="layer_coal",
+                edit_revision=5,
+            ),
+        )
+        self.assertEqual(st1, 200)
+        self.assertFalse(b1["applied_settings"]["stream_skipped"])
+
+        st2, b2 = _http_json(
+            self._base_url,
+            "POST",
+            "/generate",
+            _make_generate_payload(
+                request_id="coal-2",
+                image_b64=img_b64,
+                layer_id="layer_coal",
+                edit_revision=5,
+            ),
+        )
+        self.assertEqual(st2, 200)
+        self.assertTrue(b2["applied_settings"]["stream_skipped"])
+
+        st_fin, b_fin = _http_json(
+            self._base_url,
+            "POST",
+            "/generate",
+            _make_generate_payload(
+                request_id="coal-final",
+                image_b64=img_b64,
+                layer_id="layer_coal",
+                edit_revision=5,
+                mode="finish",
+                phase="pen_up_final",
+                stream_mode=None,
+            ),
+        )
+        self.assertEqual(st_fin, 200)
+        self.assertFalse(b_fin["applied_settings"]["stream_preview_applied"])
+        self.assertFalse(b_fin["applied_settings"].get("stream_skipped", False))
+        out_fin = _decode_response_rgba(b_fin)
+        self.assertEqual(out_fin.get_pixel(0, 0)[3], 0)
+        self.assertEqual(out_fin.get_pixel(30, 30)[3], 255)
+
 
 if __name__ == "__main__":
     unittest.main()
