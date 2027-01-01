@@ -1284,9 +1284,13 @@ class TestIpAdapterResidentCacheAndPerf(unittest.TestCase):
     def test_06_preload_ip_adapter_cli_flag_and_startup_behavior(self) -> None:
         parser = build_arg_parser()
         default_args = parser.parse_args([])
-        self.assertFalse(default_args.preload_ip_adapter)
-        opted_in_args = parser.parse_args(["--preload-ip-adapter"])
-        self.assertTrue(opted_in_args.preload_ip_adapter)
+        self.assertEqual(default_args.preload_ip_adapter, "off")
+        bare_args = parser.parse_args(["--preload-ip-adapter"])
+        self.assertEqual(bare_args.preload_ip_adapter, "sync")
+        bg_args = parser.parse_args(["--preload-ip-adapter", "background"])
+        self.assertEqual(bg_args.preload_ip_adapter, "background")
+        off_args = parser.parse_args(["--preload-ip-adapter", "off"])
+        self.assertEqual(off_args.preload_ip_adapter, "off")
 
         # create_engine_from_config forwards preload_ip_adapter cleanly
         cfg_diff = InferenceEngineConfig(backend="diffusers", device="cuda")
