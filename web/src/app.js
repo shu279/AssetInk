@@ -30,6 +30,7 @@ const QUICK_SWATCHES = [
 const TOOL_LABELS = Object.freeze({
   [TOOLS.BRUSH]: 'Brush',
   [TOOLS.ERASER]: 'Eraser',
+  [TOOLS.FILL]: 'Fill',
   [TOOLS.PAN]: 'Pan',
 });
 
@@ -117,7 +118,7 @@ export function createAssetInkApp(root = document) {
   const studioHeaderTitleEl = root.getElementById('studio-panel-header-title');
   const btnStudioCollapse = root.getElementById('btn-studio-collapse');
   const dockLayersBadge = root.getElementById('dock-layers-badge');
-  let isLassoActive = false;
+  let activeSelectionMode = null;
 
   const toolButtons = Array.from(root.querySelectorAll('.tool-btn[data-tool]'));
 
@@ -132,6 +133,9 @@ export function createAssetInkApp(root = document) {
   const inputOpacity = root.getElementById('input-opacity');
   const inputOpacityNum = root.getElementById('input-opacity-num');
   const inputPressureSize = root.getElementById('input-pressure-size');
+  const inputFillTolerance = root.getElementById('input-fill-tolerance');
+  const inputFillToleranceNum = root.getElementById('input-fill-tolerance-num');
+  const inputFillContiguous = root.getElementById('input-fill-contiguous');
 
   // New canvas modal elements
   const newCanvasDialog = root.getElementById('new-canvas-dialog');
@@ -174,7 +178,7 @@ export function createAssetInkApp(root = document) {
     });
     btn.addEventListener('click', () => {
       engine.setBrushColor(hex);
-      if (engine.tool !== TOOLS.BRUSH) {
+      if (engine.tool !== TOOLS.BRUSH && engine.tool !== TOOLS.FILL) {
         engine.setTool(TOOLS.BRUSH);
       }
     });
@@ -224,11 +228,15 @@ export function createAssetInkApp(root = document) {
     btnZoomReset.textContent = `${Math.round(state.viewport.zoom * 100)}%`;
 
     for (const btn of toolButtons) {
-      btn.classList.toggle('is-active', btn.dataset.tool === state.tool);
+      btn.classList.toggle('is-active', !activeSelectionMode && btn.dataset.tool === state.tool);
     }
 
     const isPanCursor = state.tool === TOOLS.PAN || state.spacePan;
     displayCanvas.classList.toggle('cursor-pan', isPanCursor);
+    displayCanvas.classList.toggle(
+      'cursor-fill',
+      !isPanCursor && !activeSelectionMode && state.tool === TOOLS.FILL
+    );
 
     const upperColor = state.brushColor.toUpperCase();
     if (inputColor.value.toUpperCase() !== upperColor) {
@@ -252,17 +260,34 @@ export function createAssetInkApp(root = document) {
     inputOpacityNum.value = String(opacityPct);
     inputPressureSize.checked = state.pressureAffectsSize;
 
+    const fillTol = Math.round(state.fillTolerance);
+    if (inputFillTolerance) {
+      inputFillTolerance.value = String(fillTol);
+    }
+    if (inputFillToleranceNum) {
+      inputFillToleranceNum.value = String(fillTol);
+    }
+    if (inputFillContiguous) {
+      inputFillContiguous.checked = Boolean(state.fillContiguous);
+    }
+
     // Sync Photoshop top options bar, left rail swatch, & studio dock layer count
     if (topbarColorSwatch) {
-      topbarColorSwatch.classList.toggle('is-lasso', isLassoActive);
-      topbarColorSwatch.style.backgroundColor = isLassoActive
+      topbarColorSwatch.classList.toggle('is-lasso', activeSelectionMode === 'lasso');
+      topbarColorSwatch.classList.toggle('is-rect', activeSelectionMode === 'rect');
+      topbarColorSwatch.style.backgroundColor = activeSelectionMode
         ? 'transparent'
         : state.tool === TOOLS.ERASER
           ? '#dc2626'
           : state.brushColor;
     }
     if (topbarToolName) {
-      topbarToolName.textContent = isLassoActive ? 'Lasso' : TOOL_LABELS[state.tool] || 'Brush';
+      topbarToolName.textContent =
+        activeSelectionMode === 'rect'
+          ? 'Rect'
+          : activeSelectionMode === 'lasso'
+            ? 'Lasso'
+            : TOOL_LABELS[state.tool] || 'Brush';
     }
     if (dockLayersBadge) {
       dockLayersBadge.textContent = String(state.layerCount);
@@ -399,6 +424,22 @@ export function createAssetInkApp(root = document) {
   inputPressureSize.addEventListener('change', () =>
     engine.setPressureAffectsSize(inputPressureSize.checked)
   );
+
+  if (inputFillTolerance) {
+    inputFillTolerance.addEventListener('input', () =>
+      engine.setFillTolerance(Number(inputFillTolerance.value))
+    );
+  }
+  if (inputFillToleranceNum) {
+    inputFillToleranceNum.addEventListener('change', () =>
+      engine.setFillTolerance(Number(inputFillToleranceNum.value))
+    );
+  }
+  if (inputFillContiguous) {
+    inputFillContiguous.addEventListener('change', () =>
+      engine.setFillContiguous(inputFillContiguous.checked)
+    );
+  }
 
   // Diagnostics HUD controls
   function isDiagnosticsOpen() {
@@ -686,6 +727,22 @@ export function createAssetInkApp(root = document) {
       return;
     }
 
+    // Photoshop Foreground Fill: Alt+Backspace / Option+Delete fills active selection (or entire canvas)
+    if (e.altKey && !mod && (e.key === 'Backspace' || e.key === 'Delete')) {
+      e.preventDefault();
+      engine.fillSelectionWithColor();
+      return;
+    }
+
+    // Photoshop Delete Selection Pixels: Delete / Backspace erases pixels inside active selection
+    if (!mod && !e.altKey && (e.key === 'Backspace' || e.key === 'Delete')) {
+      if (app.lassoTool && app.lassoTool.hasSelection()) {
+        e.preventDefault();
+        engine.deleteSelectionPixels();
+      }
+      return;
+    }
+
     if (mod || e.altKey) return;
 
     switch (e.key.toLowerCase()) {
@@ -694,6 +751,9 @@ export function createAssetInkApp(root = document) {
         break;
       case 'e':
         engine.setTool(TOOLS.ERASER);
+        break;
+      case 'g':
+        engine.setTool(TOOLS.FILL);
         break;
       case 'h':
         engine.setTool(TOOLS.PAN);
@@ -744,6 +804,7 @@ export function createAssetInkApp(root = document) {
     layers: root.getElementById('layers-panel-slot'),
     palette: root.getElementById('palette-panel-slot'),
     generation: root.getElementById('generation-panel-slot'),
+    reference: root.getElementById('reference-panel-slot'),
     storage: root.getElementById('storage-panel-slot'),
   });
 
@@ -800,6 +861,7 @@ export function createAssetInkApp(root = document) {
         unsubLassoTool();
         unsubLassoTool = null;
       }
+      engine.setSelectionMaskProvider(null);
       if (app.storage) {
         app.storage.destroy();
       }
@@ -819,14 +881,22 @@ export function createAssetInkApp(root = document) {
   app.registerPanel('layers', layersPanel.element);
   app.registerPanel('palette', palettePanel.element);
   initEditorConnection(app, { root });
-  if (app.lassoTool && typeof app.lassoTool.subscribe === 'function') {
-    unsubLassoTool = app.lassoTool.subscribe((lassoState) => {
-      const nextActive = Boolean(lassoState && lassoState.active);
-      if (nextActive !== isLassoActive) {
-        isLassoActive = nextActive;
-        updateUI(engine.getState());
-      }
-    });
+  if (app.lassoTool) {
+    engine.setSelectionMaskProvider(() =>
+      app.lassoTool && typeof app.lassoTool.getRegionMaskCanvas === 'function'
+        ? app.lassoTool.getRegionMaskCanvas()
+        : null
+    );
+    if (typeof app.lassoTool.subscribe === 'function') {
+      unsubLassoTool = app.lassoTool.subscribe((lassoState) => {
+        const nextMode =
+          lassoState && lassoState.active ? lassoState.mode || 'lasso' : null;
+        if (nextMode !== activeSelectionMode) {
+          activeSelectionMode = nextMode;
+          updateUI(engine.getState());
+        }
+      });
+    }
   }
   initStorage(app, { root });
 

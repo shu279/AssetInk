@@ -33,6 +33,14 @@ import {
 } from './layerStore.js';
 import { PaletteStore } from './paletteStore.js';
 import { SemanticMaskBuffer } from './semanticMask.js';
+import {
+  DEFAULT_FILL_TOLERANCE,
+  clampFillTolerance,
+  parseHexColor,
+  computeFloodFillMask,
+  computeSelectionFillMask,
+  applyFillToLayerData,
+} from './fill.js';
 
 // Sidecar on Chrome can release capture 2–3 ms before pointerup, a few CSS pixels apart.
 const PEN_LIFT_WAIT_MS = 24;
@@ -41,6 +49,7 @@ const PEN_LIFT_RADIUS_PX = 8;
 export const TOOLS = Object.freeze({
   BRUSH: 'brush',
   ERASER: 'eraser',
+  FILL: 'fill',
   PAN: 'pan',
 });
 
@@ -135,9 +144,12 @@ export class CanvasEngine {
     this.brushSize = 12;
     this.brushOpacity = initMat ? initMat.opacity : 1.0;
     this.pressureAffectsSize = false;
+    this.fillTolerance = DEFAULT_FILL_TOLERANCE;
+    this.fillContiguous = true;
     this.showCursorPreview = true;
     this.showPreviews = true;
     this.showSemanticOverlay = false;
+    this._selectionMaskProvider = null;
 
     // Active interaction state
     this._pendingPenLift = null;
@@ -668,7 +680,7 @@ export class CanvasEngine {
     const res = this.paletteStore.setActiveMaterial(materialId);
     if (!res.ok) return res;
     this._syncBrushFromActiveMaterial();
-    if (switchToBrush && this.tool !== TOOLS.BRUSH) {
+    if (switchToBrush && this.tool !== TOOLS.BRUSH && this.tool !== TOOLS.FILL) {
       this.tool = TOOLS.BRUSH;
     }
     this._emit('state', this.getState());
@@ -821,6 +833,409 @@ export class CanvasEngine {
   setPressureAffectsSize(enabled) {
     this.pressureAffectsSize = Boolean(enabled);
     this._emit('state', this.getState());
+  }
+
+  setFillTolerance(tolerance) {
+    const next = clampFillTolerance(tolerance, this.fillTolerance);
+    if (this.fillTolerance === next) return this.fillTolerance;
+    this.fillTolerance = next;
+    this._emit('state', this.getState());
+    return this.fillTolerance;
+  }
+
+  setFillContiguous(contiguous) {
+    const next = Boolean(contiguous);
+    if (this.fillContiguous === next) return this.fillContiguous;
+    this.fillContiguous = next;
+    this._emit('state', this.getState());
+    return this.fillContiguous;
+  }
+
+  /**
+   * Register a provider returning the active canonical binary selection mask canvas
+   * (Rectangular Marquee or Freehand Lasso) or null when no selection is active.
+   */
+  setSelectionMaskProvider(providerFn) {
+    this._selectionMaskProvider = typeof providerFn === 'function' ? providerFn : null;
+  }
+
+  getSelectionMaskCanvas() {
+    if (!this._selectionMaskProvider) return null;
+    try {
+      return this._selectionMaskProvider() || null;
+    } catch {
+      return null;
+    }
+  }
+
+  _extractRegionMaskData(regionMaskCanvas) {
+    if (!regionMaskCanvas) return null;
+    const w = this.layerStore.width;
+    const h = this.layerStore.height;
+    if (regionMaskCanvas.width !== w || regionMaskCanvas.height !== h) {
+      throw new RangeError(
+        `Region mask dimensions (${regionMaskCanvas.width}x${regionMaskCanvas.height}) do not match canvas (${w}x${h}).`
+      );
+    }
+    const rctx = regionMaskCanvas.getContext('2d', { willReadFrequently: true });
+    return rctx.getImageData(0, 0, w, h).data;
+  }
+
+  _applyFillMaskResult(layer, fillRes, { color, opacity, labelPrefix = 'Fill', meta = {} }) {
+    if (!fillRes || !fillRes.mask || !fillRes.bounds || fillRes.filledCount <= 0) {
+      return {
+        ok: false,
+        reason: (fillRes && fillRes.reason) || 'empty',
+        filledCount: 0,
+        bounds: null,
+      };
+    }
+
+    const rect = fillRes.bounds;
+    const beforeDrawing = layer.drawingCtx.getImageData(rect.x, rect.y, rect.width, rect.height);
+    const workingData = new Uint8ClampedArray(beforeDrawing.data);
+    const committedRectData = fillRes.fringe
+      ? layer.committedCtx.getImageData(rect.x, rect.y, rect.width, rect.height).data
+      : null;
+    const beforeMask = layer.semanticMask.readRect(rect);
+
+    const activeMat = this.paletteStore.getActiveMaterial();
+    const colorRgb = parseHexColor(color);
+    const applyRes = applyFillToLayerData({
+      drawingData: workingData,
+      committedData: committedRectData,
+      mask: fillRes.mask,
+      fringe: fillRes.fringe,
+      bounds: rect,
+      width: this.layerStore.width,
+      colorRgb,
+      opacity,
+      semanticMask: layer.semanticMask,
+      maskIndex: activeMat ? activeMat.maskIndex : 0,
+    });
+
+    if (!applyRes.changed) {
+      return { ok: false, reason: 'no_change', filledCount: 0, bounds: { ...rect } };
+    }
+
+    const workingImg =
+      typeof ImageData !== 'undefined'
+        ? new ImageData(workingData, rect.width, rect.height)
+        : { data: workingData, width: rect.width, height: rect.height };
+    layer.drawingCtx.putImageData(workingImg, rect.x, rect.y);
+
+    const afterDrawing = layer.drawingCtx.getImageData(rect.x, rect.y, rect.width, rect.height);
+    const afterMask = layer.semanticMask.readRect(rect);
+    const editRevision = this.layerStore.incrementEditRevision(layer.id);
+
+    this.history.push(
+      createPixelPatchCommand({
+        type: 'fill',
+        label: activeMat ? `${labelPrefix} (${activeMat.name})` : labelPrefix,
+        layerId: layer.id,
+        rect,
+        beforeData: beforeDrawing,
+        afterData: afterDrawing,
+        applyPatch: (targetLayerId, imgData, patchRect) => {
+          if (!this.layerStore.getLayer(targetLayerId)) return;
+          this.layerStore.putLayerDrawingImageData(targetLayerId, imgData, patchRect.x, patchRect.y);
+          this.layerStore.incrementEditRevision(targetLayerId);
+          this.scheduleRender();
+        },
+        onUndoExtra: () => {
+          const target = this.layerStore.getLayer(layer.id);
+          if (target) target.semanticMask.writeRect(rect, beforeMask);
+        },
+        onRedoExtra: () => {
+          const target = this.layerStore.getLayer(layer.id);
+          if (target) target.semanticMask.writeRect(rect, afterMask);
+        },
+        meta: {
+          tool: TOOLS.FILL,
+          color,
+          opacity,
+          materialId: activeMat ? activeMat.id : null,
+          filledCount: fillRes.filledCount,
+          fringeCount: fillRes.fringeCount || 0,
+          ...meta,
+        },
+      })
+    );
+
+    this._emit('fill:commit', {
+      layerId: layer.id,
+      editRevision,
+      rect: { ...rect },
+      filledCount: fillRes.filledCount,
+      fringeCount: fillRes.fringeCount || 0,
+    });
+    this._emit('state', this.getState());
+    this.render();
+
+    return {
+      ok: true,
+      layerId: layer.id,
+      editRevision,
+      filledCount: fillRes.filledCount,
+      fringeCount: fillRes.fringeCount || 0,
+      bounds: { ...rect },
+    };
+  }
+
+  /**
+   * Photoshop-behavior Paint Bucket flood fill at exact canvas pixel coordinates `(canvasX, canvasY)`.
+   * Samples boundaries from the active layer's composite (`committed + drawing`), clips strictly to
+   * any active selection mask, tags filled pixels in `semanticMask`, bumps `editRevision`, and
+   * pushes ONE atomic Undo/Redo patch.
+   */
+  floodFillAt(canvasX, canvasY, options = {}) {
+    this.interruptActiveStroke('flood-fill');
+    const layer = this.layerStore.getActiveLayer();
+    if (!layer) {
+      return { ok: false, reason: 'no_layer', filledCount: 0, bounds: null };
+    }
+
+    const color = typeof options.color === 'string' && options.color.trim() ? options.color.trim() : this.brushColor;
+    const opacity = clamp(
+      options.opacity !== undefined ? Number(options.opacity) : this.brushOpacity,
+      0.01,
+      1.0
+    );
+    const tolerance = clampFillTolerance(
+      options.tolerance !== undefined ? options.tolerance : this.fillTolerance,
+      this.fillTolerance
+    );
+    const contiguous =
+      options.contiguous !== undefined ? Boolean(options.contiguous) : this.fillContiguous;
+    const regionMaskCanvas =
+      options.regionMaskCanvas !== undefined ? options.regionMaskCanvas : this.getSelectionMaskCanvas();
+
+    const compositeImg = this.layerStore.getLayerCompositeImageData(layer.id);
+    const regionMaskData = this._extractRegionMaskData(regionMaskCanvas);
+
+    const fillRes = computeFloodFillMask({
+      compositeData: compositeImg.data,
+      width: this.layerStore.width,
+      height: this.layerStore.height,
+      seedX: canvasX,
+      seedY: canvasY,
+      regionMaskData,
+      tolerance,
+      contiguous,
+    });
+
+    return this._applyFillMaskResult(layer, fillRes, {
+      color,
+      opacity,
+      labelPrefix: 'Fill',
+      meta: {
+        seedX: Math.floor(Number(canvasX)),
+        seedY: Math.floor(Number(canvasY)),
+        tolerance,
+        contiguous,
+        masked: Boolean(regionMaskCanvas),
+      },
+    });
+  }
+
+  /**
+   * Photoshop-behavior foreground fill (`Alt+Backspace` / `Option+Delete`):
+   * fills the entire active selection (even across internal strokes), or the entire active layer
+   * when no selection is active, as ONE atomic Undo/Redo step.
+   */
+  fillSelectionWithColor(regionMaskCanvas = undefined, options = {}) {
+    this.interruptActiveStroke('fill-selection');
+    const layer = this.layerStore.getActiveLayer();
+    if (!layer) {
+      return { ok: false, reason: 'no_layer', filledCount: 0, bounds: null };
+    }
+
+    const resolvedMask =
+      regionMaskCanvas !== undefined ? regionMaskCanvas : this.getSelectionMaskCanvas();
+    const color = typeof options.color === 'string' && options.color.trim() ? options.color.trim() : this.brushColor;
+    const opacity = clamp(
+      options.opacity !== undefined ? Number(options.opacity) : this.brushOpacity,
+      0.01,
+      1.0
+    );
+    const regionMaskData = this._extractRegionMaskData(resolvedMask);
+
+    const fillRes = computeSelectionFillMask({
+      width: this.layerStore.width,
+      height: this.layerStore.height,
+      regionMaskData,
+    });
+
+    return this._applyFillMaskResult(layer, fillRes, {
+      color,
+      opacity,
+      labelPrefix: resolvedMask ? 'Fill Selection' : 'Fill Canvas',
+      meta: {
+        mode: 'selection-fill',
+        masked: Boolean(resolvedMask),
+      },
+    });
+  }
+
+  /**
+   * Photoshop-behavior Delete Selection (`Delete` / `Backspace`):
+   * simultaneously clears BOTH `drawingCanvas` and `committedCanvas` plus `semanticMask`
+   * strictly inside the active selection mask to canonical transparent `(0, 0, 0, 0)` in ONE
+   * atomic Undo/Redo step, leaving all pixels outside the selection byte-for-byte untouched.
+   */
+  deleteSelectionPixels(regionMaskCanvas = null) {
+    this.interruptActiveStroke('delete-selection');
+    const layer = this.layerStore.getActiveLayer();
+    if (!layer) {
+      return { ok: false, reason: 'no_layer', clearedCount: 0, bounds: null };
+    }
+
+    const resolvedMask =
+      regionMaskCanvas !== null && regionMaskCanvas !== undefined
+        ? regionMaskCanvas
+        : this.getSelectionMaskCanvas();
+    if (!resolvedMask) {
+      return { ok: false, reason: 'no_selection', clearedCount: 0, bounds: null };
+    }
+
+    const w = this.layerStore.width;
+    const h = this.layerStore.height;
+    const regionMaskData = this._extractRegionMaskData(resolvedMask);
+    const selRes = computeSelectionFillMask({ width: w, height: h, regionMaskData });
+    if (!selRes.mask || !selRes.bounds || selRes.filledCount <= 0) {
+      return { ok: false, reason: 'no_selection', clearedCount: 0, bounds: null };
+    }
+
+    const rect = selRes.bounds;
+    const beforeDrawing = layer.drawingCtx.getImageData(rect.x, rect.y, rect.width, rect.height);
+    const beforeCommitted = layer.committedCtx.getImageData(rect.x, rect.y, rect.width, rect.height);
+    const beforeMask = layer.semanticMask.readRect(rect);
+
+    const nextDrawingData = new Uint8ClampedArray(beforeDrawing.data);
+    const nextCommittedData = new Uint8ClampedArray(beforeCommitted.data);
+
+    let drawingChanged = false;
+    let committedChanged = false;
+    let maskChanged = false;
+    let clearedCount = 0;
+
+    for (let row = 0; row < rect.height; row += 1) {
+      const fullRow = (rect.y + row) * w + rect.x;
+      const rectRow = row * rect.width;
+      for (let col = 0; col < rect.width; col += 1) {
+        const fullIdx = fullRow + col;
+        if (!selRes.mask[fullIdx]) continue;
+
+        const p = (rectRow + col) * 4;
+        let pixelHadContent = false;
+
+        if (
+          nextDrawingData[p] !== 0 ||
+          nextDrawingData[p + 1] !== 0 ||
+          nextDrawingData[p + 2] !== 0 ||
+          nextDrawingData[p + 3] !== 0
+        ) {
+          nextDrawingData[p] = 0;
+          nextDrawingData[p + 1] = 0;
+          nextDrawingData[p + 2] = 0;
+          nextDrawingData[p + 3] = 0;
+          drawingChanged = true;
+          pixelHadContent = true;
+        }
+
+        if (
+          nextCommittedData[p] !== 0 ||
+          nextCommittedData[p + 1] !== 0 ||
+          nextCommittedData[p + 2] !== 0 ||
+          nextCommittedData[p + 3] !== 0
+        ) {
+          nextCommittedData[p] = 0;
+          nextCommittedData[p + 1] = 0;
+          nextCommittedData[p + 2] = 0;
+          nextCommittedData[p + 3] = 0;
+          committedChanged = true;
+          pixelHadContent = true;
+        }
+
+        if (layer.semanticMask.data[fullIdx] !== 0) {
+          layer.semanticMask.data[fullIdx] = 0;
+          maskChanged = true;
+          pixelHadContent = true;
+        }
+
+        if (pixelHadContent) {
+          clearedCount += 1;
+        }
+      }
+    }
+
+    if (!drawingChanged && !committedChanged && !maskChanged) {
+      return { ok: false, reason: 'no_change', clearedCount: 0, bounds: { ...rect } };
+    }
+
+    const mkImg = (data) =>
+      typeof ImageData !== 'undefined'
+        ? new ImageData(data, rect.width, rect.height)
+        : { data, width: rect.width, height: rect.height };
+
+    if (drawingChanged) {
+      layer.drawingCtx.putImageData(mkImg(nextDrawingData), rect.x, rect.y);
+    }
+    if (committedChanged) {
+      layer.committedCtx.putImageData(mkImg(nextCommittedData), rect.x, rect.y);
+    }
+
+    const afterDrawing = layer.drawingCtx.getImageData(rect.x, rect.y, rect.width, rect.height);
+    const afterCommitted = layer.committedCtx.getImageData(rect.x, rect.y, rect.width, rect.height);
+    const afterMask = layer.semanticMask.readRect(rect);
+    const editRevision = this.layerStore.incrementEditRevision(layer.id);
+
+    this.history.push({
+      type: 'delete-selection',
+      label: 'Delete Selection',
+      layerId: layer.id,
+      meta: {
+        rect: { ...rect },
+        clearedCount,
+        selectedCount: selRes.filledCount,
+      },
+      undo: () => {
+        const target = this.layerStore.getLayer(layer.id);
+        if (!target) return;
+        this.layerStore.putLayerDrawingImageData(layer.id, beforeDrawing, rect.x, rect.y);
+        this.layerStore.putLayerCommittedImageData(layer.id, beforeCommitted, rect.x, rect.y);
+        target.semanticMask.writeRect(rect, beforeMask);
+        this.layerStore.incrementEditRevision(layer.id);
+        this.scheduleRender();
+      },
+      redo: () => {
+        const target = this.layerStore.getLayer(layer.id);
+        if (!target) return;
+        this.layerStore.putLayerDrawingImageData(layer.id, afterDrawing, rect.x, rect.y);
+        this.layerStore.putLayerCommittedImageData(layer.id, afterCommitted, rect.x, rect.y);
+        target.semanticMask.writeRect(rect, afterMask);
+        this.layerStore.incrementEditRevision(layer.id);
+        this.scheduleRender();
+      },
+    });
+
+    this._emit('selection:delete', {
+      layerId: layer.id,
+      editRevision,
+      rect: { ...rect },
+      clearedCount,
+    });
+    this._emit('state', this.getState());
+    this.render();
+
+    return {
+      ok: true,
+      layerId: layer.id,
+      editRevision,
+      clearedCount,
+      selectedCount: selRes.filledCount,
+      bounds: { ...rect },
+    };
   }
 
   setSpacePan(pressed) {
@@ -1154,6 +1569,24 @@ export class CanvasEngine {
 
     const layer = this.layerStore.getActiveLayer();
     if (!layer) return;
+
+    if (this.tool === TOOLS.FILL) {
+      e.preventDefault();
+      this._trackedPointers.set(e.pointerId, {
+        role: 'fill',
+        pointerType: incomingType,
+        strokeId: null,
+        active: false,
+        endReason: 'fill-click',
+      });
+      this._pruneTrackedPointers();
+      this.diagnostics.recordPointerEvent('pointerdown', e, canvasPos, {
+        isDrawing: false,
+        role: 'fill',
+      });
+      this.floodFillAt(canvasPos.x, canvasPos.y);
+      return;
+    }
 
     e.preventDefault();
     this._setPointerCaptureSafe(e.pointerId);
@@ -1867,6 +2300,8 @@ export class CanvasEngine {
       brushSize: this.brushSize,
       brushOpacity: this.brushOpacity,
       pressureAffectsSize: this.pressureAffectsSize,
+      fillTolerance: this.fillTolerance,
+      fillContiguous: this.fillContiguous,
       showPreviews: this.showPreviews,
       showSemanticOverlay: this.showSemanticOverlay,
       documentEpoch: this.layerStore.documentEpoch,

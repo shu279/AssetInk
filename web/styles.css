@@ -118,25 +118,9 @@ body {
 }
 
 .brand-mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
-  background: #eff6ff;
-  border: 1px solid #bfdbfe;
-  color: #2563eb;
+  display: block;
   flex-shrink: 0;
-}
-
-.brand-name {
-  font-weight: 600;
-  font-size: 13.5px;
-  letter-spacing: -0.01em;
   margin-right: 4px;
-  white-space: nowrap;
-  color: var(--text);
 }
 
 .badge {
@@ -226,6 +210,12 @@ body {
   background: rgba(37, 99, 235, 0.14);
   border: 1.5px dashed #2563eb;
   border-radius: 50%;
+}
+
+.topbar-swatch-dot.is-rect {
+  background: rgba(37, 99, 235, 0.14);
+  border: 1.5px dashed #2563eb;
+  border-radius: 2px;
 }
 
 .topbar-tool-name {
@@ -617,6 +607,10 @@ body {
   cursor: grabbing;
 }
 
+.display-canvas.cursor-fill {
+  cursor: crosshair;
+}
+
 /* Slim Photoshop-style Bottom Status Bar */
 .stage-statusbar {
   flex-shrink: 0;
@@ -732,6 +726,7 @@ body {
 
 /* Studio Panel Tab Filtering (keeps all mount slots alive in DOM) */
 #inspector-sidebar[data-studio-tab="essentials"] #generation-panel-slot,
+#inspector-sidebar[data-studio-tab="essentials"] #reference-panel-slot,
 #inspector-sidebar[data-studio-tab="essentials"] #storage-panel-slot {
   display: none;
 }
@@ -739,6 +734,7 @@ body {
 #inspector-sidebar[data-studio-tab="layers"] #brush-panel,
 #inspector-sidebar[data-studio-tab="layers"] #palette-panel-slot,
 #inspector-sidebar[data-studio-tab="layers"] #generation-panel-slot,
+#inspector-sidebar[data-studio-tab="layers"] #reference-panel-slot,
 #inspector-sidebar[data-studio-tab="layers"] #storage-panel-slot {
   display: none;
 }
@@ -746,14 +742,24 @@ body {
 #inspector-sidebar[data-studio-tab="ai"] #brush-panel,
 #inspector-sidebar[data-studio-tab="ai"] #layers-panel-slot,
 #inspector-sidebar[data-studio-tab="ai"] #palette-panel-slot,
+#inspector-sidebar[data-studio-tab="ai"] #reference-panel-slot,
 #inspector-sidebar[data-studio-tab="ai"] #storage-panel-slot {
+  display: none;
+}
+
+#inspector-sidebar[data-studio-tab="reference"] #brush-panel,
+#inspector-sidebar[data-studio-tab="reference"] #layers-panel-slot,
+#inspector-sidebar[data-studio-tab="reference"] #palette-panel-slot,
+#inspector-sidebar[data-studio-tab="reference"] #generation-panel-slot,
+#inspector-sidebar[data-studio-tab="reference"] #storage-panel-slot {
   display: none;
 }
 
 #inspector-sidebar[data-studio-tab="storage"] #brush-panel,
 #inspector-sidebar[data-studio-tab="storage"] #layers-panel-slot,
 #inspector-sidebar[data-studio-tab="storage"] #palette-panel-slot,
-#inspector-sidebar[data-studio-tab="storage"] #generation-panel-slot {
+#inspector-sidebar[data-studio-tab="storage"] #generation-panel-slot,
+#inspector-sidebar[data-studio-tab="storage"] #reference-panel-slot {
   display: none;
 }
 
@@ -865,6 +871,14 @@ body {
 
 .dock-status-dot.is-error {
   background: #dc2626;
+}
+
+.dock-status-dot.is-active-ref {
+  background: var(--accent);
+}
+
+.dock-status-dot.is-hidden {
+  display: none;
 }
 
 /* Floating Restore UI Pill (visible only in Tab canvas focus mode) */
@@ -1033,6 +1047,11 @@ body {
   flex-direction: column;
   gap: 4px;
   min-width: 0;
+}
+
+.control-divider-top {
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
 }
 
 .control-header {
@@ -1465,11 +1484,6 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   .topbar .btn-divider {
     height: 16px;
     margin: 0 1px;
-  }
-
-  .brand-name {
-    font-size: 13px;
-    margin-right: 2px;
   }
 
   .badge {

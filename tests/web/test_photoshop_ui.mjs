@@ -601,8 +601,11 @@ test('All primary topbar, tool-rail, studio-dock, and extension icon buttons car
       'btn-help',
       'tool-brush',
       'tool-eraser',
+      'tool-fill',
       'tool-pan',
+      'tool-rect-select',
       'tool-lasso',
+      'btn-lasso-delete',
       'btn-lasso-clear',
       'editor-btn-topbar-pause',
       'editor-btn-topbar-stop',
@@ -610,6 +613,7 @@ test('All primary topbar, tool-rail, studio-dock, and extension icon buttons car
       'dock-tab-essentials',
       'dock-tab-layers',
       'dock-tab-ai',
+      'dock-tab-reference',
       'dock-tab-storage',
       'btn-restore-ui',
     ];
@@ -857,6 +861,7 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
     const headerTitle = doc.getElementById('studio-panel-header-title');
     const dockLayers = doc.getElementById('dock-tab-layers');
     const dockAi = doc.getElementById('dock-tab-ai');
+    const dockRef = doc.getElementById('dock-tab-reference');
     const dockStorage = doc.getElementById('dock-tab-storage');
     const dockAll = doc.getElementById('dock-tab-all');
     const dockLayersBadge = doc.getElementById('dock-layers-badge');
@@ -864,9 +869,10 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
     const topbarToolName = doc.getElementById('topbar-tool-name');
     const topbarSwatch = doc.getElementById('topbar-color-swatch');
 
-    // All Panels dock tab is removed; only the 4 focused studio tabs exist
+    // All Panels dock tab is removed; the 5 focused studio tabs exist (incl. dedicated Style Reference)
     assert.equal(dockAll, null, '#dock-tab-all must be removed from the studio dock');
-    assert.equal(doc.querySelectorAll('.studio-dock-btn[data-studio-tab]').length, 4);
+    assert.equal(doc.querySelectorAll('.studio-dock-btn[data-studio-tab]').length, 5);
+    assert.ok(dockRef, '#dock-tab-reference image icon tab must exist');
 
     // Starts on essentials tab
     assert.equal(app.getStudioTab(), 'essentials');
@@ -879,8 +885,15 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
     assert.equal(sidebarEl.getAttribute('data-studio-tab'), 'layers');
     assert.equal(headerTitle.textContent, 'Layers');
 
+    // Dedicated Style Reference image tab
+    dockRef.click();
+    assert.equal(app.getStudioTab(), 'reference');
+    assert.equal(sidebarEl.getAttribute('data-studio-tab'), 'reference');
+    assert.equal(headerTitle.textContent, 'Style Reference');
+    assert.equal(dockRef.classList.contains('is-active'), true);
+
     // Clicking active dock tab again collapses sidebar (Photoshop behavior), clicking another re-opens it
-    dockLayers.click();
+    dockRef.click();
     assert.equal(app.isSidebarOpen(), false);
     dockStorage.click();
     assert.equal(app.isSidebarOpen(), true);
@@ -900,7 +913,7 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
     assert.equal(headerTitle.textContent, 'AI Generate & Server');
 
     // All extension mount slots remain mounted in DOM
-    for (const slotId of ['layers-panel-slot', 'palette-panel-slot', 'generation-panel-slot', 'storage-panel-slot']) {
+    for (const slotId of ['layers-panel-slot', 'palette-panel-slot', 'generation-panel-slot', 'reference-panel-slot', 'storage-panel-slot']) {
       const slot = doc.getElementById(slotId);
       assert.ok(slot && slot.children.length > 0, `#${slotId} remains mounted across tab switches`);
     }
@@ -911,11 +924,24 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
     assert.equal(dockLayersBadge.textContent, '2');
     assert.equal(dockLayersBadge.classList.contains('is-hidden'), false);
 
-    // Activating Lasso tool syncs topbar contextual tool indicator
+    // Activating Rect Marquee (M), Lasso (L), and Paint Bucket (G) syncs topbar contextual tool indicator
+    win.dispatchKeyDown({ key: 'm' });
+    assert.equal(app.lassoTool.isActive(), true);
+    assert.equal(topbarToolName.textContent, 'Rect');
+    assert.equal(topbarSwatch.classList.contains('is-rect'), true);
+    assert.equal(topbarSwatch.classList.contains('is-lasso'), false);
+
     win.dispatchKeyDown({ key: 'l' });
     assert.equal(app.lassoTool.isActive(), true);
     assert.equal(topbarToolName.textContent, 'Lasso');
     assert.equal(topbarSwatch.classList.contains('is-lasso'), true);
+    assert.equal(topbarSwatch.classList.contains('is-rect'), false);
+
+    win.dispatchKeyDown({ key: 'g' });
+    assert.equal(app.lassoTool.isActive(), false);
+    assert.equal(topbarToolName.textContent, 'Fill');
+    assert.equal(topbarSwatch.classList.contains('is-lasso'), false);
+    assert.equal(topbarSwatch.classList.contains('is-rect'), false);
 
     win.dispatchKeyDown({ key: 'b' });
     assert.equal(app.lassoTool.isActive(), false);
@@ -934,8 +960,8 @@ test('CSS defines Tab canvas focus mode, studio tab filtering, and proper overla
   assert.match(css, /\.app-shell\.is-ui-hidden\s+\.studio-dock-rail/);
   assert.match(css, /\.app-shell\.is-ui-hidden\s+\.stage-statusbar/);
 
-  // Studio tab filtering rules exist for all specialized tabs
-  for (const tab of ['essentials', 'layers', 'ai', 'storage']) {
+  // Studio tab filtering rules exist for all 5 specialized tabs
+  for (const tab of ['essentials', 'layers', 'ai', 'reference', 'storage']) {
     assert.match(css, new RegExp(`#inspector-sidebar\\[data-studio-tab="${tab}"\\]`));
   }
 
@@ -981,6 +1007,33 @@ test('White studio theme, Antigravity font stack (Google Sans Flex / Code), and 
   });
 });
 
+test('The studio and help page share the gear mark and load the app icons', () => {
+  const web = path.dirname(INDEX_HTML_PATH);
+  const studio = readText(INDEX_HTML_PATH);
+  const help = readText(path.join(web, 'help.html'));
+  const brand = buildMockDocumentFromHtml(studio).querySelector('.topbar-brand');
+  const logo = brand.querySelector('img');
+  assert.equal(logo.getAttribute('alt'), 'AssetInk');
+  assert.equal(brand.querySelector('.brand-name'), null);
+  assert.equal(logo.getAttribute('src'), './assets/assetink-gear.svg');
+  assert.ok(fs.existsSync(path.join(web, logo.getAttribute('src'))));
+  const helpLink = buildMockDocumentFromHtml(help).querySelector('.help-brand');
+  assert.equal(helpLink.querySelector('img').getAttribute('src'), logo.getAttribute('src'));
+
+  for (const html of [studio, help]) {
+    for (const rel of ['icon', 'apple-touch-icon', 'manifest']) {
+      const href = html.match(new RegExp('<link rel="' + rel + '"[^>]*href="([^"]+)"'))?.[1];
+      assert.ok(href && fs.existsSync(path.join(web, href)), 'Missing resource for ' + rel);
+    }
+  }
+  const manifest = JSON.parse(readText(path.join(web, 'manifest.webmanifest')));
+  assert.equal(manifest.name, 'AssetInk');
+  for (const icon of manifest.icons) {
+    const png = fs.readFileSync(path.join(web, icon.src));
+    assert.equal(icon.sizes, png.readUInt32BE(16) + 'x' + png.readUInt32BE(20));
+  }
+});
+
 test('Circular ? help button links to English white-theme web/help.html and panels omit verbose hint copy', async () => {
   const helpHtmlPath = path.join(REPO_ROOT, 'web', 'help.html');
   assert.equal(fs.existsSync(helpHtmlPath), true, 'web/help.html must exist');
@@ -996,7 +1049,7 @@ test('Circular ? help button links to English white-theme web/help.html and pane
   assert.match(helpHtml, /--bg-surface:\s*#ffffff\b/i);
   assert.match(helpHtml, /href="\.\/index\.html"/);
   assert.equal(jpRe.test(helpHtml), false, 'web/help.html must be 100% English');
-  for (const topic of ['Eraser', 'Pen Pressure Size', 'Renaming a material', 'Works Offline', '.assetink.json', 'Direct Export', 'Shift+Tab']) {
+  for (const topic of ['Eraser', 'Paint Bucket', 'Rectangular Marquee', 'Style Reference Tab', 'Alt+Backspace', 'Delete', 'Ctrl+D', 'Pen Pressure Size', 'Renaming a material', 'Works Offline', '.assetink.json', 'Direct Export', 'Shift+Tab']) {
     assert.ok(helpHtml.includes(topic), `web/help.html must document "${topic}"`);
   }
 
@@ -1034,4 +1087,97 @@ test('Circular ? help button links to English white-theme web/help.html and pane
       assert.equal(bodyText.includes(verbose), false, `Main studio UI must omit verbose copy: "${verbose}"`);
     }
   });
+});
+
+// =============================================================================
+// 6. Issue #80: Dedicated Style Reference Tab Dropzone & Slimmed Star (AI) Tab
+// =============================================================================
+
+test('Style Reference tab mounts #editor-ref-panel with drag-and-drop dropzone, syncs #dock-ref-dot, and slims Star AI tab via collapsed details', async () => {
+  const savedFileReader = globalThis.FileReader;
+  const savedImage = globalThis.Image;
+
+  globalThis.FileReader = class MockFileReader {
+    readAsDataURL(file) {
+      this.result = `data:${file.type || 'image/png'};base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==`;
+      if (typeof this.onload === 'function') this.onload();
+    }
+  };
+  globalThis.Image = class MockImage {
+    set src(val) {
+      this._src = val;
+      this.naturalWidth = 64;
+      this.naturalHeight = 64;
+      this.width = 64;
+      this.height = 64;
+      if (typeof this.onload === 'function') this.onload();
+    }
+    get src() {
+      return this._src;
+    }
+  };
+
+  try {
+    await withMockStudioApp({ width: 1440, height: 900 }, async ({ app, doc }) => {
+      const genSlot = doc.getElementById('generation-panel-slot');
+      const refSlot = doc.getElementById('reference-panel-slot');
+      const refPanel = doc.getElementById('editor-ref-panel');
+      const dropzone = doc.getElementById('editor-ref-dropzone');
+      const dockRefDot = doc.getElementById('dock-ref-dot');
+      const btnRefClear = doc.getElementById('editor-btn-ref-clear');
+
+      // Reference Image panel lives in dedicated #reference-panel-slot, NOT inside #generation-panel-slot
+      assert.ok(refPanel, '#editor-ref-panel must exist');
+      assert.ok(refSlot.querySelector('#editor-ref-panel'), '#editor-ref-panel must be mounted inside #reference-panel-slot');
+      assert.equal(genSlot.querySelector('#editor-ref-section'), null, 'Reference section moved out of Star AI tab');
+
+      // Secondary Star AI tab sections are cleanly folded into collapsed <details> disclosures with IDs preserved
+      for (const detailsId of [
+        'editor-server-info-details',
+        'editor-server-mgmt',
+        'editor-test-details',
+        'editor-metrics-details',
+      ]) {
+        const det = doc.getElementById(detailsId);
+        assert.ok(det && det.tagName === 'DETAILS', `#${detailsId} must be a <details> disclosure`);
+        assert.equal(det.open, false, `#${detailsId} must start collapsed to keep Star AI tab clean`);
+      }
+      assert.ok(doc.getElementById('editor-server-info-details').querySelector('#editor-server-info'));
+      assert.ok(doc.getElementById('editor-test-details').querySelector('#editor-btn-test-send'));
+      assert.ok(doc.getElementById('editor-test-details').querySelector('#editor-preview-card'));
+
+      // Drag-and-drop onto #editor-ref-dropzone highlights border, loads PNG into paletteStore, and lights up #dock-ref-dot
+      assert.ok(dropzone, '#editor-ref-dropzone must exist');
+      assert.equal(dockRefDot.classList.contains('is-hidden'), true, '#dock-ref-dot hidden when no reference image');
+
+      const dragOverEv = { type: 'dragover', dataTransfer: { dropEffect: '' }, bubbles: true };
+      dropzone.dispatchEvent(dragOverEv);
+      assert.equal(dropzone.classList.contains('is-dragover'), true);
+      assert.equal(dragOverEv.dataTransfer.dropEffect, 'copy');
+
+      dropzone.dispatchEvent({ type: 'dragleave', bubbles: true });
+      assert.equal(dropzone.classList.contains('is-dragover'), false);
+
+      dropzone.dispatchEvent({
+        type: 'drop',
+        dataTransfer: { files: [{ name: 'style.png', type: 'image/png' }] },
+        bubbles: true,
+      });
+      assert.equal(dropzone.classList.contains('is-dragover'), false);
+      assert.ok(app.paletteStore.referenceImage && app.paletteStore.referenceImage.image_png_base64, 'Dropped PNG stored in paletteStore.referenceImage');
+      assert.equal(dockRefDot.classList.contains('is-hidden'), false, '#dock-ref-dot lights up when reference image is active');
+      assert.equal(btnRefClear.disabled, false);
+
+      // Clearing reference image hides #dock-ref-dot again
+      btnRefClear.click();
+      assert.equal(app.paletteStore.referenceImage, null);
+      assert.equal(dockRefDot.classList.contains('is-hidden'), true);
+      assert.equal(btnRefClear.disabled, true);
+    });
+  } finally {
+    if (savedFileReader === undefined) delete globalThis.FileReader;
+    else globalThis.FileReader = savedFileReader;
+    if (savedImage === undefined) delete globalThis.Image;
+    else globalThis.Image = savedImage;
+  }
 });
