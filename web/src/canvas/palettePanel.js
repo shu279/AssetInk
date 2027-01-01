@@ -2,7 +2,7 @@
  * Self-contained Object Palette, SV+Hue Color Picker, and Global Style Prompts UI (Issues #6, #91).
  *
  * `createGlobalPromptPanel(engine)` mounts `#global-prompt-panel` (Global Prompt + Negative Prompt)
- * independently into the Global Prompt studio tab so Paint & Palette opens directly on Object Palette
+ * independently into the Global Prompt studio tab so Palette opens directly on Object Palette
  * without duplicating inputs or resetting prompt state across tab switches.
  *
  * Uses PointerEvent on the SV color canvas so Apple Pencil over Sidecar and Mac trackpad/mouse

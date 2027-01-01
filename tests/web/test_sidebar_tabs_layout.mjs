@@ -8,7 +8,7 @@
  * 2. Front-facing rack-mounted Server SVG icon (2 stacked horizontal units + left LED dots,
  *    matching stroke style) positioned cleanly without overlapping #dock-ai-dot at desktop,
  *    Sidecar 1069px, and narrow <= 900px viewports.
- * 3. Paint & Palette tab displays Object Palette at the very top followed by Brush & Fill,
+ * 3. Palette tab displays Object Palette at the very top followed by Brush & Fill,
  *    with Layers and Global Style Prompts strictly removed, while preserving Material Prompt
  *    IME composition and Safari focus-retained material switching (#73).
  * 4. Layers panel appears ONLY in the Layers tab and retains all layer actions.
@@ -663,13 +663,13 @@ async function withMockStudioApp({ width = 1069, height = 744, dpr = 2 } = {}, f
 // 1. Tab Structure, Order, Unified Labels, Tooltips & Topbar Prompt
 // =============================================================================
 
-test('Right-dock tabs keep exact 5 positions with unified Paint & Palette, Layers, Server, Global Prompt, Save & Export names and zero stale copy', async () => {
+test('Right-dock tabs keep exact 5 positions with unified Palette, Layers, Server, Global Prompt, Save & Export names and zero stale copy', async () => {
   await withMockStudioApp({ width: 1069, height: 744 }, async ({ app, doc }) => {
     const dockBtns = doc.querySelectorAll('.studio-dock-btn[data-studio-tab]');
     assert.equal(dockBtns.length, 5);
 
     const expected = [
-      { id: 'dock-tab-essentials', tab: 'essentials', label: 'Paint & Palette' },
+      { id: 'dock-tab-essentials', tab: 'essentials', label: 'Palette' },
       { id: 'dock-tab-layers', tab: 'layers', label: 'Layers' },
       { id: 'dock-tab-ai', tab: 'ai', label: 'Server' },
       { id: 'dock-tab-reference', tab: 'reference', label: 'Global Prompt' },
@@ -689,9 +689,9 @@ test('Right-dock tabs keep exact 5 positions with unified Paint & Palette, Layer
       assert.equal(headerTitle.textContent, exp.label);
     }
 
-    // Paint & Palette tooltip replaces stale "Show Brush settings, Object Palette, and Layers together"
+    // Palette tooltip replaces stale "Show Brush settings, Object Palette, and Layers together"
     const essentialsDesc = doc.getElementById('dock-tab-essentials').getAttribute('data-tooltip-desc') || '';
-    assert.equal(essentialsDesc.includes('Layers'), false, 'Paint & Palette tooltip must not mention Layers');
+    assert.equal(essentialsDesc.includes('Layers'), false, 'Palette tooltip must not mention Layers');
     assert.match(essentialsDesc, /Object Palette/i);
     assert.match(essentialsDesc, /Brush/i);
 
@@ -877,7 +877,7 @@ test('Dragging the left handle reorders top-first rows once and preserves the se
   });
 });
 
-test('Paint & Palette shows Object Palette above Brush & Fill (no Layers/Global Prompts); Layers tab is isolated; Global Prompt puts Global Style Prompts above Style Reference with 0 duplicates', async () => {
+test('Palette shows Object Palette above Brush & Fill (no Layers/Global Prompts); Layers tab is isolated; Global Prompt puts Global Style Prompts above Style Reference with 0 duplicates', async () => {
   const css = readText(STYLES_CSS_PATH);
 
   await withMockStudioApp({ width: 1069, height: 744 }, async ({ app, doc }) => {
@@ -889,15 +889,15 @@ test('Paint & Palette shows Object Palette above Brush & Fill (no Layers/Global 
     const refSlot = doc.getElementById('reference-panel-slot');
     const storageSlot = doc.getElementById('storage-panel-slot');
 
-    // 1. Paint & Palette DOM order: Object Palette slot immediately follows header and precedes Brush & Fill
+    // 1. Palette DOM order: Object Palette slot immediately follows header and precedes Brush & Fill
     const directIds = sidebar.children.map((c) => c.id || c.className);
     const headerIdx = directIds.indexOf('studio-sidebar-header');
     const paletteIdx = directIds.indexOf('palette-panel-slot');
     const brushIdx = directIds.indexOf('brush-panel');
-    assert.ok(headerIdx >= 0 && paletteIdx === headerIdx + 1, 'Object Palette slot must be the very first panel in Paint & Palette');
+    assert.ok(headerIdx >= 0 && paletteIdx === headerIdx + 1, 'Object Palette slot must be the very first panel in Palette');
     assert.ok(paletteIdx < brushIdx, 'Object Palette must appear BEFORE Brush & Fill');
 
-    // Inside Paint & Palette slot: Object Palette present, Global Style Prompts & Layers absent
+    // Inside Palette slot: Object Palette present, Global Style Prompts & Layers absent
     assert.ok(paletteSlot.querySelector('#object-palette-panel'));
     assert.ok(paletteSlot.querySelector('#material-list'));
     assert.ok(paletteSlot.querySelector('#input-material-prompt'));
@@ -965,7 +965,7 @@ test('Paint & Palette shows Object Palette above Brush & Fill (no Layers/Global 
     assert.ok(genSlot.querySelector('#editor-connection-panel'));
     assert.ok(storageSlot.querySelector('#storage-panel'));
 
-    // 5. Material Prompt IME composition + Safari focus-retained switch (#73) still intact inside Paint & Palette
+    // 5. Material Prompt IME composition + Safari focus-retained switch (#73) still intact inside Palette
     const matPromptInput = doc.getElementById('input-material-prompt');
     const matNameInput = doc.getElementById('input-material-name');
     matPromptInput.focus();
@@ -1050,7 +1050,7 @@ test('Tab switching preserves prompts, material, layer, reference image & streng
     const activeLayerId = app.layerStore.activeLayerId;
     assert.equal(app.layerStore.getLayers().length, 2);
 
-    // 3. Add & configure a 3rd material in Paint & Palette tab
+    // 3. Add & configure a 3rd material in Palette tab
     doc.getElementById('dock-tab-essentials').click();
     doc.getElementById('btn-material-add').click();
     const activeMatId = app.paletteStore.activeMaterialId;
@@ -1133,7 +1133,7 @@ test('web/help.html documents updated Server & Global Prompt tabs, Sidecar 1069p
 
   // Help page covers new tab layout
   for (const needle of [
-    'Paint &amp; Palette',
+    '<strong>Palette Tab</strong>',
     'Object Palette',
     'Brush &amp; Fill',
     'Layers Tab',

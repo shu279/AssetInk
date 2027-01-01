@@ -18,7 +18,7 @@ export const STUDIO_TABS = Object.freeze({
 });
 
 const STUDIO_TAB_LABELS = Object.freeze({
-  [STUDIO_TABS.ESSENTIALS]: 'Paint & Palette',
+  [STUDIO_TABS.ESSENTIALS]: 'Palette',
   [STUDIO_TABS.LAYERS]: 'Layers',
   [STUDIO_TABS.AI]: 'Server',
   [STUDIO_TABS.REFERENCE]: 'Global Prompt',
