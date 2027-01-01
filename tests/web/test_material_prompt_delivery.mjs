@@ -1333,12 +1333,19 @@ test('6. Live HTTP correlation against real gpu_server (--backend stub) confirms
     assert.equal(res.request_id, req.request_id, 'Response request_id matches browser request_id');
     assert.deepEqual(res.applied_settings.active_material_ids, ['mat_wood', 'mat_metal', laceMatId]);
     assert.equal(res.applied_settings.regional_conditioning_strategy, 'regional_multidiffusion');
+    const laceApplied1 = res.applied_settings.material_prompts_applied[laceMatId].toLowerCase();
     assert.ok(
-      res.applied_settings.material_prompts_applied[laceMatId].includes(JP_FLORAL_LACE),
-      `Expected server applied_settings to include exact JP prompt, got: ${res.applied_settings.material_prompts_applied[laceMatId]}`
+      laceApplied1.includes('lace') && laceApplied1.includes('floral'),
+      `Expected server applied_settings to translate JP floral lace prompt to English, got: ${res.applied_settings.material_prompts_applied[laceMatId]}`
     );
+    assert.equal(
+      res.applied_settings.prompt_i18n?.materials?.[laceMatId]?.original,
+      JP_FLORAL_LACE,
+      'Expected prompt_i18n telemetry to record exact original JP floral lace prompt'
+    );
+    assert.equal(res.applied_settings.prompt_i18n?.materials?.[laceMatId]?.translated, true);
 
-    // Edit ONLY lace prompt to plain cloth and verify live server receives the new prompt
+    // Edit ONLY lace prompt to plain cloth and verify live server receives and translates the new prompt
     promptInput.value = JP_PLAIN_CLOTH;
     promptInput.dispatchEvent({ type: 'input', isComposing: false });
     const tick2 = scheduler.tick({ reason: 'interval' });
@@ -1349,7 +1356,16 @@ test('6. Live HTTP correlation against real gpu_server (--backend stub) confirms
     const obs2 = liveObserved[1];
     assert.equal(obs2.res.request_id, obs2.req.request_id);
     assert.deepEqual(obs2.res.applied_settings.active_material_ids, ['mat_wood', 'mat_metal', laceMatId]);
-    assert.ok(obs2.res.applied_settings.material_prompts_applied[laceMatId].includes(JP_PLAIN_CLOTH));
+    const laceApplied2 = obs2.res.applied_settings.material_prompts_applied[laceMatId].toLowerCase();
+    assert.ok(
+      laceApplied2.includes('unpatterned') && laceApplied2.includes('pink'),
+      `Expected server applied_settings to translate JP plain cloth prompt to English, got: ${obs2.res.applied_settings.material_prompts_applied[laceMatId]}`
+    );
+    assert.equal(
+      obs2.res.applied_settings.prompt_i18n?.materials?.[laceMatId]?.original,
+      JP_PLAIN_CLOTH,
+      'Expected prompt_i18n telemetry to record exact original JP plain cloth prompt'
+    );
     assert.notEqual(
       obs2.res.image_png_base64,
       liveObserved[0].res.image_png_base64,

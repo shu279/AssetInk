@@ -30,6 +30,12 @@ try:
 except ImportError:
     _NP = None
 
+from server.inference.prompt_i18n import (
+    DEFAULT_FALLBACK_STYLE_PROMPT,
+    merge_negative_prompts,
+    translate_material_prompt,
+    translate_prompt_to_english,
+)
 from server.png_codec import RgbaImage
 from server.protocol import GenerateRequest, MaterialSpec, default_mock_capabilities, parse_generate_request
 
@@ -49,6 +55,27 @@ class MaterialRegionPlan:
     pixel_count: int
     bbox: tuple[int, int, int, int]  # (x0, y0, x1_exclusive, y1_exclusive)
     mask_weights: bytes
+    translated_prompt: str | None = None
+    prompt_translated: bool = False
+    matched_jp_terms: tuple[str, ...] = ()
+    unmatched_jp_terms: tuple[str, ...] = ()
+    negative_prompt_hints: tuple[str, ...] = ()
+
+    @property
+    def original_material_prompt(self) -> str:
+        """Raw material prompt, falling back cleanly to `material_name` when blank."""
+        return self.material_prompt.strip() or self.material_name.strip()
+
+    @property
+    def effective_material_prompt(self) -> str:
+        """Effective material prompt delivered to SDXL (translated English, name fallback)."""
+        if self.translated_prompt is not None:
+            return self.translated_prompt
+        return self.material_prompt.strip() or self.material_name.strip()
+
+    def resolved_negative_prompt(self, base_negative: str) -> str:
+        """Merge `base_negative` with this region's Japanese negation hints."""
+        return merge_negative_prompts(base_negative, self.negative_prompt_hints)
 
 
 @dataclass(frozen=True)
@@ -62,6 +89,13 @@ class RegionalConditioningPlan:
     has_region_mask: bool
     has_reference_image: bool
     strategy: str  # "single_pass" | "regional_multidiffusion"
+    original_global_prompt: str | None = None
+    original_negative_prompt: str | None = None
+    global_prompt_translated: bool = False
+    negative_prompt_translated: bool = False
+    global_matched_jp_terms: tuple[str, ...] = ()
+    global_unmatched_jp_terms: tuple[str, ...] = ()
+    global_negative_prompt_hints: tuple[str, ...] = ()
 
     @property
     def active_material_ids(self) -> tuple[str, ...]:
@@ -73,19 +107,172 @@ class RegionalConditioningPlan:
             return self.regions[0].combined_prompt
         return self.global_prompt
 
+    @property
+    def single_pass_negative_prompt(self) -> str:
+        if len(self.regions) == 1 and self.unassigned_pixel_count == 0:
+            return self.regions[0].resolved_negative_prompt(self.negative_prompt)
+        return self.negative_prompt
 
-def compose_material_prompt(global_prompt: str, mat: MaterialSpec) -> str:
-    """Combine shared global style prompt with material-specific prompt without losing style."""
-    g = global_prompt.strip()
-    m = mat.prompt.strip() or mat.name.strip()
-    parts: list[str] = []
-    if g:
-        parts.append(g)
-    if m:
-        parts.append(m)
-    if not parts:
-        return "clean stylized game asset illustration"
-    return ", ".join(parts)
+    @property
+    def has_regional_negative_hints(self) -> bool:
+        return any(bool(r.negative_prompt_hints) for r in self.regions)
+
+    @property
+    def any_prompt_translated(self) -> bool:
+        return (
+            self.global_prompt_translated
+            or self.negative_prompt_translated
+            or any(r.prompt_translated for r in self.regions)
+        )
+
+    def negative_prompt_for_region(self, region: MaterialRegionPlan) -> str:
+        """Return effective negative prompt for `region`, merging global + regional negation hints."""
+        return region.resolved_negative_prompt(self.negative_prompt)
+
+    def to_applied_settings(
+        self,
+        *,
+        negative_prompt_allowed: bool = True,
+        regional_strategy_override: str | None = None,
+    ) -> dict[str, Any]:
+        """Build JSON-serializable regional conditioning & i18n telemetry for `applied_settings`."""
+        material_prompts_applied = {r.material_id: r.combined_prompt for r in self.regions}
+        material_negative_prompts_applied: dict[str, str] = {}
+        material_i18n: dict[str, dict[str, Any]] = {}
+        all_neg_hints: list[str] = list(self.global_negative_prompt_hints)
+
+        for r in self.regions:
+            reg_neg = self.negative_prompt_for_region(r) if negative_prompt_allowed else ""
+            if reg_neg:
+                material_negative_prompts_applied[r.material_id] = reg_neg
+            for hint in r.negative_prompt_hints:
+                if hint not in all_neg_hints:
+                    all_neg_hints.append(hint)
+            material_i18n[r.material_id] = {
+                "original": r.original_material_prompt,
+                "material_prompt": r.material_prompt,
+                "material_name": r.material_name,
+                "used_name_fallback": not bool(r.material_prompt.strip()),
+                "english": r.effective_material_prompt,
+                "combined_prompt": r.combined_prompt,
+                "translated": r.prompt_translated,
+                "matched_terms": list(r.matched_jp_terms),
+                "unmatched_japanese": list(r.unmatched_jp_terms),
+                "negative_hints": list(r.negative_prompt_hints),
+                "effective_negative_prompt": reg_neg,
+            }
+
+        eff_neg = (
+            self.single_pass_negative_prompt
+            if (
+                negative_prompt_allowed
+                and len(self.regions) == 1
+                and self.unassigned_pixel_count == 0
+            )
+            else (self.negative_prompt if negative_prompt_allowed else "")
+        )
+        return {
+            "active_material_ids": list(self.active_material_ids),
+            "unassigned_pixel_count": self.unassigned_pixel_count,
+            "regional_conditioning_strategy": regional_strategy_override or self.strategy,
+            "material_prompts_applied": material_prompts_applied,
+            "material_negative_prompts_applied": material_negative_prompts_applied,
+            "global_prompt_applied": self.global_prompt,
+            "negative_prompt_effective": eff_neg,
+            "prompt_i18n": {
+                "translated": self.any_prompt_translated,
+                "global_prompt": {
+                    "original": (
+                        self.original_global_prompt
+                        if self.original_global_prompt is not None
+                        else self.global_prompt
+                    ),
+                    "english": self.global_prompt,
+                    "translated": self.global_prompt_translated,
+                    "matched_terms": list(self.global_matched_jp_terms),
+                    "unmatched_japanese": list(self.global_unmatched_jp_terms),
+                    "negative_hints": list(self.global_negative_prompt_hints),
+                },
+                "negative_prompt": {
+                    "original": (
+                        self.original_negative_prompt
+                        if self.original_negative_prompt is not None
+                        else self.negative_prompt
+                    ),
+                    "english": self.negative_prompt,
+                    "translated": self.negative_prompt_translated,
+                    "hints_applied": all_neg_hints if negative_prompt_allowed else [],
+                    "hints_detected": all_neg_hints,
+                },
+                "materials": material_i18n,
+            },
+        }
+
+
+def compose_material_prompt(
+    global_prompt: str,
+    mat: MaterialSpec,
+    *,
+    default_global_prompt: str = DEFAULT_FALLBACK_STYLE_PROMPT,
+) -> str:
+    """Combine shared global style prompt with material prompt/name, translating Japanese for SDXL."""
+    return translate_material_prompt(
+        mat.prompt,
+        mat.name,
+        global_prompt=global_prompt,
+        default_global_prompt=default_global_prompt,
+    ).english
+
+
+def _build_material_region_plan(
+    mat: MaterialSpec,
+    *,
+    base_global: str,
+    prioritize_material_prompt: bool,
+    pixel_count: int,
+    bbox: tuple[int, int, int, int],
+    mask_weights: bytes,
+) -> MaterialRegionPlan:
+    raw_mat = mat.prompt.strip() or mat.name.strip()
+    t_mat = translate_prompt_to_english(raw_mat) if raw_mat else None
+
+    if prioritize_material_prompt:
+        combined = translate_material_prompt(
+            mat.prompt,
+            mat.name,
+            global_prompt="",
+            default_global_prompt=base_global,
+        ).english
+    else:
+        combined = translate_material_prompt(
+            mat.prompt,
+            mat.name,
+            global_prompt=base_global,
+            default_global_prompt=DEFAULT_FALLBACK_STYLE_PROMPT,
+        ).english
+
+    translated_prompt = (
+        t_mat.english
+        if (t_mat is not None and (t_mat.translated or t_mat.english != raw_mat))
+        else None
+    )
+    return MaterialRegionPlan(
+        material_id=mat.id,
+        material_name=mat.name,
+        material_prompt=mat.prompt,
+        combined_prompt=combined,
+        color=mat.color,
+        palette_colors=mat.palette_colors,
+        opacity=mat.opacity,
+        pixel_count=pixel_count,
+        bbox=bbox,
+        mask_weights=mask_weights,
+        translated_prompt=translated_prompt,
+        prompt_translated=bool(t_mat is not None and t_mat.translated),
+        matched_jp_terms=t_mat.matched_terms if t_mat is not None else (),
+        unmatched_jp_terms=t_mat.unmatched_japanese if t_mat is not None else (),
+        negative_prompt_hints=t_mat.negative_hints if t_mat is not None else (),
+    )
 
 
 def _build_regional_conditioning_plan_numpy(
@@ -93,11 +280,21 @@ def _build_regional_conditioning_plan_numpy(
     base_global: str,
     *,
     expanded_masks: dict[str, bytes] | None = None,
+    resolved_negative: str | None = None,
+    prioritize_material_prompt: bool = False,
+    original_global_prompt: str | None = None,
+    original_negative_prompt: str | None = None,
+    global_prompt_translated: bool = False,
+    negative_prompt_translated: bool = False,
+    global_matched_jp_terms: tuple[str, ...] = (),
+    global_unmatched_jp_terms: tuple[str, ...] = (),
+    global_negative_prompt_hints: tuple[str, ...] = (),
 ) -> RegionalConditioningPlan:
     assert _NP is not None
     width = req.image.width
     height = req.image.height
     region_mask = req.region_mask_weights
+    neg_prompt = req.negative_prompt.strip() if resolved_negative is None else resolved_negative
 
     alpha = _NP.frombuffer(req.image.pixels, dtype=_NP.uint8).reshape(height, width, 4)[:, :, 3]
     active = alpha > 0
@@ -127,14 +324,10 @@ def _build_regional_conditioning_plan_numpy(
             ys = _NP.flatnonzero(nz.any(axis=1))
             xs = _NP.flatnonzero(nz.any(axis=0))
             regions.append(
-                MaterialRegionPlan(
-                    material_id=mat.id,
-                    material_name=mat.name,
-                    material_prompt=mat.prompt,
-                    combined_prompt=compose_material_prompt(base_global, mat),
-                    color=mat.color,
-                    palette_colors=mat.palette_colors,
-                    opacity=mat.opacity,
+                _build_material_region_plan(
+                    mat,
+                    base_global=base_global,
+                    prioritize_material_prompt=prioritize_material_prompt,
                     pixel_count=count,
                     bbox=(int(xs[0]), int(ys[0]), int(xs[-1]) + 1, int(ys[-1]) + 1),
                     mask_weights=eff.tobytes(),
@@ -161,13 +354,20 @@ def _build_regional_conditioning_plan_numpy(
     return RegionalConditioningPlan(
         mode=req.mode,
         global_prompt=base_global,
-        negative_prompt=req.negative_prompt.strip(),
+        negative_prompt=neg_prompt,
         regions=tuple(regions),
         unassigned_pixel_count=unassigned_count,
         unassigned_mask_weights=unassigned_bytes,
         has_region_mask=region_mask is not None,
         has_reference_image=req.reference_image is not None,
         strategy=strategy,
+        original_global_prompt=original_global_prompt,
+        original_negative_prompt=original_negative_prompt,
+        global_prompt_translated=global_prompt_translated,
+        negative_prompt_translated=negative_prompt_translated,
+        global_matched_jp_terms=global_matched_jp_terms,
+        global_unmatched_jp_terms=global_unmatched_jp_terms,
+        global_negative_prompt_hints=global_negative_prompt_hints,
     )
 
 
@@ -176,12 +376,22 @@ def _build_regional_conditioning_plan_stdlib(
     base_global: str,
     *,
     expanded_masks: dict[str, bytes] | None = None,
+    resolved_negative: str | None = None,
+    prioritize_material_prompt: bool = False,
+    original_global_prompt: str | None = None,
+    original_negative_prompt: str | None = None,
+    global_prompt_translated: bool = False,
+    negative_prompt_translated: bool = False,
+    global_matched_jp_terms: tuple[str, ...] = (),
+    global_unmatched_jp_terms: tuple[str, ...] = (),
+    global_negative_prompt_hints: tuple[str, ...] = (),
 ) -> RegionalConditioningPlan:
     width = req.image.width
     height = req.image.height
     total_pixels = width * height
     src_pixels = req.image.pixels
     region_mask = req.region_mask_weights
+    neg_prompt = req.negative_prompt.strip() if resolved_negative is None else resolved_negative
 
     active_bytes = src_pixels[3::4].translate(_NONZERO_TO_FF)
     active_i = int.from_bytes(active_bytes, "little")
@@ -201,13 +411,20 @@ def _build_regional_conditioning_plan_stdlib(
         return RegionalConditioningPlan(
             mode=req.mode,
             global_prompt=base_global,
-            negative_prompt=req.negative_prompt.strip(),
+            negative_prompt=neg_prompt,
             regions=(),
             unassigned_pixel_count=unassigned_count,
             unassigned_mask_weights=unassigned_bytes,
             has_region_mask=region_mask is not None,
             has_reference_image=req.reference_image is not None,
             strategy="single_pass",
+            original_global_prompt=original_global_prompt,
+            original_negative_prompt=original_negative_prompt,
+            global_prompt_translated=global_prompt_translated,
+            negative_prompt_translated=negative_prompt_translated,
+            global_matched_jp_terms=global_matched_jp_terms,
+            global_unmatched_jp_terms=global_unmatched_jp_terms,
+            global_negative_prompt_hints=global_negative_prompt_hints,
         )
 
     all_ones = int.from_bytes(b"\xff" * total_pixels, "little")
@@ -292,14 +509,10 @@ def _build_regional_conditioning_plan_stdlib(
         covered_nz_i |= eff_nz_i
 
         regions.append(
-            MaterialRegionPlan(
-                material_id=mat.id,
-                material_name=mat.name,
-                material_prompt=mat.prompt,
-                combined_prompt=compose_material_prompt(base_global, mat),
-                color=mat.color,
-                palette_colors=mat.palette_colors,
-                opacity=mat.opacity,
+            _build_material_region_plan(
+                mat,
+                base_global=base_global,
+                prioritize_material_prompt=prioritize_material_prompt,
                 pixel_count=count,
                 bbox=(min_x, min_y, max_x + 1, max_y + 1),
                 mask_weights=eff_bytes,
@@ -324,13 +537,20 @@ def _build_regional_conditioning_plan_stdlib(
     return RegionalConditioningPlan(
         mode=req.mode,
         global_prompt=base_global,
-        negative_prompt=req.negative_prompt.strip(),
+        negative_prompt=neg_prompt,
         regions=tuple(regions),
         unassigned_pixel_count=unassigned_count,
         unassigned_mask_weights=unassigned_bytes,
         has_region_mask=region_mask is not None,
         has_reference_image=req.reference_image is not None,
         strategy=strategy,
+        original_global_prompt=original_global_prompt,
+        original_negative_prompt=original_negative_prompt,
+        global_prompt_translated=global_prompt_translated,
+        negative_prompt_translated=negative_prompt_translated,
+        global_matched_jp_terms=global_matched_jp_terms,
+        global_unmatched_jp_terms=global_unmatched_jp_terms,
+        global_negative_prompt_hints=global_negative_prompt_hints,
     )
 
 
@@ -340,19 +560,99 @@ def build_regional_conditioning_plan(
     silhouette_mode: str = "preserve",
     refinement_margin_px: int | None = None,
     global_prompt_override: str | None = None,
+    negative_prompt_override: str | None = None,
+    prioritize_material_prompt: bool | None = None,
 ) -> RegionalConditioningPlan:
     """Build per-material regional conditioning plan over active opaque/in-lasso pixels.
+
+    Translates Japanese global/material/negative prompts into clean English SDXL
+    visual descriptors via `prompt_i18n`, routes Japanese negation clauses into
+    negative prompt guidance, and preserves pure-English prompts losslessly.
 
     When `silhouette_mode="refine"` and materials are present, dilates material masks
     into the silhouette refinement halo using Voronoi propagation so newly reshaped
     edges inherit the nearest material prompt while preserving original interiors.
     """
+    raw_req_global = req.global_prompt.strip()
+    t_req_global = translate_prompt_to_english(raw_req_global) if raw_req_global else None
+
     if global_prompt_override is not None and global_prompt_override.strip():
-        base_global = global_prompt_override.strip()
+        raw_override = global_prompt_override.strip()
+        t_override = translate_prompt_to_english(raw_override)
+        base_global = t_override.english or DEFAULT_FALLBACK_STYLE_PROMPT
+        global_prompt_translated = bool(
+            (t_req_global is not None and t_req_global.translated) or t_override.translated
+        )
+        original_global_prompt = (
+            raw_req_global
+            if (global_prompt_translated and raw_req_global)
+            else (raw_override if t_override.translated else None)
+        )
+        global_matched_jp = tuple(
+            dict.fromkeys(
+                [
+                    *(t_req_global.matched_terms if t_req_global is not None else ()),
+                    *t_override.matched_terms,
+                ]
+            )
+        )
+        global_unmatched_jp = tuple(
+            dict.fromkeys(
+                [
+                    *(t_req_global.unmatched_japanese if t_req_global is not None else ()),
+                    *t_override.unmatched_japanese,
+                ]
+            )
+        )
+        global_neg_hints = tuple(
+            dict.fromkeys(
+                [
+                    *(t_req_global.negative_hints if t_req_global is not None else ()),
+                    *t_override.negative_hints,
+                ]
+            )
+        )
+        auto_prioritize = (
+            not bool(raw_req_global)
+            and not t_override.translated
+            and raw_override.startswith(DEFAULT_FALLBACK_STYLE_PROMPT)
+        )
     else:
-        base_global = req.global_prompt.strip()
-    if not base_global:
-        base_global = "clean stylized game asset illustration"
+        base_global = (
+            t_req_global.english
+            if (t_req_global is not None and t_req_global.english)
+            else DEFAULT_FALLBACK_STYLE_PROMPT
+        )
+        global_prompt_translated = bool(t_req_global is not None and t_req_global.translated)
+        original_global_prompt = raw_req_global if global_prompt_translated else None
+        global_matched_jp = t_req_global.matched_terms if t_req_global is not None else ()
+        global_unmatched_jp = t_req_global.unmatched_japanese if t_req_global is not None else ()
+        global_neg_hints = t_req_global.negative_hints if t_req_global is not None else ()
+        auto_prioritize = not bool(raw_req_global)
+
+    use_prioritize = auto_prioritize if prioritize_material_prompt is None else bool(prioritize_material_prompt)
+
+    raw_req_neg = req.negative_prompt.strip()
+    t_req_neg = translate_prompt_to_english(raw_req_neg) if raw_req_neg else None
+    if negative_prompt_override is not None:
+        raw_neg_ov = negative_prompt_override.strip()
+        t_neg_ov = translate_prompt_to_english(raw_neg_ov) if raw_neg_ov else None
+        base_neg = t_neg_ov.english if t_neg_ov is not None else ""
+        neg_translated = bool(
+            (t_req_neg is not None and t_req_neg.translated)
+            or (t_neg_ov is not None and t_neg_ov.translated)
+        )
+        original_neg = (
+            raw_req_neg
+            if (neg_translated and raw_req_neg)
+            else (raw_neg_ov if (t_neg_ov is not None and t_neg_ov.translated) else None)
+        )
+    else:
+        base_neg = t_req_neg.english if t_req_neg is not None else ""
+        neg_translated = bool(t_req_neg is not None and t_req_neg.translated)
+        original_neg = raw_req_neg if neg_translated else None
+
+    resolved_negative = merge_negative_prompts(base_neg, global_neg_hints)
 
     expanded_masks: dict[str, bytes] | None = None
     if silhouette_mode == "refine" and req.materials:
@@ -374,13 +674,21 @@ def build_regional_conditioning_plan(
                 margin,
             )
 
+    builder_kwargs: dict[str, Any] = {
+        "expanded_masks": expanded_masks,
+        "resolved_negative": resolved_negative,
+        "prioritize_material_prompt": use_prioritize,
+        "original_global_prompt": original_global_prompt,
+        "original_negative_prompt": original_neg,
+        "global_prompt_translated": global_prompt_translated,
+        "negative_prompt_translated": neg_translated,
+        "global_matched_jp_terms": global_matched_jp,
+        "global_unmatched_jp_terms": global_unmatched_jp,
+        "global_negative_prompt_hints": global_neg_hints,
+    }
     if _NP is not None:
-        return _build_regional_conditioning_plan_numpy(
-            req, base_global, expanded_masks=expanded_masks
-        )
-    return _build_regional_conditioning_plan_stdlib(
-        req, base_global, expanded_masks=expanded_masks
-    )
+        return _build_regional_conditioning_plan_numpy(req, base_global, **builder_kwargs)
+    return _build_regional_conditioning_plan_stdlib(req, base_global, **builder_kwargs)
 
 
 def _feather_mask_weights_numpy(
