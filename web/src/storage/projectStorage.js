@@ -59,6 +59,26 @@ export function buildProjectFilename(projectName = '', now = new Date()) {
   return `assetink-project-${stamp}${PROJECT_FILE_EXTENSION}`;
 }
 
+function countUtf8Bytes(str) {
+  if (typeof str !== 'string') return 0;
+  if (typeof Buffer !== 'undefined' && typeof Buffer.byteLength === 'function') {
+    return Buffer.byteLength(str, 'utf8');
+  }
+  // Fast ASCII check: if all code points are <= 127, byteLength === length.
+  let isAscii = true;
+  for (let i = 0; i < str.length; i += 1) {
+    if (str.charCodeAt(i) > 127) {
+      isAscii = false;
+      break;
+    }
+  }
+  if (isAscii) return str.length;
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(str).length;
+  }
+  return new Blob([str]).size;
+}
+
 /**
  * Trigger a browser file download using Blob + URL.createObjectURL.
  * Uses delayed revokeObjectURL so macOS Safari completes handoff to its download manager.
@@ -68,11 +88,11 @@ export function triggerJsonDownload(
   filename,
   { doc = typeof document !== 'undefined' ? document : null, urlApi = typeof URL !== 'undefined' ? URL : null, revokeDelayMs = 1500 } = {}
 ) {
-  const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
   if (!doc || !urlApi || typeof urlApi.createObjectURL !== 'function') {
-    return { blob, filename, byteLength: blob.size, downloaded: false };
+    return { blob: null, filename, byteLength: countUtf8Bytes(jsonText), downloaded: false };
   }
 
+  const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
   const objectUrl = urlApi.createObjectURL(blob);
   const anchor = doc.createElement('a');
   anchor.href = objectUrl;
@@ -253,7 +273,7 @@ export function saveProjectFile(
     byteLength:
       downloadResult && Number.isFinite(downloadResult.byteLength)
         ? downloadResult.byteLength
-        : jsonText.length,
+        : countUtf8Bytes(jsonText),
     summary: {
       width: layerStore.width,
       height: layerStore.height,

@@ -140,6 +140,8 @@ export class PaletteStore {
     this._materialReferences = new MaterialReferenceRegistry();
     this._serverSupportsPerMaterialReference = null; // null = offline/unknown, true/false = connected capability
     this.materials = [];
+    this._materialsById = new Map();
+    this._materialsByMaskIndex = new Map();
     this.activeMaterialId = null;
 
     if (Array.isArray(initialMaterials)) {
@@ -184,11 +186,13 @@ export class PaletteStore {
   }
 
   getMaterial(id) {
-    return this.materials.find((m) => m.id === id) || null;
+    if (typeof id !== 'string' || !id) return null;
+    return this._materialsById.get(id) || null;
   }
 
   getMaterialByMaskIndex(maskIndex) {
-    return this.materials.find((m) => m.maskIndex === maskIndex) || null;
+    if (typeof maskIndex !== 'number') return null;
+    return this._materialsByMaskIndex.get(maskIndex) || null;
   }
 
   getActiveMaterial() {
@@ -259,6 +263,8 @@ export class PaletteStore {
     };
 
     this.materials.push(record);
+    this._materialsById.set(record.id, record);
+    this._materialsByMaskIndex.set(record.maskIndex, record);
     if (select || !this.activeMaterialId) {
       this.activeMaterialId = record.id;
     }
@@ -359,6 +365,8 @@ export class PaletteStore {
     const idx = this.materials.findIndex((m) => m.id === id);
     if (idx < 0) return { ok: false, reason: 'not_found', id };
     const [removed] = this.materials.splice(idx, 1);
+    this._materialsById.delete(removed.id);
+    this._materialsByMaskIndex.delete(removed.maskIndex);
     this._materialReferences.clear(removed.id);
     if (this.activeMaterialId === removed.id) {
       if (nextActiveId && this.getMaterial(nextActiveId)) {
@@ -443,6 +451,8 @@ export class PaletteStore {
       ? clamp(index, 0, this.materials.length)
       : this.materials.length;
     this.materials.splice(insertIndex, 0, record);
+    this._materialsById.set(record.id, record);
+    this._materialsByMaskIndex.set(record.maskIndex, record);
 
     if (reference) {
       this._materialReferences.set(record.id, reference);
@@ -646,6 +656,10 @@ export class PaletteStore {
       throw new TypeError('Invalid serialized palette data.');
     }
     this.materials = [];
+    if (this._materialsById) this._materialsById.clear();
+    else this._materialsById = new Map();
+    if (this._materialsByMaskIndex) this._materialsByMaskIndex.clear();
+    else this._materialsByMaskIndex = new Map();
     this._idSeq = Number.isInteger(data.idSeq) ? data.idSeq : 0;
     this._maskIndexSeq = Number.isInteger(data.maskIndexSeq) ? data.maskIndexSeq : 0;
     this.globalPrompt = String(data.globalPrompt ?? '');
