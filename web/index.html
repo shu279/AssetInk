@@ -52,6 +52,13 @@
             <polyline points="20 6 9 17 4 12" />
           </svg>
         </button>
+        <button id="btn-regenerate" class="btn btn-icon" type="button" disabled
+                aria-label="Regenerate" aria-description="Regenerate the active layer."
+                data-tooltip-title="Regenerate" data-tooltip-desc="Regenerate the active layer." data-tooltip-placement="bottom">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 10a9 9 0 1 0-.6 6M21 4v6h-6" />
+          </svg>
+        </button>
       </div>
 
       <div id="topbar-transform-actions" class="topbar-group topbar-transform-actions is-hidden" role="group" aria-label="Transform actions">
@@ -162,6 +169,7 @@
         <div id="canvas-viewport" class="canvas-viewport">
           <canvas id="display-canvas" class="display-canvas"></canvas>
           <span id="zoom-indicator" class="zoom-indicator" hidden></span>
+          <span id="regenerate-error" class="canvas-error" role="alert" hidden></span>
           <span id="place-image-error" class="canvas-error" role="alert" hidden></span>
           <span id="project-name-error" class="canvas-error" role="alert" hidden></span>
         </div>
@@ -339,7 +347,7 @@
           <span id="dock-layers-badge" class="dock-mini-badge is-hidden" aria-hidden="true">1</span>
         </button>
 
-        <button id="dock-tab-ai" class="studio-dock-btn" type="button" data-studio-tab="ai" aria-pressed="false" aria-label="Server" data-tooltip-title="Server" data-tooltip-desc="GPU server connection, 5s auto-preview, generation strength, and manual finish" data-tooltip-placement="left">
+        <button id="dock-tab-ai" class="studio-dock-btn" type="button" data-studio-tab="ai" aria-pressed="false" aria-label="Server" data-tooltip-title="Server" data-tooltip-desc="Connection and generation settings" data-tooltip-placement="left">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="3" y="4" width="18" height="6" rx="1.5" />
             <circle cx="6.5" cy="7" r="1" fill="currentColor" stroke="none" />

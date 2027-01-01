@@ -16,6 +16,7 @@ import { mountFinalRender } from './editor/finalRenderPanel.js';
 import {
   initEditorConnection,
   computeLayerSettingsFingerprint,
+  FINISH_SCOPES,
   STREAM_PHASES,
   ProjectSessionCoordinator,
   WORKSPACE_VIEWS,
@@ -52,8 +53,14 @@ function isNarrowViewport() {
   );
 }
 
-function bindRasterizeButton(app, button) {
-  const { engine, generationSettings, manualFinish, connectionManager: manager } = app;
+function bindPreviewActions(app, root) {
+  const { engine, generationSettings, manualFinish, lassoTool, connectionManager: manager } = app;
+  const button = root.getElementById('btn-rasterize');
+  const retry = root.getElementById('btn-regenerate');
+  const error = root.getElementById('regenerate-error');
+  let pending = null;
+  let errorTimer;
+  let seed = Math.floor(Math.random() * 0x100000000);
   // Checking the fingerprint scans the material mask. Cache it across viewport and hover updates.
   let checkedPreview = null;
   let settingsMatch = false;
@@ -74,9 +81,76 @@ function bindRasterizeButton(app, button) {
     return settingsMatch ? layer : null;
   }
 
+  function canRegenerate(mask) {
+    const finish = manager.capabilities?.modes?.finish;
+    return manager.isGeneratable() && finish?.supported !== false &&
+      !lassoTool.isTracing && (!mask || finish?.supports_region_mask !== false);
+  }
+
   function sync() {
-    const disabled = !getTarget();
+    const mask = lassoTool.getRegionMaskCanvas();
+    if (pending && (pending.layer !== engine.getVisibleActivePreviewLayer() ||
+        pending.meta !== pending.layer.previewMeta || pending.mask !== mask)) {
+      pending.obsolete = true;
+    }
+    const disabled = !!pending || !getTarget();
     if (button.disabled !== disabled) button.disabled = disabled;
+    const unavailable = disabled || !canRegenerate(mask);
+    if (retry.disabled !== unavailable) retry.disabled = unavailable;
+    const desc = mask ? 'Regenerate only the selection.' : 'Regenerate the active layer.';
+    if (retry.getAttribute('aria-description') !== desc) {
+      retry.setAttribute('aria-description', desc);
+      retry.setAttribute('data-tooltip-desc', desc);
+    }
+  }
+
+  function showError() {
+    error.textContent = 'Could not regenerate. Try again.';
+    error.hidden = false;
+    clearTimeout(errorTimer);
+    errorTimer = setTimeout(() => { error.hidden = true; }, 4000);
+  }
+
+  async function regenerate() {
+    checkedPreview = null;
+    const layer = getTarget();
+    const mask = lassoTool.getRegionMaskCanvas();
+    if (pending || !layer || !canRegenerate(mask)) return;
+    const fingerprint = computeLayerSettingsFingerprint(layer, app.paletteStore, generationSettings);
+    const job = { layer, meta: layer.previewMeta, mask, obsolete: false };
+    pending = job;
+    error.hidden = true;
+    retry.setAttribute('aria-busy', 'true');
+    sync();
+    try {
+      app.projectSession.recordUserActivity('finish-request');
+      // The finish preset otherwise reuses the same seed on every retry.
+      seed = (seed + 1) >>> 0;
+      const result = await manualFinish.generateFinish({
+        layerId: layer.id,
+        scope: mask ? FINISH_SCOPES.LASSO : FINISH_SCOPES.WHOLE,
+        regionMaskCanvas: mask,
+        settings: { seed },
+        previewOnly: true,
+      });
+      if (job.obsolete) return;
+      if (result.status === 'error') {
+        showError();
+        return;
+      }
+      if (result.status !== 'ready' || layer !== getTarget() || layer.previewMeta !== job.meta ||
+          lassoTool.getRegionMaskCanvas() !== mask || !canRegenerate(mask) ||
+          fingerprint !== computeLayerSettingsFingerprint(layer, app.paletteStore, generationSettings)) return;
+      engine.applyLayerPreview(layer.id, layer.editRevision, result.previewCanvas, {
+        requestId: result.requestId, settingsFingerprint: fingerprint,
+      });
+    } catch {
+      if (!job.obsolete) showError();
+    } finally {
+      pending = null;
+      retry.removeAttribute('aria-busy');
+      sync();
+    }
   }
 
   function settingsChanged() {
@@ -88,7 +162,7 @@ function bindRasterizeButton(app, button) {
     // Revalidate at click time, then use the unscaled layer image, never the viewport composite.
     checkedPreview = null;
     const layer = getTarget();
-    if (layer) engine.commitLayerGeneration(layer.id, layer.previewCanvas, { label: 'Rasterize' });
+    if (!pending && layer) engine.commitLayerGeneration(layer.id, layer.previewCanvas, { label: 'Rasterize' });
     sync();
   }
 
@@ -98,11 +172,20 @@ function bindRasterizeButton(app, button) {
     engine.on('palette', settingsChanged),
     generationSettings.subscribe(settingsChanged),
     manualFinish.subscribe(sync),
+    lassoTool.subscribe(sync),
+    app.projectSession.on('view:change', () => {
+      if (pending) pending.obsolete = true;
+      error.hidden = true;
+    }),
     manager.subscribe(sync),
   ];
   button.addEventListener('click', rasterize);
+  retry.addEventListener('click', regenerate);
   sync();
   return () => {
+    if (pending) pending.obsolete = true;
+    clearTimeout(errorTimer);
+    retry.removeEventListener('click', regenerate);
     button.removeEventListener('click', rasterize);
     for (const unsubscribe of unsubscribers) unsubscribe();
   };
@@ -958,7 +1041,7 @@ export function createAssetInkApp(root = document, options = {}) {
       if (app.storage) {
         app.storage.destroy();
       }
-      unbindRasterize();
+      unbindPreviewActions();
       if (app.editor) {
         app.editor.destroy();
       }
@@ -977,7 +1060,6 @@ export function createAssetInkApp(root = document, options = {}) {
   app.registerPanel('palette', palettePanel.element);
   app.registerPanel('reference', globalPromptPanel.element);
   initEditorConnection(app, { root, ...(options.editorOptions || {}) });
-  const unbindRasterize = bindRasterizeButton(app, root.getElementById('btn-rasterize'));
   if (app.lassoTool) {
     engine.setSelectionController(app.lassoTool);
     if (typeof app.lassoTool.subscribe === 'function') {
@@ -1385,6 +1467,7 @@ export function createAssetInkApp(root = document, options = {}) {
   app.returnToEditor = returnToEditor;
   app.exportActiveProjectBackup = exportActiveProjectBackup;
   app.stopSharedGpu = stopSharedGpu;
+  const unbindPreviewActions = bindPreviewActions(app, root);
   const unmountFinalRender = mountFinalRender(app, root);
   const unmountPlaceImage = mountPlaceImage(app, root);
 

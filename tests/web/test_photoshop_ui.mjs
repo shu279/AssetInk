@@ -3,7 +3,7 @@
  * Photoshop-style modern studio UI (Issues #59, #60, #61):
  *
  * 1. Compact SVG arrow/icon contract & tooltip metadata coverage across all major controls.
- * 2. Undo/Redo arrows and one-step rasterization of the active layer's preview.
+ * 2. Undo/Redo arrows, regeneration, and one-step rasterization of the active layer's preview.
  * 3. Rich hover & focus tooltip controller (#ui-tooltip): show/hide, disabled-button hover,
  *    shortcut badge, and strict viewport clamping at Sidecar (1069x744) & narrow (768x600).
  * 4. Panel hide/toggle removal verification (Tab / Shift+Tab pass through without hijacking focus).
@@ -971,7 +971,7 @@ test('Layer changes stay in Layers and leave the project title unchanged', async
 });
 
 // =============================================================================
-// 2. Undo/Redo and Rasterize controls
+// 2. Undo/Redo, Rasterize and Regenerate controls
 // =============================================================================
 
 test('Undo and Redo show arrows without counts or tooltips and stay in sync with edits', async () => {
@@ -1086,6 +1086,106 @@ test('Rasterize ignores intermediate frames and previews from an earlier prompt'
     assert.equal(button.disabled, true);
     preview();
     assert.equal(button.disabled, false);
+  });
+});
+
+test('Regenerate follows Rasterize and requires a connected server and a current, visible preview', async () => {
+  await withMockStudioApp({}, async ({ app, doc }) => {
+    const button = doc.getElementById('btn-regenerate');
+    const actions = doc.querySelector('.topbar-actions').children.map(child => child.id);
+    assert.equal(actions[actions.indexOf('btn-rasterize') + 1], 'btn-regenerate');
+    assert.equal(button.getAttribute('aria-label'), 'Regenerate');
+    assert.equal(button.querySelector('svg').getAttribute('aria-hidden'), 'true');
+    assert.equal(button.disabled, true);
+
+    const { engine, connectionManager: manager, paletteStore, generationSettings } = app;
+    const layer = app.layerStore.getActiveLayer();
+    const preview = (meta = {}) => engine.applyLayerPreview(layer.id, layer.editRevision, layer.drawingCanvas, {
+      settingsFingerprint: computeLayerSettingsFingerprint(layer, paletteStore, generationSettings), ...meta,
+    });
+    preview();
+    assert.equal(button.disabled, true, 'offline');
+    manager.isGeneratable = () => true;
+    manager.capabilities = { modes: { finish: { supported: false } } };
+    preview();
+    assert.equal(button.disabled, true, 'finish unsupported');
+    manager.capabilities.modes.finish.supported = true;
+    preview({ progressive: true });
+    assert.equal(button.disabled, true);
+    preview({ phase: STREAM_PHASES.STROKE_STREAM });
+    assert.equal(button.disabled, true);
+    preview();
+    assert.equal(button.disabled, false);
+    engine.setLayerPreviewVisible(layer.id, false);
+    assert.equal(button.disabled, true);
+    engine.setLayerPreviewVisible(layer.id, true);
+    assert.equal(button.disabled, false);
+    manager.capabilities.modes.finish.supports_region_mask = false;
+    app.lassoTool.setRect({ x: 0, y: 0, width: 10, height: 10 });
+    assert.equal(button.disabled, true, 'selection cannot fall back to whole-layer generation');
+    app.lassoTool.clearSelection();
+    assert.equal(button.disabled, false);
+    paletteStore.setGlobalPrompt('Polished brass');
+    assert.equal(button.disabled, true, 'old prompt');
+    preview();
+    assert.equal(button.disabled, false);
+    app.layerStore.incrementEditRevision(layer.id);
+    assert.equal(button.disabled, true, 'edited since preview');
+  });
+});
+
+test('Regenerate targets the current layer or selection, blocks double sends and preserves edits on failure', async () => {
+  await withMockStudioApp({}, async ({ app, doc }) => {
+    const { engine, connectionManager: manager, history, manualFinish, lassoTool } = app;
+    const button = doc.getElementById('btn-regenerate');
+    manager.isGeneratable = () => true;
+    manager.capabilities = { modes: { finish: { supported: true } } };
+    const { layer } = engine.addLayer();
+    const revision = layer.editRevision;
+    engine.applyLayerPreview(layer.id, revision, layer.drawingCanvas, { requestId: 'ready' });
+    const before = history.undoCount;
+    const calls = [];
+    let finish;
+    manualFinish.generateFinish = options => new Promise(resolve => {
+      calls.push(options);
+      finish = resolve;
+    });
+
+    for (const [scope, status] of [['whole', 'error'], ['lasso', 'cancelled']]) {
+      if (scope === 'lasso') lassoTool.setRect({ x: 4, y: 8, width: 30, height: 20 });
+      assert.equal(button.disabled, false);
+      button.click();
+      assert.equal(button.disabled, true);
+      assert.equal(doc.getElementById('btn-rasterize').disabled, true);
+      button.click();
+      const request = calls.at(-1);
+      assert.equal(request.layerId, layer.id);
+      assert.equal(request.scope, scope);
+      assert.equal(request.previewOnly, true);
+      assert.equal(request.regionMaskCanvas, lassoTool.getRegionMaskCanvas());
+      assert.ok(Number.isInteger(request.settings.seed));
+      assert.ok(request.settings.seed >= 0 && request.settings.seed <= 0xffffffff);
+      finish({ status });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(button.disabled, false);
+      assert.equal(layer.previewRequestId, 'ready');
+      assert.equal(layer.editRevision, revision);
+      assert.equal(history.undoCount, before);
+    }
+    assert.equal(calls.length, 2);
+    assert.notEqual(calls[0].settings.seed, calls[1].settings.seed);
+
+    button.click();
+    lassoTool.clearSelection();
+    finish({ status: 'ready', requestId: 'stale-selection', previewCanvas: layer.drawingCanvas });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(layer.previewRequestId, 'ready', 'old selection response discarded');
+    button.click();
+    finish({ status: 'ready', requestId: 'new', previewCanvas: layer.drawingCanvas });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(layer.previewRequestId, 'new');
+    assert.equal(layer.editRevision, revision);
+    assert.equal(history.undoCount, before);
   });
 });
 
