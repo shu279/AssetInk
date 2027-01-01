@@ -526,10 +526,10 @@ function createLiveAppHarness() {
 }
 
 // =============================================================================
-// 1. ProjectLibraryStore Round-Trip Persistence (Create / Get / Save / Duplicate / Interop)
+// 1. ProjectLibraryStore Round-Trip Persistence (Create / Get / Save / Rename / Interop)
 // =============================================================================
 
-test('ProjectLibraryStore: preserves interior_alpha_mode, crop_detail_mode, and synthesis_mode across create, get, save, duplicate, restart, and .assetink.json interop', async () => {
+test('ProjectLibraryStore: preserves interior_alpha_mode, crop_detail_mode, and synthesis_mode across create, get, save, rename, restart, and .assetink.json interop', async () => {
   const backingMap = new Map();
   let clockMs = Date.parse('2026-06-01T10:00:00.000Z');
   const nextNow = () => {
@@ -600,7 +600,7 @@ test('ProjectLibraryStore: preserves interior_alpha_mode, crop_detail_mode, and 
       assert.equal(loaded.validatedProject.settings.synthesisMode, synthMode);
     }
 
-    // 1b. Combined non-default settings survive metadata-only save, duplicate, export/import, and browser restart
+    // 1b. Combined non-default settings survive metadata-only save, rename, export/import, and browser restart
     const hero = await store1.createProject({
       name: 'Crystal Lace Potion',
       projectData: buildProjectFixture({
@@ -621,12 +621,10 @@ test('ProjectLibraryStore: preserves interior_alpha_mode, crop_detail_mode, and 
     assert.equal(afterMetaSave.crop_detail_mode, 'force');
     assert.equal(afterMetaSave.synthesis_mode, 'layout_guided');
 
-    // duplicateProject preserves all 3 settings independently
-    const dup = await store1.duplicateProject(hero.id);
-    const dupSettings = JSON.parse(dup.projectJson).settings;
-    assert.equal(dupSettings.interior_alpha_mode, 'lace_mesh');
-    assert.equal(dupSettings.crop_detail_mode, 'force');
-    assert.equal(dupSettings.synthesis_mode, 'layout_guided');
+    // Inline rename must only change the project metadata.
+    const renamed = await store1.renameProject(hero.id, 'Crystal Lace Potion Final');
+    assert.equal(renamed.name, 'Crystal Lace Potion Final');
+    assert.equal(renamed.projectJson, renamedSave.projectJson);
 
     // exportProjectFileJson + importProjectFileJson interop preserves all 3 settings
     const exported = await store1.exportProjectFileJson(hero.id);
@@ -675,6 +673,7 @@ test('ProjectLibraryStore: preserves interior_alpha_mode, crop_detail_mode, and 
     });
     try {
       const reopened = await store2.getProject(hero.id);
+      assert.equal(reopened.name, 'Crystal Lace Potion Final');
       assert.equal(reopened.project.settings.generation_strength, 0.42);
       assert.equal(reopened.project.settings.interior_alpha_mode, 'lace_mesh');
       assert.equal(reopened.project.settings.crop_detail_mode, 'force');

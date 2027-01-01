@@ -5,7 +5,7 @@
  * - Renders a clean white-studio Figma/Photoshop-inspired Project Library overlay while
  *   keeping the mounted Editor workspace completely intact underneath.
  * - Displays project cards sorted newest-first with thumbnail, name, and last updated timestamp.
- * - Supports New Project, Open, Rename, Duplicate, Delete (with explicit project-name confirmation
+ * - Supports New Project, Open, Rename, Delete (with explicit project-name confirmation
  *   stating exported `.assetink.json` files on disk are preserved), Import `.assetink.json`,
  *   and export of saved projects. Unsaved work opens directly from the live canvas.
  * - Shows Retry and Export Project only when automatic saving fails.
@@ -671,60 +671,7 @@ export function mountProjectMenuView({
   newProjectDialog.appendChild(newProjectForm);
   viewEl.appendChild(newProjectDialog);
 
-  // --- Modal 2: Rename Project Dialog ---
-  const renameDialog = createEl(doc, 'dialog', {
-    id: 'menu-rename-dialog',
-    className: 'modal-dialog',
-    attrs: { 'aria-labelledby': 'rename-dialog-title' },
-  });
-  const renameForm = createEl(doc, 'form', {
-    id: 'menu-rename-form',
-    className: 'modal-form',
-    attrs: { method: 'dialog' },
-  });
-  renameForm.appendChild(
-    createEl(doc, 'h2', {
-      id: 'rename-dialog-title',
-      className: 'modal-title',
-      text: 'Rename Project',
-    })
-  );
-  const renameField = createEl(doc, 'label', { className: 'field' });
-  renameField.appendChild(createEl(doc, 'span', { text: 'Project Name' }));
-  const inputRenameProjectName = createEl(doc, 'input', {
-    id: 'input-rename-project-name',
-    attrs: { type: 'text', maxlength: '120', required: 'required', autocomplete: 'off' },
-  });
-  renameField.appendChild(inputRenameProjectName);
-  renameForm.appendChild(renameField);
-
-  const renameError = createEl(doc, 'p', {
-    id: 'rename-project-error',
-    className: 'form-error',
-    attrs: { role: 'alert' },
-  });
-  renameForm.appendChild(renameError);
-
-  const renameActions = createEl(doc, 'div', { className: 'modal-actions' });
-  const btnCancelRename = createEl(doc, 'button', {
-    id: 'btn-cancel-rename-project',
-    className: 'btn btn-subtle',
-    text: 'Cancel',
-    attrs: { type: 'button' },
-  });
-  const btnConfirmRename = createEl(doc, 'button', {
-    id: 'btn-confirm-rename-project',
-    className: 'btn btn-primary',
-    text: 'Save Name',
-    attrs: { type: 'submit' },
-  });
-  renameActions.appendChild(btnCancelRename);
-  renameActions.appendChild(btnConfirmRename);
-  renameForm.appendChild(renameActions);
-  renameDialog.appendChild(renameForm);
-  viewEl.appendChild(renameDialog);
-
-  // --- Modal 3: Explicit Delete Confirmation Dialog ---
+  // --- Modal 2: Explicit Delete Confirmation Dialog ---
   const deleteDialog = createEl(doc, 'dialog', {
     id: 'menu-delete-dialog',
     className: 'modal-dialog',
@@ -778,7 +725,8 @@ export function mountProjectMenuView({
   let cachedProjects = [];
   let visitedEditor = false;
   let liveThumbnail;
-  let pendingRenameId = null;
+  let nameInput = null;
+  let lastNameTap = null;
   let pendingDeletePrompt = null;
   let gpuTickInterval = null;
   let refreshSeq = 0;
@@ -854,7 +802,8 @@ export function mountProjectMenuView({
   }
 
   function renderProjectCards(stored, state = coordinator.getState()) {
-    if (state.view !== WORKSPACE_VIEWS.MENU) return;
+    // Status updates must not replace an input while the user is typing.
+    if (state.view !== WORKSPACE_VIEWS.MENU || nameInput) return;
     const activeId = state.activeProjectId;
     const hasWork = state.hasActiveEditorSession && (visitedEditor || activeId || state.isDirty);
     const unsaved = !activeId || state.isDirty;
@@ -869,7 +818,6 @@ export function mountProjectMenuView({
         name: state.activeProjectName || 'Untitled Project',
         width: app.layerStore.width,
         height: app.layerStore.height,
-        layerCount: app.layerStore.getLayers().length,
         thumbnailDataUrl: liveThumbnail,
       };
       projects = [live, ...stored.filter((project) => project.id !== activeId)];
@@ -932,12 +880,12 @@ export function mountProjectMenuView({
       card.appendChild(thumbBtn);
 
       const cardBody = createEl(doc, 'div', { className: 'project-card-body' });
-      cardBody.appendChild(
-        createEl(doc, 'h3', {
-          className: 'project-card-name',
-          text: proj.name,
-        })
-      );
+      const name = createEl(doc, isLive ? 'h3' : 'button', {
+        className: 'project-card-name',
+        text: proj.name,
+        attrs: isLive ? null : { type: 'button', 'aria-label': `Rename ${proj.name}` },
+      });
+      cardBody.appendChild(name);
 
       const metaRow = createEl(doc, 'div', { className: 'project-card-meta' });
       if (proj.updatedAt) {
@@ -949,55 +897,48 @@ export function mountProjectMenuView({
           })
         );
       }
-      const layersLabel = proj.layerCount === 1 ? '1 layer' : `${proj.layerCount || 1} layers`;
       metaRow.appendChild(
         createEl(doc, 'span', {
           className: 'project-card-dims',
-          text: `${proj.width || 512}×${proj.height || 512} · ${layersLabel}`,
+          text: `${proj.width || 512}×${proj.height || 512}`,
         })
       );
       cardBody.appendChild(metaRow);
 
-      const cardActions = createEl(doc, 'div', { className: 'project-card-actions' });
-      const btnOpen = createEl(doc, 'button', {
-        className: `btn btn-xs${isActive ? ' btn-primary' : ''}`,
-        text: 'Open',
-        attrs: { type: 'button', 'data-action': 'open', 'data-project-id': proj.id },
-      });
-      const open = () => {
+      card.appendChild(cardBody);
+      cardGrid.appendChild(card);
+
+      thumbBtn.addEventListener('click', () => {
         if (isLive) {
           app.returnToEditor();
         } else {
           void handleOpenProject(proj.id);
         }
-      };
-      btnOpen.addEventListener('click', open);
-      thumbBtn.addEventListener('click', open);
-      cardActions.appendChild(btnOpen);
-      cardBody.appendChild(cardActions);
-      card.appendChild(cardBody);
-      cardGrid.appendChild(card);
+      });
 
       // Storage actions must never target an older snapshot behind an unsaved thumbnail.
       if (isLive) continue;
-      const btnRename = createEl(doc, 'button', {
-        className: 'btn btn-xs btn-subtle',
-        text: 'Rename',
-        attrs: { type: 'button', 'data-action': 'rename', 'data-project-id': proj.id },
+      name.addEventListener('dblclick', () => startRename(proj, name));
+      name.addEventListener('click', (event) => {
+        // Touch browsers may send two individual clicks without a dblclick.
+        // Keyboard and assistive button activation have a click count of zero.
+        const doubleTap = lastNameTap?.id === proj.id && event.timeStamp - lastNameTap.time < 400;
+        if (event.detail === 0 || doubleTap) {
+          startRename(proj, name);
+        } else {
+          lastNameTap = { id: proj.id, time: event.timeStamp };
+        }
       });
-      const btnDuplicate = createEl(doc, 'button', {
-        className: 'btn btn-xs btn-subtle',
-        text: 'Duplicate',
-        attrs: { type: 'button', 'data-action': 'duplicate', 'data-project-id': proj.id },
-      });
+
+      const cardActions = createEl(doc, 'div', { className: 'project-card-actions' });
       const btnExport = createEl(doc, 'button', {
         className: 'btn btn-xs btn-subtle',
-        text: 'Export Project',
+        text: 'Export',
         attrs: {
           type: 'button',
           'data-action': 'export',
           'data-project-id': proj.id,
-          'aria-label': `Export Project — ${proj.name}`,
+          'aria-label': `Export — ${proj.name}`,
         },
       });
       const btnDelete = createEl(doc, 'button', {
@@ -1006,20 +947,10 @@ export function mountProjectMenuView({
         attrs: { type: 'button', 'data-action': 'delete', 'data-project-id': proj.id },
       });
 
-      cardActions.appendChild(btnRename);
-      cardActions.appendChild(btnDuplicate);
-      // Wrap these together so Delete never occupies a row on its own.
-      const endActions = createEl(doc, 'div', { className: 'project-card-actions-end' });
-      endActions.appendChild(btnExport);
-      endActions.appendChild(btnDelete);
-      cardActions.appendChild(endActions);
+      cardActions.appendChild(btnExport);
+      cardActions.appendChild(btnDelete);
+      cardBody.appendChild(cardActions);
 
-      btnRename.addEventListener('click', () => {
-        openRenameDialog(proj);
-      });
-      btnDuplicate.addEventListener('click', () => {
-        void handleDuplicateProject(proj.id);
-      });
       btnExport.addEventListener('click', () => {
         void handleExportProject(proj.id);
       });
@@ -1144,49 +1075,44 @@ export function mountProjectMenuView({
     return res;
   }
 
-  function openRenameDialog(proj) {
-    pendingRenameId = proj.id;
-    inputRenameProjectName.value = proj.name;
-    renameError.textContent = '';
-    openDialog(renameDialog);
-    if (typeof inputRenameProjectName.focus === 'function') {
-      inputRenameProjectName.focus();
-    }
-  }
+  function startRename(proj, name) {
+    if (nameInput) return;
+    lastNameTap = null;
+    const input = createEl(doc, 'input', {
+      className: 'project-card-name-input',
+      attrs: { type: 'text', maxlength: '120', autocomplete: 'off', 'aria-label': 'Project name' },
+    });
+    nameInput = input;
+    input.value = proj.name;
+    name.hidden = true;
+    name.parentNode.prepend(input);
 
-  async function submitRenameProject() {
-    if (!pendingRenameId) return { ok: false };
-    const nextName = String(inputRenameProjectName.value || '').trim();
-    if (!nextName) {
-      renameError.textContent = 'Project name cannot be empty.';
-      return { ok: false };
+    async function finish(save, restoreFocus) {
+      if (nameInput !== input) return;
+      nameInput = null;
+      const nextName = input.value.trim();
+      input.remove();
+      name.hidden = false;
+      if (restoreFocus) name.focus();
+      if (!save || !nextName || nextName === proj.name || destroyed) return;
+      try {
+        await coordinator.renameProject(proj.id, nextName);
+        await refreshProjects();
+      } catch (err) {
+        showFeedback(err?.message || 'Failed to rename project.', { isError: true });
+      }
     }
-    try {
-      const updated = await coordinator.renameProject(pendingRenameId, nextName);
-      pendingRenameId = null;
-      renameError.textContent = '';
-      closeDialog(renameDialog);
-      await refreshProjects();
-      showFeedback(`Renamed project to "${updated.name}".`);
-      return { ok: true, project: updated };
-    } catch (err) {
-      const msg = err && err.message ? err.message : 'Failed to rename project.';
-      renameError.textContent = msg;
-      return { ok: false, error: msg };
-    }
-  }
 
-  async function handleDuplicateProject(projectId) {
-    try {
-      const duplicated = await coordinator.duplicateProject(projectId);
-      await refreshProjects();
-      showFeedback(`Duplicated project as "${duplicated.name}".`);
-      return { ok: true, project: duplicated };
-    } catch (err) {
-      const msg = err && err.message ? err.message : 'Failed to duplicate project.';
-      showFeedback(msg, { isError: true });
-      return { ok: false, error: msg };
-    }
+    input.addEventListener('keydown', (event) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key !== 'Enter' && event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      void finish(event.key === 'Enter', true);
+    });
+    input.addEventListener('focusout', () => void finish(true, false));
+    input.focus();
+    input.select?.();
   }
 
   async function openDeleteDialog(projectId) {
@@ -1343,15 +1269,6 @@ export function mountProjectMenuView({
     newProjectError.textContent = '';
     closeDialog(newProjectDialog);
   };
-  const onRenameSubmit = (e) => {
-    e.preventDefault();
-    void submitRenameProject();
-  };
-  const onCancelRename = () => {
-    pendingRenameId = null;
-    renameError.textContent = '';
-    closeDialog(renameDialog);
-  };
   const onDeleteSubmit = (e) => {
     e.preventDefault();
     void confirmDeleteProject();
@@ -1373,8 +1290,6 @@ export function mountProjectMenuView({
 
   newProjectForm.addEventListener('submit', onNewProjectSubmit);
   btnCancelNewProject.addEventListener('click', onCancelNewProject);
-  renameForm.addEventListener('submit', onRenameSubmit);
-  btnCancelRename.addEventListener('click', onCancelRename);
   deleteForm.addEventListener('submit', onDeleteSubmit);
   btnCancelDelete.addEventListener('click', onCancelDelete);
 
@@ -1417,13 +1332,10 @@ export function mountProjectMenuView({
     element: viewEl,
     cardGrid,
     newProjectDialog,
-    renameDialog,
     deleteDialog,
     refreshProjects,
     openNewProjectDialog,
     submitNewProject,
-    openRenameDialog,
-    submitRenameProject,
     openDeleteDialog,
     confirmDeleteProject,
     handleImportFile,
@@ -1436,11 +1348,12 @@ export function mountProjectMenuView({
       }
     },
     isAnyModalOpen() {
-      return Boolean(newProjectDialog.open || renameDialog.open || deleteDialog.open);
+      return Boolean(newProjectDialog.open || deleteDialog.open);
     },
     destroy() {
       if (destroyed) return;
       destroyed = true;
+      nameInput = null;
       if (gpuTickInterval !== null) {
         clearInterval(gpuTickInterval);
         gpuTickInterval = null;
@@ -1462,8 +1375,6 @@ export function mountProjectMenuView({
 
       newProjectForm.removeEventListener('submit', onNewProjectSubmit);
       btnCancelNewProject.removeEventListener('click', onCancelNewProject);
-      renameForm.removeEventListener('submit', onRenameSubmit);
-      btnCancelRename.removeEventListener('click', onCancelRename);
       deleteForm.removeEventListener('submit', onDeleteSubmit);
       btnCancelDelete.removeEventListener('click', onCancelDelete);
 

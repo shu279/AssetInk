@@ -5,7 +5,7 @@
  *
  * Covers:
  * 1. Startup Main Menu mount (with Editor mounted cleanly underneath), newest-first project cards
- *    (thumbnail, project name, last updated timestamp), New / Open / Rename / Duplicate /
+ *    (thumbnail, project name, last updated timestamp), New / Open / Inline Rename /
  *    Delete-with-exact-name-confirmation (preserving disk `.assetink.json` files), and
  *    `.assetink.json` import/export + corrupt file error safety.
  * 2. Top-left AssetInk brand button (#btn-project-menu) -> Main Menu -> project card
@@ -739,7 +739,7 @@ async function withMockProjectMenuApp(
 // 1. Main Menu Mount, Project Cards, CRUD, Delete Confirmation, & Import/Export
 // =============================================================================
 
-test('Main Menu mounts on startup with Editor underneath and supports New, Open, Rename, Duplicate, Delete-with-name-confirmation, and .assetink.json Import/Export', async () => {
+test('Main Menu mounts over the editor and supports thumbnail open, inline rename, confirmed delete and .assetink.json import/export', async () => {
   await withMockProjectMenuApp({}, async ({ app, doc, libraryStore, downloads, advanceClockMs }) => {
     const menuView = doc.getElementById('project-menu-view');
     const cardGrid = doc.getElementById('project-card-grid');
@@ -820,6 +820,8 @@ test('Main Menu mounts on startup with Editor underneath and supports New, Open,
     assert.equal(cards.length, 2, 'Two project cards rendered');
     assert.equal(cards[0].querySelector('.project-card-name').textContent, 'Gem', 'Newest project sorted first');
     assert.equal(cards[1].querySelector('.project-card-name').textContent, 'Potion');
+    assert.equal(cards[0].querySelector('.project-card-dims').textContent, '256×256');
+    assert.equal(cards[1].querySelector('.project-card-dims').textContent, '512×512');
 
     // Every card renders thumbnail <img>, project name, and last updated timestamp
     for (const card of cards) {
@@ -828,65 +830,68 @@ test('Main Menu mounts on startup with Editor underneath and supports New, Open,
       assert.ok(thumb && (thumb.getAttribute('src') || '').startsWith('data:image/png;base64,'), 'Card renders inline PNG thumbnail');
       assert.ok(updated && updated.textContent.trim().length > 0, 'Card renders formatted updated timestamp');
       assert.ok((updated.getAttribute('data-updated-at') || '').includes('2027-'), 'Card stores ISO timestamp');
+      const actions = card.querySelector('.project-card-actions').querySelectorAll('button');
+      assert.deepEqual(actions.map((button) => button.textContent), ['Export', 'Delete']);
+      assert.equal(card.querySelector('[data-action="duplicate"]'), null);
+      assert.equal(card.querySelector('[data-action="rename"]'), null);
     }
 
     // 3. Open "Potion" from its card -> restores 512x512, 2 layers, and prompt cleanly
     const potionId = cards[1].getAttribute('data-project-id');
-    await app.projectMenu.handleOpenProject(potionId);
+    cards[1].querySelector('.project-card-thumb-btn').click();
+    await flushMicrotasks();
     assert.equal(app.projectSession.view, WORKSPACE_VIEWS.EDITOR);
     assert.equal(app.layerStore.width, 512);
     assert.equal(app.layerStore.getLayers().length, 2);
     assert.equal(app.paletteStore.globalPrompt, 'magical glass potion bottle');
     assert.equal(doc.getElementById('active-project-name').textContent, 'Potion');
 
-    // Return to Menu for Rename / Duplicate / Export / Import / Delete checks
+    // Return to Menu for Rename / Export / Import / Delete checks
     await app.returnToProjectMenu();
     await app.projectMenu.refreshProjects();
 
     // 4. Rename "Potion" -> "Healing Potion"
     const potionCard = cardGrid.querySelector(`[data-project-id="${potionId}"]`);
-    potionCard.querySelector('[data-action="rename"]').click();
-    const renameDialog = doc.getElementById('menu-rename-dialog');
-    assert.equal(renameDialog.open, true);
-    assert.equal(doc.getElementById('input-rename-project-name').value, 'Potion');
-    doc.getElementById('input-rename-project-name').value = 'Healing Potion';
-    await app.projectMenu.submitRenameProject();
-    assert.equal(renameDialog.open, false);
-    assert.equal(doc.getElementById('active-project-name').textContent, 'Healing Potion');
-
-    // 5. Duplicate "Healing Potion" -> creates isolated copy
-    const renamedCard = cardGrid.querySelector(`[data-project-id="${potionId}"]`);
-    renamedCard.querySelector('[data-action="duplicate"]').click();
+    potionCard.querySelector('.project-card-name').dispatchEvent({ type: 'dblclick' });
+    const input = potionCard.querySelector('.project-card-name-input');
+    assert.equal(input.value, 'Potion');
+    assert.equal(doc.activeElement, input);
+    assert.equal(app.projectMenu.isAnyModalOpen(), false);
+    input.value = 'Healing Potion';
+    input.dispatchEvent({ type: 'keydown', key: 'Enter' });
     await flushMicrotasks();
-    const afterDup = await libraryStore.listProjects();
-    assert.equal(afterDup.length, 3);
-    assert.ok(afterDup.some((p) => p.name === 'Healing Potion Copy'));
+    assert.equal(app.projectSession.view, WORKSPACE_VIEWS.MENU);
+    assert.equal(doc.getElementById('active-project-name').textContent, 'Healing Potion');
+    assert.equal((await libraryStore.getProject(potionId)).name, 'Healing Potion');
+    assert.equal((await libraryStore.listProjects()).length, 2);
 
-    // 6. Export `.assetink.json` from card and re-import via Import handler (verify zero secrets)
+    // 5. Export `.assetink.json` from card and re-import via Import handler (verify zero secrets)
     const exportBtn = cardGrid.querySelector(`[data-project-id="${potionId}"]`).querySelector('[data-action="export"]');
-    assert.equal(exportBtn.textContent, 'Export Project');
-    assert.equal(exportBtn.getAttribute('aria-label'), 'Export Project — Healing Potion');
-    const expRes = await app.projectMenu.handleExportProject(potionId);
-    assert.equal(expRes.ok, true);
+    assert.equal(exportBtn.textContent, 'Export');
+    assert.equal(exportBtn.getAttribute('aria-label'), 'Export — Healing Potion');
+    exportBtn.click();
+    await flushMicrotasks();
+    assert.equal(app.projectSession.view, WORKSPACE_VIEWS.MENU);
     assert.equal(downloads.length, 1);
     assert.match(downloads[0].filename, /\.assetink\.json$/);
     const parsedExport = JSON.parse(downloads[0].jsonText);
     assert.equal(inspectForForbiddenSecrets(parsedExport).clean, true);
+    assert.equal(parsedExport.layers.length, 2);
 
     const impRes = await app.projectMenu.handleImportFile(downloads[0].jsonText, {
       name: 'Imported Potion.assetink.json',
     });
     assert.equal(impRes.ok, true);
     assert.equal(impRes.project.name, 'Imported Potion');
-    assert.equal((await libraryStore.listProjects()).length, 4);
+    assert.equal((await libraryStore.listProjects()).length, 3);
 
     // Corrupt `.assetink.json` import shows error banner without mutating library
     const badImp = await app.projectMenu.handleImportFile('{broken json', { name: 'corrupt.assetink.json' });
     assert.equal(badImp.ok, false);
     assert.equal(doc.getElementById('menu-feedback-banner').classList.contains('is-error'), true);
-    assert.equal((await libraryStore.listProjects()).length, 4);
+    assert.equal((await libraryStore.listProjects()).length, 3);
 
-    // 7. Delete with explicit project name confirmation dialog (cancel preserves; confirm deletes ONLY target)
+    // 6. Delete with explicit project name confirmation dialog (cancel preserves; confirm deletes ONLY target)
     const gemRecord = (await libraryStore.listProjects()).find((p) => p.name === 'Gem');
     const delPrompt = await app.projectMenu.openDeleteDialog(gemRecord.id);
     const deleteDialog = doc.getElementById('menu-delete-dialog');
@@ -903,7 +908,7 @@ test('Main Menu mounts on startup with Editor underneath and supports New, Open,
     // Cancel first -> Gem stays intact
     doc.getElementById('btn-cancel-delete-project').click();
     assert.equal(deleteDialog.open, false);
-    assert.equal((await libraryStore.listProjects()).length, 4);
+    assert.equal((await libraryStore.listProjects()).length, 3);
 
     // Re-open and confirm delete -> removes ONLY Gem
     await app.projectMenu.openDeleteDialog(gemRecord.id);
@@ -912,9 +917,51 @@ test('Main Menu mounts on startup with Editor underneath and supports New, Open,
     assert.equal(delRes.externalFilesTouched, false);
     assert.equal(deleteDialog.open, false);
     const remaining = await libraryStore.listProjects();
-    assert.equal(remaining.length, 3);
+    assert.equal(remaining.length, 2);
     assert.equal(remaining.some((p) => p.id === gemRecord.id), false);
     assert.equal(remaining.some((p) => p.id === potionId), true);
+  });
+});
+
+test('Double-tapping a project name supports IME input, cancel, blank names and saving on focus loss', async () => {
+  await withMockProjectMenuApp({}, async ({ app, doc, libraryStore }) => {
+    doc.getElementById('btn-menu-new-project').click();
+    doc.getElementById('input-new-project-name').value = 'Crystal';
+    await app.projectMenu.submitNewProject();
+    await app.returnToProjectMenu();
+    await app.projectMenu.refreshProjects();
+    const grid = doc.getElementById('project-card-grid');
+    const title = grid.querySelector('.project-card-name');
+    const tap = (timeStamp) => title.dispatchEvent({ type: 'click', detail: 1, pointerType: 'touch', timeStamp });
+    tap(100);
+    assert.equal(grid.querySelector('.project-card-name-input'), null);
+    tap(250);
+    const input = grid.querySelector('.project-card-name-input');
+    assert.equal(doc.activeElement, input);
+    assert.equal(app.projectSession.view, WORKSPACE_VIEWS.MENU);
+    input.value = 'Gem';
+    await app.projectMenu.refreshProjects();
+    assert.equal(grid.querySelector('.project-card-name-input'), input, 'Refreshing cards preserves the draft');
+    assert.equal(input.value, 'Gem');
+    input.dispatchEvent({ type: 'keydown', key: 'Enter', isComposing: true });
+    await flushMicrotasks();
+    assert.equal(grid.querySelector('.project-card-name-input'), input);
+    input.dispatchEvent({ type: 'keydown', key: 'Escape' });
+    await flushMicrotasks();
+    assert.equal(grid.querySelector('.project-card-name-input'), null);
+    assert.equal(grid.querySelector('.project-card-name').textContent, 'Crystal');
+
+    // Keyboard activation generates a click without a pointer click count.
+    for (const [value, expected] of [['   ', 'Crystal'], ['  Blue Crystal  ', 'Blue Crystal']]) {
+      grid.querySelector('.project-card-name').dispatchEvent({ type: 'click', detail: 0 });
+      const edit = grid.querySelector('.project-card-name-input');
+      edit.value = value;
+      edit.blur();
+      await flushMicrotasks();
+      assert.equal(grid.querySelector('.project-card-name-input'), null);
+      assert.equal(grid.querySelector('.project-card-name').textContent, expected);
+      assert.equal((await libraryStore.getProject(app.projectSession.activeProjectId)).name, expected);
+    }
   });
 });
 
@@ -950,7 +997,8 @@ test('A visited canvas has a card without a save label or a blank project in sto
     assert.equal(grid.querySelector('.project-card-updated'), null);
     assert.ok(doc.getElementById('project-menu-empty').classList.contains('is-hidden'));
     assert.equal((await libraryStore.listProjects()).length, 0);
-    grid.querySelector('.project-card-actions').querySelector('[data-action="open"]').click();
+    assert.equal(grid.querySelector('.project-card-actions'), null);
+    grid.querySelector('.project-card-thumb-btn').click();
     assert.equal(app.projectSession.view, WORKSPACE_VIEWS.EDITOR);
     app.engine.addLayer();
     await app.returnToProjectMenu();
@@ -958,7 +1006,7 @@ test('A visited canvas has a card without a save label or a blank project in sto
     assert.equal((await libraryStore.listProjects()).length, 1);
     assert.equal(count.textContent, '1 project');
     assert.equal(grid.querySelector('.project-card-active-badge').textContent, 'Active');
-    assert.ok(grid.querySelector('[data-action="rename"]'));
+    assert.ok(grid.querySelector('[data-action="export"]'));
   });
 });
 
@@ -1214,7 +1262,8 @@ test('Auto-save stays silent and only shows Retry and Export Project on failure'
       assert.equal(grid.querySelectorAll('.project-card').length, 1);
       assert.equal(grid.querySelector('.project-card').getAttribute('data-project-id'), activeId);
       assert.equal(grid.querySelector('.project-card-active-badge').textContent, 'Active');
-      assert.match(grid.querySelector('.project-card-dims').textContent, /2 layers/);
+      assert.equal(grid.querySelector('.project-card-dims').textContent, '512×512');
+      assert.equal(grid.querySelector('.project-card-actions'), null);
       assert.equal(grid.querySelector('[data-action="export"]'), null);
       grid.querySelector('.project-card-thumb-btn').click();
       assert.equal(app.projectSession.view, WORKSPACE_VIEWS.EDITOR);
@@ -1357,7 +1406,7 @@ test('Shared GPU status (starting / connected / stopped, elapsed, cost) and Stop
       doc.getElementById('input-new-project-name').value = 'Offline Gem';
       await app.projectMenu.submitNewProject();
       await app.returnToProjectMenu();
-      doc.querySelector('.project-card-actions').querySelector('[data-action="open"]').click();
+      doc.querySelector('.project-card-thumb-btn').click();
       assert.equal(app.projectSession.view, WORKSPACE_VIEWS.EDITOR);
 
       assert.equal(startCalls, 0, 'Opening projects & switching views must NEVER auto-restart GPU');

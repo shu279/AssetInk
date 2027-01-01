@@ -1656,13 +1656,6 @@ export class ProjectSessionCoordinator {
     return updated;
   }
 
-  async duplicateProject(projectId, options = {}) {
-    const duplicated = await this._library.duplicateProject(projectId, options);
-    this.recordUserActivity('menu-action');
-    this._emitState();
-    return duplicated;
-  }
-
   async prepareDeleteConfirmation(projectId) {
     return this._library.prepareDeleteConfirmation(projectId);
   }
