@@ -13,7 +13,9 @@ except ImportError:
     _NP = None
 
 from server.inference.base import (
+    VALID_CROP_DETAIL_MODES,
     VALID_INTERIOR_ALPHA_MODES,
+    VALID_SYNTHESIS_MODES,
     EngineLoadError,
     InferenceEngineConfig,
     InferenceOutput,
@@ -24,9 +26,20 @@ from server.inference.base import (
     crop_rgb,
     pad_rgb_to_multiple,
 )
+from server.inference.crop_detail import (
+    CropDetailMaterial,
+    CropRoiPlan,
+    run_crop_detail_refinement,
+)
 from server.inference.interior_alpha import (
     apply_interior_material_translucency,
     infer_material_translucency_mode,
+)
+from server.inference.layout_synthesis import (
+    StubLayoutObjectSynthesizer,
+    build_object_synthesis_plan,
+    compose_object_synthesis_results,
+    extract_object_layouts,
 )
 from server.inference.material_reference import (
     compute_average_opaque_rgb,
@@ -38,7 +51,7 @@ from server.inference.regional import (
     composite_regional_rgb,
 )
 from server.png_codec import RgbaImage
-from server.protocol import GenerateRequest, MaterialSpec
+from server.protocol import GenerateRequest, MaterialSpec, ReferenceImageSpec
 
 
 def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
@@ -271,6 +284,16 @@ class StubInferenceEngine:
                 f"Unsupported interior_alpha_mode '{self._config.interior_alpha_mode}' "
                 f"(expected one of {VALID_INTERIOR_ALPHA_MODES})"
             )
+        if self._config.crop_detail_mode not in VALID_CROP_DETAIL_MODES:
+            raise EngineLoadError(
+                f"Unsupported crop_detail_mode '{self._config.crop_detail_mode}' "
+                f"(expected one of {VALID_CROP_DETAIL_MODES})"
+            )
+        if self._config.synthesis_mode not in VALID_SYNTHESIS_MODES:
+            raise EngineLoadError(
+                f"Unsupported synthesis_mode '{self._config.synthesis_mode}' "
+                f"(expected one of {VALID_SYNTHESIS_MODES})"
+            )
         self._presets: LoadedPresets = load_inference_presets(
             self._config.presets_path,
             preview_no_cfg=self._config.preview_no_cfg,
@@ -292,6 +315,14 @@ class StubInferenceEngine:
     @property
     def interior_alpha_mode(self) -> str:
         return self._config.interior_alpha_mode
+
+    @property
+    def crop_detail_mode(self) -> str:
+        return self._config.crop_detail_mode
+
+    @property
+    def synthesis_mode(self) -> str:
+        return self._config.synthesis_mode
 
     @property
     def load_count(self) -> int:
@@ -412,75 +443,122 @@ class StubInferenceEngine:
         ref_applied = ref_resolution.any_reference_applied
         ref_method = self._presets.reference_style.method if ref_applied else None
 
-        rgb_in = composite_rgba_over_rgb(req.image, self._config.background_rgb)
-        padded_rgb, pad_w, pad_h = pad_rgb_to_multiple(rgb_in, req.image.width, req.image.height, 8)
+        effective_synthesis_mode = (
+            req.settings.synthesis_mode
+            if req.settings.synthesis_mode is not None
+            else self._config.synthesis_mode
+        )
+        effective_crop_detail_mode = (
+            req.settings.crop_detail_mode
+            if req.settings.crop_detail_mode is not None
+            else self._config.crop_detail_mode
+        )
+
+        crop_detail_applied = False
+        crop_detail_rois_processed = 0
+        layout_guided_applied = False
+        layout_object_count = 0
+        layout_fingerprints: dict[str, str] = {}
+        layout_prompts_applied: dict[str, str] | None = None
 
         strength = req.settings.strength
         mode_scale = 1.0 if req.mode == "finish" else 0.72
         eff_strength = max(0.05, min(1.0, strength * mode_scale))
 
-        if plan.strategy == "regional_multidiffusion":
-            regional_passes: list[tuple[bytes, bytes]] = []
-            for region in plan.regions:
-                if cancel_event.is_set():
-                    raise JobCancelledError("Cancelled during stub regional material pass")
-                reg_neg = plan.negative_prompt_for_region(region) if neg_allowed else ""
-                styled_pad = _stylize_rgb_with_prompt(
-                    padded_rgb,
-                    mode=req.mode,
-                    prompt=region.combined_prompt,
-                    negative_prompt=reg_neg,
-                    seed=req.settings.seed,
-                    steps=req.settings.steps,
-                    guidance_scale=req.settings.guidance_scale,
-                    eff_strength=eff_strength,
-                    material_color=region.color,
-                    material_opacity=region.opacity,
-                    ref_rgb=global_ref_rgb,
-                    ref_weight=global_ref_weight,
-                )
-                cropped_reg = crop_rgb(styled_pad, pad_w, pad_h, req.image.width, req.image.height)
-                regional_passes.append((region.mask_weights, cropped_reg))
+        effective_interior_alpha_mode = (
+            req.settings.interior_alpha_mode
+            if req.settings.interior_alpha_mode is not None
+            else self._config.interior_alpha_mode
+        )
+        material_interior_modes = _resolve_material_interior_modes(
+            req.materials, effective_interior_alpha_mode
+        )
+        interior_alpha_applied = False
 
-            fallback_rgb = rgb_in
-            if plan.unassigned_mask_weights is not None and plan.unassigned_pixel_count > 0:
-                base_pad = _stylize_rgb_with_prompt(
-                    padded_rgb,
-                    mode=req.mode,
-                    prompt=plan.global_prompt,
-                    negative_prompt=effective_neg,
-                    seed=req.settings.seed,
-                    steps=req.settings.steps,
-                    guidance_scale=req.settings.guidance_scale,
-                    eff_strength=eff_strength,
-                    ref_rgb=global_ref_rgb,
-                    ref_weight=global_ref_weight,
-                )
-                fallback_rgb = crop_rgb(base_pad, pad_w, pad_h, req.image.width, req.image.height)
-                regional_passes.append((plan.unassigned_mask_weights, fallback_rgb))
-
-            pass_count = len(regional_passes)
-            cropped_rgb = composite_regional_rgb(
-                req.image.width,
-                req.image.height,
-                regional_passes,
-                fallback_rgb=fallback_rgb,
-                feather_radius=self._config.regional_feather_radius_px,
+        # Issue #86: opt-in coarse layout-guided per-object synthesis
+        if effective_synthesis_mode == "layout_guided" and req.materials:
+            extracted_layouts = extract_object_layouts(
+                req.image,
+                req.materials,
+                region_mask_weights=req.region_mask_weights,
             )
-
-            # Overlay per-material reference passes strictly inside each material's own mask
-            # with 0px feathering so replacing/clearing one material never bleeds onto siblings.
-            if ref_resolution.has_per_material_overrides:
-                for region in plan.regions:
-                    resolved_reg = ref_resolution.regions[region.material_id]
-                    if resolved_reg.source != "material" or resolved_reg.reference is None:
+            if extracted_layouts:
+                per_mat_refs: dict[str, ReferenceImageSpec] = {}
+                if ref_supported:
+                    for mat in req.materials:
+                        if mat.reference is not None:
+                            per_mat_refs[mat.id] = ReferenceImageSpec(
+                                image=mat.reference.image,
+                                mode=mat.reference.mode,
+                                weight=mat.reference.weight,
+                            )
+                obj_plan = build_object_synthesis_plan(
+                    req.image,
+                    req.materials,
+                    global_prompt=req.global_prompt,
+                    negative_prompt=req.negative_prompt if neg_allowed else "",
+                    region_mask_weights=req.region_mask_weights,
+                    per_material_references=per_mat_refs or None,
+                    global_reference=req.reference_image if ref_supported else None,
+                    mode=req.mode,
+                )
+                synth = StubLayoutObjectSynthesizer()
+                obj_results = {}
+                for item in obj_plan.items:
+                    if not item.is_dirty:
                         continue
                     if cancel_event.is_set():
-                        raise JobCancelledError("Cancelled during stub per-material reference pass")
-                    reg_ref = resolved_reg.reference
+                        raise JobCancelledError(
+                            f"Cancelled before stub layout synthesis of '{item.material_id}'"
+                        )
+                    obj_results[item.material_id] = synth.synthesize_object(
+                        item,
+                        plan=obj_plan,
+                        seed=req.settings.seed,
+                        steps=max(2, effective_steps),
+                        cancel_event=cancel_event,
+                    )
+                composed = compose_object_synthesis_results(
+                    req.image,
+                    obj_plan,
+                    obj_results,
+                    region_mask_weights=req.region_mask_weights,
+                )
+                output_image = composed.image
+                if effective_interior_alpha_mode != "preserve" and req.materials:
+                    output_image = apply_interior_material_translucency(
+                        req.image,
+                        output_image,
+                        req.materials,
+                        backdrop_rgb=self._config.background_rgb,
+                        region_mask_weights=req.region_mask_weights,
+                        mode_overrides=effective_interior_alpha_mode,
+                        exterior_refined=True,
+                    )
+                    interior_alpha_applied = any(
+                        m != "preserve" for m in material_interior_modes.values()
+                    )
+                layout_guided_applied = True
+                layout_object_count = len(obj_plan.items)
+                layout_fingerprints = dict(obj_plan.fingerprints)
+                layout_prompts_applied = {
+                    it.material_id: it.positive_prompt for it in obj_plan.items
+                }
+                pass_count = len(obj_results)
+
+        if not layout_guided_applied:
+            rgb_in = composite_rgba_over_rgb(req.image, self._config.background_rgb)
+            padded_rgb, pad_w, pad_h = pad_rgb_to_multiple(
+                rgb_in, req.image.width, req.image.height, 8
+            )
+
+            if plan.strategy == "regional_multidiffusion":
+                regional_passes: list[tuple[bytes, bytes]] = []
+                for region in plan.regions:
+                    if cancel_event.is_set():
+                        raise JobCancelledError("Cancelled during stub regional material pass")
                     reg_neg = plan.negative_prompt_for_region(region) if neg_allowed else ""
-                    mat_ref_rgb = compute_average_opaque_rgb(reg_ref.image)
-                    styled_mat_pad = _stylize_rgb_with_prompt(
+                    styled_pad = _stylize_rgb_with_prompt(
                         padded_rgb,
                         mode=req.mode,
                         prompt=region.combined_prompt,
@@ -491,85 +569,242 @@ class StubInferenceEngine:
                         eff_strength=eff_strength,
                         material_color=region.color,
                         material_opacity=region.opacity,
-                        ref_rgb=mat_ref_rgb,
-                        ref_weight=reg_ref.weight,
-                        ref_mode=reg_ref.mode,
-                        ref_digest=reg_ref.image_digest(),
+                        ref_rgb=global_ref_rgb,
+                        ref_weight=global_ref_weight,
                     )
-                    mat_cropped = crop_rgb(
-                        styled_mat_pad, pad_w, pad_h, req.image.width, req.image.height
+                    cropped_reg = crop_rgb(
+                        styled_pad, pad_w, pad_h, req.image.width, req.image.height
                     )
-                    cropped_rgb = _overlay_masked_rgb_exact(
-                        cropped_rgb, mat_cropped, region.mask_weights
+                    regional_passes.append((region.mask_weights, cropped_reg))
+
+                fallback_rgb = rgb_in
+                if plan.unassigned_mask_weights is not None and plan.unassigned_pixel_count > 0:
+                    base_pad = _stylize_rgb_with_prompt(
+                        padded_rgb,
+                        mode=req.mode,
+                        prompt=plan.global_prompt,
+                        negative_prompt=effective_neg,
+                        seed=req.settings.seed,
+                        steps=req.settings.steps,
+                        guidance_scale=req.settings.guidance_scale,
+                        eff_strength=eff_strength,
+                        ref_rgb=global_ref_rgb,
+                        ref_weight=global_ref_weight,
                     )
-        else:
-            single_mat = plan.regions[0] if len(plan.regions) == 1 else None
-            single_neg = plan.single_pass_negative_prompt if neg_allowed else ""
-            single_ref_rgb = global_ref_rgb
-            single_ref_weight = global_ref_weight
-            single_ref_mode: str | None = None
-            single_ref_digest: str | None = None
-            if single_mat is not None and plan.unassigned_pixel_count == 0:
-                resolved_single = ref_resolution.regions[single_mat.material_id]
-                if resolved_single.source == "material" and resolved_single.reference is not None:
-                    single_ref_rgb = compute_average_opaque_rgb(resolved_single.reference.image)
-                    single_ref_weight = resolved_single.reference.weight
-                    single_ref_mode = resolved_single.reference.mode
-                    single_ref_digest = resolved_single.reference.image_digest()
-            styled_pad = _stylize_rgb_with_prompt(
-                padded_rgb,
-                mode=req.mode,
-                prompt=plan.single_pass_prompt,
-                negative_prompt=single_neg,
-                seed=req.settings.seed,
-                steps=req.settings.steps,
-                guidance_scale=req.settings.guidance_scale,
-                eff_strength=eff_strength,
-                material_color=single_mat.color if single_mat is not None else None,
-                material_opacity=single_mat.opacity if single_mat is not None else 1.0,
-                ref_rgb=single_ref_rgb,
-                ref_weight=single_ref_weight,
-                ref_mode=single_ref_mode,
-                ref_digest=single_ref_digest,
-            )
-            cropped_rgb = crop_rgb(styled_pad, pad_w, pad_h, req.image.width, req.image.height)
-            pass_count = 1
+                    fallback_rgb = crop_rgb(
+                        base_pad, pad_w, pad_h, req.image.width, req.image.height
+                    )
+                    regional_passes.append((plan.unassigned_mask_weights, fallback_rgb))
 
-        effective_interior_alpha_mode = (
-            req.settings.interior_alpha_mode
-            if req.settings.interior_alpha_mode is not None
-            else self._config.interior_alpha_mode
-        )
-        material_interior_modes = _resolve_material_interior_modes(
-            req.materials, effective_interior_alpha_mode
-        )
-        if effective_interior_alpha_mode != "preserve" and req.materials:
-            cropped_rgb = _prepare_stub_lace_backdrop_rgb(
-                req.image,
-                cropped_rgb,
-                req.materials,
-                material_interior_modes,
-                self._config.background_rgb,
-            )
+                pass_count = len(regional_passes)
+                cropped_rgb = composite_regional_rgb(
+                    req.image.width,
+                    req.image.height,
+                    regional_passes,
+                    fallback_rgb=fallback_rgb,
+                    feather_radius=self._config.regional_feather_radius_px,
+                )
 
-        output_image = compose_output_rgba(req.image, cropped_rgb, req.region_mask_weights)
+                # Overlay per-material reference passes strictly inside each material's own mask
+                # with 0px feathering so replacing/clearing one material never bleeds onto siblings.
+                if ref_resolution.has_per_material_overrides:
+                    for region in plan.regions:
+                        resolved_reg = ref_resolution.regions[region.material_id]
+                        if resolved_reg.source != "material" or resolved_reg.reference is None:
+                            continue
+                        if cancel_event.is_set():
+                            raise JobCancelledError(
+                                "Cancelled during stub per-material reference pass"
+                            )
+                        reg_ref = resolved_reg.reference
+                        reg_neg = plan.negative_prompt_for_region(region) if neg_allowed else ""
+                        mat_ref_rgb = compute_average_opaque_rgb(reg_ref.image)
+                        styled_mat_pad = _stylize_rgb_with_prompt(
+                            padded_rgb,
+                            mode=req.mode,
+                            prompt=region.combined_prompt,
+                            negative_prompt=reg_neg,
+                            seed=req.settings.seed,
+                            steps=req.settings.steps,
+                            guidance_scale=req.settings.guidance_scale,
+                            eff_strength=eff_strength,
+                            material_color=region.color,
+                            material_opacity=region.opacity,
+                            ref_rgb=mat_ref_rgb,
+                            ref_weight=reg_ref.weight,
+                            ref_mode=reg_ref.mode,
+                            ref_digest=reg_ref.image_digest(),
+                        )
+                        mat_cropped = crop_rgb(
+                            styled_mat_pad, pad_w, pad_h, req.image.width, req.image.height
+                        )
+                        cropped_rgb = _overlay_masked_rgb_exact(
+                            cropped_rgb, mat_cropped, region.mask_weights
+                        )
+            else:
+                single_mat = plan.regions[0] if len(plan.regions) == 1 else None
+                single_neg = plan.single_pass_negative_prompt if neg_allowed else ""
+                single_ref_rgb = global_ref_rgb
+                single_ref_weight = global_ref_weight
+                single_ref_mode: str | None = None
+                single_ref_digest: str | None = None
+                if single_mat is not None and plan.unassigned_pixel_count == 0:
+                    resolved_single = ref_resolution.regions[single_mat.material_id]
+                    if resolved_single.source == "material" and resolved_single.reference is not None:
+                        single_ref_rgb = compute_average_opaque_rgb(resolved_single.reference.image)
+                        single_ref_weight = resolved_single.reference.weight
+                        single_ref_mode = resolved_single.reference.mode
+                        single_ref_digest = resolved_single.reference.image_digest()
+                styled_pad = _stylize_rgb_with_prompt(
+                    padded_rgb,
+                    mode=req.mode,
+                    prompt=plan.single_pass_prompt,
+                    negative_prompt=single_neg,
+                    seed=req.settings.seed,
+                    steps=req.settings.steps,
+                    guidance_scale=req.settings.guidance_scale,
+                    eff_strength=eff_strength,
+                    material_color=single_mat.color if single_mat is not None else None,
+                    material_opacity=single_mat.opacity if single_mat is not None else 1.0,
+                    ref_rgb=single_ref_rgb,
+                    ref_weight=single_ref_weight,
+                    ref_mode=single_ref_mode,
+                    ref_digest=single_ref_digest,
+                )
+                cropped_rgb = crop_rgb(styled_pad, pad_w, pad_h, req.image.width, req.image.height)
+                pass_count = 1
 
-        interior_alpha_applied = False
-        if effective_interior_alpha_mode != "preserve" and req.materials:
-            output_image = apply_interior_material_translucency(
-                req.image,
-                output_image,
-                req.materials,
-                backdrop_rgb=self._config.background_rgb,
-                region_mask_weights=req.region_mask_weights,
-                mode_overrides=effective_interior_alpha_mode,
-                exterior_refined=(self.silhouette_mode == "refine"),
-            )
-            interior_alpha_applied = any(m != "preserve" for m in material_interior_modes.values())
+            if effective_interior_alpha_mode != "preserve" and req.materials:
+                cropped_rgb = _prepare_stub_lace_backdrop_rgb(
+                    req.image,
+                    cropped_rgb,
+                    req.materials,
+                    material_interior_modes,
+                    self._config.background_rgb,
+                )
+
+            output_image = compose_output_rgba(req.image, cropped_rgb, req.region_mask_weights)
+
+            if effective_interior_alpha_mode != "preserve" and req.materials:
+                output_image = apply_interior_material_translucency(
+                    req.image,
+                    output_image,
+                    req.materials,
+                    backdrop_rgb=self._config.background_rgb,
+                    region_mask_weights=req.region_mask_weights,
+                    mode_overrides=effective_interior_alpha_mode,
+                    exterior_refined=(self.silhouette_mode == "refine"),
+                )
+                interior_alpha_applied = any(
+                    m != "preserve" for m in material_interior_modes.values()
+                )
+
+            # Issue #76: opt-in small-region crop-upscale detail refinement (standard mode only)
+            if (
+                effective_synthesis_mode == "standard"
+                and effective_crop_detail_mode in ("auto", "force")
+                and req.materials
+            ):
+                region_by_id = {r.material_id: r for r in plan.regions}
+                crop_materials = [
+                    CropDetailMaterial(
+                        material_id=m.id,
+                        mask_weights=m.mask_weights,
+                        prompt=(
+                            region_by_id[m.id].combined_prompt
+                            if m.id in region_by_id
+                            else (m.prompt or m.name or plan.global_prompt)
+                        ),
+                        name=m.name,
+                        color=m.color,
+                        opacity=m.opacity,
+                    )
+                    for m in req.materials
+                ]
+                detail_strength = max(0.15, min(0.55, eff_strength * 0.65))
+
+                def _generate_crop_stub(
+                    crop_img: RgbaImage,
+                    crop_mask: bytes,
+                    roi: CropRoiPlan,
+                    mat: CropDetailMaterial,
+                ) -> bytes:
+                    if cancel_event.is_set():
+                        raise JobCancelledError(
+                            f"Cancelled during stub crop-detail pass for '{mat.material_id}'"
+                        )
+                    if step_delay_s > 0 and cancel_event.wait(timeout=step_delay_s):
+                        raise JobCancelledError(
+                            f"Cancelled during stub crop-detail wait for '{mat.material_id}'"
+                        )
+                    crop_rgb_in = composite_rgba_over_rgb(crop_img, self._config.background_rgb)
+                    resolved_c = ref_resolution.regions.get(
+                        mat.material_id, ref_resolution.unassigned
+                    )
+                    c_ref_rgb: tuple[int, int, int] | None = None
+                    c_ref_weight = 0.0
+                    c_ref_mode: str | None = None
+                    c_ref_digest: str | None = None
+                    if resolved_c.source != "none" and resolved_c.reference is not None:
+                        c_ref_rgb = compute_average_opaque_rgb(resolved_c.reference.image)
+                        c_ref_weight = resolved_c.reference.weight
+                        if resolved_c.source == "material":
+                            c_ref_mode = resolved_c.reference.mode
+                            c_ref_digest = resolved_c.reference.image_digest()
+                    reg_obj = region_by_id.get(mat.material_id)
+                    c_neg = (
+                        plan.negative_prompt_for_region(reg_obj)
+                        if (neg_allowed and reg_obj is not None)
+                        else effective_neg
+                    )
+                    detail_prompt = (
+                        f"{mat.prompt}, crisp fine detail" if mat.prompt else "crisp fine detail"
+                    )
+                    return _stylize_rgb_with_prompt(
+                        crop_rgb_in,
+                        mode=req.mode,
+                        prompt=detail_prompt,
+                        negative_prompt=c_neg,
+                        seed=(req.settings.seed + roi.component_index + 1) & 0xFFFFFFFF,
+                        steps=req.settings.steps,
+                        guidance_scale=req.settings.guidance_scale,
+                        eff_strength=detail_strength,
+                        material_color=mat.color,
+                        material_opacity=mat.opacity,
+                        ref_rgb=c_ref_rgb,
+                        ref_weight=c_ref_weight,
+                        ref_mode=c_ref_mode,
+                        ref_digest=c_ref_digest,
+                    )
+
+                is_force = effective_crop_detail_mode == "force"
+                crop_res = run_crop_detail_refinement(
+                    output_image,
+                    crop_materials,
+                    _generate_crop_stub,
+                    region_mask_weights=req.region_mask_weights,
+                    max_area_ratio=1.0 if is_force else 0.20,
+                    min_upscale_factor=1.0 if is_force else 1.10,
+                    max_components=16 if is_force else 4,
+                    min_pad_px=min(24, max(8, min(req.image.width, req.image.height) // 4)),
+                    target_crop_size=min(512, max(128, max(req.image.width, req.image.height) * 2)),
+                    cancel_event=cancel_event,
+                )
+                output_image = crop_res.image
+                crop_detail_rois_processed = crop_res.rois_processed
+                crop_detail_applied = crop_res.rois_processed > 0
+                pass_count += crop_res.rois_processed
 
         gpu_ms = (time.perf_counter() - t_gpu_start) * 1000.0
 
-        plan_applied = plan.to_applied_settings(negative_prompt_allowed=neg_allowed)
+        plan_applied = plan.to_applied_settings(
+            negative_prompt_allowed=neg_allowed,
+            regional_strategy_override=(
+                "layout_guided_per_object" if layout_guided_applied else None
+            ),
+        )
+        if layout_prompts_applied is not None:
+            plan_applied["material_prompts_applied"] = layout_prompts_applied
         ref_summary = ref_resolution.to_applied_settings_summary()
         any_neg_applied = bool(
             effective_neg or (neg_allowed and plan.has_regional_negative_hints)
@@ -598,7 +833,14 @@ class StubInferenceEngine:
             "interior_alpha_mode": effective_interior_alpha_mode,
             "interior_alpha_applied": interior_alpha_applied,
             "material_interior_alpha_modes": material_interior_modes,
-            "alpha_preserved": not interior_alpha_applied,
+            "crop_detail_mode": effective_crop_detail_mode,
+            "crop_detail_applied": crop_detail_applied,
+            "crop_detail_rois_processed": crop_detail_rois_processed,
+            "synthesis_mode": effective_synthesis_mode,
+            "layout_guided_applied": layout_guided_applied,
+            "layout_object_count": layout_object_count,
+            "layout_fingerprints": layout_fingerprints,
+            "alpha_preserved": (not interior_alpha_applied) and (not layout_guided_applied),
             "negative_prompt_applied": any_neg_applied,
             **ref_summary,
             "reference_image_applied": ref_applied,

@@ -8,7 +8,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from server.protocol import VALID_INTERIOR_ALPHA_MODES, default_mock_capabilities
+from server.protocol import (
+    VALID_CROP_DETAIL_MODES,
+    VALID_INTERIOR_ALPHA_MODES,
+    VALID_SYNTHESIS_MODES,
+    default_mock_capabilities,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_PRESETS_PATH = REPO_ROOT / "experiments" / "presets" / "mvp_inference_presets.json"
@@ -186,13 +191,17 @@ def build_capabilities_from_presets(
     mock_fault_injection: bool = False,
     silhouette_mode: str = "refine",
     interior_alpha_mode: str = "preserve",
+    crop_detail_mode: str = "off",
+    synthesis_mode: str = "standard",
 ) -> dict[str, Any]:
-    """Build GET /capabilities dynamically reflecting Issue #8/#11/#70/#77/#79 presets and toggles."""
+    """Build GET /capabilities dynamically reflecting Issue #8/#11/#70/#76/#77/#79/#86 presets and toggles."""
     caps = default_mock_capabilities(
         server_kind=server_kind,
         mock_fault_injection=mock_fault_injection,
         preview_supports_negative_prompt=presets.preview.supports_negative_prompt,
         interior_alpha_mode=interior_alpha_mode,
+        crop_detail_mode=crop_detail_mode,
+        synthesis_mode=synthesis_mode,
     )
     ref_supported = presets.reference_style.method != "disabled"
 
@@ -201,6 +210,10 @@ def build_capabilities_from_presets(
     caps["silhouette_mode"] = silhouette_mode
     caps["interior_alpha_mode"] = interior_alpha_mode
     caps["interior_alpha_modes"] = list(VALID_INTERIOR_ALPHA_MODES)
+    caps["crop_detail_mode"] = crop_detail_mode
+    caps["crop_detail_modes"] = list(VALID_CROP_DETAIL_MODES)
+    caps["synthesis_mode"] = synthesis_mode
+    caps["synthesis_modes"] = list(VALID_SYNTHESIS_MODES)
     caps["switch_strategy"] = {
         "mechanism": presets.switch_mechanism,
         "reloads_base_weights": presets.reloads_base_weights,
@@ -241,4 +254,6 @@ def build_capabilities_from_presets(
     caps["features"]["single_unet_mode_switch"] = True
     caps["features"]["silhouette_refinement"] = silhouette_mode == "refine"
     caps["features"]["interior_alpha_translucency"] = True
+    caps["features"]["crop_detail_refinement"] = True
+    caps["features"]["layout_guided_synthesis"] = True
     return caps

@@ -25,14 +25,16 @@ import gc
 import inspect
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 from experiments.hf_revision import resolve_hf_commit_hash
 from server.inference.base import (
+    VALID_CROP_DETAIL_MODES,
     VALID_DTYPES,
     VALID_INTERIOR_ALPHA_MODES,
     VALID_SCHEDULERS,
     VALID_SILHOUETTE_MODES,
+    VALID_SYNTHESIS_MODES,
     EngineLoadError,
     EngineRuntimeError,
     GpuOutOfMemoryError,
@@ -47,6 +49,11 @@ from server.inference.base import (
     crop_rgb,
     pad_rgb_to_multiple,
 )
+from server.inference.crop_detail import (
+    CropDetailMaterial,
+    CropRoiPlan,
+    run_crop_detail_refinement,
+)
 from server.inference.interior_alpha import (
     apply_interior_material_translucency,
     infer_material_translucency_mode,
@@ -55,7 +62,16 @@ from server.inference.latent_multidiffusion import (
     LatentRegionSpec,
     run_latent_multidiffusion_img2img,
 )
+from server.inference.layout_synthesis import (
+    ObjectSynthesisResult,
+    blend_latent_coarse_guidance,
+    build_object_synthesis_plan,
+    compose_object_synthesis_results,
+    compute_coarse_guidance_weight,
+    extract_object_layouts,
+)
 from server.inference.material_reference import (
+    MaterialReferenceSpec,
     ResolvedRegionReference,
     prepare_material_reference_isolation_guard,
     resolve_regional_references,
@@ -83,7 +99,8 @@ from server.inference.silhouette import (
     prepare_shape_guide_rgb,
     select_studio_backdrop_rgb,
 )
-from server.protocol import ApiError, GenerateRequest
+from server.png_codec import RgbaImage
+from server.protocol import ApiError, GenerateRequest, ReferenceImageSpec
 
 
 def _bytes_to_mb(num_bytes: int) -> float:
@@ -131,6 +148,37 @@ def build_latent_region_specs(
             )
         )
     return latent_regions
+
+
+def _prepare_layout_crop_pil(
+    pil_mod: Any,
+    guide_rgb: bytes,
+    gw: int,
+    gh: int,
+    canvas_w: int,
+    canvas_h: int,
+) -> tuple[Any, int, int, bool]:
+    """Prepare a multiple-of-8 PIL RGB guide crop for resident SDXL layout synthesis.
+
+    On full-scale canvases (`>= 512px`), rescales small or oversized object boxes into
+    the SDXL-friendly `[64..1024]` range when `pil_mod` supports `.resize(...)`.
+    On smaller canvases (or minimal unit-test PIL mocks without `.resize`), pads to the
+    next multiple of 8 with zero overhead.
+    """
+    long_side = max(gw, gh)
+    needs_scale = max(canvas_w, canvas_h) >= 512 and (long_side < 512 or long_side > 1024)
+    if needs_scale:
+        scale = 512.0 / float(long_side) if long_side < 512 else 1024.0 / float(long_side)
+        work_w = max(64, min(1024, ((int(round(gw * scale)) + 7) // 8) * 8))
+        work_h = max(64, min(1024, ((int(round(gh * scale)) + 7) // 8) * 8))
+        base_pil = pil_mod.frombytes("RGB", (gw, gh), guide_rgb)
+        if hasattr(base_pil, "resize"):
+            resampling = getattr(pil_mod, "Resampling", pil_mod)
+            bilinear = getattr(resampling, "BILINEAR", 2)
+            return base_pil.resize((work_w, work_h), bilinear), work_w, work_h, True
+
+    padded_rgb, pad_w, pad_h = pad_rgb_to_multiple(guide_rgb, gw, gh, 8)
+    return pil_mod.frombytes("RGB", (pad_w, pad_h), padded_rgb), pad_w, pad_h, False
 
 
 def _apply_reference_color_tone_blend(
@@ -183,6 +231,16 @@ class DiffusersInferenceEngine:
                 f"Unsupported interior_alpha_mode '{self._config.interior_alpha_mode}' "
                 f"(expected one of {VALID_INTERIOR_ALPHA_MODES})"
             )
+        if self._config.crop_detail_mode not in VALID_CROP_DETAIL_MODES:
+            raise EngineLoadError(
+                f"Unsupported crop_detail_mode '{self._config.crop_detail_mode}' "
+                f"(expected one of {VALID_CROP_DETAIL_MODES})"
+            )
+        if self._config.synthesis_mode not in VALID_SYNTHESIS_MODES:
+            raise EngineLoadError(
+                f"Unsupported synthesis_mode '{self._config.synthesis_mode}' "
+                f"(expected one of {VALID_SYNTHESIS_MODES})"
+            )
         if self._config.device != "cuda":
             raise GpuPolicyError(
                 f"DiffusersInferenceEngine requires device='cuda' on NVIDIA A100/H100, got '{self._config.device}'. "
@@ -220,6 +278,14 @@ class DiffusersInferenceEngine:
     @property
     def interior_alpha_mode(self) -> str:
         return self._config.interior_alpha_mode
+
+    @property
+    def crop_detail_mode(self) -> str:
+        return self._config.crop_detail_mode
+
+    @property
+    def synthesis_mode(self) -> str:
+        return self._config.synthesis_mode
 
     @property
     def load_count(self) -> int:
@@ -681,11 +747,24 @@ class DiffusersInferenceEngine:
             *,
             negative_prompt_text: str | None = None,
             ip_adapter_kwargs: dict[str, Any] | None = None,
+            input_pil: Any | None = None,
+            target_size: tuple[int, int] | None = None,
+            resize_back: bool = False,
+            strength_override: float | None = None,
+            seed_override: int | None = None,
+            step_hook: Callable[[Any, int, Any, dict[str, Any]], dict[str, Any]] | None = None,
+            extra_call_kwargs: dict[str, Any] | None = None,
         ) -> tuple[bytes, float, int]:
             if cancel_event.is_set():
                 raise JobCancelledError("Cancelled before Diffusers pass")
 
-            generator = torch_mod.Generator(device="cuda").manual_seed(req.settings.seed)
+            pass_seed = req.settings.seed if seed_override is None else seed_override
+            pass_strength = req.settings.strength if strength_override is None else strength_override
+            pass_pil = pil_input if input_pil is None else input_pil
+            tgt_w, tgt_h = (req.image.width, req.image.height) if target_size is None else target_size
+            pass_eff_steps = max(1, int(req.settings.steps * pass_strength))
+
+            generator = torch_mod.Generator(device="cuda").manual_seed(pass_seed)
             pass_steps = 0
 
             def _on_step_end(
@@ -702,6 +781,8 @@ class DiffusersInferenceEngine:
                     raise JobCancelledError(
                         f"Cancelled during SDXL denoising at step {step_index + 1}"
                     )
+                if step_hook is not None:
+                    return step_hook(pipeline, step_index, timestep, callback_kwargs)
                 return callback_kwargs
 
             do_cfg = req.settings.guidance_scale > 1.0
@@ -711,8 +792,8 @@ class DiffusersInferenceEngine:
                 else effective_neg
             )
             call_kwargs: dict[str, Any] = {
-                "image": pil_input,
-                "strength": req.settings.strength,
+                "image": pass_pil,
+                "strength": pass_strength,
                 "num_inference_steps": req.settings.steps,
                 "guidance_scale": req.settings.guidance_scale,
                 "generator": generator,
@@ -743,6 +824,8 @@ class DiffusersInferenceEngine:
 
             if supports_step_cb:
                 call_kwargs["callback_on_step_end"] = _on_step_end
+            if extra_call_kwargs:
+                call_kwargs.update(extra_call_kwargs)
             if ip_adapter_kwargs:
                 call_kwargs.update(ip_adapter_kwargs)
 
@@ -760,14 +843,26 @@ class DiffusersInferenceEngine:
             elapsed_ms = float(start_event.elapsed_time(end_event))
             out_pil = result.images[0].convert("RGB")
             out_w, out_h = out_pil.size
-            cropped = crop_rgb(out_pil.tobytes(), out_w, out_h, req.image.width, req.image.height)
-            return cropped, elapsed_ms, (pass_steps or effective_steps)
+            if resize_back and (out_w != tgt_w or out_h != tgt_h) and hasattr(out_pil, "resize"):
+                resampling = getattr(pil_mod, "Resampling", pil_mod)
+                lanczos = getattr(resampling, "LANCZOS", getattr(resampling, "BILINEAR", 1))
+                cropped = out_pil.resize((tgt_w, tgt_h), lanczos).tobytes()
+            else:
+                cropped = crop_rgb(out_pil.tobytes(), out_w, out_h, tgt_w, tgt_h)
+            return cropped, elapsed_ms, (pass_steps or pass_eff_steps)
 
         def _run_pass_with_resolved_ref(
             prompt_text: str,
             *,
             negative_prompt_text: str | None,
             resolved_ref: ResolvedRegionReference,
+            input_pil: Any | None = None,
+            target_size: tuple[int, int] | None = None,
+            resize_back: bool = False,
+            strength_override: float | None = None,
+            seed_override: int | None = None,
+            step_hook: Callable[[Any, int, Any, dict[str, Any]], dict[str, Any]] | None = None,
+            extra_call_kwargs: dict[str, Any] | None = None,
         ) -> tuple[bytes, float, int]:
             nonlocal pipe, ref_applied, ref_method
             if cancel_event.is_set():
@@ -776,6 +871,13 @@ class DiffusersInferenceEngine:
                 return _run_single_pass(
                     prompt_text,
                     negative_prompt_text=negative_prompt_text,
+                    input_pil=input_pil,
+                    target_size=target_size,
+                    resize_back=resize_back,
+                    strength_override=strength_override,
+                    seed_override=seed_override,
+                    step_hook=step_hook,
+                    extra_call_kwargs=extra_call_kwargs,
                 )
             with guard.isolate(resolved_ref) as ref_ctx:
                 if guard._pipe is not None:
@@ -787,6 +889,13 @@ class DiffusersInferenceEngine:
                     prompt_text,
                     negative_prompt_text=negative_prompt_text,
                     ip_adapter_kwargs=ref_ctx.call_kwargs(),
+                    input_pil=input_pil,
+                    target_size=target_size,
+                    resize_back=resize_back,
+                    strength_override=strength_override,
+                    seed_override=seed_override,
+                    step_hook=step_hook,
+                    extra_call_kwargs=extra_call_kwargs,
                 )
                 if ref_ctx.fallback_rgb is not None:
                     pass_rgb = _apply_reference_color_tone_blend(
@@ -802,16 +911,239 @@ class DiffusersInferenceEngine:
                         ref_method = "color_tone_baseline"
                 return pass_rgb, pass_ms, pass_steps
 
+        effective_synthesis_mode = (
+            req.settings.synthesis_mode
+            if req.settings.synthesis_mode is not None
+            else self._config.synthesis_mode
+        )
+        effective_crop_detail_mode = (
+            req.settings.crop_detail_mode
+            if req.settings.crop_detail_mode is not None
+            else self._config.crop_detail_mode
+        )
+
+        crop_detail_applied = False
+        crop_detail_rois_processed = 0
+        layout_guided_applied = False
+        layout_object_count = 0
+        layout_fingerprints: dict[str, str] = {}
+        layout_prompts_applied: dict[str, str] | None = None
+        obj_plan = None
+        obj_results: dict[str, ObjectSynthesisResult] = {}
+
+        if effective_synthesis_mode == "layout_guided" and req.materials:
+            extracted_layouts = extract_object_layouts(
+                req.image,
+                req.materials,
+                region_mask_weights=req.region_mask_weights,
+            )
+            if extracted_layouts:
+                per_mat_refs: dict[str, ReferenceImageSpec] = {}
+                if ref_supported:
+                    for mat in req.materials:
+                        if mat.reference is not None:
+                            per_mat_refs[mat.id] = ReferenceImageSpec(
+                                image=mat.reference.image,
+                                mode=mat.reference.mode,
+                                weight=mat.reference.weight,
+                            )
+                obj_plan = build_object_synthesis_plan(
+                    req.image,
+                    req.materials,
+                    global_prompt=req.global_prompt,
+                    negative_prompt=req.negative_prompt if neg_allowed else "",
+                    region_mask_weights=req.region_mask_weights,
+                    per_material_references=per_mat_refs or None,
+                    global_reference=req.reference_image if ref_supported else None,
+                    mode=req.mode,
+                )
+
+        supports_tensor_inputs = self._pipe_accepts_kwarg(
+            pipe, "callback_on_step_end_tensor_inputs"
+        )
+
+        def _build_early_latent_guidance(
+            work_pil: Any,
+            work_w: int,
+            work_h: int,
+            coarse_alpha_mask: bytes,
+            gw: int,
+            gh: int,
+            seed_val: int,
+            guidance_cfg: Any,
+        ) -> tuple[
+            Callable[[Any, int, Any, dict[str, Any]], dict[str, Any]] | None,
+            dict[str, Any] | None,
+        ]:
+            if not (
+                supports_step_cb
+                and supports_tensor_inputs
+                and hasattr(pipe, "vae")
+                and hasattr(getattr(pipe, "vae", None), "encode")
+                and hasattr(getattr(getattr(pipe, "vae", None), "config", None), "scaling_factor")
+                and hasattr(getattr(pipe, "scheduler", None), "add_noise")
+                and hasattr(torch_mod, "tensor")
+                and hasattr(torch_mod, "randn")
+            ):
+                return None, None
+            try:
+                arr_g = [v / 127.5 - 1.0 for v in work_pil.tobytes()]
+                vae_dtype = getattr(pipe.vae, "dtype", self._torch_dtype)
+                g_tensor = (
+                    torch_mod.tensor(arr_g, device="cuda", dtype=vae_dtype)
+                    .reshape(1, work_h, work_w, 3)
+                    .permute(0, 3, 1, 2)
+                )
+                with torch_mod.inference_mode():
+                    enc = pipe.vae.encode(g_tensor)
+                    if hasattr(enc, "latent_dist"):
+                        guide_lat = enc.latent_dist.mean * pipe.vae.config.scaling_factor
+                    elif hasattr(enc, "latents"):
+                        guide_lat = enc.latents * getattr(
+                            pipe.vae.config, "scaling_factor", 1.0
+                        )
+                    else:
+                        return None, None
+                unet_dtype = getattr(getattr(pipe, "unet", None), "dtype", guide_lat.dtype)
+                if hasattr(guide_lat, "to"):
+                    guide_lat = guide_lat.to(device="cuda", dtype=unet_dtype)
+
+                env_pil_base = pil_mod.frombytes("L", (gw, gh), coarse_alpha_mask)
+                if hasattr(env_pil_base, "resize"):
+                    resampling = getattr(pil_mod, "Resampling", pil_mod)
+                    bilinear = getattr(resampling, "BILINEAR", 2)
+                    env_pil = env_pil_base.resize((work_w // 8, work_h // 8), bilinear)
+                    env_vals = [v / 255.0 for v in env_pil.tobytes()]
+                    env_tensor: Any = torch_mod.tensor(
+                        env_vals, device="cuda", dtype=guide_lat.dtype
+                    ).reshape(1, 1, work_h // 8, work_w // 8)
+                else:
+                    env_tensor = None
+
+                noise_gen = torch_mod.Generator(device="cuda").manual_seed(
+                    (seed_val + 9973) & 0xFFFFFFFF
+                )
+            except Exception:
+                return None, None
+
+            def _latent_hook(
+                pipeline: Any,
+                step_idx: int,
+                timestep: Any,
+                cb_kwargs: dict[str, Any],
+            ) -> dict[str, Any]:
+                sched_ts = getattr(getattr(pipeline, "scheduler", None), "timesteps", None)
+                total_ts = len(sched_ts) if sched_ts is not None else effective_steps
+                if (step_idx + 1) >= total_ts:
+                    return cb_kwargs
+                step_ratio = step_idx / float(max(1, total_ts))
+                latents = cb_kwargs.get("latents")
+                if latents is not None and compute_coarse_guidance_weight(step_ratio, guidance_cfg) > 0.0:
+                    target_t = sched_ts[step_idx + 1] if sched_ts is not None else timestep
+                    if hasattr(target_t, "ndim") and target_t.ndim == 0 and hasattr(target_t, "reshape"):
+                        target_t = target_t.reshape(1)
+                    eps = torch_mod.randn(
+                        guide_lat.shape,
+                        generator=noise_gen,
+                        device=guide_lat.device,
+                        dtype=guide_lat.dtype,
+                    )
+                    noisy_guide = pipeline.scheduler.add_noise(guide_lat, eps, target_t)
+                    updated, _ = blend_latent_coarse_guidance(
+                        latents,
+                        noisy_guide,
+                        step_ratio=step_ratio,
+                        config=guidance_cfg,
+                        latent_envelope=env_tensor,
+                    )
+                    cb_kwargs["latents"] = updated
+                return cb_kwargs
+
+            return _latent_hook, {"callback_on_step_end_tensor_inputs": ["latents"]}
+
         total_gpu_ms = 0.0
         total_steps_executed = 0
         pass_count = 0
         applied_regional_strategy = plan.strategy
+        cropped_rgb = b""
 
         try:
             torch_mod.cuda.synchronize(0)
             torch_mod.cuda.reset_peak_memory_stats(0)
 
-            if plan.strategy == "regional_multidiffusion":
+            if obj_plan is not None:
+                # Issue #86: resident-pipe isolated per-object layout-guided synthesis
+                for item_idx, item in enumerate(obj_plan.items):
+                    if not item.is_dirty:
+                        continue
+                    if cancel_event.is_set():
+                        raise JobCancelledError(
+                            f"Cancelled before Diffusers layout synthesis of '{item.material_id}'"
+                        )
+                    layout = item.layout
+                    gw, gh = layout.generation_width, layout.generation_height
+                    work_pil, work_w, work_h, was_scaled = _prepare_layout_crop_pil(
+                        pil_mod,
+                        layout.coarse_guide_rgb,
+                        gw,
+                        gh,
+                        req.image.width,
+                        req.image.height,
+                    )
+                    obj_seed = (req.settings.seed + item_idx) & 0xFFFFFFFF
+                    latent_hook, extra_kw = _build_early_latent_guidance(
+                        work_pil,
+                        work_w,
+                        work_h,
+                        layout.coarse_alpha_mask,
+                        gw,
+                        gh,
+                        obj_seed,
+                        obj_plan.guidance_config,
+                    )
+                    resolved_obj_ref = ref_resolution.regions.get(
+                        item.material_id, ref_resolution.unassigned
+                    )
+                    if (
+                        resolved_obj_ref.reference is not None
+                        and item.has_reference_color_conflict
+                        and obj_plan.conflict_policy.base_color_priority == "painted_over_reference"
+                    ):
+                        adj_ref = MaterialReferenceSpec(
+                            image=resolved_obj_ref.reference.image,
+                            mode=resolved_obj_ref.reference.mode,
+                            weight=item.effective_reference_weight,
+                        )
+                        resolved_obj_ref = ResolvedRegionReference(
+                            region_id=resolved_obj_ref.region_id,
+                            source=resolved_obj_ref.source,
+                            reference=adj_ref,
+                            warning=resolved_obj_ref.warning,
+                        )
+                    obj_neg = item.negative_prompt if neg_allowed else None
+                    obj_rgb, pass_ms, pass_steps = _run_pass_with_resolved_ref(
+                        item.positive_prompt,
+                        negative_prompt_text=obj_neg,
+                        resolved_ref=resolved_obj_ref,
+                        input_pil=work_pil,
+                        target_size=(gw, gh),
+                        resize_back=was_scaled,
+                        seed_override=obj_seed,
+                        step_hook=latent_hook,
+                        extra_call_kwargs=extra_kw,
+                    )
+                    total_gpu_ms += pass_ms
+                    total_steps_executed += pass_steps
+                    pass_count += 1
+                    obj_results[item.material_id] = ObjectSynthesisResult(
+                        material_id=item.material_id,
+                        generated_rgb=obj_rgb,
+                        backdrop_rgb=layout.backdrop_rgb,
+                        steps_executed=pass_steps,
+                        gpu_ms=pass_ms,
+                    )
+                applied_regional_strategy = "layout_guided_per_object"
+            elif plan.strategy == "regional_multidiffusion":
                 can_run_latent_md = (
                     self._config.regional_strategy == "latent_multidiffusion"
                     and not ref_resolution.any_reference_applied
@@ -1013,7 +1345,21 @@ class DiffusersInferenceEngine:
         if cancel_event.is_set():
             raise JobCancelledError("Cancelled immediately after Diffusers inference")
 
-        if is_refine:
+        if obj_plan is not None:
+            composed = compose_object_synthesis_results(
+                req.image,
+                obj_plan,
+                obj_results,
+                region_mask_weights=req.region_mask_weights,
+            )
+            output_image = composed.image
+            layout_guided_applied = True
+            layout_object_count = len(obj_plan.items)
+            layout_fingerprints = dict(obj_plan.fingerprints)
+            layout_prompts_applied = {
+                it.material_id: it.positive_prompt for it in obj_plan.items
+            }
+        elif is_refine:
             output_image = extract_refined_foreground_alpha(
                 req.image,
                 cropped_rgb,
@@ -1041,7 +1387,9 @@ class DiffusersInferenceEngine:
         else:
             material_interior_modes = {m.id: effective_interior_alpha_mode for m in req.materials}
 
-        interior_materials = plan.regions if is_refine else req.materials
+        interior_materials = (
+            req.materials if layout_guided_applied else (plan.regions if is_refine else req.materials)
+        )
         interior_alpha_applied = False
         if effective_interior_alpha_mode != "preserve" and interior_materials:
             output_image = apply_interior_material_translucency(
@@ -1051,14 +1399,127 @@ class DiffusersInferenceEngine:
                 backdrop_rgb=backdrop_rgb,
                 region_mask_weights=req.region_mask_weights,
                 mode_overrides=effective_interior_alpha_mode,
-                exterior_refined=is_refine,
+                exterior_refined=(is_refine or layout_guided_applied),
             )
             interior_alpha_applied = any(m != "preserve" for m in material_interior_modes.values())
+
+        # Issue #76: opt-in small-region crop-upscale detail refinement (standard mode only)
+        if (
+            not layout_guided_applied
+            and effective_synthesis_mode == "standard"
+            and effective_crop_detail_mode in ("auto", "force")
+            and req.materials
+        ):
+            region_by_id = {r.material_id: r for r in plan.regions}
+            crop_materials = [
+                CropDetailMaterial(
+                    material_id=m.id,
+                    mask_weights=m.mask_weights,
+                    prompt=(
+                        region_by_id[m.id].combined_prompt
+                        if m.id in region_by_id
+                        else (m.prompt or m.name or plan.global_prompt)
+                    ),
+                    name=m.name,
+                    color=m.color,
+                    opacity=m.opacity,
+                )
+                for m in req.materials
+            ]
+            min_for_one_step = (1.0 / float(max(1, req.settings.steps))) + 1e-4
+            detail_strength = min(
+                req.settings.strength,
+                max(min_for_one_step, min(0.55, req.settings.strength * 0.75)),
+            )
+
+            def _generate_crop_diffusers(
+                crop_img: RgbaImage,
+                crop_mask: bytes,
+                roi: CropRoiPlan,
+                mat: CropDetailMaterial,
+            ) -> bytes:
+                nonlocal total_gpu_ms, total_steps_executed, pass_count
+                if cancel_event.is_set():
+                    raise JobCancelledError(
+                        f"Cancelled before Diffusers crop-detail pass for '{mat.material_id}'"
+                    )
+                crop_rgb_in = composite_rgba_over_rgb(crop_img, backdrop_rgb)
+                c_padded, c_pad_w, c_pad_h = pad_rgb_to_multiple(
+                    crop_rgb_in, crop_img.width, crop_img.height, 8
+                )
+                crop_pil = pil_mod.frombytes("RGB", (c_pad_w, c_pad_h), c_padded)
+                resolved_c = ref_resolution.regions.get(
+                    mat.material_id, ref_resolution.unassigned
+                )
+                reg_obj = region_by_id.get(mat.material_id)
+                c_neg = (
+                    plan.negative_prompt_for_region(reg_obj)
+                    if (neg_allowed and reg_obj is not None)
+                    else effective_neg
+                )
+                detail_prompt = (
+                    f"{mat.prompt}, crisp fine detail" if mat.prompt else "crisp fine detail"
+                )
+                c_rgb, c_ms, c_steps = _run_pass_with_resolved_ref(
+                    detail_prompt,
+                    negative_prompt_text=c_neg,
+                    resolved_ref=resolved_c,
+                    input_pil=crop_pil,
+                    target_size=(crop_img.width, crop_img.height),
+                    strength_override=detail_strength,
+                    seed_override=(req.settings.seed + roi.component_index + 1) & 0xFFFFFFFF,
+                )
+                total_gpu_ms += c_ms
+                total_steps_executed += c_steps
+                pass_count += 1
+                return c_rgb
+
+            is_force = effective_crop_detail_mode == "force"
+            try:
+                crop_res = run_crop_detail_refinement(
+                    output_image,
+                    crop_materials,
+                    _generate_crop_diffusers,
+                    region_mask_weights=req.region_mask_weights,
+                    max_area_ratio=1.0 if is_force else 0.20,
+                    min_upscale_factor=1.0 if is_force else 1.10,
+                    max_components=16 if is_force else 4,
+                    min_pad_px=min(24, max(8, min(req.image.width, req.image.height) // 4)),
+                    target_crop_size=min(512, max(128, max(req.image.width, req.image.height) * 2)),
+                    cancel_event=cancel_event,
+                )
+                output_image = crop_res.image
+                crop_detail_rois_processed = crop_res.rois_processed
+                crop_detail_applied = crop_res.rois_processed > 0
+                peak_alloc_mb = _bytes_to_mb(int(torch_mod.cuda.max_memory_allocated(0)))
+                peak_reserved_mb = _bytes_to_mb(int(torch_mod.cuda.max_memory_reserved(0)))
+            except JobCancelledError:
+                if hasattr(pipe, "_interrupt"):
+                    pipe._interrupt = False
+                try:
+                    torch_mod.cuda.synchronize(0)
+                except Exception:
+                    pass
+                self._cleanup_cuda(torch_mod)
+                raise
+            except BaseException as exc:
+                if hasattr(pipe, "_interrupt"):
+                    pipe._interrupt = False
+                if self._is_oom(torch_mod, exc):
+                    details = self._snapshot_cuda_mb(torch_mod)
+                    self._cleanup_cuda(torch_mod)
+                    raise GpuOutOfMemoryError(
+                        f"CUDA out of memory during crop-detail refinement ({req.image.width}x{req.image.height}): {exc}",
+                        details=details,
+                    ) from exc
+                raise EngineRuntimeError(f"SDXL crop-detail refinement failed: {exc}") from exc
 
         plan_applied = plan.to_applied_settings(
             negative_prompt_allowed=neg_allowed,
             regional_strategy_override=applied_regional_strategy,
         )
+        if layout_prompts_applied is not None:
+            plan_applied["material_prompts_applied"] = layout_prompts_applied
         ref_summary = ref_resolution.to_applied_settings_summary()
         any_neg_applied = bool(
             effective_neg or (neg_allowed and plan.has_regional_negative_hints)
@@ -1087,9 +1548,16 @@ class DiffusersInferenceEngine:
             "interior_alpha_mode": effective_interior_alpha_mode,
             "interior_alpha_applied": interior_alpha_applied,
             "material_interior_alpha_modes": material_interior_modes,
+            "crop_detail_mode": effective_crop_detail_mode,
+            "crop_detail_applied": crop_detail_applied,
+            "crop_detail_rois_processed": crop_detail_rois_processed,
+            "synthesis_mode": effective_synthesis_mode,
+            "layout_guided_applied": layout_guided_applied,
+            "layout_object_count": layout_object_count,
+            "layout_fingerprints": layout_fingerprints,
             "studio_backdrop_rgb": list(backdrop_rgb),
             "silhouette_margin_px": refinement_margin_px,
-            "alpha_preserved": (not is_refine) and (not interior_alpha_applied),
+            "alpha_preserved": (not is_refine) and (not interior_alpha_applied) and (not layout_guided_applied),
             "negative_prompt_applied": any_neg_applied,
             **ref_summary,
             "reference_image_applied": ref_applied,

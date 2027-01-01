@@ -83,7 +83,7 @@ AssetInk のブラウザ描画画面（`web/`）と画像生成サーバー（�
 
 ## `GET /capabilities`
 
-サーバーが対応する生成モード（`preview`・`finish`）とパラメータの既定値・許容範囲を返す。あわせて、解像度制限やネガティブプロンプト・全体参考画像・素材別参考画像（`features.supports_per_material_reference`・`materials.supports_per_material_reference`）・マスク・シルエット整形（`silhouette_mode` / `features.silhouette_refinement`）・内部透過モード（`interior_alpha_mode` / `interior_alpha_modes`）の対応状況も通知する。`preview` で高速化モデル（LCM や SD-Turbo など）を使いネガティブプロンプトを反映できない場合、サーバーは `modes.preview.supports_negative_prompt` を `false` に設定する。クライアント画面はその値を見て利用者へ通知できる。
+サーバーが対応する生成モード（`preview`・`finish`）とパラメータの既定値・許容範囲を返す。あわせて、解像度制限やネガティブプロンプト・全体参考画像・素材別参考画像（`features.supports_per_material_reference`・`materials.supports_per_material_reference`）・マスク・シルエット整形（`silhouette_mode` / `features.silhouette_refinement`）・内部透過モード（`interior_alpha_mode` / `interior_alpha_modes`）・小領域クロップ精細化（`crop_detail_mode` / `crop_detail_modes` / `features.crop_detail_refinement`）・レイアウト誘導オブジェクト合成（`synthesis_mode` / `synthesis_modes` / `features.layout_guided_synthesis`）の対応状況も通知する。`preview` で高速化モデル（LCM や SD-Turbo など）を使いネガティブプロンプトを反映できない場合、サーバーは `modes.preview.supports_negative_prompt` を `false` に設定する。クライアント画面はその値を見て利用者へ通知できる。
 
 ### 応答例（`200 OK`）
 
@@ -93,6 +93,10 @@ AssetInk のブラウザ描画画面（`web/`）と画像生成サーバー（�
   "server_kind": "mock",
   "interior_alpha_mode": "preserve",
   "interior_alpha_modes": ["preserve", "lace_mesh", "tinted_glass", "auto"],
+  "crop_detail_mode": "off",
+  "crop_detail_modes": ["off", "auto", "force"],
+  "synthesis_mode": "standard",
+  "synthesis_modes": ["standard", "layout_guided"],
   "coordinate_system": {
     "origin": "top_left",
     "pixel_center_offset": 0.5,
@@ -172,7 +176,9 @@ AssetInk のブラウザ描画画面（`web/`）と画像生成サーバー（�
     "mock_fault_injection": true,
     "supports_reference_image": true,
     "supports_per_material_reference": true,
-    "interior_alpha_translucency": true
+    "interior_alpha_translucency": true,
+    "crop_detail_refinement": true,
+    "layout_guided_synthesis": true
   }
 }
 ```
@@ -195,7 +201,7 @@ AssetInk のブラウザ描画画面（`web/`）と画像生成サーバー（�
 | `materials` | array | 任意 | 素材配列。各要素は `id`, `name`, `prompt`, `color`（`#RRGGBB`）, `palette_colors`（任意）, `opacity`（`0.0..1.0`）, `mask_png_base64` に加え、任意の素材別参考画像 `reference`（別名 `reference_image`、`{ image_png_base64, mode, weight }`、`mode` は `"style"` / `"texture"` / `"pattern"`、`weight` は `0.0..1.0`、省略または `null` で未指定）を指定できる。対象素材のマスク内では全体の `reference_image` より優先され、未対応サーバーでは全体へ代替適用せず `warnings` に記録して無効化する |
 | `region_mask_png_base64` | string \| null | 任意 | 投げ縄など生成範囲のマスク PNG。省略または `null` でキャンバス全体を対象とする。範囲外の画素は入力と完全一致させる |
 | `reference_image` | object \| null | 任意 | 全体参考画像オブジェクト `{ image_png_base64, mode, weight }`。省略または `null` で文章のみ生成 |
-| `settings` | object | 任意 | `steps`, `strength`, `guidance_scale`, `seed` に加え、任意の `interior_alpha_mode`（`"preserve"` / `"auto"` / `"lace_mesh"` / `"tinted_glass"`、省略時はサーバー起動設定 `--interior-alpha-mode` の既定 `"preserve"`）。他の省略項目は `/capabilities` のモード別既定値を使う |
+| `settings` | object | 任意 | `steps`, `strength`, `guidance_scale`, `seed` に加え、任意の `interior_alpha_mode`（`"preserve"` / `"auto"` / `"lace_mesh"` / `"tinted_glass"`、省略時はサーバー起動設定 `--interior-alpha-mode` の既定 `"preserve"`）、`crop_detail_mode`（`"off"` / `"auto"` / `"force"`、省略時は `--crop-detail-mode` の既定 `"off"`。`synthesis_mode: "standard"` かつ素材ありの場合に小領域をクロップ拡大精細化する）、`synthesis_mode`（`"standard"` / `"layout_guided"`、省略時は `--synthesis-mode` の既定 `"standard"`。`"layout_guided"` では素材 ID ごとに粗レイアウトを抽出して独立合成する）を指定できる。他の省略項目は `/capabilities` のモード別既定値を使う |
 | `mock` | object \| null | 任意 | テスト用サーバー専用 `{ delay_ms, queue_delay_ms, fault }`。実機 GPU サーバー（`mock_fault_injection: false`）へ送ると `422 UNSUPPORTED_SETTING` |
 
 ### リクエスト例（共通サンプル `fixtures/api/request_full_with_ref.json` 抜粋）
@@ -280,6 +286,13 @@ AssetInk のブラウザ描画画面（`web/`）と画像生成サーバー（�
     "silhouette_mode": "refine",
     "interior_alpha_mode": "preserve",
     "interior_alpha_applied": false,
+    "crop_detail_mode": "off",
+    "crop_detail_applied": false,
+    "crop_detail_rois_processed": 0,
+    "synthesis_mode": "standard",
+    "layout_guided_applied": false,
+    "layout_object_count": 0,
+    "layout_fingerprints": {},
     "model_id": "mock-stylizer-v1"
   },
   "timings": {

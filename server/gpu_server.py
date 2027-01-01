@@ -37,10 +37,12 @@ from urllib.parse import unquote, urlparse
 from server import API_VERSION
 from server.inference.base import (
     DEFAULT_SDXL_MODEL_ID,
+    VALID_CROP_DETAIL_MODES,
     VALID_DTYPES,
     VALID_INTERIOR_ALPHA_MODES,
     VALID_SCHEDULERS,
     VALID_SILHOUETTE_MODES,
+    VALID_SYNTHESIS_MODES,
     EngineLoadError,
     GpuOutOfMemoryError,
     GpuPolicyError,
@@ -127,11 +129,15 @@ class GpuServerRuntime:
                 mock_fault_injection=False,
                 silhouette_mode=getattr(engine, "silhouette_mode", "preserve"),
                 interior_alpha_mode=getattr(engine, "interior_alpha_mode", "preserve"),
+                crop_detail_mode=getattr(engine, "crop_detail_mode", "off"),
+                synthesis_mode=getattr(engine, "synthesis_mode", "standard"),
             )
         else:
             self.capabilities = default_mock_capabilities(
                 server_kind="gpu",
                 mock_fault_injection=False,
+                crop_detail_mode=getattr(engine, "crop_detail_mode", "off"),
+                synthesis_mode=getattr(engine, "synthesis_mode", "standard"),
             )
         self.cors_policy = cors_policy or CorsPolicy()
         self._log_sink = log_sink or _default_log_sink
@@ -848,6 +854,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--crop-detail-mode",
+        choices=VALID_CROP_DETAIL_MODES,
+        default="off",
+        help=(
+            "Optional small-region crop-upscale detail refinement (Issue #76): 'off' disables "
+            "crop refinement (default); 'auto' refines qualifying small material ROIs; "
+            "'force' refines all non-empty material ROIs"
+        ),
+    )
+    parser.add_argument(
+        "--synthesis-mode",
+        choices=VALID_SYNTHESIS_MODES,
+        default="standard",
+        help=(
+            "Generation synthesis mode (Issue #86): 'standard' runs standard whole/regional "
+            "img2img (default); 'layout_guided' extracts per-object coarse layouts and "
+            "synthesizes each material object independently"
+        ),
+    )
+    parser.add_argument(
         "--disable-preview-tiny-vae",
         action="store_true",
         help="Disable TAESDXL tiny VAE swap in preview mode and use full SDXL AutoencoderKL",
@@ -894,6 +920,8 @@ def main(argv: list[str] | None = None) -> int:
         regional_strategy=args.regional_strategy,
         silhouette_mode=args.silhouette_mode,
         interior_alpha_mode=args.interior_alpha_mode,
+        crop_detail_mode=args.crop_detail_mode,
+        synthesis_mode=args.synthesis_mode,
     )
     engine = create_engine_from_config(engine_cfg)
     runtime = GpuServerRuntime(
