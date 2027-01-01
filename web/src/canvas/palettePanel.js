@@ -392,22 +392,11 @@ export function createPalettePanel(
 
   const title = doc.createElement('h2');
   title.className = 'panel-title';
-
-  const overlayLabel = doc.createElement('label');
-  overlayLabel.className = 'palette-overlay-toggle';
-  setTooltipAttrs(overlayLabel, {
-    title: 'Show Material Masks',
-    desc: 'Overlay color-coded semantic material masks on the active layer',
-    placement: 'left',
-  });
-  const overlayCb = doc.createElement('input');
-  overlayCb.type = 'checkbox';
-  overlayCb.id = 'input-show-semantic-overlay';
-  overlayCb.checked = engine.showSemanticOverlay;
-  const overlayText = doc.createElement('span');
-  overlayText.textContent = 'Masks';
-  overlayLabel.appendChild(overlayCb);
-  overlayLabel.appendChild(overlayText);
+  title.textContent = 'Object';
+  const count = doc.createElement('span');
+  count.className = 'object-count';
+  header.appendChild(title);
+  header.appendChild(count);
 
   const addBtn = doc.createElement('button');
   addBtn.type = 'button';
@@ -419,9 +408,6 @@ export function createPalettePanel(
     desc: 'Create a new object material using the current color (up to 16)',
     placement: 'left',
   });
-
-  header.appendChild(title);
-  header.appendChild(overlayLabel);
 
   const feedbackEl = doc.createElement('div');
   feedbackEl.className = 'layers-feedback';
@@ -556,11 +542,27 @@ export function createPalettePanel(
   opacityBlock.appendChild(opacityHead);
   opacityBlock.appendChild(opacitySlider);
 
+  const overlayLabel = doc.createElement('label');
+  overlayLabel.className = 'checkbox-row palette-overlay-toggle';
+  const overlayCb = doc.createElement('input');
+  overlayCb.type = 'checkbox';
+  overlayCb.id = 'input-show-semantic-overlay';
+  const overlayText = doc.createElement('span');
+  overlayText.textContent = 'Show Object Areas';
+  setTooltipAttrs(overlayLabel, {
+    title: overlayText.textContent,
+    desc: 'Highlight each object on the active layer in a different color without changing your artwork.',
+    placement: 'left',
+  });
+  overlayLabel.appendChild(overlayCb);
+  overlayLabel.appendChild(overlayText);
+
   editor.appendChild(nameField);
   editor.appendChild(promptField);
   editor.appendChild(matSuggest.container);
   editor.appendChild(pickerBlock);
   editor.appendChild(opacityBlock);
+  editor.appendChild(overlayLabel);
 
   section.appendChild(header);
   section.appendChild(listEl);
@@ -1162,7 +1164,7 @@ export function createPalettePanel(
   function render(event) {
     const state = paletteStore.getState();
     const forceSync = Boolean(event && event.type === 'palette:restore');
-    title.textContent = `Object (${state.materials.length} / ${state.maxMaterials})`;
+    count.textContent = `${state.materials.length} / ${state.maxMaterials}`;
     overlayCb.checked = engine.showSemanticOverlay;
 
     // Material list

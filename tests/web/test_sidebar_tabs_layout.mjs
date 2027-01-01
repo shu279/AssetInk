@@ -814,8 +814,14 @@ test('Server tab uses a 2-unit front-facing rack server SVG with left status LED
 
 test('Palette and Layers keep a labelled plus button directly below each scrollable list', async () => {
   await withMockStudioApp({ width: 1069, height: 744 }, async ({ doc }) => {
-    const objectTitle = doc.getElementById('object-palette-panel').querySelector('.panel-title');
-    assert.equal(objectTitle.textContent, 'Object (2 / 16)');
+    const header = doc.getElementById('object-palette-panel').querySelector('.panel-header-row');
+    const title = header.querySelector('.panel-title');
+    const countLabel = header.querySelector('.object-count');
+    assert.equal(title.textContent, 'Object');
+    assert.equal(countLabel.tagName, 'SPAN');
+    assert.equal(header.children[0], title);
+    assert.equal(header.children[1], countLabel);
+    assert.equal(countLabel.textContent, '2 / 16');
     for (const [listId, buttonId, label] of [
       ['material-list', 'btn-material-add', 'Add Material'],
       ['layers-list', 'btn-layer-add', 'Add Layer'],
@@ -831,7 +837,28 @@ test('Palette and Layers keep a labelled plus button directly below each scrolla
       button.click();
       assert.equal(list.children.length, count + 1);
     }
-    assert.equal(objectTitle.textContent, 'Object (3 / 16)');
+    assert.equal(title.textContent, 'Object');
+    assert.equal(countLabel.textContent, '3 / 16');
+  });
+});
+
+test('Show Object Areas follows material opacity and toggles the active layer overlay', async () => {
+  await withMockStudioApp({}, async ({ app, doc }) => {
+    const panel = doc.getElementById('object-palette-panel');
+    const editor = panel.querySelector('.material-editor');
+    const opacity = editor.querySelector('#input-material-opacity').parentNode;
+    const toggle = editor.querySelector('.palette-overlay-toggle');
+    const controls = Array.from(editor.children);
+    assert.ok(controls.includes(opacity));
+    assert.equal(controls[controls.indexOf(opacity) + 1], toggle);
+    assert.equal(toggle.tagName, 'LABEL');
+    assert.equal(toggle.textContent.trim(), 'Show Object Areas');
+    const checkbox = toggle.querySelector('#input-show-semantic-overlay');
+    for (const enabled of [true, false]) {
+      checkbox.checked = enabled;
+      checkbox.dispatchEvent({ type: 'change', bubbles: true });
+      assert.equal(app.engine.showSemanticOverlay, enabled);
+    }
   });
 });
 
