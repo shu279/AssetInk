@@ -82,6 +82,21 @@ _PUNCT_STRIP_RE = re.compile(
     r"[\s、。，．,.;；:：!！?？/\／\\\-‐‑–—―・'\"「」『』【】（）()\[\]{}]+",
 )
 _LEADING_BULLET_RE = re.compile(r"^\s*(?:[-*•・▪▸]|(?:\d{1,2}|[①-⑨])[.)．、:：])\s*")
+_LEADING_PLACEHOLDER_PREFIX_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:案|候補|提案|例)\s*(?:\d{1,2}|[①-⑨])\s*[:：.．)）、]"
+    r"|(?:option|suggestion|idea|phrase|item|candidate)\s*(?:\d{1,2})\s*[:.)\-–—]"
+    r")\s*",
+    re.IGNORECASE,
+)
+_BARE_PLACEHOLDER_RE = re.compile(
+    r"^(?:"
+    r"(?:案|候補|提案|例)\s*(?:\d{1,2}|[①-⑨])?"
+    r"|(?:option|suggestion|phrase|idea|item|candidate|example|placeholder|choice)(?:[\s_-]*\d{1,2})?"
+    r"|<[^>]+>"
+    r")$",
+    re.IGNORECASE,
+)
 _LIST_ITEM_LINE_RE = re.compile(
     r"^\s*(?:(?:[-*•▪▸]\s+)|(?:・\s*)|(?:\d{1,2}[.)．、]\s*)|(?:[①-⑨]\s*))(.+?)\s*$"
 )
@@ -127,6 +142,24 @@ _CLEAR_TRANSPARENT_GLASS_RE = re.compile(
     r"|\bclear\s+glass\b"
     r"|\bsee[\s-]+through\b"
     r"|\bmirror[\s-]+polished\b",
+    re.IGNORECASE,
+)
+_MATTE_OR_FROSTED_CUES: tuple[str, ...] = (
+    *_FROSTED_GLASS_CUES,
+    "マット",
+    "つや消し",
+    "ツヤ消し",
+    "光沢なし",
+    "光沢のない",
+    "つやのない",
+    "matte",
+    "non-reflective",
+    "dull finish",
+)
+_GLOSSY_FINISH_RE = re.compile(
+    r"(?:光沢|ツヤ|つや)(?!\s*(?:消し|なし|のない|を抑え))"
+    r"|強いツヤ|艶やか|鏡面|ピカピカ"
+    r"|(?<!non-)(?<!non )\b(?:glossy|shiny|high-gloss|mirror[\s-]+polished|mirror\s+sheen|shiny\s+lacquered)\b",
     re.IGNORECASE,
 )
 
@@ -473,6 +506,23 @@ def has_contradiction(
     if mat_clear and cand_frosted and not mat_frosted and not text_frosted:
         return True
 
+    # 1b. Dedicated frosted/matte vs glossy/shiny finish check (avoids つや消し/光沢なし false positives).
+    text_matte_frosted = any(term in text_norm for term in _MATTE_OR_FROSTED_CUES)
+    text_glossy = bool(_GLOSSY_FINISH_RE.search(text_norm))
+    mat_matte_frosted = any(term in mat_norm for term in _MATTE_OR_FROSTED_CUES)
+    mat_glossy = bool(_GLOSSY_FINISH_RE.search(mat_norm))
+    cand_matte_frosted = any(term in cand_norm for term in _MATTE_OR_FROSTED_CUES)
+    cand_glossy = bool(_GLOSSY_FINISH_RE.search(cand_norm))
+
+    if text_matte_frosted and cand_glossy and not text_glossy:
+        return True
+    if text_glossy and cand_matte_frosted and not text_matte_frosted:
+        return True
+    if mat_matte_frosted and cand_glossy and not mat_glossy and not text_glossy:
+        return True
+    if mat_glossy and cand_matte_frosted and not mat_matte_frosted and not text_matte_frosted:
+        return True
+
     # 2. General paired constraint conflicts (matte/glossy, plain/patterned, opaque/sheer, styles).
     for group_a, group_b in _CONTRADICTION_PAIRS:
         text_has_a = any(term in text_norm for term in group_a)
@@ -551,16 +601,26 @@ def is_duplicate_or_paraphrase(
 
 
 def _clean_candidate_phrase(raw: str, *, max_length: int = 36) -> str | None:
-    """Strip formatting noise and reject verbose explanations or prompt rewrites."""
+    """Strip formatting noise and reject verbose explanations, placeholders, or prompt rewrites."""
     if not isinstance(raw, str):
         return None
     text = unicodedata.normalize("NFKC", raw).strip()
-    text = _LEADING_BULLET_RE.sub("", text).strip()
+    text = re.sub(r"^\*\*(.+?)\*\*$", r"\1", text).strip()
+    text = text.strip("\"'`「」『』[]()")
+    # Iteratively strip leading bullets/numbering and placeholder prefixes (e.g. `1. `, `案1:`, `候補1:`).
+    while True:
+        updated = _LEADING_BULLET_RE.sub("", text).strip()
+        updated = _LEADING_PLACEHOLDER_PREFIX_RE.sub("", updated).strip()
+        if updated == text:
+            break
+        text = updated
     text = re.sub(r"^\*\*(.+?)\*\*$", r"\1", text).strip()
     text = text.strip("\"'`「」『』[]()")
     text = re.sub(r"\s+", " ", text).strip()
     text = text.rstrip("、。,.!！?？;；")
     if len(text) < 2:
+        return None
+    if _BARE_PLACEHOLDER_RE.match(text):
         return None
     if len(text) > max_length:
         return None
@@ -980,9 +1040,9 @@ def _build_llm_constraints(request: PromptSuggestionRequest, target_lang: str) -
     is_ja = target_lang == "ja"
     constraints: list[str] = [
         (
-            f"前置き・説明・番号・コードブロックなしで、そのまま追記できる短い日本語表現3件（各{request.max_phrase_length}文字以内）のJSON配列だけを返す。"
+            f"前置き・説明・番号・ラベル（「案1:」「1.」等）・コードブロックなしで、そのまま追記できる具体的な短い日本語表現3件（各{request.max_phrase_length}文字以内）のJSON配列だけを返す。"
             if is_ja
-            else f"Return ONLY a raw JSON array of 3 short appendable English phrases (2-5 words, <= {request.max_phrase_length} chars each) with no preamble, bullets, markdown, or explanations."
+            else f"Return ONLY a raw JSON array of 3 concrete, appendable English phrases (2-5 words, <= {request.max_phrase_length} chars each) with no preamble, numbering, labels (such as '1.' or 'option 1:'), bullets, markdown, or explanations."
         )
     ]
 
@@ -1071,9 +1131,9 @@ def build_suggestion_messages(request: PromptSuggestionRequest) -> list[dict[str
     """Build chat messages for a local instruct LLM using the Issue #158 template."""
     target_lang = request.resolved_language()
     output_format = (
-        f'JSON文字列配列のみ3件（前置き・説明不要、各{request.max_phrase_length}文字以内の短い日本語）: ["案1", "案2", "案3"]'
+        f"具体的な短い日本語表現3件のJSON配列のみを返す（例示文字や「1.」「案1:」などの番号・ラベルは付けない、各{request.max_phrase_length}文字以内、前置き・説明不要）"
         if target_lang == "ja"
-        else f'Raw JSON array of exactly 3 short English strings (<= {request.max_phrase_length} chars, no preamble/markdown): ["idea 1", "idea 2", "idea 3"]'
+        else f"Raw JSON array of exactly 3 concrete short English strings (<= {request.max_phrase_length} chars each; no numbering, labels like '1.' or 'option 1:', preamble, or markdown)"
     )
     user_payload: dict[str, Any] = {
         "field_kind": request.field_kind,

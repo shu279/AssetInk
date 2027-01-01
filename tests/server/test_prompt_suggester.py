@@ -1061,6 +1061,130 @@ class TestLocalTransformersPromptSuggester(unittest.TestCase):
         self.assertTrue(qual_lang["language_match"])
         self.assertTrue(qual_lang["passed"])
 
+    def test_qwen3b_placeholder_stripping_bare_rejection_and_glossy_on_frosted(
+        self,
+    ) -> None:
+        cfg = LocalTransformersSuggesterConfig(device="cpu", enforce_gpu_policy=False)
+
+        # 0. Prompt instructions must not provide copyable placeholder arrays
+        req_jp_bottle = PromptSuggestionRequest(
+            field_kind="material",
+            material_name="薬瓶",
+            current_text="",
+            user_language="ja",
+        )
+        jp_payload = json.loads(build_suggestion_messages(req_jp_bottle)[1]["content"])
+        self.assertNotIn('["案1", "案2", "案3"]', jp_payload["output_format"])
+
+        req_en_bottle = PromptSuggestionRequest(
+            field_kind="material",
+            material_name="potion bottle",
+            current_text="",
+            user_language="en",
+        )
+        en_payload = json.loads(build_suggestion_messages(req_en_bottle)[1]["content"])
+        self.assertNotIn('["idea 1", "idea 2", "idea 3"]', en_payload["output_format"])
+
+        # 1. Strip leading placeholder/numbering prefixes cleanly without fallback
+        prefixed_raw = json.dumps(
+            [
+                "案1:薬瓶の細かい刻印",
+                "案2：薄く曇った薬瓶の底",
+                "候補1: 乾いたコルクの栓",
+            ],
+            ensure_ascii=False,
+        )
+        sug_prefixed = LocalTransformersPromptSuggester(
+            cfg,
+            model=_FakeLocalModel(prefixed_raw),
+            tokenizer=_FakeTokenizer(),
+        )
+        sug_prefixed.load()
+        res_prefixed = sug_prefixed.suggest(req_jp_bottle)
+        self.assertFalse(res_prefixed.fallback_used)
+        self.assertEqual(
+            res_prefixed.suggestions,
+            ("薬瓶の細かい刻印", "薄く曇った薬瓶の底", "乾いたコルクの栓"),
+        )
+
+        # Also check 1., 1), -, ・ prefixes via sanitize_and_select_suggestions
+        bullet_cleaned, fb_used, _ = sanitize_and_select_suggestions(
+            ["1. 厚手のガラス", "1) コルクの栓", "- 手書きのラベル"],
+            req_jp_bottle,
+        )
+        self.assertFalse(fb_used)
+        self.assertEqual(bullet_cleaned, ("厚手のガラス", "コルクの栓", "手書きのラベル"))
+
+        dot_cleaned, fb_dot, _ = sanitize_and_select_suggestions(
+            ["・底に小さな気泡", "2. 瓶口の丸い縁", "3) 首に巻いた麻紐"],
+            req_jp_bottle,
+        )
+        self.assertFalse(fb_dot)
+        self.assertEqual(dot_cleaned, ("底に小さな気泡", "瓶口の丸い縁", "首に巻いた麻紐"))
+
+        # 2. Reject bare placeholder tokens (never pass through as chips)
+        req_global_jp = PromptSuggestionRequest(
+            field_kind="global",
+            current_text="",
+            user_language="ja",
+        )
+        sug_bare = LocalTransformersPromptSuggester(
+            cfg,
+            model=_FakeLocalModel("['案1', '案2', '案3']"),
+            tokenizer=_FakeTokenizer(),
+        )
+        sug_bare.load()
+        res_bare = sug_bare.suggest(req_global_jp)
+        self.assertTrue(res_bare.fallback_used)
+        self.assertEqual(res_bare.fallback_reason, "empty_or_invalid_llm_output")
+        for tok in ("案1", "案2", "案3"):
+            self.assertNotIn(tok, res_bare.suggestions)
+        self.assertTrue(evaluate_suggestion_quality(req_global_jp, res_bare.suggestions)["passed"])
+
+        # Bare English & angle-bracket placeholders must also be rejected
+        for bare_list, req in (
+            (["候補1", "候補2", "<提案>"], req_global_jp),
+            (["option 1", "suggestion 1", "phrase 1"], req_en_bottle),
+            (["<phrase 1>", "option 2", "idea 3"], req_en_bottle),
+        ):
+            with self.subTest(bare_list=bare_list):
+                selected, used_fb, reason = sanitize_and_select_suggestions(bare_list, req)
+                self.assertTrue(used_fb)
+                self.assertEqual(reason, "empty_or_invalid_llm_output")
+                for b in bare_list:
+                    self.assertNotIn(b, selected)
+
+        # 3. Reject glossy/shiny finishes on frosted/matte contexts
+        self.assertTrue(has_contradiction("光沢のある表面", "すりガラス"))
+        self.assertTrue(has_contradiction("ツヤのある瓶肌", "すりガラス"))
+        self.assertTrue(has_contradiction("つやのある質感", "すりガラス"))
+        self.assertTrue(has_contradiction("glossy surface", "frosted glass"))
+        self.assertTrue(has_contradiction("shiny glass neck", "frosted"))
+        self.assertTrue(has_contradiction("shiny surface", "matte"))
+        self.assertTrue(has_contradiction("光沢のある表面", "", material_name="すりガラスの小瓶"))
+        self.assertFalse(has_contradiction("つや消しの表面", "すりガラス"))
+
+        req_frosted = PromptSuggestionRequest(
+            field_kind="material",
+            material_name="薬瓶",
+            current_text="すりガラス",
+            user_language="ja",
+        )
+        sug_glossy = LocalTransformersPromptSuggester(
+            cfg,
+            model=_FakeLocalModel(
+                '["表面の細かな凹凸", "光沢のある表面", "乾いたコルクの栓"]'
+            ),
+            tokenizer=_FakeTokenizer(),
+        )
+        sug_glossy.load()
+        res_glossy = sug_glossy.suggest(req_frosted)
+        self.assertTrue(res_glossy.fallback_used)
+        self.assertEqual(res_glossy.fallback_reason, "partial_llm_output_2_of_3")
+        self.assertNotIn("光沢のある表面", res_glossy.suggestions)
+        self.assertEqual(res_glossy.suggestions[:2], ("表面の細かな凹凸", "乾いたコルクの栓"))
+        self.assertTrue(evaluate_suggestion_quality(req_frosted, res_glossy.suggestions)["passed"])
+
 
 class TestGpuShareArbitrator(unittest.TestCase):
     """Thread-safe 1-GPU arbitration tests covering Issue #158 invariants."""
