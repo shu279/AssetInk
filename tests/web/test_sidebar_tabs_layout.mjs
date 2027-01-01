@@ -693,7 +693,8 @@ test('Right-dock tabs keep their order, labels and tooltips without stale copy',
     // Palette tooltip replaces stale "Show Brush settings, Object Palette, and Layers together"
     const essentialsDesc = doc.getElementById('dock-tab-essentials').getAttribute('data-tooltip-desc') || '';
     assert.equal(essentialsDesc.includes('Layers'), false, 'Palette tooltip must not mention Layers');
-    assert.match(essentialsDesc, /Object Palette/i);
+    assert.match(essentialsDesc, /\bObject\b/);
+    assert.doesNotMatch(essentialsDesc, /Object Palette/i);
     assert.match(essentialsDesc, /Brush/i);
 
     // Server panel heading, aria-label, and topbar status pill all unify on "Server"
@@ -813,6 +814,8 @@ test('Server tab uses a 2-unit front-facing rack server SVG with left status LED
 
 test('Palette and Layers keep a labelled plus button directly below each scrollable list', async () => {
   await withMockStudioApp({ width: 1069, height: 744 }, async ({ doc }) => {
+    const objectTitle = doc.getElementById('object-palette-panel').querySelector('.panel-title');
+    assert.equal(objectTitle.textContent, 'Object (2 / 16)');
     for (const [listId, buttonId, label] of [
       ['material-list', 'btn-material-add', 'Add Material'],
       ['layers-list', 'btn-layer-add', 'Add Layer'],
@@ -828,6 +831,7 @@ test('Palette and Layers keep a labelled plus button directly below each scrolla
       button.click();
       assert.equal(list.children.length, count + 1);
     }
+    assert.equal(objectTitle.textContent, 'Object (3 / 16)');
   });
 });
 
@@ -1158,7 +1162,7 @@ test('web/help.html documents updated Server & Global Prompt tabs, Sidecar 1069p
   // Help page covers new tab layout
   for (const needle of [
     '<strong>Palette Tab</strong>',
-    'Object Palette',
+    '<strong>Object</strong>',
     'Brush &amp; Fill',
     'Layers Tab',
     'Server Tab (Rack Icon)',

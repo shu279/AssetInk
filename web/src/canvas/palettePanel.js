@@ -385,14 +385,13 @@ export function createPalettePanel(
   const section = doc.createElement('section');
   section.className = 'panel palette-panel';
   section.id = 'object-palette-panel';
-  section.setAttribute('aria-label', 'Object palette');
+  section.setAttribute('aria-label', 'Object');
 
   const header = doc.createElement('div');
   header.className = 'panel-header-row';
 
   const title = doc.createElement('h2');
   title.className = 'panel-title';
-  title.textContent = 'Object Palette (2 / 16)';
 
   const overlayLabel = doc.createElement('label');
   overlayLabel.className = 'palette-overlay-toggle';
@@ -1163,7 +1162,7 @@ export function createPalettePanel(
   function render(event) {
     const state = paletteStore.getState();
     const forceSync = Boolean(event && event.type === 'palette:restore');
-    title.textContent = `Object Palette (${state.materials.length} / ${state.maxMaterials})`;
+    title.textContent = `Object (${state.materials.length} / ${state.maxMaterials})`;
     overlayCb.checked = engine.showSemanticOverlay;
 
     // Material list
