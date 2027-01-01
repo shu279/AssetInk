@@ -420,10 +420,20 @@ export async function loadProjectIntoApp(
       decoded.settings && decoded.settings.interiorAlphaMode !== undefined
         ? decoded.settings.interiorAlphaMode
         : 'preserve';
+    const savedCropDetailMode =
+      decoded.settings && decoded.settings.cropDetailMode !== undefined
+        ? decoded.settings.cropDetailMode
+        : 'off';
+    const savedSynthesisMode =
+      decoded.settings && decoded.settings.synthesisMode !== undefined
+        ? decoded.settings.synthesisMode
+        : 'standard';
     if (typeof app.generationSettings.fromJSON === 'function') {
       app.generationSettings.fromJSON({
         generation_strength: savedStrength,
         interior_alpha_mode: savedInteriorAlphaMode,
+        crop_detail_mode: savedCropDetailMode,
+        synthesis_mode: savedSynthesisMode,
       });
     } else {
       if (savedStrength === null && typeof app.generationSettings.reset === 'function') {
@@ -433,6 +443,12 @@ export async function loadProjectIntoApp(
       }
       if (typeof app.generationSettings.setInteriorAlphaMode === 'function') {
         app.generationSettings.setInteriorAlphaMode(savedInteriorAlphaMode);
+      }
+      if (typeof app.generationSettings.setCropDetailMode === 'function') {
+        app.generationSettings.setCropDetailMode(savedCropDetailMode);
+      }
+      if (typeof app.generationSettings.setSynthesisMode === 'function') {
+        app.generationSettings.setSynthesisMode(savedSynthesisMode);
       }
     }
   }

@@ -29,6 +29,10 @@ import { SemanticMaskBuffer } from '../canvas/semanticMask.js';
 import {
   VALID_INTERIOR_ALPHA_MODES,
   DEFAULT_INTERIOR_ALPHA_MODE,
+  VALID_CROP_DETAIL_MODES,
+  DEFAULT_CROP_DETAIL_MODE,
+  VALID_SYNTHESIS_MODES,
+  DEFAULT_SYNTHESIS_MODE,
 } from '../editor/generationSettingsStore.js';
 
 export const PROJECT_FORMAT = 'assetink-project';
@@ -473,6 +477,22 @@ export function serializeProject(app, { savedAt = null } = {}) {
     ? rawInteriorAlphaMode
     : DEFAULT_INTERIOR_ALPHA_MODE;
 
+  const rawCropDetailMode =
+    app.generationSettings && typeof app.generationSettings.getCropDetailMode === 'function'
+      ? app.generationSettings.getCropDetailMode()
+      : DEFAULT_CROP_DETAIL_MODE;
+  const cropDetailMode = VALID_CROP_DETAIL_MODES.includes(rawCropDetailMode)
+    ? rawCropDetailMode
+    : DEFAULT_CROP_DETAIL_MODE;
+
+  const rawSynthesisMode =
+    app.generationSettings && typeof app.generationSettings.getSynthesisMode === 'function'
+      ? app.generationSettings.getSynthesisMode()
+      : DEFAULT_SYNTHESIS_MODE;
+  const synthesisMode = VALID_SYNTHESIS_MODES.includes(rawSynthesisMode)
+    ? rawSynthesisMode
+    : DEFAULT_SYNTHESIS_MODE;
+
   const project = {
     format: PROJECT_FORMAT,
     schema_version: PROJECT_SCHEMA_VERSION,
@@ -503,6 +523,8 @@ export function serializeProject(app, { savedAt = null } = {}) {
       auto_preview_interval_ms: autoPreviewIntervalMs,
       generation_strength: generationStrength,
       interior_alpha_mode: interiorAlphaMode,
+      crop_detail_mode: cropDetailMode,
+      synthesis_mode: synthesisMode,
       show_previews: Boolean(engine.showPreviews),
       show_semantic_overlay: Boolean(engine.showSemanticOverlay),
       brush: {
@@ -873,6 +895,34 @@ function validateSettingsObject(rawSettings) {
     out.interiorAlphaMode = rawSettings.interior_alpha_mode;
   } else {
     out.interiorAlphaMode = DEFAULT_INTERIOR_ALPHA_MODE;
+  }
+  if (rawSettings.crop_detail_mode !== undefined) {
+    if (
+      typeof rawSettings.crop_detail_mode !== 'string' ||
+      !VALID_CROP_DETAIL_MODES.includes(rawSettings.crop_detail_mode)
+    ) {
+      throw new ProjectValidationError(
+        'INVALID_SETTINGS',
+        `Small-region detail mode (settings.crop_detail_mode) must be one of: ${VALID_CROP_DETAIL_MODES.join(', ')}.`
+      );
+    }
+    out.cropDetailMode = rawSettings.crop_detail_mode;
+  } else {
+    out.cropDetailMode = DEFAULT_CROP_DETAIL_MODE;
+  }
+  if (rawSettings.synthesis_mode !== undefined) {
+    if (
+      typeof rawSettings.synthesis_mode !== 'string' ||
+      !VALID_SYNTHESIS_MODES.includes(rawSettings.synthesis_mode)
+    ) {
+      throw new ProjectValidationError(
+        'INVALID_SETTINGS',
+        `Synthesis mode (settings.synthesis_mode) must be one of: ${VALID_SYNTHESIS_MODES.join(', ')}.`
+      );
+    }
+    out.synthesisMode = rawSettings.synthesis_mode;
+  } else {
+    out.synthesisMode = DEFAULT_SYNTHESIS_MODE;
   }
   if (rawSettings.show_previews !== undefined) {
     if (typeof rawSettings.show_previews !== 'boolean') {

@@ -49,8 +49,9 @@ function roundMs(value) {
 /**
  * Compute a deterministic fingerprint of generation settings relevant to `layer`.
  * Includes global/negative prompt, reference image hash, generation strength override,
- * non-default interior translucency mode, and ONLY materials present on `layer.semanticMask`
- * (so editing an unrelated material does not dirty other layers).
+ * non-default interior translucency, small-region detail, and synthesis modes, and ONLY
+ * materials present on `layer.semanticMask` (so editing an unrelated material does not
+ * dirty other layers).
  */
 export function computeLayerSettingsFingerprint(layer, paletteStore, generationSettings = null) {
   const strengthOverride =
@@ -67,15 +68,44 @@ export function computeLayerSettingsFingerprint(layer, paletteStore, generationS
   const interiorAlphaMode =
     rawInteriorAlpha && rawInteriorAlpha !== 'preserve' ? rawInteriorAlpha : null;
 
+  const rawCropDetail =
+    generationSettings && typeof generationSettings.getCropDetailMode === 'function'
+      ? generationSettings.getCropDetailMode()
+      : generationSettings && typeof generationSettings.cropDetailMode === 'string'
+        ? generationSettings.cropDetailMode
+        : 'off';
+  const cropDetailMode =
+    rawCropDetail && rawCropDetail !== 'off' ? rawCropDetail : null;
+
+  const rawSynthesisMode =
+    generationSettings && typeof generationSettings.getSynthesisMode === 'function'
+      ? generationSettings.getSynthesisMode()
+      : generationSettings && typeof generationSettings.synthesisMode === 'string'
+        ? generationSettings.synthesisMode
+        : 'standard';
+  const synthesisMode =
+    rawSynthesisMode && rawSynthesisMode !== 'standard' ? rawSynthesisMode : null;
+
   if (!paletteStore) {
-    if (strengthOverride === null && interiorAlphaMode === null) {
+    if (
+      strengthOverride === null &&
+      interiorAlphaMode === null &&
+      cropDetailMode === null &&
+      synthesisMode === null
+    ) {
       return 'no-palette';
     }
-    return JSON.stringify(
-      interiorAlphaMode === null
-        ? { gs: strengthOverride }
-        : { gs: strengthOverride, ia: interiorAlphaMode }
-    );
+    const noPalObj = { gs: strengthOverride };
+    if (interiorAlphaMode !== null) {
+      noPalObj.ia = interiorAlphaMode;
+    }
+    if (cropDetailMode !== null) {
+      noPalObj.cd = cropDetailMode;
+    }
+    if (synthesisMode !== null) {
+      noPalObj.sm = synthesisMode;
+    }
+    return JSON.stringify(noPalObj);
   }
 
   const ref = paletteStore.referenceImage;
@@ -128,6 +158,12 @@ export function computeLayerSettingsFingerprint(layer, paletteStore, generationS
   };
   if (interiorAlphaMode !== null) {
     fpObj.ia = interiorAlphaMode;
+  }
+  if (cropDetailMode !== null) {
+    fpObj.cd = cropDetailMode;
+  }
+  if (synthesisMode !== null) {
+    fpObj.sm = synthesisMode;
   }
   return JSON.stringify(fpObj);
 }
@@ -422,7 +458,9 @@ export class AutoPreviewScheduler {
           const settingChanged =
             !event ||
             event.strengthChanged !== false ||
-            event.interiorAlphaChanged === true;
+            event.interiorAlphaChanged === true ||
+            event.cropDetailChanged === true ||
+            event.synthesisModeChanged === true;
           if (!settingChanged) return;
 
           let anyChanged = false;
@@ -444,7 +482,11 @@ export class AutoPreviewScheduler {
           }
           if (
             anyChanged ||
-            (event && (event.strengthChanged || event.interiorAlphaChanged))
+            (event &&
+              (event.strengthChanged ||
+                event.interiorAlphaChanged ||
+                event.cropDetailChanged ||
+                event.synthesisModeChanged))
           ) {
             this.settingsVersion += 1;
             this._emitState();

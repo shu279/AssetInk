@@ -768,11 +768,121 @@ export function mountEditorPanels({
   interiorAlphaWrap.appendChild(selectInteriorAlpha);
   interiorAlphaWrap.appendChild(interiorAlphaUnsupportedNote);
 
+  // --- Synthesis Mode Control (Issue #86 — opt-in layout-guided per-object synthesis) ---
+  const synthesisModeWrap = createEl(doc, 'div', {
+    id: 'editor-synthesis-mode-field',
+    className: 'editor-field-block',
+  });
+  const synthesisModeLabel = createEl(doc, 'label', {
+    className: 'editor-label',
+    text: 'Synthesis Mode',
+    attrs: { for: 'editor-select-synthesis-mode' },
+  });
+  const selectSynthesisMode = createEl(doc, 'select', {
+    id: 'editor-select-synthesis-mode',
+    className: 'editor-select',
+    attrs: { 'aria-label': 'Synthesis Mode' },
+  });
+  setTooltipAttrs(selectSynthesisMode, {
+    title: 'Synthesis Mode',
+    desc: 'Standard runs regional img2img; Layout-Guided synthesizes each material object independently from its layout',
+    placement: 'left',
+  });
+  selectSynthesisMode.appendChild(
+    createEl(doc, 'option', {
+      text: 'Standard (Regional)',
+      attrs: { value: 'standard' },
+    })
+  );
+  selectSynthesisMode.appendChild(
+    createEl(doc, 'option', {
+      text: 'Layout-Guided Objects',
+      attrs: { value: 'layout_guided' },
+    })
+  );
+  selectSynthesisMode.value =
+    genSettings && typeof genSettings.getSynthesisMode === 'function'
+      ? genSettings.getSynthesisMode()
+      : 'standard';
+
+  const synthesisModeUnsupportedNote = createEl(doc, 'p', {
+    id: 'editor-synthesis-mode-unsupported-note',
+    className: 'editor-inline-note is-hidden',
+    text: 'Not supported on this server.',
+  });
+
+  synthesisModeWrap.appendChild(synthesisModeLabel);
+  synthesisModeWrap.appendChild(selectSynthesisMode);
+  synthesisModeWrap.appendChild(synthesisModeUnsupportedNote);
+
+  // --- Small-Region Detail Control (Issue #76 — opt-in crop-upscale detail refinement) ---
+  const cropDetailWrap = createEl(doc, 'div', {
+    id: 'editor-crop-detail-field',
+    className: 'editor-field-block',
+  });
+  const cropDetailLabel = createEl(doc, 'label', {
+    className: 'editor-label',
+    text: 'Small-Region Detail',
+    attrs: { for: 'editor-select-crop-detail' },
+  });
+  const selectCropDetail = createEl(doc, 'select', {
+    id: 'editor-select-crop-detail',
+    className: 'editor-select',
+    attrs: { 'aria-label': 'Small-Region Detail' },
+  });
+  setTooltipAttrs(selectCropDetail, {
+    title: 'Small-Region Detail',
+    desc: 'Optional crop-and-upscale detail pass for small material masks in Standard synthesis mode',
+    disabledDesc: 'Applies only in Standard synthesis mode',
+    placement: 'left',
+  });
+  selectCropDetail.appendChild(
+    createEl(doc, 'option', {
+      text: 'Off',
+      attrs: { value: 'off' },
+    })
+  );
+  selectCropDetail.appendChild(
+    createEl(doc, 'option', {
+      text: 'Auto (Small Masks)',
+      attrs: { value: 'auto' },
+    })
+  );
+  selectCropDetail.appendChild(
+    createEl(doc, 'option', {
+      text: 'Force (All Masks)',
+      attrs: { value: 'force' },
+    })
+  );
+  selectCropDetail.value =
+    genSettings && typeof genSettings.getCropDetailMode === 'function'
+      ? genSettings.getCropDetailMode()
+      : 'off';
+
+  const cropDetailLayoutNote = createEl(doc, 'p', {
+    id: 'editor-crop-detail-layout-note',
+    className: 'editor-inline-note is-hidden',
+    text: 'Applies only in Standard synthesis mode.',
+  });
+
+  const cropDetailUnsupportedNote = createEl(doc, 'p', {
+    id: 'editor-crop-detail-unsupported-note',
+    className: 'editor-inline-note is-hidden',
+    text: 'Not supported on this server.',
+  });
+
+  cropDetailWrap.appendChild(cropDetailLabel);
+  cropDetailWrap.appendChild(selectCropDetail);
+  cropDetailWrap.appendChild(cropDetailLayoutNote);
+  cropDetailWrap.appendChild(cropDetailUnsupportedNote);
+
   genStrengthSection.appendChild(genStrengthHead);
   genStrengthSection.appendChild(genStrengthRow);
   genStrengthSection.appendChild(genStrengthStepsBadge);
   genStrengthSection.appendChild(genStrengthWarnEl);
   genStrengthSection.appendChild(interiorAlphaWrap);
+  genStrengthSection.appendChild(synthesisModeWrap);
+  genStrengthSection.appendChild(cropDetailWrap);
   panelEl.appendChild(genStrengthSection);
 
   // --- Manual Finish Generation & Candidate Confirmation (Issue #13) ---
@@ -1251,6 +1361,16 @@ export function mountEditorPanels({
     genSettings.setInteriorAlphaMode(selectInteriorAlpha.value);
   });
 
+  selectSynthesisMode.addEventListener('change', () => {
+    if (!genSettings || typeof genSettings.setSynthesisMode !== 'function') return;
+    genSettings.setSynthesisMode(selectSynthesisMode.value);
+  });
+
+  selectCropDetail.addEventListener('change', () => {
+    if (!genSettings || typeof genSettings.setCropDetailMode !== 'function') return;
+    genSettings.setCropDetailMode(selectCropDetail.value);
+  });
+
   selectPreviewMode.addEventListener('change', () => {
     if (!genSettings || typeof genSettings.setPreviewMode !== 'function') return;
     genSettings.setPreviewMode(selectPreviewMode.value);
@@ -1300,6 +1420,20 @@ export function mountEditorPanels({
     if (selectInteriorAlpha.value !== iaMode) {
       selectInteriorAlpha.value = iaMode;
     }
+    const synthMode =
+      typeof gsState.synthesisMode === 'string' ? gsState.synthesisMode : 'standard';
+    if (selectSynthesisMode.value !== synthMode) {
+      selectSynthesisMode.value = synthMode;
+    }
+    const cropMode =
+      typeof gsState.cropDetailMode === 'string' ? gsState.cropDetailMode : 'off';
+    if (selectCropDetail.value !== cropMode) {
+      selectCropDetail.value = cropMode;
+    }
+    const isLayoutGuided = synthMode === 'layout_guided';
+    selectCropDetail.disabled = isLayoutGuided;
+    cropDetailLayoutNote.classList.toggle('is-hidden', !isLayoutGuided);
+
     const previewMode =
       typeof gsState.previewMode === 'string' ? gsState.previewMode : 'poll_5s';
     if (selectPreviewMode.value !== previewMode) {
@@ -1312,6 +1446,14 @@ export function mountEditorPanels({
     const showInteriorAlphaUnsupported =
       isConnectedWithCaps && !gsState.supportsInteriorAlpha && iaMode !== 'preserve';
     interiorAlphaUnsupportedNote.classList.toggle('is-hidden', !showInteriorAlphaUnsupported);
+
+    const showSynthesisModeUnsupported =
+      isConnectedWithCaps && !gsState.supportsLayoutGuidedSynthesis && synthMode !== 'standard';
+    synthesisModeUnsupportedNote.classList.toggle('is-hidden', !showSynthesisModeUnsupported);
+
+    const showCropDetailUnsupported =
+      isConnectedWithCaps && !gsState.supportsCropDetail && cropMode !== 'off';
+    cropDetailUnsupportedNote.classList.toggle('is-hidden', !showCropDetailUnsupported);
 
     const showStreamFallback =
       isConnectedWithCaps &&
@@ -1878,6 +2020,20 @@ export function mountEditorPanels({
             state.capabilities.interior_alpha_modes.length > 0)
       );
       capChipsEl.appendChild(createCapChip(doc, 'Translucency', supportsTranslucency));
+      const supportsCropDetail = Boolean(
+        feat.crop_detail_refinement === true ||
+          (feat.crop_detail_refinement !== false &&
+            Array.isArray(state.capabilities.crop_detail_modes) &&
+            state.capabilities.crop_detail_modes.some((m) => m === 'auto' || m === 'force'))
+      );
+      capChipsEl.appendChild(createCapChip(doc, 'Small-Region Detail', supportsCropDetail));
+      const supportsLayoutGuided = Boolean(
+        feat.layout_guided_synthesis === true ||
+          (feat.layout_guided_synthesis !== false &&
+            Array.isArray(state.capabilities.synthesis_modes) &&
+            state.capabilities.synthesis_modes.includes('layout_guided'))
+      );
+      capChipsEl.appendChild(createCapChip(doc, 'Layout-Guided', supportsLayoutGuided));
       const supportsStreamDiff = Boolean(
         feat.stream_diffusion === true ||
           (state.capabilities.stream_preview &&
