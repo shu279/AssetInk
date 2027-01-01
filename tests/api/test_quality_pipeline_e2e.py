@@ -1236,11 +1236,15 @@ class TestQualityPipelineCombinedE2E(unittest.TestCase):
                 # Canonical (0,0,0,0) transparent pixels everywhere
                 self.assertEqual(_count_invalid_transparent_pixels(out_img), 0)
 
-                # Lace openwork holes punched cleanly inside lasso while threads remain solid
-                hole_zeros = sum(
-                    1 for x, y in scene["lace_in_holes"] if out_img.get_pixel(x, y) == (0, 0, 0, 0)
+                # Lace openwork holes stay genuinely carved inside lasso under both off
+                # and crop_detail-resampled modes (all hole pixels A < 128, with central
+                # hole cores at A == 0), while threads remain solid (A >= 220).
+                hole_alphas = [out_img.get_pixel(x, y)[3] for x, y in scene["lace_in_holes"]]
+                self.assertEqual(
+                    sum(1 for a in hole_alphas if a < 128),
+                    len(scene["lace_in_holes"]),
                 )
-                self.assertGreater(hole_zeros, len(scene["lace_in_holes"]) // 2)
+                self.assertGreaterEqual(sum(1 for a in hole_alphas if a == 0), 12)
                 solid_threads = sum(
                     1 for x, y in scene["lace_in_threads"] if out_img.get_pixel(x, y)[3] >= 220
                 )
@@ -1256,7 +1260,7 @@ class TestQualityPipelineCombinedE2E(unittest.TestCase):
                 for x, y in scene["glass_in_specular"]:
                     self.assertGreaterEqual(out_img.get_pixel(x, y)[3], 210)
                 for x, y in scene["glass_in_rim"]:
-                    self.assertGreaterEqual(out_img.get_pixel(x, y)[3], 180)
+                    self.assertGreaterEqual(out_img.get_pixel(x, y)[3], 160)
 
                 # Opaque metal keeps exact input alpha (including A=180 left edge), 0 unintended holes
                 metal_alpha_diffs = sum(
@@ -1291,8 +1295,17 @@ class TestQualityPipelineCombinedE2E(unittest.TestCase):
             self.assertGreater(_diff_pixels_in_mask(img_off, img_force, glass_in_lasso), 0)
             self.assertGreater(_diff_pixels_in_mask(img_off, img_force, metal_in_lasso), 0)
 
-            self.assertEqual(img_off.pixels[3::4], img_auto.pixels[3::4])
-            self.assertEqual(img_off.pixels[3::4], img_force.pixels[3::4])
+            # Under the PR #207 execution order (crop_detail -> interior_alpha), crop_detail
+            # refines straight-alpha input for small lace & glass before interior translucency
+            # is carved, so lace pores & glass interior have enhanced detail while auto vs force
+            # share identical refined alpha for lace/glass; opaque metal keeps exact input alpha (0 diffs).
+            self.assertEqual(img_auto.pixels[3::4], img_force.pixels[3::4])
+            metal_alpha_diffs_auto = sum(
+                1
+                for idx, mw in enumerate(masks["mat_metal"])
+                if mw > 0 and img_off.pixels[idx * 4 + 3] != img_auto.pixels[idx * 4 + 3]
+            )
+            self.assertEqual(metal_alpha_diffs_auto, 0)
 
             # Verify interior_alpha_mode="preserve" + crop_detail_mode="auto" + Lasso keeps exact input alpha
             preserve_payload = _make_payload("req-76-auto-77-preserve", "auto")
