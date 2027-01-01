@@ -87,6 +87,93 @@ export function normalizeIpAdapterHealthTelemetry(health) {
   };
 }
 
+/**
+ * Cleanly normalize and extract optional SDXL Dual-CLIP prompt embedding cache
+ * telemetry from /health responses (Issues #149, #75, #108).
+ * Safely defaults to null if omitted by older servers or invalid payloads.
+ */
+export function normalizePromptEmbedCacheHealthTelemetry(health) {
+  if (!health || typeof health !== 'object') {
+    return {
+      promptEmbedCache: null,
+      promptEmbedCacheHits: null,
+      promptEmbedCacheMisses: null,
+      promptEmbedCacheEntries: null,
+      promptEmbedCacheMaxsize: null,
+    };
+  }
+
+  const rawCache = health.prompt_embed_cache;
+  if (!rawCache || typeof rawCache !== 'object') {
+    return {
+      promptEmbedCache: null,
+      promptEmbedCacheHits: null,
+      promptEmbedCacheMisses: null,
+      promptEmbedCacheEntries: null,
+      promptEmbedCacheMaxsize: null,
+    };
+  }
+
+  const parseNonNegInt = (val) =>
+    typeof val === 'number' && Number.isFinite(val) ? Math.max(0, Math.floor(val)) : null;
+
+  const hits = parseNonNegInt(rawCache.hits);
+  const misses = parseNonNegInt(rawCache.misses);
+  const entries = parseNonNegInt(rawCache.entries);
+  const maxsize = parseNonNegInt(rawCache.maxsize);
+  const enabled = typeof rawCache.enabled === 'boolean' ? rawCache.enabled : null;
+  const fallbacks = parseNonNegInt(rawCache.fallbacks);
+  const evictions = parseNonNegInt(rawCache.evictions);
+
+  const cleanCacheObj = {
+    enabled: enabled !== null ? enabled : true,
+    hits: hits ?? 0,
+    misses: misses ?? 0,
+    entries: entries ?? 0,
+    maxsize: maxsize ?? 0,
+    ...(fallbacks !== null ? { fallbacks } : {}),
+    ...(evictions !== null ? { evictions } : {}),
+  };
+
+  return {
+    promptEmbedCache: cleanCacheObj,
+    promptEmbedCacheHits: hits,
+    promptEmbedCacheMisses: misses,
+    promptEmbedCacheEntries: entries,
+    promptEmbedCacheMaxsize: maxsize,
+  };
+}
+
+/**
+ * Cleanly normalize optional server preview preset and texture prior flags
+ * from /health responses (Issue #75).
+ */
+export function normalizePreviewPresetHealthTelemetry(health) {
+  if (!health || typeof health !== 'object') {
+    return {
+      previewPreset: null,
+      texturePriorEnabled: null,
+    };
+  }
+
+  const rawPreset = health.preview_preset;
+  const previewPreset =
+    typeof rawPreset === 'string' && rawPreset.trim()
+      ? rawPreset.trim()
+      : null;
+
+  const rawTexture = health.texture_prior_enabled;
+  const texturePriorEnabled =
+    typeof rawTexture === 'boolean'
+      ? rawTexture
+      : null;
+
+  return {
+    previewPreset,
+    texturePriorEnabled,
+  };
+}
+
 export const DEFAULT_SERVERS = Object.freeze([
   Object.freeze({
     id: 'default-local-mock',
@@ -1431,6 +1518,8 @@ export class ConnectionManager {
     const selectedServer = this.getSelectedServer();
     const activeJobs = this.getActiveJobs();
     const ipAdapterTelemetry = normalizeIpAdapterHealthTelemetry(this.health);
+    const promptEmbedCacheTelemetry = normalizePromptEmbedCacheHealthTelemetry(this.health);
+    const previewPresetTelemetry = normalizePreviewPresetHealthTelemetry(this.health);
     return {
       servers: this.getServers(),
       selectedServerId: this.selectedServerId,
@@ -1447,6 +1536,13 @@ export class ConnectionManager {
       ipAdapterPreloadMode: ipAdapterTelemetry.ipAdapterPreloadMode,
       ipAdapterPreloadState: ipAdapterTelemetry.ipAdapterPreloadState,
       ipAdapterPreloadMs: ipAdapterTelemetry.ipAdapterPreloadMs,
+      promptEmbedCache: promptEmbedCacheTelemetry.promptEmbedCache,
+      promptEmbedCacheHits: promptEmbedCacheTelemetry.promptEmbedCacheHits,
+      promptEmbedCacheMisses: promptEmbedCacheTelemetry.promptEmbedCacheMisses,
+      promptEmbedCacheEntries: promptEmbedCacheTelemetry.promptEmbedCacheEntries,
+      promptEmbedCacheMaxsize: promptEmbedCacheTelemetry.promptEmbedCacheMaxsize,
+      previewPreset: previewPresetTelemetry.previewPreset,
+      texturePriorEnabled: previewPresetTelemetry.texturePriorEnabled,
       supportsPerMaterialReference: this.supportsPerMaterialReference(),
       lastMaterialReferenceWarnings: this.lastMaterialReferenceWarnings.slice(),
       autoPreviewPaused: this.autoPreviewPaused,

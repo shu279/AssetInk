@@ -25,6 +25,8 @@ import { fileURLToPath } from 'node:url';
 import {
   ConnectionManager,
   normalizeIpAdapterHealthTelemetry,
+  normalizePromptEmbedCacheHealthTelemetry,
+  normalizePreviewPresetHealthTelemetry,
   CONNECTION_STATES,
 } from '../../web/src/editor/connectionManager.js';
 
@@ -198,6 +200,15 @@ test('ConnectionManager.getState() exposes IP-Adapter preload & load-count telem
     ip_adapter_preload_mode: 'background',
     ip_adapter_preload_state: 'loading',
     ip_adapter_preload_ms: 0.0,
+    preview_preset: 'nonlcm_karras_fast',
+    texture_prior_enabled: true,
+    prompt_embed_cache: {
+      enabled: true,
+      hits: 12,
+      misses: 4,
+      entries: 8,
+      maxsize: 64,
+    },
   };
 
   const mockApi = {
@@ -221,6 +232,19 @@ test('ConnectionManager.getState() exposes IP-Adapter preload & load-count telem
   assert.equal(state.ipAdapterPreloadMode, 'background');
   assert.equal(state.ipAdapterPreloadState, 'loading');
   assert.equal(state.ipAdapterPreloadMs, 0.0);
+  assert.equal(state.previewPreset, 'nonlcm_karras_fast');
+  assert.equal(state.texturePriorEnabled, true);
+  assert.deepEqual(state.promptEmbedCache, {
+    enabled: true,
+    hits: 12,
+    misses: 4,
+    entries: 8,
+    maxsize: 64,
+  });
+  assert.equal(state.promptEmbedCacheHits, 12);
+  assert.equal(state.promptEmbedCacheMisses, 4);
+  assert.equal(state.promptEmbedCacheEntries, 8);
+  assert.equal(state.promptEmbedCacheMaxsize, 64);
 
   // Server completes background preload: refreshHealth updates state
   healthPayload = {
@@ -228,6 +252,13 @@ test('ConnectionManager.getState() exposes IP-Adapter preload & load-count telem
     ip_adapter_load_count: 1,
     ip_adapter_preload_state: 'ready',
     ip_adapter_preload_ms: 612.85,
+    prompt_embed_cache: {
+      enabled: true,
+      hits: 14,
+      misses: 4,
+      entries: 8,
+      maxsize: 64,
+    },
   };
 
   const refreshRes = await manager.refreshHealth();
@@ -238,6 +269,7 @@ test('ConnectionManager.getState() exposes IP-Adapter preload & load-count telem
   assert.equal(state.ipAdapterPreloadMode, 'background');
   assert.equal(state.ipAdapterPreloadState, 'ready');
   assert.equal(state.ipAdapterPreloadMs, 612.85);
+  assert.equal(state.promptEmbedCacheHits, 14);
 
   // Disconnect cleanly resets health and returns telemetry fields to null
   manager.disconnect();
@@ -248,6 +280,64 @@ test('ConnectionManager.getState() exposes IP-Adapter preload & load-count telem
   assert.equal(state.ipAdapterPreloadMode, null);
   assert.equal(state.ipAdapterPreloadState, null);
   assert.equal(state.ipAdapterPreloadMs, null);
+  assert.equal(state.previewPreset, null);
+  assert.equal(state.texturePriorEnabled, null);
+  assert.equal(state.promptEmbedCache, null);
+  assert.equal(state.promptEmbedCacheHits, null);
+  assert.equal(state.promptEmbedCacheMisses, null);
+  assert.equal(state.promptEmbedCacheEntries, null);
+  assert.equal(state.promptEmbedCacheMaxsize, null);
+});
+
+test('normalizePromptEmbedCacheHealthTelemetry and normalizePreviewPresetHealthTelemetry safely handle edge cases', () => {
+  assert.deepEqual(normalizePromptEmbedCacheHealthTelemetry(null), {
+    promptEmbedCache: null,
+    promptEmbedCacheHits: null,
+    promptEmbedCacheMisses: null,
+    promptEmbedCacheEntries: null,
+    promptEmbedCacheMaxsize: null,
+  });
+
+  assert.deepEqual(normalizePromptEmbedCacheHealthTelemetry({ prompt_embed_cache: 'invalid' }), {
+    promptEmbedCache: null,
+    promptEmbedCacheHits: null,
+    promptEmbedCacheMisses: null,
+    promptEmbedCacheEntries: null,
+    promptEmbedCacheMaxsize: null,
+  });
+
+  const parsed = normalizePromptEmbedCacheHealthTelemetry({
+    prompt_embed_cache: {
+      hits: 5.8,
+      misses: -2,
+      entries: 10,
+      maxsize: 32,
+      fallbacks: 1,
+    },
+  });
+
+  assert.equal(parsed.promptEmbedCacheHits, 5);
+  assert.equal(parsed.promptEmbedCacheMisses, 0);
+  assert.equal(parsed.promptEmbedCacheEntries, 10);
+  assert.equal(parsed.promptEmbedCacheMaxsize, 32);
+  assert.deepEqual(parsed.promptEmbedCache, {
+    enabled: true,
+    hits: 5,
+    misses: 0,
+    entries: 10,
+    maxsize: 32,
+    fallbacks: 1,
+  });
+
+  assert.deepEqual(normalizePreviewPresetHealthTelemetry(null), {
+    previewPreset: null,
+    texturePriorEnabled: null,
+  });
+
+  assert.deepEqual(normalizePreviewPresetHealthTelemetry({ preview_preset: ' lcm_default ', texture_prior_enabled: false }), {
+    previewPreset: 'lcm_default',
+    texturePriorEnabled: false,
+  });
 });
 
 test('web/src/editor/connectionManager.js and test file contain 100% English source and zero Japanese characters', () => {
