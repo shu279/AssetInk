@@ -55,7 +55,11 @@ from server.inference.base import (
     JobCancelledError,
     ModelMetadata,
 )
-from server.inference.diffusers_engine import DiffusersInferenceEngine
+from server.inference.diffusers_engine import (
+    DEFAULT_PREVIEW_PRESET,
+    VALID_PREVIEW_PRESETS,
+    DiffusersInferenceEngine,
+)
 from server.inference.dual_gpu_scheduler import (
     DualGpuInferenceScheduler,
     DualGpuSchedulerConfig,
@@ -330,6 +334,8 @@ class GpuServerRuntime:
         dual_gpu_object_sharding: bool = False,
         enable_prompt_suggestions: bool = False,
         preload_ip_adapter_mode: str = "off",
+        preview_preset: str | None = None,
+        enable_texture_prior: bool | None = None,
         prompt_suggester: PromptSuggesterBackend | None = None,
         prompt_suggester_backend: str = "heuristic",
         prompt_suggester_model: str = DEFAULT_LLM_MODEL_ID,
@@ -444,6 +450,23 @@ class GpuServerRuntime:
         if preload_ip_adapter_mode == "off":
             self._ip_adapter_preload_done_event.set()
         self._ip_adapter_preload_thread: threading.Thread | None = None
+
+        resolved_preview_preset = (
+            preview_preset
+            if preview_preset is not None
+            else str(getattr(engine, "preview_preset", DEFAULT_PREVIEW_PRESET))
+        )
+        if resolved_preview_preset not in VALID_PREVIEW_PRESETS:
+            raise ValueError(
+                f"Invalid preview_preset {resolved_preview_preset!r}; "
+                f"expected one of {VALID_PREVIEW_PRESETS}"
+            )
+        self._preview_preset = resolved_preview_preset
+        self._texture_prior_enabled = (
+            bool(enable_texture_prior)
+            if enable_texture_prior is not None
+            else bool(getattr(engine, "enable_texture_prior", False))
+        )
 
         engine_presets = getattr(engine, "presets", None)
         enable_stream_preview = bool(getattr(engine, "enable_stream_preview", False))
@@ -969,6 +992,8 @@ class GpuServerRuntime:
             "ip_adapter_preload_mode": preload_mode,
             "ip_adapter_preload_state": preload_state,
             "ip_adapter_preload_ms": preload_ms,
+            "preview_preset": self._preview_preset,
+            "texture_prior_enabled": self._texture_prior_enabled,
             "preset_id": meta.preset_id if meta is not None else self.capabilities.get("preset_id"),
             "active_jobs": active_jobs,
             "queued_jobs": queued_jobs,
@@ -2280,13 +2305,20 @@ def create_engine_from_config(
     config: InferenceEngineConfig,
     *,
     preload_ip_adapter: bool = False,
+    preview_preset: str = DEFAULT_PREVIEW_PRESET,
+    enable_texture_prior: bool = False,
     gpu_slot_id: str = "gpu0",
     flux3_stub: bool = False,
 ) -> InferenceEngine:
     if config.backend == "stub":
         return StubInferenceEngine(config)
     if config.backend == "diffusers":
-        return DiffusersInferenceEngine(config, preload_ip_adapter=preload_ip_adapter)
+        return DiffusersInferenceEngine(
+            config,
+            preload_ip_adapter=preload_ip_adapter,
+            preview_preset=preview_preset,
+            enable_texture_prior=enable_texture_prior,
+        )
     if config.backend == "flux3":
         flux_model_id = (
             DEFAULT_FLUX3_MODEL_ID
@@ -2316,6 +2348,8 @@ def create_dual_gpu_engines_from_config(
     *,
     devices: tuple[str, str] = ("cuda:0", "cuda:1"),
     preload_ip_adapter: bool = False,
+    preview_preset: str = DEFAULT_PREVIEW_PRESET,
+    enable_texture_prior: bool = False,
     flux3_stub: bool = False,
 ) -> tuple[InferenceEngine, InferenceEngine]:
     """Create a pair of resident engines bound to `(gpu0, gpu1)` for `--dual-gpu`."""
@@ -2324,11 +2358,15 @@ def create_dual_gpu_engines_from_config(
         eng0 = create_engine_from_config(
             replace(config, device="cpu"),
             preload_ip_adapter=preload_ip_adapter,
+            preview_preset=preview_preset,
+            enable_texture_prior=enable_texture_prior,
             gpu_slot_id="gpu0",
         )
         eng1 = create_engine_from_config(
             replace(config, device="cpu"),
             preload_ip_adapter=preload_ip_adapter,
+            preview_preset=preview_preset,
+            enable_texture_prior=enable_texture_prior,
             gpu_slot_id="gpu1",
         )
         return eng0, eng1
@@ -2336,12 +2374,16 @@ def create_dual_gpu_engines_from_config(
         eng0 = create_engine_from_config(
             replace(config, device=dev0),
             preload_ip_adapter=preload_ip_adapter,
+            preview_preset=preview_preset,
+            enable_texture_prior=enable_texture_prior,
             gpu_slot_id="gpu0",
             flux3_stub=flux3_stub,
         )
         eng1 = create_engine_from_config(
             replace(config, device=dev1),
             preload_ip_adapter=preload_ip_adapter,
+            preview_preset=preview_preset,
+            enable_texture_prior=enable_texture_prior,
             gpu_slot_id="gpu1",
             flux3_stub=flux3_stub,
         )
@@ -2350,11 +2392,15 @@ def create_dual_gpu_engines_from_config(
         base0 = create_engine_from_config(
             replace(config, device="cuda"),
             preload_ip_adapter=preload_ip_adapter,
+            preview_preset=preview_preset,
+            enable_texture_prior=enable_texture_prior,
             gpu_slot_id="gpu0",
         )
         base1 = create_engine_from_config(
             replace(config, device="cuda"),
             preload_ip_adapter=preload_ip_adapter,
+            preview_preset=preview_preset,
+            enable_texture_prior=enable_texture_prior,
             gpu_slot_id="gpu1",
         )
         return (
@@ -2419,6 +2465,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--preview-no-cfg",
         action="store_true",
         help="Run preview mode with guidance_scale=1.0 (disables negative_prompt in /capabilities)",
+    )
+    parser.add_argument(
+        "--preview-preset",
+        choices=sorted(VALID_PREVIEW_PRESETS),
+        default=DEFAULT_PREVIEW_PRESET,
+        help=(
+            "Opt-in preview inference preset (Issue #75 / #72): "
+            "'lcm_default' (default, 100%% backward-compatible), "
+            "'nonlcm_karras_fast' (DPM++ 2M Karras 8-step CFG 5.0), or "
+            "'nonlcm_karras_detail' (DPM++ 2M Karras 10-step CFG 5.0)."
+        ),
+    )
+    parser.add_argument(
+        "--enable-texture-prior",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in texture prior conditioning during inference (Issue #75 / #72; "
+            "default: False)."
+        ),
     )
     parser.add_argument(
         "--reference-image-mode",
@@ -2626,6 +2692,8 @@ def main(argv: list[str] | None = None) -> int:
 
     preload_mode = str(args.preload_ip_adapter or "off")
     preload_sync = preload_mode == "sync"
+    preview_preset = str(args.preview_preset or DEFAULT_PREVIEW_PRESET)
+    enable_texture_prior = bool(args.enable_texture_prior)
 
     secondary_engine: InferenceEngine | None = None
     if args.dual_gpu:
@@ -2633,11 +2701,15 @@ def main(argv: list[str] | None = None) -> int:
             engine_cfg,
             devices=dual_devices,
             preload_ip_adapter=preload_sync,
+            preview_preset=preview_preset,
+            enable_texture_prior=enable_texture_prior,
         )
     else:
         engine = create_engine_from_config(
             engine_cfg,
             preload_ip_adapter=preload_sync,
+            preview_preset=preview_preset,
+            enable_texture_prior=enable_texture_prior,
         )
 
     prompt_suggester: PromptSuggesterBackend | None = None
@@ -2662,6 +2734,8 @@ def main(argv: list[str] | None = None) -> int:
         dual_gpu_object_sharding=args.dual_gpu_object_sharding,
         enable_prompt_suggestions=args.enable_prompt_suggestions,
         preload_ip_adapter_mode=preload_mode,
+        preview_preset=preview_preset,
+        enable_texture_prior=enable_texture_prior,
         prompt_suggester=prompt_suggester,
         prompt_suggester_backend=args.prompt_suggester_backend,
         prompt_suggester_model=args.prompt_suggester_model,
