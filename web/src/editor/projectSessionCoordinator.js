@@ -423,8 +423,15 @@ export class ProjectSessionCoordinator {
       this._unsubs.push(
         this._generationSettings.subscribe((_state, event) => {
           if (this._destroyed || this._isLoadingProject || !this._hasActiveEditorSession) return;
-          if (!event || !event.strengthChanged || event.type === 'settings:restore') return;
-          this.markEdited({ reason: event.type || 'generation:strength' });
+          if (!event || event.type === 'settings:restore') return;
+          const persistedSettingChanged = Boolean(
+            event.strengthChanged ||
+              event.interiorAlphaChanged ||
+              event.cropDetailChanged ||
+              event.synthesisModeChanged
+          );
+          if (!persistedSettingChanged) return;
+          this.markEdited({ reason: event.type || 'generation:settings' });
         })
       );
     }
