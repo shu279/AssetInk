@@ -168,6 +168,26 @@ export function createAssetInkApp(root = document, options = {}) {
   const inputFillToleranceNum = root.getElementById('input-fill-tolerance-num');
   const inputFillContiguous = root.getElementById('input-fill-contiguous');
 
+  const shapeToolOptions = root.getElementById('shape-tool-options');
+  const shapeTypeButtons = Array.from(root.querySelectorAll('[data-shape-type]'));
+  const shapePaintModeButtons = Array.from(root.querySelectorAll('[data-shape-mode]'));
+  const shapeStrokeOptions = root.getElementById('shape-stroke-options');
+  const inputShapeStrokeWidth = root.getElementById('input-shape-stroke-width');
+  const inputShapeStrokeWidthNum = root.getElementById('input-shape-stroke-width-num');
+  const inputShapeStrokeColor = root.getElementById('input-shape-stroke-color');
+
+  const blurToolOptions = root.getElementById('blur-tool-options');
+  const inputBlurSize = root.getElementById('input-blur-size');
+  const inputBlurSizeNum = root.getElementById('input-blur-size-num');
+  const inputBlurStrength = root.getElementById('input-blur-strength');
+  const inputBlurStrengthNum = root.getElementById('input-blur-strength-num');
+
+  const liquifyToolOptions = root.getElementById('liquify-tool-options');
+  const inputLiquifySize = root.getElementById('input-liquify-size');
+  const inputLiquifySizeNum = root.getElementById('input-liquify-size-num');
+  const inputLiquifyStrength = root.getElementById('input-liquify-strength');
+  const inputLiquifyStrengthNum = root.getElementById('input-liquify-strength-num');
+
   // Diagnostics HUD elements
   const diagPanel = root.getElementById('diagnostics-panel');
   const diagBrowser = root.getElementById('diag-browser');
@@ -190,7 +210,9 @@ export function createAssetInkApp(root = document, options = {}) {
     btnRedo.disabled = !state.history.canRedo;
 
     for (const btn of toolButtons) {
-      btn.classList.toggle('is-active', !activeSelectionMode && btn.dataset.tool === state.tool);
+      const isActive = !activeSelectionMode && btn.dataset.tool === state.tool;
+      btn.classList.toggle('is-active', isActive);
+      btn.setAttribute('aria-pressed', String(isActive));
     }
 
     const isPanCursor = state.tool === TOOLS.PAN || state.spacePan;
@@ -239,6 +261,59 @@ export function createAssetInkApp(root = document, options = {}) {
     }
     if (inputFillContiguous) {
       inputFillContiguous.checked = Boolean(state.fillContiguous);
+    }
+
+    if (shapeToolOptions) {
+      shapeToolOptions.classList.toggle('is-hidden', state.tool !== TOOLS.SHAPE);
+    }
+    for (const btn of shapeTypeButtons) {
+      const active = btn.dataset.shapeType === state.shapeType;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    }
+    for (const btn of shapePaintModeButtons) {
+      const active = btn.dataset.shapeMode === state.shapePaintMode;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    }
+    if (shapeStrokeOptions) {
+      shapeStrokeOptions.classList.toggle('is-hidden', state.shapePaintMode === 'fill');
+    }
+    if (Number.isFinite(state.shapeStrokeWidth)) {
+      const strokeWidth = Math.round(state.shapeStrokeWidth);
+      if (inputShapeStrokeWidth) inputShapeStrokeWidth.value = String(strokeWidth);
+      if (inputShapeStrokeWidthNum) inputShapeStrokeWidthNum.value = String(strokeWidth);
+    }
+    if (inputShapeStrokeColor && typeof state.shapeStrokeColor === 'string') {
+      inputShapeStrokeColor.value = state.shapeStrokeColor;
+    }
+
+    if (blurToolOptions) {
+      blurToolOptions.classList.toggle('is-hidden', state.tool !== TOOLS.BLUR);
+    }
+    if (Number.isFinite(state.blurSize)) {
+      const blurSize = Math.round(state.blurSize);
+      if (inputBlurSize) inputBlurSize.value = String(blurSize);
+      if (inputBlurSizeNum) inputBlurSizeNum.value = String(blurSize);
+    }
+    if (Number.isFinite(state.blurStrength)) {
+      const blurStrengthPct = Math.round(state.blurStrength * 100);
+      if (inputBlurStrength) inputBlurStrength.value = String(blurStrengthPct);
+      if (inputBlurStrengthNum) inputBlurStrengthNum.value = String(blurStrengthPct);
+    }
+
+    if (liquifyToolOptions) {
+      liquifyToolOptions.classList.toggle('is-hidden', state.tool !== TOOLS.LIQUIFY);
+    }
+    if (Number.isFinite(state.liquifySize)) {
+      const liquifySize = Math.round(state.liquifySize);
+      if (inputLiquifySize) inputLiquifySize.value = String(liquifySize);
+      if (inputLiquifySizeNum) inputLiquifySizeNum.value = String(liquifySize);
+    }
+    if (Number.isFinite(state.liquifyStrength)) {
+      const liquifyStrengthPct = Math.round(state.liquifyStrength * 100);
+      if (inputLiquifyStrength) inputLiquifyStrength.value = String(liquifyStrengthPct);
+      if (inputLiquifyStrengthNum) inputLiquifyStrengthNum.value = String(liquifyStrengthPct);
     }
 
     if (topbarTransformActions) {
@@ -391,6 +466,74 @@ export function createAssetInkApp(root = document, options = {}) {
   if (inputFillContiguous) {
     inputFillContiguous.addEventListener('change', () =>
       engine.setFillContiguous(inputFillContiguous.checked)
+    );
+  }
+
+  for (const btn of shapeTypeButtons) {
+    btn.addEventListener('click', () => {
+      engine.setShapeType(btn.dataset.shapeType);
+    });
+  }
+  for (const btn of shapePaintModeButtons) {
+    btn.addEventListener('click', () => {
+      engine.setShapePaintMode(btn.dataset.shapeMode);
+    });
+  }
+  if (inputShapeStrokeWidth) {
+    inputShapeStrokeWidth.addEventListener('input', () =>
+      engine.setShapeStrokeWidth(Number(inputShapeStrokeWidth.value))
+    );
+  }
+  if (inputShapeStrokeWidthNum) {
+    inputShapeStrokeWidthNum.addEventListener('change', () =>
+      engine.setShapeStrokeWidth(Number(inputShapeStrokeWidthNum.value))
+    );
+  }
+  if (inputShapeStrokeColor) {
+    const onStrokeColorChange = () => engine.setShapeStrokeColor(inputShapeStrokeColor.value);
+    inputShapeStrokeColor.addEventListener('input', onStrokeColorChange);
+    inputShapeStrokeColor.addEventListener('change', onStrokeColorChange);
+  }
+
+  if (inputBlurSize) {
+    inputBlurSize.addEventListener('input', () =>
+      engine.setBlurSize(Number(inputBlurSize.value))
+    );
+  }
+  if (inputBlurSizeNum) {
+    inputBlurSizeNum.addEventListener('change', () =>
+      engine.setBlurSize(Number(inputBlurSizeNum.value))
+    );
+  }
+  if (inputBlurStrength) {
+    inputBlurStrength.addEventListener('input', () =>
+      engine.setBlurStrength(clamp(Number(inputBlurStrength.value), 5, 100) / 100)
+    );
+  }
+  if (inputBlurStrengthNum) {
+    inputBlurStrengthNum.addEventListener('change', () =>
+      engine.setBlurStrength(clamp(Number(inputBlurStrengthNum.value), 5, 100) / 100)
+    );
+  }
+
+  if (inputLiquifySize) {
+    inputLiquifySize.addEventListener('input', () =>
+      engine.setLiquifySize(Number(inputLiquifySize.value))
+    );
+  }
+  if (inputLiquifySizeNum) {
+    inputLiquifySizeNum.addEventListener('change', () =>
+      engine.setLiquifySize(Number(inputLiquifySizeNum.value))
+    );
+  }
+  if (inputLiquifyStrength) {
+    inputLiquifyStrength.addEventListener('input', () =>
+      engine.setLiquifyStrength(clamp(Number(inputLiquifyStrength.value), 5, 100) / 100)
+    );
+  }
+  if (inputLiquifyStrengthNum) {
+    inputLiquifyStrengthNum.addEventListener('change', () =>
+      engine.setLiquifyStrength(clamp(Number(inputLiquifyStrengthNum.value), 5, 100) / 100)
     );
   }
 
@@ -616,6 +759,19 @@ export function createAssetInkApp(root = document, options = {}) {
       }
     }
 
+    if (!mod && !e.altKey && engine.hasActiveShapeDraft()) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        engine.cancelActiveShape();
+        return;
+      }
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        engine.commitActivePolygon();
+        return;
+      }
+    }
+
     if (mod || e.altKey) return;
 
     switch (e.key.toLowerCase()) {
@@ -630,6 +786,15 @@ export function createAssetInkApp(root = document, options = {}) {
         break;
       case 'v':
         engine.setTool(TOOLS.MOVE);
+        break;
+      case 'u':
+        engine.setTool(TOOLS.SHAPE);
+        break;
+      case 'r':
+        engine.setTool(TOOLS.BLUR);
+        break;
+      case 'w':
+        engine.setTool(TOOLS.LIQUIFY);
         break;
       case '[':
         engine.setBrushSize(engine.brushSize - 2);
