@@ -49,8 +49,8 @@ function roundMs(value) {
 /**
  * Compute a deterministic fingerprint of generation settings relevant to `layer`.
  * Includes global/negative prompt, reference image hash, generation strength override,
- * and ONLY materials present on `layer.semanticMask` (so editing an unrelated material
- * does not dirty other layers).
+ * non-default interior translucency mode, and ONLY materials present on `layer.semanticMask`
+ * (so editing an unrelated material does not dirty other layers).
  */
 export function computeLayerSettingsFingerprint(layer, paletteStore, generationSettings = null) {
   const strengthOverride =
@@ -58,8 +58,24 @@ export function computeLayerSettingsFingerprint(layer, paletteStore, generationS
       ? generationSettings.strengthOverride
       : null;
 
+  const rawInteriorAlpha =
+    generationSettings && typeof generationSettings.getInteriorAlphaMode === 'function'
+      ? generationSettings.getInteriorAlphaMode()
+      : generationSettings && typeof generationSettings.interiorAlphaMode === 'string'
+        ? generationSettings.interiorAlphaMode
+        : 'preserve';
+  const interiorAlphaMode =
+    rawInteriorAlpha && rawInteriorAlpha !== 'preserve' ? rawInteriorAlpha : null;
+
   if (!paletteStore) {
-    return strengthOverride === null ? 'no-palette' : JSON.stringify({ gs: strengthOverride });
+    if (strengthOverride === null && interiorAlphaMode === null) {
+      return 'no-palette';
+    }
+    return JSON.stringify(
+      interiorAlphaMode === null
+        ? { gs: strengthOverride }
+        : { gs: strengthOverride, ia: interiorAlphaMode }
+    );
   }
 
   const ref = paletteStore.referenceImage;
@@ -102,14 +118,18 @@ export function computeLayerSettingsFingerprint(layer, paletteStore, generationS
       : null;
   const matRefFp = computeMaterialReferenceFingerprint(presentMaterials, matRefRegistry);
 
-  return JSON.stringify({
+  const fpObj = {
     g: paletteStore.globalPrompt || '',
     n: paletteStore.negativePrompt || '',
     r: refSig,
     m: matSigs,
     mr: matRefFp,
     gs: strengthOverride,
-  });
+  };
+  if (interiorAlphaMode !== null) {
+    fpObj.ia = interiorAlphaMode;
+  }
+  return JSON.stringify(fpObj);
 }
 
 function makeLayerVersionKey(editRevision, settingsFingerprint) {
@@ -399,7 +419,11 @@ export class AutoPreviewScheduler {
       this._unsubs.push(
         this._generationSettings.subscribe((_state, event) => {
           if (this._destroyed) return;
-          if (event && event.strengthChanged === false) return;
+          const settingChanged =
+            !event ||
+            event.strengthChanged !== false ||
+            event.interiorAlphaChanged === true;
+          if (!settingChanged) return;
 
           let anyChanged = false;
           const now = this._nowMs();
@@ -418,7 +442,10 @@ export class AutoPreviewScheduler {
               anyChanged = true;
             }
           }
-          if (anyChanged || (event && event.strengthChanged)) {
+          if (
+            anyChanged ||
+            (event && (event.strengthChanged || event.interiorAlphaChanged))
+          ) {
             this.settingsVersion += 1;
             this._emitState();
           }

@@ -1,21 +1,34 @@
 /**
- * Reactive Generation Settings Store for AssetInk (Issue #74).
+ * Reactive Generation Settings Store for AssetInk (Issues #74 & #77).
  *
  * Manages user-adjustable generation `settings.strength` (how strongly AI reshapes/details
- * vs preserves the original drawing), strictly separate from Reference Image style `weight`.
+ * vs preserves the original drawing) and opt-in `settings.interior_alpha_mode` (interior
+ * material translucency for lace openwork and tinted glass), strictly separate from
+ * Reference Image style `weight`.
  *
  * Guarantees:
  * - `strengthOverride === null` means Default mode (omits `settings.strength` so the server
  *   applies `modes.<mode>.defaults.strength`, while exposing the exact resolved default value
  *   and live `effective_steps = Math.floor(steps * strength)`).
- * - Automatically syncs `modes.<mode>.defaults` and `modes.<mode>.limits.strength` from
- *   `ConnectionManager.capabilities` with clean offline fallbacks.
+ * - `interiorAlphaMode === 'preserve'` is the default (omits `settings.interior_alpha_mode`
+ *   so requests stay byte-compatible with existing tests and older servers).
+ * - Automatically syncs `modes.<mode>.defaults`, `modes.<mode>.limits.strength`, and
+ *   `features.interior_alpha_translucency` from `ConnectionManager.capabilities` with clean
+ *   offline fallbacks.
  * - Clamps custom overrides strictly to server-supported `limits.strength` bounds per mode.
  * - Clean JSON round-trip (`toJSON` / `fromJSON`) for `.assetink.json` persistence.
  */
 
 export const HARD_STRENGTH_MIN = 0.01;
 export const HARD_STRENGTH_MAX = 1.0;
+
+export const VALID_INTERIOR_ALPHA_MODES = Object.freeze([
+  'preserve',
+  'auto',
+  'lace_mesh',
+  'tinted_glass',
+]);
+export const DEFAULT_INTERIOR_ALPHA_MODE = 'preserve';
 
 export const FALLBACK_MODE_CONFIG = Object.freeze({
   preview: Object.freeze({
@@ -116,13 +129,39 @@ function modeConfigEqual(a, b) {
   );
 }
 
+function extractSupportsInteriorAlpha(capabilities) {
+  if (!capabilities || typeof capabilities !== 'object') {
+    return false;
+  }
+  if (capabilities.features && typeof capabilities.features === 'object') {
+    if (capabilities.features.interior_alpha_translucency === true) {
+      return true;
+    }
+    if (capabilities.features.interior_alpha_translucency === false) {
+      return false;
+    }
+  }
+  return (
+    Array.isArray(capabilities.interior_alpha_modes) &&
+    capabilities.interior_alpha_modes.length > 0
+  );
+}
+
+function normalizeInteriorAlphaMode(mode) {
+  if (typeof mode !== 'string') return null;
+  const trimmed = mode.trim();
+  return VALID_INTERIOR_ALPHA_MODES.includes(trimmed) ? trimmed : null;
+}
+
 export class GenerationSettingsStore {
   constructor({
     connectionManager = null,
     capabilities = null,
     strengthOverride = null,
+    interiorAlphaMode = DEFAULT_INTERIOR_ALPHA_MODE,
   } = {}) {
     this.strengthOverride = null;
+    this.interiorAlphaMode = DEFAULT_INTERIOR_ALPHA_MODE;
     this.version = 0;
     this._capabilities = null;
     this._modeConfigs = {
@@ -141,6 +180,9 @@ export class GenerationSettingsStore {
     }
     if (strengthOverride !== null && strengthOverride !== undefined) {
       this.setStrength(strengthOverride, { silent: true });
+    }
+    if (interiorAlphaMode !== null && interiorAlphaMode !== undefined) {
+      this.setInteriorAlphaMode(interiorAlphaMode, { silent: true });
     }
   }
 
@@ -176,8 +218,11 @@ export class GenerationSettingsStore {
 
     const prevHasCaps = Boolean(this._capabilities);
     const nextHasCaps = Boolean(nextCaps);
+    const prevSupportsInteriorAlpha = extractSupportsInteriorAlpha(this._capabilities);
+    const nextSupportsInteriorAlpha = extractSupportsInteriorAlpha(nextCaps);
     const configsChanged =
       prevHasCaps !== nextHasCaps ||
+      prevSupportsInteriorAlpha !== nextSupportsInteriorAlpha ||
       !modeConfigEqual(this._modeConfigs.preview, nextPreview) ||
       !modeConfigEqual(this._modeConfigs.finish, nextFinish);
 
@@ -207,7 +252,9 @@ export class GenerationSettingsStore {
         type: strengthChanged ? 'strength:change' : 'capabilities:sync',
         capabilitiesChanged: configsChanged,
         strengthChanged,
+        interiorAlphaChanged: false,
         strengthOverride: this.strengthOverride,
+        interiorAlphaMode: this.interiorAlphaMode,
       });
     }
     return true;
@@ -266,7 +313,9 @@ export class GenerationSettingsStore {
         type: 'strength:change',
         capabilitiesChanged: false,
         strengthChanged: true,
+        interiorAlphaChanged: false,
         strengthOverride: this.strengthOverride,
+        interiorAlphaMode: this.interiorAlphaMode,
       });
     }
     return this.strengthOverride;
@@ -287,10 +336,88 @@ export class GenerationSettingsStore {
         type: 'strength:reset',
         capabilitiesChanged: false,
         strengthChanged: true,
+        interiorAlphaChanged: false,
         strengthOverride: null,
+        interiorAlphaMode: this.interiorAlphaMode,
       });
     }
     return null;
+  }
+
+  getInteriorAlphaMode() {
+    return this.interiorAlphaMode;
+  }
+
+  supportsInteriorAlpha() {
+    return extractSupportsInteriorAlpha(this._capabilities);
+  }
+
+  /**
+   * Set the opt-in Interior Material Translucency mode (`preserve` | `auto` | `lace_mesh` | `tinted_glass`).
+   * Passing null/undefined/'' resets back to `'preserve'`. Invalid strings are ignored.
+   */
+  setInteriorAlphaMode(mode, { silent = false } = {}) {
+    if (this._destroyed) return this.interiorAlphaMode;
+    if (mode === null || mode === undefined || mode === '') {
+      return this.resetInteriorAlphaMode({ silent });
+    }
+    const normalized = normalizeInteriorAlphaMode(mode);
+    if (!normalized) {
+      return this.interiorAlphaMode;
+    }
+    if (this.interiorAlphaMode === normalized) {
+      return this.interiorAlphaMode;
+    }
+    this.interiorAlphaMode = normalized;
+    this.version += 1;
+    if (!silent) {
+      this._emit({
+        type: 'interior_alpha:change',
+        capabilitiesChanged: false,
+        strengthChanged: false,
+        interiorAlphaChanged: true,
+        strengthOverride: this.strengthOverride,
+        interiorAlphaMode: this.interiorAlphaMode,
+      });
+    }
+    return this.interiorAlphaMode;
+  }
+
+  /**
+   * Reset Interior Material Translucency back to `'preserve'` (default opaque / input alpha).
+   */
+  resetInteriorAlphaMode({ silent = false } = {}) {
+    if (this._destroyed) return this.interiorAlphaMode;
+    if (this.interiorAlphaMode === DEFAULT_INTERIOR_ALPHA_MODE) {
+      return this.interiorAlphaMode;
+    }
+    this.interiorAlphaMode = DEFAULT_INTERIOR_ALPHA_MODE;
+    this.version += 1;
+    if (!silent) {
+      this._emit({
+        type: 'interior_alpha:reset',
+        capabilitiesChanged: false,
+        strengthChanged: false,
+        interiorAlphaChanged: true,
+        strengthOverride: this.strengthOverride,
+        interiorAlphaMode: this.interiorAlphaMode,
+      });
+    }
+    return this.interiorAlphaMode;
+  }
+
+  /**
+   * Return `interior_alpha_mode` to send in `POST /generate` `settings`, or `null` when
+   * in `'preserve'` default mode or connected to a server that does not advertise support.
+   */
+  getRequestInteriorAlphaMode() {
+    if (this.interiorAlphaMode === DEFAULT_INTERIOR_ALPHA_MODE) {
+      return null;
+    }
+    if (this._capabilities && !this.supportsInteriorAlpha()) {
+      return null;
+    }
+    return this.interiorAlphaMode;
   }
 
   /**
@@ -317,27 +444,38 @@ export class GenerationSettingsStore {
   }
 
   /**
-   * Merge resolved generation strength into an optional caller-provided `settings` object
-   * without overriding an explicit caller-supplied `settings.strength`.
-   * Returns `undefined` when in Default mode and no explicit settings were provided.
+   * Merge resolved generation strength and opt-in interior translucency mode into an optional
+   * caller-provided `settings` object without overriding explicit caller-supplied keys.
+   * Returns `undefined` when all settings are in default/omitted state and no explicit settings
+   * were provided, preserving 100% byte-compatibility with existing requests and older servers.
    */
   buildRequestSettings(mode = 'preview', explicitSettings = undefined) {
     const hasExplicit = Boolean(explicitSettings && typeof explicitSettings === 'object');
-    if (hasExplicit) {
-      if (explicitSettings.strength !== undefined) {
-        return { ...explicitSettings };
-      }
-      const reqStrength = this.getRequestStrength(mode);
-      if (reqStrength !== null) {
-        return { ...explicitSettings, strength: reqStrength };
-      }
-      return { ...explicitSettings };
-    }
     const reqStrength = this.getRequestStrength(mode);
-    if (reqStrength !== null) {
-      return { strength: reqStrength };
+    const reqInteriorAlpha = this.getRequestInteriorAlphaMode();
+
+    if (hasExplicit) {
+      const out = { ...explicitSettings };
+      if (out.strength === undefined && reqStrength !== null) {
+        out.strength = reqStrength;
+      }
+      if (out.interior_alpha_mode === undefined && reqInteriorAlpha !== null) {
+        out.interior_alpha_mode = reqInteriorAlpha;
+      }
+      return out;
     }
-    return undefined;
+
+    if (reqStrength === null && reqInteriorAlpha === null) {
+      return undefined;
+    }
+    const out = {};
+    if (reqStrength !== null) {
+      out.strength = reqStrength;
+    }
+    if (reqInteriorAlpha !== null) {
+      out.interior_alpha_mode = reqInteriorAlpha;
+    }
+    return out;
   }
 
   /**
@@ -354,46 +492,68 @@ export class GenerationSettingsStore {
   }
 
   toJSON() {
-    return {
+    const out = {
       generation_strength: this.strengthOverride,
     };
+    if (this.interiorAlphaMode !== DEFAULT_INTERIOR_ALPHA_MODE) {
+      out.interior_alpha_mode = this.interiorAlphaMode;
+    }
+    return out;
   }
 
   fromJSON(data, { silent = false } = {}) {
     if (this._destroyed) return this.strengthOverride;
-    let raw = null;
+    let rawStrength = null;
+    let nextInteriorAlpha = DEFAULT_INTERIOR_ALPHA_MODE;
+
     if (typeof data === 'number') {
-      raw = data;
+      rawStrength = data;
     } else if (data && typeof data === 'object') {
       if (data.generation_strength !== undefined) {
-        raw = data.generation_strength;
+        rawStrength = data.generation_strength;
       } else if (data.strength !== undefined) {
-        raw = data.strength;
+        rawStrength = data.strength;
       } else if (data.strengthOverride !== undefined) {
-        raw = data.strengthOverride;
+        rawStrength = data.strengthOverride;
+      }
+
+      const rawMode =
+        data.interior_alpha_mode !== undefined
+          ? data.interior_alpha_mode
+          : data.interiorAlphaMode;
+      const normalizedMode = normalizeInteriorAlphaMode(rawMode);
+      if (normalizedMode) {
+        nextInteriorAlpha = normalizedMode;
       }
     }
 
-    if (raw === null || raw === undefined) {
-      return this.reset({ silent });
+    let nextStrength = null;
+    if (rawStrength !== null && rawStrength !== undefined) {
+      const num = Number(rawStrength);
+      if (Number.isFinite(num)) {
+        const limits = this.getSliderLimits();
+        nextStrength = roundStrength(clamp(num, limits.min, limits.max));
+      }
     }
-    const num = Number(raw);
-    if (!Number.isFinite(num)) {
-      return this.reset({ silent });
-    }
-    const limits = this.getSliderLimits();
-    const next = roundStrength(clamp(num, limits.min, limits.max));
-    if (this.strengthOverride === next) {
+
+    const strengthChanged = this.strengthOverride !== nextStrength;
+    const interiorAlphaChanged = this.interiorAlphaMode !== nextInteriorAlpha;
+
+    if (!strengthChanged && !interiorAlphaChanged) {
       return this.strengthOverride;
     }
-    this.strengthOverride = next;
+
+    this.strengthOverride = nextStrength;
+    this.interiorAlphaMode = nextInteriorAlpha;
     this.version += 1;
     if (!silent) {
       this._emit({
         type: 'settings:restore',
         capabilitiesChanged: false,
-        strengthChanged: true,
+        strengthChanged,
+        interiorAlphaChanged,
         strengthOverride: this.strengthOverride,
+        interiorAlphaMode: this.interiorAlphaMode,
       });
     }
     return this.strengthOverride;
@@ -408,6 +568,8 @@ export class GenerationSettingsStore {
       version: this.version,
       strengthOverride: this.strengthOverride,
       isDefault: this.strengthOverride === null,
+      interiorAlphaMode: this.interiorAlphaMode,
+      supportsInteriorAlpha: this.supportsInteriorAlpha(),
       hasCapabilities: Boolean(this._capabilities),
       sliderLimits: this.getSliderLimits(),
       preview: {

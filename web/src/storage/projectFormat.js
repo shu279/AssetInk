@@ -26,6 +26,10 @@ import {
   inspectMaterialReferencePngBase64,
 } from '../canvas/materialReferenceHelper.js';
 import { SemanticMaskBuffer } from '../canvas/semanticMask.js';
+import {
+  VALID_INTERIOR_ALPHA_MODES,
+  DEFAULT_INTERIOR_ALPHA_MODE,
+} from '../editor/generationSettingsStore.js';
 
 export const PROJECT_FORMAT = 'assetink-project';
 export const PROJECT_SCHEMA_VERSION = 1;
@@ -461,6 +465,14 @@ export function serializeProject(app, { savedAt = null } = {}) {
       ? app.generationSettings.getStrengthOverride()
       : null;
 
+  const rawInteriorAlphaMode =
+    app.generationSettings && typeof app.generationSettings.getInteriorAlphaMode === 'function'
+      ? app.generationSettings.getInteriorAlphaMode()
+      : DEFAULT_INTERIOR_ALPHA_MODE;
+  const interiorAlphaMode = VALID_INTERIOR_ALPHA_MODES.includes(rawInteriorAlphaMode)
+    ? rawInteriorAlphaMode
+    : DEFAULT_INTERIOR_ALPHA_MODE;
+
   const project = {
     format: PROJECT_FORMAT,
     schema_version: PROJECT_SCHEMA_VERSION,
@@ -490,6 +502,7 @@ export function serializeProject(app, { savedAt = null } = {}) {
       manual_finish_scope: manualFinishScope === 'lasso' ? 'lasso' : 'whole',
       auto_preview_interval_ms: autoPreviewIntervalMs,
       generation_strength: generationStrength,
+      interior_alpha_mode: interiorAlphaMode,
       show_previews: Boolean(engine.showPreviews),
       show_semantic_overlay: Boolean(engine.showSemanticOverlay),
       brush: {
@@ -849,6 +862,20 @@ function validateSettingsObject(rawSettings) {
     } else {
       out.generationStrength = Math.round(rawSettings.generation_strength * 10000) / 10000;
     }
+  }
+  if (rawSettings.interior_alpha_mode !== undefined) {
+    if (
+      typeof rawSettings.interior_alpha_mode !== 'string' ||
+      !VALID_INTERIOR_ALPHA_MODES.includes(rawSettings.interior_alpha_mode)
+    ) {
+      throw new ProjectValidationError(
+        'INVALID_SETTINGS',
+        `Interior translucency mode (settings.interior_alpha_mode) must be one of: ${VALID_INTERIOR_ALPHA_MODES.join(', ')}.`
+      );
+    }
+    out.interiorAlphaMode = rawSettings.interior_alpha_mode;
+  } else {
+    out.interiorAlphaMode = DEFAULT_INTERIOR_ALPHA_MODE;
   }
   if (rawSettings.show_previews !== undefined) {
     if (typeof rawSettings.show_previews !== 'boolean') {
