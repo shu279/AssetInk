@@ -583,7 +583,6 @@ test('All primary topbar, tool-rail, studio-dock, and extension icon buttons car
     const iconButtonIds = [
       'btn-undo',
       'btn-redo',
-      'btn-clear',
       'btn-size-dec',
       'btn-size-inc',
       'btn-transform-cancel',
@@ -632,6 +631,7 @@ test('All primary topbar, tool-rail, studio-dock, and extension icon buttons car
       );
     }
 
+    assert.equal(doc.getElementById('btn-clear'), null, 'The toolbar must not offer Clear Layer');
     assert.equal(
       doc.getElementById('btn-lasso-clear'),
       null,
