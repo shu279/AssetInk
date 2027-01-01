@@ -261,6 +261,7 @@ body {
   border: 1px solid var(--border);
 }
 
+.topbar-actions.is-hidden,
 .topbar-transform-actions.is-hidden {
   display: none;
 }
@@ -450,7 +451,12 @@ body {
   flex-shrink: 0;
 }
 
-.tool-btn:hover {
+.tool-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.tool-btn:hover:not(:disabled) {
   background: var(--bg-surface-2);
   color: var(--text);
 }
@@ -500,6 +506,7 @@ body {
   cursor: crosshair;
 }
 
+.place-image-error,
 .zoom-indicator {
   position: absolute;
   top: 14px;
@@ -516,6 +523,13 @@ body {
   font-size: 12px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
+}
+
+.place-image-error {
+  top: auto;
+  bottom: 14px;
+  width: max-content;
+  max-width: calc(100% - 24px);
 }
 
 .display-canvas.cursor-pan {

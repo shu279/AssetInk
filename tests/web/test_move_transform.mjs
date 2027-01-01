@@ -2159,3 +2159,129 @@ test('A 90° layer rotation preserves single pixel details with mixed odd and ev
     assert.equal(layer.semanticMask.get(x, y + 1), 2);
   });
 });
+
+function makePlacementFixture(doc, width = 32, height = 16) {
+  const image = doc.createElement('canvas');
+  image.width = width;
+  image.height = height;
+  const ctx = image.getContext('2d');
+  ctx.fillStyle = '#0F5474';
+  ctx.fillRect(0, 0, width / 2, height);
+  return image;
+}
+
+test('Place Image uses a temporary frame, then adds one editable layer with exact undo and PNG export', async () => {
+  await withTransformStudioApp({}, async ({ app, doc, displayCanvas }) => {
+    const { engine, layerStore, history } = app;
+    const original = layerStore.getActiveLayer();
+    paintRectWithMaterial(original, 0, 0, 64, 64, '#CC1122', 1);
+    const before = cloneCanvasPixels(original.drawingCanvas);
+    const source = makePlacementFixture(doc);
+    let closed = 0;
+    source.close = () => closed++;
+    assert.ok(engine.beginImagePlacement(source, 'Gem').ok);
+    assert.deepEqual(engine.getTransformState().currentBounds, { x: 16, y: 24, width: 32, height: 16 });
+    assert.equal(doc.getElementById('btn-place-image').disabled, true);
+    assert.equal(doc.getElementById('topbar-transform-actions').classList.contains('is-hidden'), false);
+
+    function drag(x, y, toX, toY) {
+      displayCanvas.dispatchEvent(makePointer('pointerdown', engine, x, y));
+      displayCanvas.dispatchEvent(makePointer('pointermove', engine, toX, toY));
+      displayCanvas.dispatchEvent(makePointer('pointerup', engine, toX, toY));
+    }
+    drag(30, 30, 22, 23);
+    drag(40, 33, 56, 41);
+    assert.deepEqual(engine.getTransformState().currentBounds, { x: 8, y: 17, width: 48, height: 24 });
+    assert.equal(JSON.parse(serializeProjectToJson(app)).layers.length, 1);
+    const oldExport = await exportLayerDirect(app, { downloadImpl: () => {} });
+    assert.equal(oldExport.ok, true);
+    assert.ok(engine.hasActiveTransform(), 'saving and exporting cannot accept a placement');
+    assert.equal(history.undoCount, 0);
+    assert.equal(closed, 0);
+    doc.getElementById('btn-transform-apply').click();
+
+    const placed = layerStore.getActiveLayer();
+    assert.equal(placed.name, 'Gem');
+    assert.equal(placed.autoPreviewEnabled, false);
+    assert.equal(closed, 1);
+    assert.equal(engine.tool, TOOLS.BRUSH);
+    assert.equal(history.undoCount, 1);
+    assert.deepEqual(getPixel(placed.drawingCanvas, 8, 17), [15, 84, 116, 255]);
+    assert.deepEqual(getPixel(placed.drawingCanvas, 34, 22), [0, 0, 0, 0]);
+    assert.deepEqual(cloneCanvasPixels(original.drawingCanvas), before);
+    assert.equal(original.editRevision, 0);
+    const expected = cloneCanvasPixels(placed.drawingCanvas);
+    engine.undo();
+    assert.equal(layerStore.getActiveLayer(), original);
+    assert.equal(layerStore.getLayers().length, 1);
+    engine.redo();
+    assert.equal(layerStore.getActiveLayer(), placed);
+    const result = await exportLayerDirect(app, { downloadImpl: () => {} });
+    assert.deepEqual(cloneCanvasPixels(decodePngBase64ToSoftCanvas(result.pngBase64)), expected);
+
+    const saved = serializeProjectToJson(app);
+    const loaded = await loadProjectIntoApp(app, saved, { decodePng: async b64 => decodePngBase64ToSoftCanvas(b64) });
+    assert.equal(loaded.ok, true);
+    assert.deepEqual(cloneCanvasPixels(layerStore.getActiveLayer().drawingCanvas), expected);
+    assert.equal(layerStore.getActiveLayer().autoPreviewEnabled, false);
+  });
+});
+
+test('Place Image fits large sources, accepts an unmoved frame, and cancels without touching history', async () => {
+  await withTransformStudioApp({}, async ({ app, doc, win }) => {
+    const { engine, layerStore, history } = app;
+    const source = makePlacementFixture(doc, 256, 128);
+    engine.setTool(TOOLS.ERASER);
+    assert.ok(engine.beginImagePlacement(source, 'Large').ok);
+    assert.deepEqual(engine.getTransformState().currentBounds, { x: 0, y: 16, width: 64, height: 32 });
+    engine.updateTransform({ deltaX: 5, deltaY: 3, angle: Math.PI / 6 });
+    win.dispatchKeyDown({ key: 'Escape' });
+    assert.equal(engine.hasActiveTransform(), false);
+    assert.equal(engine.tool, TOOLS.ERASER);
+    assert.equal(history.undoCount, 0);
+    assert.equal(layerStore.getLayers().length, 1);
+    assert.ok(engine.beginImagePlacement(source, 'Large').ok);
+    win.dispatchKeyDown({ key: 'Enter' });
+    assert.equal(history.undoCount, 1);
+    assert.equal(layerStore.getLayers().length, 2);
+    assert.deepEqual(getPixel(layerStore.getActiveLayer().drawingCanvas, 1, 20), [15, 84, 116, 255]);
+    while (layerStore.layers.length < layerStore.maxLayers) engine.addLayer();
+    const undoCount = history.undoCount;
+    assert.equal(doc.getElementById('btn-place-image').disabled, true);
+    assert.equal(engine.beginImagePlacement(source, 'Overflow').reason, 'max_layers_reached');
+    assert.equal(history.undoCount, undoCount);
+  });
+});
+
+test('Place Image rejects bad files and ignores late decodes from a previous document', async () => {
+  await withTransformStudioApp({}, async ({ app, doc }) => {
+    const { engine, history } = app;
+    const file = doc.getElementById('place-image-file');
+    const dispatch = () => file.dispatchEvent({ type: 'change', target: file });
+    const previous = globalThis.createImageBitmap;
+    try {
+      file.files = [{ type: 'image/png', name: 'image.png' }];
+      globalThis.createImageBitmap = async () => { throw new Error('bad image'); };
+      dispatch();
+      await Promise.resolve();
+      assert.equal(doc.getElementById('place-image-error').hidden, false);
+      assert.equal(engine.hasActiveTransform(), false);
+
+      let finishDecode;
+      globalThis.createImageBitmap = () => new Promise(resolve => { finishDecode = resolve; });
+      dispatch();
+      const source = makePlacementFixture(doc);
+      let closed = false;
+      source.close = () => { closed = true; };
+      engine.newDocument(64, 64);
+      finishDecode(source);
+      await Promise.resolve();
+      assert.equal(closed, true);
+      assert.equal(engine.hasActiveTransform(), false);
+      assert.equal(history.undoCount, 0);
+    } finally {
+      if (previous === undefined) delete globalThis.createImageBitmap;
+      else globalThis.createImageBitmap = previous;
+    }
+  });
+});

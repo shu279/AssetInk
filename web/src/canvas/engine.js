@@ -67,6 +67,15 @@ function rotateAroundCenter(ctx, rect, angle) {
   ctx.translate(-cx, -cy);
 }
 
+function drawPlacedImage(ctx, { placement, currentBounds: rect }) {
+  ctx.save();
+  rotateAroundCenter(ctx, rect, rect.angle);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(placement.image, rect.x, rect.y, rect.width, rect.height);
+  ctx.restore();
+}
+
 function createMaskOverlay(data, width, height) {
   const mask = new SemanticMaskBuffer(width, height);
   mask.data.set(data);
@@ -1007,6 +1016,7 @@ export class CanvasEngine {
     }
     return {
       active: true,
+      placingImage: Boolean(s.placement),
       isDragging: Boolean(s.drag),
       isDirty: Boolean(s.isDirty),
       dragMode: s.drag ? s.drag.mode : null,
@@ -1018,6 +1028,90 @@ export class CanvasEngine {
       deltaY: s.currentBounds.y - s.sourceBounds.y,
       scale: s.sourceBounds.width > 0 ? s.currentBounds.width / s.sourceBounds.width : 1,
     };
+  }
+
+  // The original bitmap stays outside the document until the transform is accepted.
+  // On success the session owns the bitmap, including its close() on commit/cancel.
+  beginImagePlacement(image, name) {
+    const size = getSourceSize(image);
+    if (!size) return { ok: false, reason: 'invalid_image' };
+    if (this._activeStroke || this._transformSession) return { ok: false, reason: 'busy' };
+    const { width, height, layers, maxLayers } = this.layerStore;
+    if (layers.length >= maxLayers) return { ok: false, reason: 'max_layers_reached' };
+
+    const scale = Math.min(1, width / size.width, height / size.height);
+    const w = size.width * scale;
+    const h = size.height * scale;
+    const x = Math.round((width - w) / 2);
+    const y = Math.round((height - h) / 2);
+    const vp = this.viewport;
+    if (vp.panX + x * vp.zoom < 8 || vp.panY + y * vp.zoom < 8 ||
+        vp.panX + (x + w) * vp.zoom > vp.viewportWidth - 8 ||
+        vp.panY + (y + h) * vp.zoom > vp.viewportHeight - 8) {
+      this.fitToViewport();
+    }
+
+    const previousTool = this.tool;
+    const selectionMode = this.isSelectionToolActive() ? this._selectionController.getMode() : null;
+    this._selectionController?.deactivate?.();
+    this.tool = TOOLS.MOVE;
+    this._transformHoverHit = null;
+    this._transformSession = {
+      placement: { image, name, previousTool, selectionMode },
+      layerId: null,
+      hasSelection: false,
+      sourceBounds: { x, y, ...size },
+      currentBounds: { x, y, width: w, height: h },
+      isDirty: true,
+      drag: null,
+    };
+    this._emit('transform:start', { layerId: null, hasSelection: false, sourceBounds: { x, y, ...size } });
+    this._emit('state', this.getState());
+    this.scheduleRender();
+    return { ok: true };
+  }
+
+  _clearTransformSession(session) {
+    this._transformSession = null;
+    this._transformHoverHit = null;
+    this._displayTransformBounds = undefined;
+    if (session.placement) {
+      this.tool = session.placement.previousTool;
+      session.placement.image.close?.();
+    }
+  }
+
+  _commitImagePlacement(session) {
+    const { width, height } = this.layerStore;
+    const ctx = this.scratchCompositeCtx;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1;
+    ctx.clearRect(0, 0, width, height);
+    drawPlacedImage(ctx, session);
+    const pixels = ctx.getImageData(0, 0, width, height);
+    this._clearTransformSession(session);
+    // Use the existing layer-add history entry, so Undo removes the image in one step.
+    const result = hasAnyVisiblePixel(pixels)
+      ? this.addLayer({
+          name: session.placement.name,
+          insertAboveActive: false,
+          initialPixels: pixels,
+          autoPreviewEnabled: false,
+        })
+      : { ok: false, changed: false, reason: 'empty_image' };
+    if (!result.ok) {
+      this._emit('state', this.getState());
+      this.render();
+      this._emit('placement:error', result);
+      return result;
+    }
+    const { id: layerId, editRevision } = result.layer;
+    this._emit('transform:commit', {
+      layerId, editRevision, hasSelection: false,
+      sourceBounds: session.sourceBounds, dstBounds: session.currentBounds,
+    });
+    return { ok: true, changed: true, layerId, editRevision };
   }
 
   /**
@@ -1148,7 +1242,7 @@ export class CanvasEngine {
     if (!Number.isFinite(angle)) return false;
     session.currentBounds = { x, y, width: w, height: h };
     if (angle) session.currentBounds.angle = angle;
-    session.isDirty = isTransformDirty(session.sourceBounds, session.currentBounds);
+    session.isDirty = Boolean(session.placement) || isTransformDirty(session.sourceBounds, session.currentBounds);
     this._displayTransformBounds = { ...session.currentBounds };
 
     if (
@@ -1253,9 +1347,10 @@ export class CanvasEngine {
       this._trackedPointers.delete(pid);
     }
 
-    this._transformSession = null;
-    this._transformHoverHit = null;
-    this._displayTransformBounds = undefined;
+    this._clearTransformSession(session);
+    if (!silent && session.placement?.selectionMode) {
+      this._selectionController?.activate(session.placement.selectionMode);
+    }
 
     if (
       session.hasSelection &&
@@ -1294,6 +1389,8 @@ export class CanvasEngine {
       this._releasePointerCaptureSafe(pid);
       this._trackedPointers.delete(pid);
     }
+
+    if (session.placement) return this._commitImagePlacement(session);
 
     const layer = this.layerStore.getLayer(session.layerId);
     if (!layer || !session.isDirty) {
@@ -2100,6 +2197,10 @@ export class CanvasEngine {
   }
 
   undo() {
+    if (this._transformSession?.placement) {
+      this.cancelTransform();
+      return null;
+    }
     this.interruptActiveStroke('undo');
     const entry = this.history.undo();
     if (entry) {
@@ -2110,6 +2211,10 @@ export class CanvasEngine {
   }
 
   redo() {
+    if (this._transformSession?.placement) {
+      this.cancelTransform();
+      return null;
+    }
     this.interruptActiveStroke('redo');
     const entry = this.history.redo();
     if (entry) {
@@ -2152,6 +2257,9 @@ export class CanvasEngine {
    */
   interruptActiveStroke(reason = 'interrupt') {
     if (this._transformSession) {
+      // Autosave/export must not accept an unfinished placement.
+      if (this._transformSession.placement &&
+          ['project-save', 'png-export-direct', 'png-export-all'].includes(reason)) return false;
       if (reason === 'new-document' || reason === 'destroy') {
         this.cancelTransform({ silent: true });
       } else if (
@@ -3085,9 +3193,11 @@ export class CanvasEngine {
       ctx.restore();
     }
 
+    if (activeTransform?.placement) drawPlacedImage(ctx, activeTransform);
+
     // Optional display-only semantic material mask diagnostic overlay (#6)
     if (this.showSemanticOverlay && activeLayer && activeLayer.visible && activeLayer.semanticMask) {
-      if (activeTransform) {
+      if (activeTransform && !activeTransform.placement) {
         // Split the diagnostic colors only once, then move them with the floating artwork.
         const t = activeTransform;
         const src = t.sourceBounds;
