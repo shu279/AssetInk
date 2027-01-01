@@ -177,7 +177,7 @@ export class StrokeSession {
         });
     this.lastSize = size;
     const pt = { x, y, size };
-    expandBounds(this.bounds, pt.x, pt.y, pt.size);
+    expandBounds(this.bounds, x, y, size);
 
     const prevCount = this.points.length;
     this.points.push(pt);
@@ -207,9 +207,15 @@ export class StrokeSession {
     const variableSize = Math.abs(pt.size - prev.size) > 0.25;
     if (variableSize) {
       // Smooth variable-diameter stamps for pressure-sensitive strokes.
-      const samples = interpolateSegment(prev, pt, { spacingRatio: 0.15, includeStart: false });
-      for (const s of samples) {
-        drawDab(ctx, s.x, s.y, s.size, this.color);
+      const minSize = Math.max(MIN_BRUSH_SIZE, Math.min(prev.size, pt.size));
+      const step = Math.max(0.5, minSize * 0.15);
+      const steps = Math.max(1, Math.ceil(dist / step));
+      const dx = pt.x - prev.x;
+      const dy = pt.y - prev.y;
+      const dSize = pt.size - prev.size;
+      for (let i = 1; i <= steps; i += 1) {
+        const t = i / steps;
+        drawDab(ctx, prev.x + dx * t, prev.y + dy * t, prev.size + dSize * t, this.color);
       }
     } else {
       // Exact round-capped segment connecting every coalesced pointer sample without corner cutting.
