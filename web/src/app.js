@@ -193,14 +193,7 @@ export function createAssetInkApp(root = document, options = {}) {
 
   function updateUI(state) {
     docBadge.textContent = `${state.canvasWidth} × ${state.canvasHeight} px`;
-    const hiddenSuffix = state.activeLayerVisible ? '' : ' (Hidden)';
-    const layerText = `${state.activeLayerName || state.activeLayerId} · ${state.activeLayerId} · rev ${state.activeEditRevision}${hiddenSuffix}`;
-    layerBadge.textContent = layerText;
-    setTooltipAttrs(layerBadge, {
-      title: 'Active Layer',
-      desc: layerText,
-      placement: 'bottom',
-    });
+    layerBadge.textContent = state.activeLayerName ?? '';
 
     btnUndo.disabled = !state.history.canUndo;
     btnRedo.disabled = !state.history.canRedo;
