@@ -598,6 +598,7 @@ test('All primary topbar, tool-rail, studio-dock, and extension icon buttons car
       'btn-toggle-diagnostics',
       'btn-toggle-chrome',
       'btn-toggle-sidebar',
+      'btn-help',
       'tool-brush',
       'tool-eraser',
       'tool-pan',
@@ -610,7 +611,6 @@ test('All primary topbar, tool-rail, studio-dock, and extension icon buttons car
       'dock-tab-layers',
       'dock-tab-ai',
       'dock-tab-storage',
-      'dock-tab-all',
       'btn-restore-ui',
     ];
 
@@ -864,6 +864,10 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
     const topbarToolName = doc.getElementById('topbar-tool-name');
     const topbarSwatch = doc.getElementById('topbar-color-swatch');
 
+    // All Panels dock tab is removed; only the 4 focused studio tabs exist
+    assert.equal(dockAll, null, '#dock-tab-all must be removed from the studio dock');
+    assert.equal(doc.querySelectorAll('.studio-dock-btn[data-studio-tab]').length, 4);
+
     // Starts on essentials tab
     assert.equal(app.getStudioTab(), 'essentials');
     assert.equal(sidebarEl.getAttribute('data-studio-tab'), 'essentials');
@@ -890,9 +894,10 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
     assert.equal(dockAi.classList.contains('is-active'), true);
     assert.equal(headerTitle.textContent, 'AI Generate & Server');
 
-    dockAll.click();
-    assert.equal(app.getStudioTab(), 'all');
-    assert.equal(headerTitle.textContent, 'All Panels');
+    // Attempting to select removed 'all' tab is ignored cleanly
+    app.setStudioTab('all');
+    assert.equal(app.getStudioTab(), 'ai');
+    assert.equal(headerTitle.textContent, 'AI Generate & Server');
 
     // All extension mount slots remain mounted in DOM
     for (const slotId of ['layers-panel-slot', 'palette-panel-slot', 'generation-panel-slot', 'storage-panel-slot']) {
@@ -973,5 +978,60 @@ test('White studio theme, Antigravity font stack (Google Sans Flex / Code), and 
       assert.equal(jpRe.test(d), false, `Non-English tooltip desc on #${el.id}: ${d}`);
     }
     assert.equal(jpRe.test(doc.body.textContent), false, 'Rendered UI DOM must contain zero Japanese characters');
+  });
+});
+
+test('Circular ? help button links to English white-theme web/help.html and panels omit verbose hint copy', async () => {
+  const helpHtmlPath = path.join(REPO_ROOT, 'web', 'help.html');
+  assert.equal(fs.existsSync(helpHtmlPath), true, 'web/help.html must exist');
+
+  const helpHtml = readText(helpHtmlPath);
+  const css = readText(STYLES_CSS_PATH);
+  const jpRe = /[\u3040-\u30ff\u4e00-\u9fff]/;
+
+  // Help page matches white theme, AGY fonts, English copy, back link, and houses moved explanations
+  assert.match(helpHtml, /<html\s+lang="en"/);
+  assert.match(helpHtml, /Google\+Sans\+Flex/);
+  assert.match(helpHtml, /Google\+Sans\+Code/);
+  assert.match(helpHtml, /--bg-surface:\s*#ffffff\b/i);
+  assert.match(helpHtml, /href="\.\/index\.html"/);
+  assert.equal(jpRe.test(helpHtml), false, 'web/help.html must be 100% English');
+  for (const topic of ['Eraser', 'Pen Pressure Size', 'Renaming a material', 'Works Offline', '.assetink.json', 'Direct Export', 'Shift+Tab']) {
+    assert.ok(helpHtml.includes(topic), `web/help.html must document "${topic}"`);
+  }
+
+  // Circular help button CSS uses 999px radius
+  assert.match(css, /\.btn-help-circle\s*\{[\s\S]*?border-radius:\s*999px/);
+
+  // Mounted studio app has circular #btn-help opening ./help.html in new tab, and omits verbose panel hints
+  await withMockStudioApp({ width: 1440, height: 900 }, async ({ app, doc }) => {
+    const helpBtn = doc.getElementById('btn-help');
+    assert.ok(helpBtn, 'Circular help link #btn-help must exist');
+    assert.equal(helpBtn.tagName, 'A');
+    assert.equal(helpBtn.classList.contains('btn-help-circle'), true);
+    assert.equal(helpBtn.getAttribute('href'), './help.html');
+    assert.equal(helpBtn.getAttribute('target'), '_blank');
+    assert.match(helpBtn.getAttribute('rel') || '', /noopener/);
+    assert.ok(helpBtn.querySelector('svg'), '#btn-help renders an SVG question mark');
+
+    // Hovering #btn-help displays tooltip
+    helpBtn._rect = { left: 1380, top: 6, width: 30, height: 30, right: 1410, bottom: 36 };
+    helpBtn.dispatchEvent({ type: 'pointerover', target: helpBtn, bubbles: true });
+    assert.equal(app.tooltip.isVisible(), true);
+    assert.equal(doc.getElementById('ui-tooltip-title').textContent, 'Help & Guide');
+
+    // Verbose prose paragraphs removed from main studio UI
+    const bodyText = doc.body.textContent;
+    assert.equal(doc.getElementById('editor-pause-hint'), null, '#editor-pause-hint removed');
+    for (const verbose of [
+      'Eraser always clears pixels to full transparency',
+      'Never embed credentials or tokens in the URL',
+      'You can keep drawing, erasing, and undoing while offline',
+      'Works offline. Unconfirmed previews',
+      'Excludes other layers, selection outlines',
+      'renaming keeps masks intact',
+    ]) {
+      assert.equal(bodyText.includes(verbose), false, `Main studio UI must omit verbose copy: "${verbose}"`);
+    }
   });
 });

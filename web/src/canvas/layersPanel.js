@@ -118,7 +118,7 @@ export function createLayersPanel(engine) {
   addBtn.addEventListener('click', () => {
     const res = engine.addLayer();
     if (!res.ok && res.reason === 'max_layers_reached') {
-      showFeedback(`Maximum of ${res.maxLayers} layers reached. Existing artwork is preserved.`, true);
+      showFeedback(`Max ${res.maxLayers} layers reached.`, true);
     } else if (res.ok) {
       showFeedback('');
     }

@@ -29,24 +29,24 @@ export function createPalettePanel(engine) {
   const globalPromptWrap = document.createElement('label');
   globalPromptWrap.className = 'palette-field';
   const globalPromptLabel = document.createElement('span');
-  globalPromptLabel.textContent = 'Global Prompt (shared across all layers)';
+  globalPromptLabel.textContent = 'Global Prompt';
   const globalPromptInput = document.createElement('textarea');
   globalPromptInput.id = 'input-global-prompt';
   globalPromptInput.className = 'palette-textarea';
   globalPromptInput.rows = 2;
-  globalPromptInput.placeholder = 'e.g. Clean stylized game prop, vector shading, crisp silhouette';
+  globalPromptInput.placeholder = 'Stylized game prop, clean shading...';
   globalPromptWrap.appendChild(globalPromptLabel);
   globalPromptWrap.appendChild(globalPromptInput);
 
   const negPromptWrap = document.createElement('label');
   negPromptWrap.className = 'palette-field';
   const negPromptLabel = document.createElement('span');
-  negPromptLabel.textContent = 'Negative Prompt (elements to avoid)';
+  negPromptLabel.textContent = 'Negative Prompt';
   const negPromptInput = document.createElement('textarea');
   negPromptInput.id = 'input-negative-prompt';
   negPromptInput.className = 'palette-textarea';
   negPromptInput.rows = 2;
-  negPromptInput.placeholder = 'e.g. blurry, watermark, text, photorealistic';
+  negPromptInput.placeholder = 'blurry, watermark, text...';
   negPromptWrap.appendChild(negPromptLabel);
   negPromptWrap.appendChild(negPromptInput);
 
@@ -118,7 +118,7 @@ export function createPalettePanel(engine) {
   const nameField = document.createElement('label');
   nameField.className = 'palette-field';
   const nameLabel = document.createElement('span');
-  nameLabel.textContent = 'Selected Material Name (renaming keeps masks intact)';
+  nameLabel.textContent = 'Material Name';
   const nameInput = document.createElement('input');
   nameInput.type = 'text';
   nameInput.id = 'input-material-name';
@@ -129,7 +129,7 @@ export function createPalettePanel(engine) {
   const promptField = document.createElement('label');
   promptField.className = 'palette-field';
   const promptLabel = document.createElement('span');
-  promptLabel.textContent = 'Material Description (Object Prompt)';
+  promptLabel.textContent = 'Material Prompt';
   const promptInput = document.createElement('textarea');
   promptInput.id = 'input-material-prompt';
   promptInput.className = 'palette-textarea';
@@ -198,7 +198,7 @@ export function createPalettePanel(engine) {
   opacityHead.className = 'control-header';
   const opacityLabel = document.createElement('label');
   opacityLabel.htmlFor = 'input-material-opacity';
-  opacityLabel.textContent = 'Material Opacity (%)';
+  opacityLabel.textContent = 'Opacity (%)';
   const opacityNum = document.createElement('input');
   opacityNum.type = 'number';
   opacityNum.id = 'input-material-opacity-num';
