@@ -17,6 +17,7 @@
  *    Studio tabs, list `+` add buttons, trailing `+` swatch add button (#154),
  *    unified Style Reference `+` slot / thumbnail / `×` button (#155),
  *    scene lighting & cohesion via Global Prompt + safe legacy reload (#156),
+ *    local Prompt Suggestions chips below Material & Global Prompt (#158),
  *    transform rotation above frame (#153), wheel/pinch/shortcut zoom without
  *    magnifiers (#161), Brush & Fill + Diagnostics inside Palette (#162/#165),
  *    Undo/Redo tooltip removal (#168), double-tap project rename (#172),
@@ -778,6 +779,17 @@ test('web/help.html documents current main tools, Studio tabs, #153-#172 UI upda
     'top-right <strong>×</strong> button',
     'scene lighting, style, and cohesive texture',
     'legacy <code>.assetink.json</code> files still open safely',
+    // Local Prompt Suggestions (#158)
+    '<strong>Prompt Suggestions</strong>',
+    '<code>Material Prompt</code>',
+    '<code>Global Prompt</code>',
+    '<code>Negative Prompt</code> is excluded',
+    '3 tappable suggestion chips',
+    '3 follow-up ideas',
+    'pauses new auto-previews',
+    'never turning on auto-preview if you paused it',
+    'never auto-starts a GPU for suggestions',
+    'never sends your text to external LLMs',
     // Generation features (#74, #76, #77, #79, #86, #108 / PRs #122, #136, #140)
     'Preview Mode',
     '5s Interval (A)',
@@ -895,6 +907,26 @@ test('web/help.html documents current main tools, Studio tabs, #153-#172 UI upda
   // #172: Main Menu supports double-tap / double-click inline project rename
   assert.match(projectMenuViewJs, /addEventListener\('dblclick',\s*\(\)\s*=>\s*startRename/, 'projectMenuView.js must support double-click project rename (#172)');
   assert.match(projectMenuViewJs, /const doubleTap\s*=/, 'projectMenuView.js must support touch double-tap project rename (#172)');
+
+  // #158: Local Prompt Suggestions mount below Material & Global Prompt (never Negative Prompt) + Server capability chip
+  assert.ok(
+    palettePanelJs.includes("id: 'material-prompt-suggestions'"),
+    'palettePanel.js must mount #material-prompt-suggestions (#158)'
+  );
+  assert.ok(
+    palettePanelJs.includes("id: 'global-prompt-suggestions'"),
+    'palettePanel.js must mount #global-prompt-suggestions (#158)'
+  );
+  assert.equal(
+    palettePanelJs.includes('negative-prompt-suggestions'),
+    false,
+    'palettePanel.js must exclude Negative Prompt from prompt suggestions (#158)'
+  );
+  assert.match(
+    connectionPanelJs,
+    /createCapChip\(doc,\s*'Prompt Suggestions'/,
+    'connectionPanel.js must display the Prompt Suggestions capability chip (#158)'
+  );
 
   // Explicit zero-stale-references check on web/help.html for removed controls
   const forbiddenHelpRefs = [
