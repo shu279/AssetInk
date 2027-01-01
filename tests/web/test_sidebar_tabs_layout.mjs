@@ -810,6 +810,73 @@ test('Server tab uses a 2-unit front-facing rack server SVG with left status LED
 // 3. Panel Order, Tab Isolation, Zero Duplicate Inputs, & Layers Actions
 // =============================================================================
 
+test('Dragging the left handle reorders top-first rows once and preserves the selected layer', async () => {
+  await withMockStudioApp({ width: 1069, height: 744 }, async ({ app, doc }) => {
+    const list = doc.getElementById('layers-list');
+    const handle = (i) => list.children[i].querySelector('.layer-drag-handle');
+    const order = () => Array.from(list.children, (row) => row.dataset.layerId);
+    assert.ok(handle(0).disabled);
+    for (let i = 0; i < 3; i++) app.engine.addLayer();
+    assert.equal(list.querySelector('.layer-order-btn'), null);
+    assert.equal(list.querySelector('.layer-meta'), null);
+    assert.equal(list.children[0].children[0], handle(0));
+    assert.equal(handle(0).querySelectorAll('path').length, 3);
+    const before = order();
+    const active = app.layerStore.activeLayerId;
+    const history = () => app.engine.history.undoCount;
+    const initial = history();
+
+    function begin(i) {
+      Array.from(list.children).forEach((row, n) => {
+        row._rect = { top: 50 * n, bottom: 50 * n + 46 };
+      });
+      const grip = handle(i);
+      const send = (type, clientY, pointerId = 7) =>
+        grip.dispatchEvent({ type, pointerId, pointerType: 'pen', button: 0, clientY });
+      send('pointerdown', 50 * i + 23);
+      return send;
+    }
+
+    const drag = begin(3);
+    drag('pointermove', 23);
+    assert.deepEqual(order(), before, 'dragging only previews the drop');
+    assert.equal(history(), initial);
+    const captured = handle(3);
+    app.engine.setBrushSize(17);
+    assert.equal(handle(3), captured, 'state updates must not detach the captured handle');
+    drag('pointerup', 23, 8);
+    assert.equal(history(), initial, 'another pointer cannot finish the gesture');
+    drag('pointerup', 23);
+    assert.deepEqual(order(), [before[3], ...before.slice(0, 3)]);
+    assert.equal(app.layerStore.activeLayerId, active);
+    assert.equal(history(), initial + 1);
+    app.engine.undo();
+    assert.deepEqual(order(), before);
+    app.engine.redo();
+    const drop = order();
+    assert.equal(drop[0], before[3]);
+
+    for (const end of ['pointercancel', 'lostpointercapture']) {
+      const cancel = begin(0);
+      cancel('pointermove', 173);
+      cancel(end, 173);
+      cancel('pointerup', 173);
+      assert.deepEqual(order(), drop);
+      assert.equal(list.classList.contains('is-reordering'), false);
+    }
+    begin(0)('pointerup', 24);
+    handle(0).click();
+    assert.equal(history(), initial + 1);
+    assert.equal(app.layerStore.activeLayerId, active);
+
+    const down = begin(0);
+    down('pointermove', 127);
+    down('pointerup', 127);
+    assert.deepEqual(order(), [drop[1], drop[2], drop[0], drop[3]]);
+    assert.equal(history(), initial + 2);
+  });
+});
+
 test('Paint & Palette shows Object Palette above Brush & Fill (no Layers/Global Prompts); Layers tab is isolated; Global Prompt puts Global Style Prompts above Style Reference with 0 duplicates', async () => {
   const css = readText(STYLES_CSS_PATH);
 
@@ -879,7 +946,8 @@ test('Paint & Palette shows Object Palette above Brush & Fill (no Layers/Global 
     // Reorder (move down) & delete layer actions work in Layers tab
     const topLayerId = app.layerStore.getActiveLayer().id;
     items = layersSlot.querySelectorAll('.layer-item');
-    items[0].querySelectorAll('.layer-order-btn')[1].click(); // move down
+    items[0].querySelector('.layer-drag-handle').dispatchEvent({ type: 'keydown', key: 'ArrowDown' });
+    assert.equal(doc.activeElement, layersSlot.querySelectorAll('.layer-drag-handle')[1]);
     assert.equal(app.layerStore.getLayers()[0].id, topLayerId, 'Reorder down works in Layers tab');
     items = layersSlot.querySelectorAll('.layer-item');
     items[1].querySelector('.layer-del-btn').click();
