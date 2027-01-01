@@ -810,6 +810,26 @@ test('Server tab uses a 2-unit front-facing rack server SVG with left status LED
 // 3. Panel Order, Tab Isolation, Zero Duplicate Inputs, & Layers Actions
 // =============================================================================
 
+test('Palette and Layers keep a labelled plus button directly below each scrollable list', async () => {
+  await withMockStudioApp({ width: 1069, height: 744 }, async ({ doc }) => {
+    for (const [listId, buttonId, label] of [
+      ['material-list', 'btn-material-add', 'Add Material'],
+      ['layers-list', 'btn-layer-add', 'Add Layer'],
+    ]) {
+      const list = doc.getElementById(listId);
+      const button = doc.getElementById(buttonId);
+      const siblings = Array.from(list.parentNode.children);
+      assert.equal(siblings[siblings.indexOf(list) + 1], button);
+      assert.equal(button.textContent, '+');
+      assert.equal(button.getAttribute('aria-label'), label);
+      assert.equal(button.getAttribute('data-tooltip-title'), label);
+      const count = list.children.length;
+      button.click();
+      assert.equal(list.children.length, count + 1);
+    }
+  });
+});
+
 test('Dragging the left handle reorders top-first rows once and preserves the selected layer', async () => {
   await withMockStudioApp({ width: 1069, height: 744 }, async ({ app, doc }) => {
     const list = doc.getElementById('layers-list');
@@ -977,7 +997,7 @@ test('Palette shows Object Palette above Brush & Fill (no Layers/Global Prompts)
     matPromptInput.dispatchEvent({ type: 'compositionend' });
     assert.equal(app.paletteStore.getActiveMaterial().prompt, '枯葉のテクスチャ');
 
-    // Safari focus retention: clicking + Material while prompt input keeps focus syncs inputs immediately
+    // Safari focus retention: adding a material while prompt input keeps focus syncs inputs immediately
     doc.getElementById('btn-material-add').click();
     assert.equal(matPromptInput.value, '');
     assert.equal(matNameInput.value, app.paletteStore.getActiveMaterial().name);

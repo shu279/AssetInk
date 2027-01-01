@@ -833,7 +833,7 @@ function buildIssue73Scene(engine, panel, displayCanvas) {
   engine.selectMaterial('mat_metal');
   paintHorizontalStroke(engine, displayCanvas, 380, 80, 430, 2);
 
-  // 3. Add 3rd material via PalettePanel "+ Material" button, set pink #FFD4D4, paint middle band
+  // 3. Add 3rd material via PalettePanel "+" button, set pink #FFD4D4, paint middle band
   const addBtn = panel.element.querySelector('#btn-material-add');
   addBtn.click();
   const laceMat = engine.paletteStore.getActiveMaterial();

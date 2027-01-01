@@ -289,9 +289,6 @@ export function createPalettePanel(
   title.className = 'panel-title';
   title.textContent = 'Object Palette (2 / 16)';
 
-  const headerActions = doc.createElement('div');
-  headerActions.className = 'palette-header-actions';
-
   const overlayLabel = doc.createElement('label');
   overlayLabel.className = 'palette-overlay-toggle';
   setTooltipAttrs(overlayLabel, {
@@ -310,19 +307,17 @@ export function createPalettePanel(
 
   const addBtn = doc.createElement('button');
   addBtn.type = 'button';
-  addBtn.className = 'btn btn-xs btn-primary';
+  addBtn.className = 'btn list-add-btn';
   addBtn.id = 'btn-material-add';
-  addBtn.textContent = '+ Material';
+  addBtn.textContent = '+';
   setTooltipAttrs(addBtn, {
     title: 'Add Material',
     desc: 'Create a new object material using the current color (up to 16)',
     placement: 'left',
   });
 
-  headerActions.appendChild(overlayLabel);
-  headerActions.appendChild(addBtn);
   header.appendChild(title);
-  header.appendChild(headerActions);
+  header.appendChild(overlayLabel);
 
   const feedbackEl = doc.createElement('div');
   feedbackEl.className = 'layers-feedback';
@@ -580,8 +575,9 @@ export function createPalettePanel(
   editor.appendChild(refBlock);
 
   section.appendChild(header);
-  section.appendChild(feedbackEl);
   section.appendChild(listEl);
+  section.appendChild(addBtn);
+  section.appendChild(feedbackEl);
   section.appendChild(editor);
 
   if (globalPanel) {
@@ -963,6 +959,7 @@ export function createPalettePanel(
       showFeedback(`Maximum of ${res.maxMaterials} materials reached.`, true);
     } else if (res.ok) {
       showFeedback('');
+      listEl.querySelector('.is-active')?.scrollIntoView?.({ block: 'nearest' });
     }
   });
 
