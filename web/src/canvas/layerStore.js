@@ -25,6 +25,14 @@ export const DEFAULT_CANVAS_WIDTH = 512;
 export const DEFAULT_CANVAS_HEIGHT = 512;
 export const MAX_LAYERS = 10;
 
+function discardPreview(layer) {
+  layer.previewCanvas = null;
+  layer.previewCtx = null;
+  layer.previewRevision = null;
+  layer.previewRequestId = null;
+  layer.previewMeta = null;
+}
+
 function defaultCreateCanvas(width, height) {
   if (typeof document === 'undefined') {
     throw new Error('No document available; provide a custom createCanvas factory for headless use.');
@@ -166,6 +174,7 @@ export class LayerStore {
       previewCtx: null,
       previewRevision: null,
       previewRequestId: null,
+      previewMeta: null,
       previewVisible: true,
       // Per-layer semantic material index map (Issue #6), exact (width, height).
       semanticMask: new SemanticMaskBuffer(this.width, this.height),
@@ -306,10 +315,7 @@ export class LayerStore {
     }
 
     const insertIndex = clamp(Number.isInteger(index) ? index : this.layers.length, 0, this.layers.length);
-    layerRecord.previewCanvas = null;
-    layerRecord.previewCtx = null;
-    layerRecord.previewRevision = null;
-    layerRecord.previewRequestId = null;
+    discardPreview(layerRecord);
     if (bumpRevision) {
       layerRecord.editRevision += 1;
     }
@@ -417,15 +423,12 @@ export class LayerStore {
    * Increment editRevision for a committed change on layerId and discard any now-stale
    * temporary preview for that layer. Preview display/clear must NEVER call this.
    */
-  incrementEditRevision(layerId) {
+  incrementEditRevision(layerId, { generationCommit = false } = {}) {
     const layer = this.getLayer(layerId);
     if (!layer) return -1;
     layer.editRevision += 1;
-    layer.previewCanvas = null;
-    layer.previewCtx = null;
-    layer.previewRevision = null;
-    layer.previewRequestId = null;
-    this._emit('layer:revision', { layerId: layer.id, editRevision: layer.editRevision });
+    discardPreview(layer);
+    this._emit('layer:revision', { layerId: layer.id, editRevision: layer.editRevision, generationCommit });
     return layer.editRevision;
   }
 
@@ -559,6 +562,11 @@ export class LayerStore {
     writeSourceToContext(layer.previewCtx, source, this.width, this.height);
     layer.previewRevision = expectedEditRevision;
     layer.previewRequestId = meta?.requestId ?? null;
+    layer.previewMeta = {
+      phase: meta?.phase,
+      progressive: Boolean(meta?.progressive),
+      settingsFingerprint: meta?.settingsFingerprint,
+    };
 
     this._emit('layer:preview', {
       action: 'apply',
@@ -580,10 +588,7 @@ export class LayerStore {
     if (!layer.previewCanvas && layer.previewRevision === null) {
       return false;
     }
-    layer.previewCanvas = null;
-    layer.previewCtx = null;
-    layer.previewRevision = null;
-    layer.previewRequestId = null;
+    discardPreview(layer);
     this._emit('layer:preview', { action: 'clear', layerId: layer.id });
     return true;
   }
@@ -592,10 +597,7 @@ export class LayerStore {
     let cleared = 0;
     for (const layer of this.layers) {
       if (layer.previewCanvas || layer.previewRevision !== null) {
-        layer.previewCanvas = null;
-        layer.previewCtx = null;
-        layer.previewRevision = null;
-        layer.previewRequestId = null;
+        discardPreview(layer);
         cleared += 1;
       }
     }

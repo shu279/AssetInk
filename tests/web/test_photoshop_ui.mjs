@@ -3,7 +3,7 @@
  * Photoshop-style modern studio UI (Issues #59, #60, #61):
  *
  * 1. Compact SVG arrow/icon contract & tooltip metadata coverage across all major controls.
- * 2. Undo/Redo arrows and availability without history counts.
+ * 2. Undo/Redo arrows and one-step rasterization of the active layer's preview.
  * 3. Rich hover & focus tooltip controller (#ui-tooltip): show/hide, disabled-button hover,
  *    shortcut badge, and strict viewport clamping at Sidecar (1069x744) & narrow (768x600).
  * 4. Panel hide/toggle removal verification (Tab / Shift+Tab pass through without hijacking focus).
@@ -17,6 +17,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createAssetInkApp } from '../../web/src/app.js';
+import { computeLayerSettingsFingerprint, STREAM_PHASES } from '../../web/src/editor/index.js';
 import { serializeProjectToJson } from '../../web/src/storage/projectFormat.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -974,7 +975,7 @@ test('The toolbar shows only the current layer name, including after edits and r
 });
 
 // =============================================================================
-// 2. Undo/Redo controls
+// 2. Undo/Redo and Rasterize controls
 // =============================================================================
 
 test('Undo and Redo show arrows without counts or tooltips and stay in sync with edits', async () => {
@@ -1011,6 +1012,82 @@ test('Undo and Redo show arrows without counts or tooltips and stay in sync with
     redo.click();
     checkButtons(true, false);
     assert.equal(app.layerStore.getLayers().length, 3);
+  });
+});
+
+test('Rasterize ignores intermediate frames and previews from an earlier prompt', async () => {
+  await withMockStudioApp({}, async ({ app, doc }) => {
+    const button = doc.getElementById('btn-rasterize');
+    const layer = app.layerStore.getActiveLayer();
+    function preview(meta = {}) {
+      const settingsFingerprint = computeLayerSettingsFingerprint(layer, app.paletteStore, app.generationSettings);
+      app.engine.applyLayerPreview(layer.id, layer.editRevision, layer.drawingCanvas, { settingsFingerprint, ...meta });
+    }
+    preview({ progressive: true });
+    assert.equal(button.disabled, true);
+    preview({ phase: STREAM_PHASES.STROKE_STREAM });
+    assert.equal(button.disabled, true);
+    preview();
+    assert.equal(button.disabled, false);
+    app.paletteStore.setGlobalPrompt('Blue glass');
+    assert.equal(button.disabled, true);
+    preview();
+    assert.equal(button.disabled, false);
+    app.generationSettings.setStrength(0.45);
+    assert.equal(button.disabled, true);
+    preview();
+    assert.equal(button.disabled, false);
+  });
+});
+
+test('Rasterize commits the visible, current preview of the active layer in one undoable step', async () => {
+  await withMockStudioApp({}, async ({ app, doc }) => {
+    const { engine, layerStore, history } = app;
+    const button = doc.getElementById('btn-rasterize');
+    assert.ok(button?.closest('.topbar'));
+    assert.match(readText(INDEX_HTML_PATH), /<button\b[^>]*\bid="btn-rasterize"[^>]*>\s*Rasterize\s*<\/button>/);
+    assert.equal(button.disabled, true);
+
+    const layer = layerStore.getActiveLayer();
+    const revision = layer.editRevision;
+    const apply = () => engine.applyLayerPreview(layer.id, revision, layer.drawingCanvas, { requestId: 'test-1' });
+    assert.ok(apply().accepted);
+    assert.equal(button.disabled, false);
+    for (const toggle of [
+      (show) => engine.setShowPreviews(show),
+      (show) => engine.setLayerPreviewVisible(layer.id, show),
+      (show) => engine.setLayerVisible(layer.id, show),
+    ]) {
+      toggle(false);
+      assert.equal(button.disabled, true);
+      toggle(true);
+      assert.equal(button.disabled, false);
+    }
+    engine.addLayer();
+    const other = layerStore.getActiveLayer();
+    const otherRevision = other.editRevision;
+    assert.equal(button.disabled, true);
+    engine.setActiveLayer(layer.id);
+    assert.equal(button.disabled, false);
+
+    const preview = layer.previewCanvas;
+    const before = history.undoCount;
+    const draws = [];
+    layer.committedCtx.drawImage = (source) => draws.push(source);
+    button.click();
+    assert.equal(draws.length, 1);
+    assert.equal(draws[0], preview);
+    assert.equal(layer.previewCanvas, null);
+    assert.equal(button.disabled, true);
+    assert.equal(history.undoCount, before + 1);
+    assert.equal(layer.editRevision, revision + 1);
+    assert.equal(apply().accepted, false, 'a late response cannot re-enable Rasterize');
+    assert.equal(button.disabled, true);
+    doc.getElementById('btn-undo').click();
+    assert.equal(history.undoCount, before);
+    doc.getElementById('btn-redo').click();
+    assert.equal(history.undoCount, before + 1);
+    assert.equal(other.editRevision, otherRevision);
   });
 });
 
