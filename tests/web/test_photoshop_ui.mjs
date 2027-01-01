@@ -598,7 +598,6 @@ test('All primary topbar, tool-rail, studio-dock, and extension icon buttons car
       'tool-move',
       'tool-rect-select',
       'tool-lasso',
-      'btn-lasso-delete',
       'editor-btn-topbar-pause',
       'editor-btn-topbar-stop',
       'dock-tab-essentials',

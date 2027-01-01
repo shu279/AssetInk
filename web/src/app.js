@@ -19,7 +19,7 @@ import {
 } from './editor/index.js';
 import { initStorage, serializeProject, triggerJsonDownload } from './storage/index.js';
 import { ProjectLibraryStore } from './storage/projectLibraryStore.js';
-import { createTooltipController } from './ui/tooltip.js';
+import { createTooltipController, setTooltipAttrs } from './ui/tooltip.js';
 import { createWorkspaceChrome, STUDIO_TABS } from './ui/workspaceChrome.js';
 import { mountProjectMenuView, describeSaveStatus } from './ui/projectMenuView.js';
 
@@ -312,7 +312,17 @@ export function createAssetInkApp(root = document, options = {}) {
 
   // Wire buttons & inputs
   for (const btn of toolButtons) {
-    btn.addEventListener('click', () => engine.setTool(btn.dataset.tool));
+    btn.addEventListener('click', () => {
+      const tool = btn.dataset.tool;
+      const selection = app.lassoTool;
+      // The button acts on a completed selection. E always switches tools.
+      if (tool === TOOLS.ERASER && selection?.hasSelection()) {
+        if (!selection.isTracing) engine.deleteSelectionPixels();
+        return;
+      }
+      selection?.deactivate();
+      engine.setTool(tool);
+    });
   }
 
   btnUndo.addEventListener('click', () => engine.undo());
@@ -790,7 +800,18 @@ export function createAssetInkApp(root = document, options = {}) {
   if (app.lassoTool) {
     engine.setSelectionController(app.lassoTool);
     if (typeof app.lassoTool.subscribe === 'function') {
+      const eraser = root.getElementById('tool-eraser');
+      const eraserDesc = eraser?.getAttribute('data-tooltip-desc');
+      let erasesSelection = false;
       unsubLassoTool = app.lassoTool.subscribe((lassoState) => {
+        if (eraser && lassoState.hasSelection !== erasesSelection) {
+          erasesSelection = lassoState.hasSelection;
+          setTooltipAttrs(eraser, {
+            title: erasesSelection ? 'Erase Selection' : 'Eraser',
+            desc: erasesSelection ? 'Clear selected pixels on this layer. Press E for the regular eraser.' : eraserDesc,
+            shortcut: erasesSelection ? 'Del / ⌫' : 'E',
+          });
+        }
         const nextMode =
           lassoState && lassoState.active ? lassoState.mode || 'lasso' : null;
         if (nextMode !== activeSelectionMode) {

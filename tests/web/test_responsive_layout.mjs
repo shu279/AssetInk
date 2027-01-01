@@ -292,7 +292,6 @@ test('Responsive media queries cover Sidecar (1069x744) and narrow windows (1024
     const layerBadge = getEffectiveDeclarations(combinedRules, '#layer-badge', vp);
     const toolRail = getEffectiveDeclarations(combinedRules, '.tool-rail', vp);
     const toolBtn = getEffectiveDeclarations(combinedRules, '.tool-btn', vp);
-    const lassoClear = getEffectiveDeclarations(combinedRules, '.editor-lasso-clear-btn', vp);
     const sidebar = getEffectiveDeclarations(combinedRules, '.sidebar', vp);
     const diag = getEffectiveDeclarations(combinedRules, '.diagnostics-panel', vp);
 
@@ -323,11 +322,10 @@ test('Responsive media queries cover Sidecar (1069x744) and narrow windows (1024
 
     // The tool rail spans the full height below the toolbar.
     const toolBtnH = parsePx(toolBtn.get('min-height'), 36);
-    const clearBtnH = parsePx(lassoClear.get('min-height'), 24);
     const railGap = parsePx(toolRail.get('gap'), 4);
     const estimatedTopbarTwoRows = 80;
     const availableWorkspaceH = vp.height - estimatedTopbarTwoRows;
-    const totalToolRailContentH = 16 + toolBtnH * 6 + railGap * 6 + 12 + clearBtnH;
+    const totalToolRailContentH = 16 + toolBtnH * 6 + railGap * 6 + 12;
     assert.ok(
       totalToolRailContentH < availableWorkspaceH,
       `${vp.name}: tool-rail content (${totalToolRailContentH}px) must fit in workspace (${availableWorkspaceH}px)`
@@ -945,7 +943,7 @@ test('Programmatic DOM: iPad Sidecar (1069x744 @ 2x) inline studio sidebar, sync
       assert.ok(doc.getElementById('editor-btn-topbar-pause'), 'Topbar auto-pause button mounted');
       assert.ok(doc.getElementById('editor-btn-topbar-stop'), 'Topbar stop button mounted');
       assert.ok(doc.getElementById('tool-lasso'), 'Lasso tool mounted in #tool-rail-ext-slot');
-      assert.ok(doc.getElementById('btn-lasso-delete'), 'Delete Selection button mounted in #tool-rail-ext-slot');
+      assert.equal(doc.getElementById('btn-lasso-delete'), null, 'No separate delete button on the tool rail');
       assert.equal(doc.getElementById('btn-lasso-clear'), null, 'Clear Selection button must not be mounted in #tool-rail-ext-slot');
 
       // 2. CanvasEngine ResizeObserver stays attached to #canvas-viewport

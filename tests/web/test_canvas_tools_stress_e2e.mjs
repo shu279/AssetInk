@@ -1978,20 +1978,20 @@ test('3. 1024x1024 Rect Marquee (#71): Shift square constraint, out-of-bounds dr
 
 // =============================================================================
 // 4. 1024x1024 Selection Delete (#71, #80): #btn-lasso-clear Absent,
-//    #btn-lasso-delete & Delete/Backspace Delete ONLY Inside Selection,
+//    Eraser & Delete/Backspace Delete ONLY Inside Selection,
 //    Canonical (0,0,0,0), semanticMask=0, Exact 1-Step Undo/Redo
 // =============================================================================
 
-test('4. 1024x1024 Selection Delete (#71, #80): #btn-lasso-clear strictly absent, #btn-lasso-delete deletes ONLY inside selection with canonical (0,0,0,0), semanticMask=0, 0px outside, and byte-exact 1-step Undo/Redo', async () => {
+test('4. 1024x1024 Selection Delete (#71, #80): #btn-lasso-clear strictly absent, Eraser deletes ONLY inside selection with canonical (0,0,0,0), semanticMask=0, 0px outside, and byte-exact 1-step Undo/Redo', async () => {
   await withStressStudioApp({ canvasW: STRESS_W, canvasH: STRESS_H }, async ({ app, doc, win }) => {
     const { engine, lassoTool, layerStore, paletteStore } = app;
 
     // Strict DOM contract from PR #130 (#71) & #80
     assert.equal(doc.getElementById('btn-lasso-clear'), null, '#btn-lasso-clear must be strictly absent');
     assert.equal(doc.querySelectorAll('#btn-lasso-clear').length, 0);
-    const btnDelete = doc.getElementById('btn-lasso-delete');
-    assert.ok(btnDelete, '#btn-lasso-delete must be mounted');
-    assert.equal(btnDelete.disabled, true, '#btn-lasso-delete disabled when no selection active');
+    const eraser = doc.getElementById('tool-eraser');
+    assert.equal(doc.getElementById('btn-lasso-delete'), null);
+    assert.equal(eraser.getAttribute('data-tooltip-title'), 'Eraser');
 
     const woodMat = paletteStore.getMaterial('mat_wood');
     const metalMat = paletteStore.getMaterial('mat_metal');
@@ -2015,12 +2015,12 @@ test('4. 1024x1024 Selection Delete (#71, #80): #btn-lasso-clear strictly absent
     const origComm = cloneCanvasPixels(layer1.committedCanvas);
     const origMask = layer1.semanticMask.cloneData();
 
-    // --- 4a. Rect Marquee + #btn-lasso-delete button click ---
+    // --- 4a. Rect Marquee + Eraser button click ---
     lassoTool.setRect({ x: 300, y: 260, width: 320, height: 280 });
-    assert.equal(btnDelete.disabled, false);
+    assert.equal(eraser.getAttribute('data-tooltip-title'), 'Erase Selection');
     const undoBefore = engine.history.undoCount;
 
-    btnDelete.click();
+    eraser.click();
     assert.equal(engine.history.undoCount, undoBefore + 1);
     assert.equal(lassoTool.hasSelection(), true, 'Selection remains alive after deleting pixels');
 
@@ -2144,9 +2144,9 @@ test('4. 1024x1024 Selection Delete (#71, #80): #btn-lasso-clear strictly absent
     assert.equal(evAltFill.defaultPrevented, true);
     assert.deepEqual(getPixel(layer1.drawingCanvas, 512, 512), [22, 163, 74, 255]);
 
-    // Clearing selection disables #btn-lasso-delete again
+    // Clearing the selection restores the ordinary eraser
     lassoTool.clearSelection();
-    assert.equal(btnDelete.disabled, true);
+    assert.equal(eraser.getAttribute('data-tooltip-title'), 'Eraser');
   });
 });
 
@@ -2558,8 +2558,8 @@ test('7. 1024x1024 Chained E2E Workflow (#71, #80, #89, #91): draw -> Rect Marqu
     const brushIdx = sidebarChildrenIds.indexOf('brush-panel');
     assert.ok(palSlotIdx >= 0 && brushIdx > palSlotIdx, 'Object Palette must sit strictly above Brush & Fill (#91)');
     assert.equal(doc.getElementById('btn-lasso-clear'), null, '#btn-lasso-clear strictly absent');
-    const btnDelete = doc.getElementById('btn-lasso-delete');
-    assert.ok(btnDelete, '#btn-lasso-delete mounted');
+    const eraser = doc.getElementById('tool-eraser');
+    assert.equal(doc.getElementById('btn-lasso-delete'), null);
 
     // Layer 1 (Background): commit a confirmed AI object on committedCanvas + hand-drawn accent
     const l1 = layerStore.getActiveLayer();
@@ -2602,7 +2602,7 @@ test('7. 1024x1024 Chained E2E Workflow (#71, #80, #89, #91): draw -> Rect Marqu
     displayCanvas.dispatchEvent(makePointer('pointermove', engine, 520, 440));
     displayCanvas.dispatchEvent(makePointer('pointerup', engine, 520, 440));
     assert.deepEqual(lassoTool.getState().maskBounds, { x: 200, y: 200, width: 320, height: 240 });
-    assert.equal(btnDelete.disabled, false);
+    assert.equal(eraser.getAttribute('data-tooltip-title'), 'Erase Selection');
 
     // Verify switching Issue #91 right-dock tabs mid-workflow preserves active Rect Marquee selection & tool state
     for (const tabBtn of dockButtons) {
@@ -2667,8 +2667,8 @@ test('7. 1024x1024 Chained E2E Workflow (#71, #80, #89, #91): draw -> Rect Marqu
 
     // Step 5: SELECTION DELETE (#80) on a sub-selection (460, 440, 120, 100) inside the transformed shape
     lassoTool.setRect({ x: 460, y: 440, width: 120, height: 100 });
-    assert.equal(btnDelete.disabled, false);
-    btnDelete.click();
+    assert.equal(eraser.getAttribute('data-tooltip-title'), 'Erase Selection');
+    eraser.click();
 
     // Verify canonical (0,0,0,0) + mask=0 inside deleted cutout and untouched transformed shape around it
     assert.deepEqual(getPixel(l2.drawingCanvas, 520, 490), [0, 0, 0, 0]);
