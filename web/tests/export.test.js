@@ -849,6 +849,8 @@ const exportTests = [
         assertEqual(dirRes.ok, true, 'UI direct export succeeded offline');
         assertEqual(h.pngDownloads.length, 1, '1 direct PNG downloaded via UI');
         assert(!ep.statusEl.classList.contains('is-hidden'), 'export status banner shown');
+        assertEqual(ep.statusEl.querySelectorAll('a').length, 1, 'single PNG has a fallback link');
+        assertEqual(ep.statusEl.querySelector('a').download, dirRes.filename, 'link preserves filename');
 
         // Connect server -> regenerate button becomes enabled -> run & confirm via DOM buttons!
         await h.connectionManager.connect();
@@ -861,6 +863,7 @@ const exportTests = [
         ep.btnPendingConfirm.click();
         await waitFor(() => h.pngDownloads.length === 2, { label: '2nd PNG downloaded after DOM confirm' });
         assert(ep.pendingCard.classList.contains('is-hidden'), 'pending card hidden after confirm');
+        assertEqual(ep.statusEl.querySelectorAll('a').length, 1, 'confirmed PNG has a fallback link');
 
         // Run again and cancel via DOM button -> 0 additional downloads & original pixels intact!
         const beforeCancelSnap = cloneImageData(h.engine.layerStore.getLayerCompositeImageData(l1.id));
@@ -869,11 +872,31 @@ const exportTests = [
         ep.btnPendingCancel.click();
         await waitFor(() => ep.pendingCard.classList.contains('is-hidden'), { label: 'pending card hidden on cancel' });
         assertEqual(h.pngDownloads.length, 2, 'cancel button produced 0 additional downloads');
+        assertEqual(ep.statusEl.querySelectorAll('a').length, 0, 'cancel cannot expose a stale PNG');
         assertImageDataEqual(
           h.engine.layerStore.getLayerCompositeImageData(l1.id),
           beforeCancelSnap,
           'cancel button kept layer pixels intact'
         );
+
+        // A browser can block the second automatic download without throwing.
+        h.engine.addLayer({ name: 'Metal' });
+        const all = await ep.runDirectAllExport({
+          staggerDelayMs: 0,
+          downloadImpl: () => ({ downloaded: false }),
+        });
+        const links = ep.statusEl.querySelectorAll('a');
+        assertEqual(links.length, 2, 'each PNG is independently retrievable');
+        assert(ep.statusEl.textContent.includes('ダウンロード履歴'), 'ask user to verify browser downloads');
+        for (const [i, item] of all.items.entries()) {
+          assertEqual(links[i].download, item.filename, 'per-layer filename');
+          assert(links[i].href.startsWith('blob:'), 'link uses the original local PNG blob');
+        }
+        assert(links[0].href !== links[1].href, 'separate layers have distinct links');
+        await ep.runDirectLayerExport();
+        assertEqual(ep.statusEl.querySelectorAll('a').length, 1, 'new export replaces previous links');
+        h.engine.layerStore.resetDocument(64, 64);
+        assertEqual(ep.statusEl.querySelectorAll('a').length, 0, 'reset clears links');
       } finally {
         h.cleanup();
       }

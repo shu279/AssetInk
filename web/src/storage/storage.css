@@ -77,6 +77,13 @@
   color: #dcfce7;
 }
 
+.export-save-link {
+  color: inherit;
+  padding: 6px 0;
+  overflow-wrap: anywhere;
+  text-decoration: underline;
+}
+
 .storage-banner-error {
   background: rgba(239, 68, 68, 0.12);
   border-color: rgba(239, 68, 68, 0.6);
