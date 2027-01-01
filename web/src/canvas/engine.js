@@ -32,7 +32,7 @@ import {
   DEFAULT_CANVAS_HEIGHT,
   decodePngBase64,
 } from './layerStore.js';
-import { PaletteStore } from './paletteStore.js';
+import { PaletteStore, rgbToHex } from './paletteStore.js';
 import { SemanticMaskBuffer } from './semanticMask.js';
 import {
   DEFAULT_FILL_TOLERANCE,
@@ -100,6 +100,8 @@ const MAX_ENGINE_BLUR_SIZE = 256;
 const DEFAULT_ENGINE_BLUR_SIZE = 32;
 const MIN_POLYGON_CLOSE_RADIUS_CANVAS = 6;
 const SELECTION_ALPHA_THRESHOLD = 128;
+const EMBEDDED_IMAGE_MATERIAL_NAME = 'Embedded Image';
+const EMBEDDED_IMAGE_FALLBACK_COLOR = '#64748B';
 
 function toFiniteNumeric(value) {
   if (value === null || value === undefined || typeof value === 'boolean') {
@@ -198,6 +200,35 @@ function hasAnyVisiblePixel(imageData) {
     if (data[i] !== 0) return true;
   }
   return false;
+}
+
+function analyzeVisiblePixels(imageData, fallbackColor = EMBEDDED_IMAGE_FALLBACK_COLOR) {
+  const data = imageData.data;
+  let visibleCount = 0;
+  let rSum = 0;
+  let gSum = 0;
+  let bSum = 0;
+  let weightSum = 0;
+
+  for (let i = 0; i < data.length; i += 4) {
+    const a = data[i + 3];
+    if (a === 0) continue;
+    visibleCount += 1;
+    rSum += data[i] * a;
+    gSum += data[i + 1] * a;
+    bSum += data[i + 2] * a;
+    weightSum += a;
+  }
+
+  if (visibleCount === 0) {
+    return { visibleCount: 0, color: fallbackColor };
+  }
+
+  const color =
+    weightSum > 0
+      ? rgbToHex(rSum / weightSum, gSum / weightSum, bSum / weightSum)
+      : fallbackColor;
+  return { visibleCount, color };
 }
 
 function getSourceSize(source) {
@@ -1382,7 +1413,14 @@ export class CanvasEngine {
       return { ok: false, reason: 'busy' };
     }
     const { width, height, layers, maxLayers } = this.layerStore;
-    if (layers.length >= maxLayers) return { ok: false, reason: 'max_layers_reached' };
+    if (layers.length >= maxLayers) return { ok: false, reason: 'max_layers_reached', maxLayers };
+    if (this.paletteStore.materials.length >= this.paletteStore.maxMaterials) {
+      return {
+        ok: false,
+        reason: 'max_materials_reached',
+        maxMaterials: this.paletteStore.maxMaterials,
+      };
+    }
 
     const scale = Math.min(1, width / size.width, height / size.height);
     const w = size.width * scale;
@@ -1426,6 +1464,20 @@ export class CanvasEngine {
     }
   }
 
+  _nextEmbeddedImageMaterialName() {
+    const existingNames = new Set(
+      this.paletteStore.getMaterials().map((m) => String(m.name || '').trim())
+    );
+    if (!existingNames.has(EMBEDDED_IMAGE_MATERIAL_NAME)) {
+      return EMBEDDED_IMAGE_MATERIAL_NAME;
+    }
+    let suffix = 2;
+    while (existingNames.has(`${EMBEDDED_IMAGE_MATERIAL_NAME} ${suffix}`)) {
+      suffix += 1;
+    }
+    return `${EMBEDDED_IMAGE_MATERIAL_NAME} ${suffix}`;
+  }
+
   _commitImagePlacement(session) {
     const { width, height } = this.layerStore;
     const ctx = this.scratchCompositeCtx;
@@ -1436,27 +1488,168 @@ export class CanvasEngine {
     drawPlacedImage(ctx, session);
     const pixels = ctx.getImageData(0, 0, width, height);
     this._clearTransformSession(session);
-    // Use the existing layer-add history entry, so Undo removes the image in one step.
-    const result = hasAnyVisiblePixel(pixels)
-      ? this.addLayer({
-          name: session.placement.name,
-          insertAboveActive: false,
-          initialPixels: pixels,
-          autoPreviewEnabled: false,
-        })
-      : { ok: false, changed: false, reason: 'empty_image' };
-    if (!result.ok) {
+
+    const failPlacement = (failure) => {
+      if (session.placement?.selectionMode) {
+        this._selectionController?.activate(session.placement.selectionMode);
+      }
       this._emit('state', this.getState());
       this.render();
-      this._emit('placement:error', result);
-      return result;
+      this._emit('placement:error', failure);
+      return failure;
+    };
+
+    const { visibleCount, color: swatchColor } = analyzeVisiblePixels(pixels);
+    if (visibleCount === 0) {
+      return failPlacement({ ok: false, changed: false, reason: 'empty_image' });
     }
-    const { id: layerId, editRevision } = result.layer;
-    this._emit('transform:commit', {
-      layerId, editRevision, hasSelection: false,
-      sourceBounds: session.sourceBounds, dstBounds: session.currentBounds,
+    if (this.layerStore.layers.length >= this.layerStore.maxLayers) {
+      return failPlacement({
+        ok: false,
+        changed: false,
+        reason: 'max_layers_reached',
+        maxLayers: this.layerStore.maxLayers,
+      });
+    }
+    if (this.paletteStore.materials.length >= this.paletteStore.maxMaterials) {
+      return failPlacement({
+        ok: false,
+        changed: false,
+        reason: 'max_materials_reached',
+        maxMaterials: this.paletteStore.maxMaterials,
+      });
+    }
+
+    const prevActiveMaterialId = this.paletteStore.activeMaterialId;
+    const materialName = this._nextEmbeddedImageMaterialName();
+    const matRes = this.paletteStore.addMaterial(
+      {
+        name: materialName,
+        prompt: '',
+        color: swatchColor,
+        opacity: 1.0,
+      },
+      { select: true }
+    );
+    if (!matRes.ok) {
+      return failPlacement({ ok: false, changed: false, ...matRes });
+    }
+    this._syncBrushFromActiveMaterial();
+
+    const layerRes = this.layerStore.addLayer({
+      name: session.placement.name,
+      insertAboveActive: false,
+      initialPixels: pixels,
+      autoPreviewEnabled: false,
     });
-    return { ok: true, changed: true, layerId, editRevision };
+    if (!layerRes.ok) {
+      this.paletteStore.deleteMaterial(matRes.material.id, {
+        nextActiveId: prevActiveMaterialId,
+      });
+      this._syncBrushFromActiveMaterial();
+      return failPlacement({ ok: false, changed: false, ...layerRes });
+    }
+
+    const { layer, index: layerIndex, prevActiveLayerId } = layerRes;
+    layer.semanticMask.applyBrushFootprint(
+      { x: 0, y: 0, width, height },
+      pixels,
+      matRes.material.maskIndex
+    );
+
+    let materialSnapshot = matRes.material;
+    let materialIndex = this.paletteStore.materials.findIndex((m) => m.id === materialSnapshot.id);
+    let materialReference = null;
+
+    this.history.push({
+      type: 'image:place',
+      label: `Place Image (${layer.name})`,
+      layerId: layer.id,
+      meta: {
+        materialId: materialSnapshot.id,
+        maskIndex: materialSnapshot.maskIndex,
+        materialName: materialSnapshot.name,
+      },
+      undo: () => {
+        if (this.layerStore.getLayer(layer.id)) {
+          const layerDel = this.layerStore.deleteLayer(layer.id);
+          if (!layerDel.ok) {
+            return;
+          }
+          if (prevActiveLayerId && this.layerStore.getLayer(prevActiveLayerId)) {
+            this.layerStore.setActiveLayer(prevActiveLayerId);
+          }
+        }
+        if (this.paletteStore.getMaterial(materialSnapshot.id)) {
+          materialReference = this.paletteStore.getMaterialReference(materialSnapshot.id);
+          const delRes = this.paletteStore.deleteMaterial(materialSnapshot.id, {
+            nextActiveId: prevActiveMaterialId,
+          });
+          if (delRes.ok) {
+            materialSnapshot = delRes.removed;
+            materialIndex = delRes.removedIndex;
+          }
+        }
+        if (
+          prevActiveMaterialId &&
+          this.paletteStore.getMaterial(prevActiveMaterialId) &&
+          this.paletteStore.activeMaterialId !== prevActiveMaterialId
+        ) {
+          this.paletteStore.setActiveMaterial(prevActiveMaterialId);
+        }
+        this._syncBrushFromActiveMaterial();
+        this.scheduleRender();
+      },
+      redo: () => {
+        const needLayer = !this.layerStore.getLayer(layer.id);
+        const needMaterial = !this.paletteStore.getMaterial(materialSnapshot.id);
+        if (needLayer && this.layerStore.layers.length >= this.layerStore.maxLayers) {
+          return;
+        }
+        if (needMaterial && this.paletteStore.materials.length >= this.paletteStore.maxMaterials) {
+          return;
+        }
+        if (needMaterial) {
+          const restoreMatRes = this.paletteStore.restoreMaterial(
+            materialSnapshot,
+            materialIndex,
+            { select: true, reference: materialReference }
+          );
+          if (!restoreMatRes.ok) {
+            return;
+          }
+        } else {
+          this.paletteStore.setActiveMaterial(materialSnapshot.id);
+        }
+        if (needLayer) {
+          this.layerStore.restoreLayer(layer, layerIndex, layer.id, { bumpRevision: true });
+        } else {
+          this.layerStore.setActiveLayer(layer.id);
+        }
+        this._syncBrushFromActiveMaterial();
+        this.scheduleRender();
+      },
+    });
+
+    this.render();
+    const { id: layerId, editRevision } = layer;
+    this._emit('transform:commit', {
+      layerId,
+      editRevision,
+      materialId: materialSnapshot.id,
+      maskIndex: materialSnapshot.maskIndex,
+      hasSelection: false,
+      sourceBounds: session.sourceBounds,
+      dstBounds: session.currentBounds,
+    });
+    return {
+      ok: true,
+      changed: true,
+      layerId,
+      editRevision,
+      materialId: materialSnapshot.id,
+      maskIndex: materialSnapshot.maskIndex,
+    };
   }
 
   /**
@@ -5165,6 +5358,8 @@ export class CanvasEngine {
       showSemanticOverlay: this.showSemanticOverlay,
       documentEpoch: this.layerStore.documentEpoch,
       activeMaterialId: this.paletteStore.activeMaterialId,
+      materialCount: this.paletteStore.materials.length,
+      maxMaterials: this.paletteStore.maxMaterials,
       canvasWidth: this.layerStore.width,
       canvasHeight: this.layerStore.height,
       activeLayerId: activeLayer ? activeLayer.id : null,

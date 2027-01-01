@@ -34,8 +34,13 @@ import { createAssetInkApp } from '../../web/src/app.js';
 import { AutoPreviewScheduler } from '../../web/src/editor/autoPreviewScheduler.js';
 import { ConnectionManager, CONNECTION_STATES } from '../../web/src/editor/connectionManager.js';
 import { ManualFinishController } from '../../web/src/editor/manualFinishController.js';
-import { serializeProjectToJson } from '../../web/src/storage/projectFormat.js';
+import { ProjectSessionCoordinator } from '../../web/src/editor/projectSessionCoordinator.js';
+import { serializeProject, serializeProjectToJson } from '../../web/src/storage/projectFormat.js';
 import { loadProjectIntoApp } from '../../web/src/storage/projectStorage.js';
+import {
+  ProjectLibraryStore,
+  createMemoryProjectLibraryAdapter,
+} from '../../web/src/storage/projectLibraryStore.js';
 import { exportLayerDirect, compareLayerToExportedPng } from '../../web/src/storage/pngExport.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -281,6 +286,8 @@ class Soft2DContext {
     this.shadowOffsetY = 0;
     this._stack = [];
     this._path = [];
+    this._circle = null;
+    this._matrix = [1, 0, 0, 1, 0, 0];
     this._strokeRectCalls = [];
     this._fillRectCalls = [];
   }
@@ -300,6 +307,7 @@ class Soft2DContext {
       lineWidth: this.lineWidth,
       globalAlpha: this.globalAlpha,
       globalCompositeOperation: this.globalCompositeOperation,
+      matrix: this._matrix.slice(),
     });
   }
 
@@ -311,13 +319,43 @@ class Soft2DContext {
     this.lineWidth = st.lineWidth;
     this.globalAlpha = st.globalAlpha;
     this.globalCompositeOperation = st.globalCompositeOperation;
+    if (st.matrix) this._matrix = st.matrix;
   }
 
-  setTransform() {}
-  resetTransform() {}
-  scale() {}
-  translate() {}
-  rotate(angle) { this.lastRotation = angle; }
+  setTransform(a = 1, b = 0, c = 0, d = 1, e = 0, f = 0) {
+    this._matrix = [a, b, c, d, e, f];
+  }
+  resetTransform() {
+    this._matrix = [1, 0, 0, 1, 0, 0];
+  }
+  scale(sx, sy) {
+    const m = this._matrix;
+    m[0] *= sx;
+    m[1] *= sx;
+    m[2] *= sy;
+    m[3] *= sy;
+  }
+  translate(tx, ty) {
+    const m = this._matrix;
+    m[4] += m[0] * tx + m[2] * ty;
+    m[5] += m[1] * tx + m[3] * ty;
+  }
+  rotate(angle) {
+    this.lastRotation = angle;
+    const rawCos = Math.cos(angle);
+    const rawSin = Math.sin(angle);
+    const cos = Math.abs(rawCos) < 1e-12 ? 0 : rawCos;
+    const sin = Math.abs(rawSin) < 1e-12 ? 0 : rawSin;
+    const [a, b, c, d, e, f] = this._matrix;
+    this._matrix = [
+      a * cos + c * sin,
+      b * cos + d * sin,
+      -a * sin + c * cos,
+      -b * sin + d * cos,
+      e,
+      f,
+    ];
+  }
   clip() {}
   setLineDash() {}
   stroke() {}
@@ -325,7 +363,9 @@ class Soft2DContext {
     this._strokeRectCalls.push({ x, y, w, h, strokeStyle: this.strokeStyle, lineWidth: this.lineWidth });
   }
   rect() {}
-  arc() {}
+  arc(cx, cy, r) {
+    this._circle = { cx, cy, r };
+  }
   quadraticCurveTo() {}
   bezierCurveTo() {}
   createPattern() {
@@ -376,6 +416,7 @@ class Soft2DContext {
 
   beginPath() {
     this._path = [];
+    this._circle = null;
   }
   moveTo(x, y) {
     this._path.push({ x, y });
@@ -386,12 +427,31 @@ class Soft2DContext {
   closePath() {}
 
   fill() {
-    if (this._path.length < 3) return;
     const buf = this._ensureBuffer();
     const cw = this.canvas.width;
     const ch = this.canvas.height;
     const col = parseColor(this.fillStyle);
     const sa = col.a * this.globalAlpha;
+    if (this._circle) {
+      const { cx, cy, r } = this._circle;
+      const rSq = r * r;
+      const x0 = Math.max(0, Math.floor(cx - r));
+      const y0 = Math.max(0, Math.floor(cy - r));
+      const x1 = Math.min(cw, Math.ceil(cx + r));
+      const y1 = Math.min(ch, Math.ceil(cy + r));
+      for (let py = y0; py < y1; py += 1) {
+        const dy = py + 0.5 - cy;
+        const row = py * cw * 4;
+        for (let px = x0; px < x1; px += 1) {
+          const dx = px + 0.5 - cx;
+          if (dx * dx + dy * dy <= rSq) {
+            compositePixel(buf, row + px * 4, col.r, col.g, col.b, sa, this.globalCompositeOperation);
+          }
+        }
+      }
+      return;
+    }
+    if (this._path.length < 3) return;
     for (let py = 0; py < ch; py += 1) {
       const row = py * cw * 4;
       for (let px = 0; px < cw; px += 1) {
@@ -465,6 +525,64 @@ class Soft2DContext {
     const sw = source.width;
     const sh = source.height;
     const src = source._pixels;
+
+    const [a, b, c, d, e, f] = this._matrix;
+    const hasRotationOrFlip = b !== 0 || c !== 0 || a < 0 || d < 0;
+    if (hasRotationOrFlip) {
+      const w = dw === undefined ? sw : dw;
+      const h = dh === undefined ? sh : dh;
+      const det = a * d - b * c;
+      if (Math.abs(det) < 1e-12 || w <= 0 || h <= 0) return;
+      const corners = [
+        [dx, dy],
+        [dx + w, dy],
+        [dx, dy + h],
+        [dx + w, dy + h],
+      ];
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const [cx0, cy0] of corners) {
+        const tx0 = a * cx0 + c * cy0 + e;
+        const ty0 = b * cx0 + d * cy0 + f;
+        if (tx0 < minX) minX = tx0;
+        if (tx0 > maxX) maxX = tx0;
+        if (ty0 < minY) minY = ty0;
+        if (ty0 > maxY) maxY = ty0;
+      }
+      const x0 = Math.max(0, Math.floor(minX));
+      const y0 = Math.max(0, Math.floor(minY));
+      const x1 = Math.min(cw, Math.ceil(maxX));
+      const y1 = Math.min(ch, Math.ceil(maxY));
+      for (let ty = y0; ty < y1; ty += 1) {
+        const py = ty + 0.5;
+        for (let tx = x0; tx < x1; tx += 1) {
+          const px = tx + 0.5;
+          const rx = px - e;
+          const ry = py - f;
+          const lx = (d * rx - c * ry) / det;
+          const ly = (-b * rx + a * ry) / det;
+          const u = (lx - dx) / w;
+          const v = (ly - dy) / h;
+          if (u < 0 || u >= 1 || v < 0 || v >= 1) continue;
+          const sx = Math.min(sw - 1, Math.max(0, Math.floor(u * sw)));
+          const sy = Math.min(sh - 1, Math.max(0, Math.floor(v * sh)));
+          const sp = (sy * sw + sx) * 4;
+          const sa = (src[sp + 3] / 255) * this.globalAlpha;
+          compositePixel(
+            buf,
+            (ty * cw + tx) * 4,
+            src[sp],
+            src[sp + 1],
+            src[sp + 2],
+            sa,
+            this.globalCompositeOperation
+          );
+        }
+      }
+      return;
+    }
 
     if (dw === undefined || dh === undefined || (dw === sw && dh === sh)) {
       const ox = Math.floor(dx);
@@ -2283,5 +2401,768 @@ test('Place Image rejects bad files and ignores late decodes from a previous doc
       if (previous === undefined) delete globalThis.createImageBitmap;
       else globalThis.createImageBitmap = previous;
     }
+  });
+});
+
+// =============================================================================
+// Issue #227: Auto-register Placed Image in Object Palette & Exact Visible Mask
+// =============================================================================
+
+/**
+ * Create a 24x24 multi-color "potion bottle" fixture with:
+ * - Transparent exterior margin (2px all around: x=0..1, 22..23, y=0..1, 22..23)
+ * - Semi-transparent anti-aliased edge ring at x=2, x=21, y=2, y=21 (alpha = 120)
+ * - Cork top in #8B5A2B (IDENTICAL RGB to default Wood Handle `mat_wood`!) at x=8..15, y=3..6
+ * - Emerald glass body in #22C55E at x=3..20, y=7..20
+ * - Cream label in #F5EFE6 at x=5..10, y=10..16
+ * - Completely transparent interior hole (alpha = 0) at x=12..16, y=11..15!
+ */
+function makePotionBottleFixture(doc) {
+  const image = doc.createElement('canvas');
+  image.width = 24;
+  image.height = 24;
+  const ctx = image.getContext('2d');
+  const img = ctx.createImageData(24, 24);
+  const d = img.data;
+  const setPx = (x, y, r, g, b, a) => {
+    const p = (y * 24 + x) * 4;
+    d[p] = r;
+    d[p + 1] = g;
+    d[p + 2] = b;
+    d[p + 3] = a;
+  };
+
+  // Semi-transparent edge ring (alpha = 120) around body + cork
+  for (let y = 2; y <= 21; y += 1) {
+    for (let x = 2; x <= 21; x += 1) {
+      const isBorder = x === 2 || x === 21 || y === 2 || y === 21;
+      if (isBorder) {
+        setPx(x, y, 34, 197, 94, 120);
+      }
+    }
+  }
+  // Cork matching mat_wood (#8B5A2B = 139, 90, 43)
+  for (let y = 3; y <= 6; y += 1) {
+    for (let x = 8; x <= 15; x += 1) {
+      setPx(x, y, 139, 90, 43, 255);
+    }
+  }
+  // Emerald glass body (#22C55E = 34, 197, 94)
+  for (let y = 7; y <= 20; y += 1) {
+    for (let x = 3; x <= 20; x += 1) {
+      setPx(x, y, 34, 197, 94, 255);
+    }
+  }
+  // Cream label (#F5EFE6 = 245, 239, 230)
+  for (let y = 10; y <= 16; y += 1) {
+    for (let x = 5; x <= 10; x += 1) {
+      setPx(x, y, 245, 239, 230, 255);
+    }
+  }
+  // Interior transparent hole (alpha = 0)
+  for (let y = 11; y <= 15; y += 1) {
+    for (let x = 12; x <= 16; x += 1) {
+      setPx(x, y, 0, 0, 0, 0);
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  return image;
+}
+
+function assertMaskMatchesVisiblePixels(layer, expectedMaskIndex) {
+  const { width, height } = layer.semanticMask;
+  const rgba = layer.drawingCtx.getImageData(0, 0, width, height).data;
+  let visibleCount = 0;
+  let semiTransparentCount = 0;
+  let transparentCount = 0;
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const a = rgba[(y * width + x) * 4 + 3];
+      const tag = layer.semanticMask.get(x, y);
+      if (a > 0) {
+        visibleCount += 1;
+        if (a < 255) semiTransparentCount += 1;
+        assert.equal(
+          tag,
+          expectedMaskIndex,
+          `Visible pixel (${x},${y}) with alpha=${a} must have maskIndex=${expectedMaskIndex}, got ${tag}`
+        );
+      } else {
+        transparentCount += 1;
+        assert.equal(
+          tag,
+          0,
+          `Transparent pixel (${x},${y}) must remain unassigned (0), got ${tag}`
+        );
+      }
+    }
+  }
+  return { visibleCount, semiTransparentCount, transparentCount };
+}
+
+test('Issue #227 (1): Place Image auto-registers Embedded Image with exact visible-pixel mask after move/scale/rotate/crop and distinct IDs on repeat placement', async () => {
+  await withTransformStudioApp({ canvasW: 64, canvasH: 64 }, async ({ app, doc, win }) => {
+    const { engine, layerStore, paletteStore } = app;
+    const baseLayer = layerStore.getActiveLayer();
+    const woodMat = paletteStore.getMaterial('mat_wood');
+    assert.equal(woodMat.color, '#8B5A2B');
+
+    // Existing hand-drawn object using #8B5A2B (same RGB as the potion cork!)
+    paintRectWithMaterial(baseLayer, 2, 2, 16, 16, '#8B5A2B', woodMat.maskIndex);
+    layerStore.incrementEditRevision(baseLayer.id);
+    const baseMaskBefore = baseLayer.semanticMask.cloneData();
+    const initialMatCount = paletteStore.getMaterials().length;
+
+    // Begin placement of multi-color potion with semi-transparent edge + transparent interior hole
+    const potion1 = makePotionBottleFixture(doc);
+    assert.equal(engine.beginImagePlacement(potion1, 'Potion').ok, true);
+    // Before commit: ZERO new objects and ZERO new layers
+    assert.equal(paletteStore.getMaterials().length, initialMatCount);
+    assert.equal(layerStore.getLayers().length, 1);
+
+    // Move near right edge (triggers canvas-edge cropping!), scale 1.0, rotate 90 deg clockwise!
+    // Initial centered bounds on 64x64 for 24x24 are (20, 20, 24, 24).
+    // Move by (+30, 0) -> rect at x=50..74, y=20..44 so columns >= 64 are cropped off!
+    engine.updateTransform({ deltaX: 30, deltaY: 0, angle: Math.PI / 2 });
+    win.dispatchKeyDown({ key: 'Enter' });
+
+    const placedLayer1 = layerStore.getActiveLayer();
+    assert.equal(placedLayer1.name, 'Potion');
+    assert.equal(placedLayer1.autoPreviewEnabled, false);
+    assert.equal(paletteStore.getMaterials().length, initialMatCount + 1);
+
+    const mat1 = paletteStore.getActiveMaterial();
+    assert.equal(mat1.name, 'Embedded Image');
+    assert.notEqual(mat1.id, woodMat.id);
+    assert.notEqual(mat1.maskIndex, woodMat.maskIndex);
+    assert.match(mat1.color, /^#[0-9A-F]{6}$/);
+    assert.equal(engine.brushColor, mat1.color);
+
+    // Verify exact visible-pixel mask across ALL 64x64 pixels (semi-transparent edges included, holes & margins = 0)
+    const stats1 = assertMaskMatchesVisiblePixels(placedLayer1, mat1.maskIndex);
+    assert.ok(stats1.visibleCount > 0, 'Cropped rotated image must have visible pixels');
+    assert.ok(stats1.semiTransparentCount > 0, 'Semi-transparent edges must be preserved and masked');
+    assert.ok(stats1.transparentCount > 0, 'Transparent margins & interior hole must stay 0');
+
+    // Verify original multi-color RGB + semi-transparent alpha are preserved without tinting/recoloring!
+    // After 90° clockwise rotation of 24x24 at (50, 20):
+    // source (x, y) -> dst (50 + (23 - y), 20 + x).
+    // Cork source (10, 4) -> dst (69, 30) clipped out; test an uncropped placement next to verify every color & hole!
+    // For x=50..63 (src y=23..10):
+    // - src (5, 12) cream label (245,239,230,255) -> dst (50 + 11, 20 + 5) = (61, 25)
+    assert.deepEqual(getPixel(placedLayer1.drawingCanvas, 61, 25), [245, 239, 230, 255]);
+    assert.equal(placedLayer1.semanticMask.get(61, 25), mat1.maskIndex);
+    // - src (14, 13) interior transparent hole (0,0,0,0) -> dst (50 + 10, 20 + 14) = (60, 34)
+    assert.deepEqual(getPixel(placedLayer1.drawingCanvas, 60, 34), [0, 0, 0, 0]);
+    assert.equal(placedLayer1.semanticMask.get(60, 34), 0, 'Rotated interior hole must remain unassigned');
+    // - src (10, 21) semi-transparent edge (34,197,94,120) -> dst (50 + 2, 20 + 10) = (52, 30)
+    assert.deepEqual(getPixel(placedLayer1.drawingCanvas, 52, 30), [34, 197, 94, 120]);
+    assert.equal(placedLayer1.semanticMask.get(52, 30), mat1.maskIndex);
+    // - src (10, 18) emerald glass (34,197,94,255) -> dst (50 + 5, 20 + 10) = (55, 30)
+    assert.deepEqual(getPixel(placedLayer1.drawingCanvas, 55, 30), [34, 197, 94, 255]);
+    assert.equal(placedLayer1.semanticMask.get(55, 30), mat1.maskIndex);
+    // - Exterior margin at (50, 20) -> src (0, 23) = transparent
+    assert.deepEqual(getPixel(placedLayer1.drawingCanvas, 50, 20), [0, 0, 0, 0]);
+    assert.equal(placedLayer1.semanticMask.get(50, 20), 0);
+
+    // Base layer's same-color Wood Handle (#8B5A2B) stayed 100% distinct and untouched
+    assert.equal(countByteDiffs(baseLayer.semanticMask.data, baseMaskBefore), 0);
+    assert.equal(baseLayer.semanticMask.get(6, 6), woodMat.maskIndex);
+
+    // Place the EXACT SAME image a 2nd time (scaled 1.5x, unrotated) -> must create "Embedded Image 2" with distinct id & maskIndex!
+    const potion2 = makePotionBottleFixture(doc);
+    assert.equal(engine.beginImagePlacement(potion2, 'Potion Copy').ok, true);
+    engine.updateTransform({ deltaX: -10, deltaY: -8, scale: 1.5 });
+    win.dispatchKeyDown({ key: 'Enter' });
+
+    const placedLayer2 = layerStore.getActiveLayer();
+    const mat2 = paletteStore.getActiveMaterial();
+    assert.equal(mat2.name, 'Embedded Image 2');
+    assert.notEqual(mat2.id, mat1.id);
+    assert.notEqual(mat2.maskIndex, mat1.maskIndex);
+    assert.notEqual(mat2.maskIndex, woodMat.maskIndex);
+    assertMaskMatchesVisiblePixels(placedLayer2, mat2.maskIndex);
+    // Cork pixel (same #8B5A2B as mat_wood!) keeps exact RGB and gets mat2.maskIndex (NOT woodMat.maskIndex!)
+    // Bounds at x=10, y=12, width=36, height=36 -> src cork (10, 4) maps near (10 + 15, 12 + 6) = (25, 18)
+    assert.deepEqual(getPixel(placedLayer2.drawingCanvas, 25, 18), [139, 90, 43, 255]);
+    assert.equal(placedLayer2.semanticMask.get(25, 18), mat2.maskIndex);
+
+    // Placing a 3rd time creates "Embedded Image 3" (never collides!)
+    const potion3 = makePotionBottleFixture(doc);
+    assert.equal(engine.beginImagePlacement(potion3, 'Potion 3').ok, true);
+    win.dispatchKeyDown({ key: 'Enter' });
+    const mat3 = paletteStore.getActiveMaterial();
+    assert.equal(mat3.name, 'Embedded Image 3');
+    assert.notEqual(mat3.id, mat2.id);
+    assert.notEqual(mat3.maskIndex, mat2.maskIndex);
+  });
+});
+
+test('Issue #227 (2): Masks overlay, brush/repaint/erase parity, rename/prompt editing, exportLayerApiInput payload, and Auto-off default', async () => {
+  await withTransformStudioApp({ canvasW: 64, canvasH: 64 }, async ({ app, doc, win, displayCanvas }) => {
+    const { engine, layerStore, paletteStore } = app;
+    const woodMat = paletteStore.getMaterial('mat_wood');
+
+    // Set up mocked connected AutoPreviewScheduler to verify placement NEVER triggers generation!
+    const generateCalls = [];
+    const mockApi = {
+      async generate(_url, payload) {
+        generateCalls.push(payload);
+        return {
+          request_id: payload.request_id,
+          layer_id: payload.layer_id,
+          edit_revision: payload.edit_revision,
+          mode: payload.mode,
+          width: 64,
+          height: 64,
+          image_png_base64: encodeRgbaToPngBase64(new Uint8ClampedArray(64 * 64 * 4), 64, 64),
+          timings: { total_ms: 8 },
+        };
+      },
+      cancelJob: async () => ({ cancelled: true }),
+    };
+    const conn = new ConnectionManager({
+      engine,
+      layerStore,
+      apiClient: mockApi,
+      storage: null,
+      decodePngToCanvas: async (b64) => decodePngBase64ToSoftCanvas(b64),
+    });
+    conn.connectionState = CONNECTION_STATES.CONNECTED;
+    conn.serverStatus = 'ready';
+    conn.health = { status: 'ready', server_kind: 'gpu', gpu: { available: true } };
+    conn.capabilities = { modes: ['preview', 'finish'], reference_image: { supported: true } };
+    const autoPreview = new AutoPreviewScheduler({
+      engine,
+      layerStore,
+      paletteStore,
+      connectionManager: conn,
+      autoStart: false,
+      dispatchCoalescedOnSettle: false,
+      decodePng: async (b64) => decodePngBase64ToSoftCanvas(b64),
+    });
+
+    try {
+      // Place multi-color potion centered at (20, 20, 24, 24)
+      const potion = makePotionBottleFixture(doc);
+      assert.equal(engine.beginImagePlacement(potion, 'Potion').ok, true);
+      win.dispatchKeyDown({ key: 'Enter' });
+
+      const placedLayer = layerStore.getActiveLayer();
+      const placedMat = paletteStore.getActiveMaterial();
+      assert.equal(placedMat.name, 'Embedded Image');
+      assert.equal(placedLayer.autoPreviewEnabled, false);
+
+      // Tick AutoPreviewScheduler right after placement -> ZERO generation requests!
+      const tickOff = autoPreview.tick({ reason: 'interval' });
+      assert.equal(tickOff.dispatched.length, 0);
+      assert.equal(generateCalls.length, 0, 'Committing placement alone MUST NEVER trigger generation');
+
+      // (a) Verify "Masks" diagnostic overlay renders placed object cleanly (holes/margins transparent)
+      const overlayToggle = doc.getElementById('input-show-semantic-overlay');
+      overlayToggle.checked = true;
+      overlayToggle.dispatchEvent({ type: 'change', target: overlayToggle });
+      assert.equal(engine.showSemanticOverlay, true);
+      engine.render();
+
+      // Visible glass pixel at (24, 30) -> src (4, 10) has tinted overlay alpha = 115
+      const overlayGlass = getPixel(engine.semanticOverlayCanvas, 24, 30);
+      assert.equal(overlayGlass[3], 115, 'Masks overlay must tint visible placed pixels');
+      // Semi-transparent edge at (22, 30) -> src (2, 10) has tinted overlay alpha = 115
+      assert.equal(getPixel(engine.semanticOverlayCanvas, 22, 30)[3], 115);
+      // Interior transparent hole at (34, 33) -> src (14, 13) stays completely untinted (0)
+      assert.deepEqual(getPixel(engine.semanticOverlayCanvas, 34, 33), [0, 0, 0, 0]);
+      // Exterior margin at (5, 5) stays completely untinted (0)
+      assert.deepEqual(getPixel(engine.semanticOverlayCanvas, 5, 5), [0, 0, 0, 0]);
+
+      // (b) Brush paint with the SAME placed object extends its semanticMask into transparent space
+      engine.setTool(TOOLS.BRUSH);
+      engine.setBrushSize(6);
+      displayCanvas.dispatchEvent(makePointer('pointerdown', engine, 10, 10));
+      displayCanvas.dispatchEvent(makePointer('pointermove', engine, 14, 10));
+      displayCanvas.dispatchEvent(makePointer('pointerup', engine, 14, 10));
+      assert.equal(
+        placedLayer.semanticMask.get(12, 10),
+        placedMat.maskIndex,
+        'Painting with the same placed object must assign its maskIndex'
+      );
+
+      // (c) Repaint part of the placed object with a DIFFERENT object (same-color mat_wood #8B5A2B!)
+      engine.selectMaterial(woodMat.id);
+      engine.setBrushSize(6);
+      // Paint over glass region at (25, 38) -> src (5, 18)
+      displayCanvas.dispatchEvent(makePointer('pointerdown', engine, 25, 38));
+      displayCanvas.dispatchEvent(makePointer('pointermove', engine, 27, 38));
+      displayCanvas.dispatchEvent(makePointer('pointerup', engine, 27, 38));
+      assert.equal(
+        placedLayer.semanticMask.get(26, 38),
+        woodMat.maskIndex,
+        'Repainting with another object must reassign only repainted pixels'
+      );
+      // Untouched cork pixel at (30, 24) -> src (10, 4) (same #8B5A2B!) MUST still belong to placedMat!
+      assert.equal(
+        placedLayer.semanticMask.get(30, 24),
+        placedMat.maskIndex,
+        'Same-color cork pixel must remain assigned to placed object, not mat_wood'
+      );
+      // Verify "Masks" overlay shows distinct hues for placedMat vs mat_wood!
+      engine.render();
+      const overlayPlaced = getPixel(engine.semanticOverlayCanvas, 30, 24);
+      const overlayWood = getPixel(engine.semanticOverlayCanvas, 26, 38);
+      assert.equal(overlayPlaced[3], 115);
+      assert.equal(overlayWood[3], 115);
+      assert.notDeepEqual(
+        overlayPlaced.slice(0, 3),
+        overlayWood.slice(0, 3),
+        'Masks overlay must render distinct hues for placed object vs same-color existing object'
+      );
+
+      // (d) Erase part of the placed object -> clears semanticMask to 0 identically to hand-drawn strokes
+      engine.setTool(TOOLS.ERASER);
+      engine.setBrushSize(6);
+      // Erase over label pixel at (27, 33) -> src (7, 13)
+      displayCanvas.dispatchEvent(makePointer('pointerdown', engine, 27, 33));
+      displayCanvas.dispatchEvent(makePointer('pointermove', engine, 28, 33));
+      displayCanvas.dispatchEvent(makePointer('pointerup', engine, 28, 33));
+      assert.deepEqual(getPixel(placedLayer.drawingCanvas, 27, 33), [0, 0, 0, 0]);
+      assert.equal(
+        placedLayer.semanticMask.get(27, 33),
+        0,
+        'Erasing placed object pixels must clear their semanticMask to 0'
+      );
+      assert.equal(placedLayer.semanticMask.get(30, 24), placedMat.maskIndex);
+
+      // (e) Rename placed object to Japanese name "薬瓶" & edit Material Prompt -> maskIndex preserved!
+      const maskBeforeRename = placedLayer.semanticMask.cloneData();
+      engine.selectMaterial(placedMat.id);
+      const nameInput = doc.getElementById('input-material-name');
+      const promptInput = doc.getElementById('input-material-prompt');
+      nameInput.value = '薬瓶';
+      nameInput.dispatchEvent({ type: 'input', target: nameInput });
+      promptInput.value = 'emerald glass potion bottle, aged paper label, cork stopper';
+      promptInput.dispatchEvent({ type: 'input', target: promptInput });
+
+      const updatedMat = paletteStore.getMaterial(placedMat.id);
+      assert.equal(updatedMat.name, '薬瓶');
+      assert.equal(updatedMat.prompt, 'emerald glass potion bottle, aged paper label, cork stopper');
+      assert.equal(updatedMat.maskIndex, placedMat.maskIndex);
+      assert.equal(countByteDiffs(placedLayer.semanticMask.data, maskBeforeRename), 0);
+
+      // (f) Verify LayerStore.exportLayerApiInput() payload matches hand-drawn object contract 100%
+      const payload = layerStore.exportLayerApiInput(placedLayer.id);
+      assert.equal(payload.layer_id, placedLayer.id);
+      assert.equal(payload.auto_preview_enabled, false);
+      const exportedPlaced = payload.materials.find((m) => m.id === placedMat.id);
+      const exportedWood = payload.materials.find((m) => m.id === woodMat.id);
+      assert.ok(exportedPlaced, 'Placed object must be exported in materials[]');
+      assert.ok(exportedWood, 'Hand-drawn repainted object must also be exported in materials[]');
+      assert.equal(exportedPlaced.name, '薬瓶');
+      assert.equal(exportedPlaced.prompt, 'emerald glass potion bottle, aged paper label, cork stopper');
+      assert.equal(typeof exportedPlaced.mask_png_base64, 'string');
+      assert.ok(!exportedPlaced.mask_png_base64.startsWith('data:'));
+
+      // Decode binary mask PNG and verify exact pixel-for-pixel agreement with semanticMask!
+      const decodedPlacedMask = decodePngBase64ToSoftCanvas(exportedPlaced.mask_png_base64);
+      const decodedWoodMask = decodePngBase64ToSoftCanvas(exportedWood.mask_png_base64);
+      assert.equal(decodedPlacedMask.width, 64);
+      assert.equal(decodedPlacedMask.height, 64);
+      for (let y = 0; y < 64; y += 1) {
+        for (let x = 0; x < 64; x += 1) {
+          const tag = placedLayer.semanticMask.get(x, y);
+          const pPx = getPixel(decodedPlacedMask, x, y);
+          const wPx = getPixel(decodedWoodMask, x, y);
+          assert.deepEqual(
+            pPx,
+            tag === placedMat.maskIndex ? [255, 255, 255, 255] : [0, 0, 0, 0],
+            `Exported placed mask mismatch at (${x},${y})`
+          );
+          assert.deepEqual(
+            wPx,
+            tag === woodMat.maskIndex ? [255, 255, 255, 255] : [0, 0, 0, 0],
+            `Exported wood mask mismatch at (${x},${y})`
+          );
+        }
+      }
+
+      // Still ZERO automatic generation while Auto is off!
+      autoPreview.tick({ reason: 'interval' });
+      assert.equal(generateCalls.length, 0);
+
+      // Turning Auto ON dispatches with the placed object's ID, prompt, and mask in standard format!
+      engine.setLayerAutoPreview(placedLayer.id, true);
+      const tickOn = autoPreview.tick({ reason: 'interval' });
+      await Promise.all(tickOn.promises);
+      assert.equal(generateCalls.length, 1);
+      const sentPlaced = generateCalls[0].materials.find((m) => m.id === placedMat.id);
+      assert.ok(sentPlaced);
+      assert.equal(sentPlaced.prompt, 'emerald glass potion bottle, aged paper label, cork stopper');
+      assert.equal(sentPlaced.mask_png_base64, exportedPlaced.mask_png_base64);
+    } finally {
+      autoPreview.destroy();
+      conn.destroy();
+    }
+  });
+});
+
+test('Issue #227 (3): Atomic 1-step Undo/Redo restores exact id & maskIndex, plus auto-save/reload and .assetink.json round-trip', async () => {
+  let savedJson = null;
+  let expectedMatId = null;
+  let expectedMaskIndex = null;
+  let expectedColor = null;
+  let expectedLayerId = null;
+  let expectedPixels = null;
+  let expectedMask = null;
+
+  await withTransformStudioApp({ canvasW: 64, canvasH: 64 }, async ({ app, doc, win, displayCanvas }) => {
+    const { engine, layerStore, paletteStore, history } = app;
+    const baseLayer = layerStore.getActiveLayer();
+    // Ensure prev active material is mat_wood (index 0, NOT last item mat_metal!)
+    engine.selectMaterial('mat_wood');
+    assert.equal(paletteStore.activeMaterialId, 'mat_wood');
+    const prevBrushColor = engine.brushColor;
+
+    // Place multi-color potion
+    const potion = makePotionBottleFixture(doc);
+    assert.equal(engine.beginImagePlacement(potion, 'Potion').ok, true);
+    win.dispatchKeyDown({ key: 'Enter' });
+
+    const placedLayer = layerStore.getActiveLayer();
+    const placedMat = paletteStore.getActiveMaterial();
+    expectedMatId = placedMat.id;
+    expectedMaskIndex = placedMat.maskIndex;
+    expectedColor = placedMat.color;
+    expectedLayerId = placedLayer.id;
+    assert.equal(placedMat.name, 'Embedded Image');
+    assert.equal(history.undoCount, 1);
+
+    // Rename & set Material Prompt before Undo to verify metadata + exact id/maskIndex survive Undo -> Redo!
+    engine.updateMaterial(placedMat.id, {
+      name: '薬瓶',
+      prompt: 'translucent emerald potion bottle with cork',
+    });
+
+    const placedPixelsBeforeUndo = cloneCanvasPixels(placedLayer.drawingCanvas);
+    const placedMaskBeforeUndo = placedLayer.semanticMask.cloneData();
+
+    // SINGLE 1-step Undo: removes placed layer, its mask, AND new Object Palette entry;
+    // restores BOTH previous active layer AND previous active palette material!
+    engine.undo();
+    assert.equal(layerStore.getLayers().length, 1);
+    assert.equal(layerStore.activeLayerId, baseLayer.id);
+    assert.equal(layerStore.getLayer(expectedLayerId), null);
+    assert.equal(paletteStore.getMaterials().length, 2);
+    assert.equal(paletteStore.getMaterial(expectedMatId), null);
+    assert.equal(paletteStore.activeMaterialId, 'mat_wood', 'Undo must restore previous active material');
+    assert.equal(engine.brushColor, prevBrushColor);
+    assert.equal(doc.getElementById('material-list').querySelectorAll('.material-item').length, 2);
+
+    // SINGLE 1-step Redo: restores placed layer, its mask, AND Object Palette entry with EXACT SAME id & maskIndex!
+    engine.redo();
+    assert.equal(layerStore.getLayers().length, 2);
+    assert.equal(layerStore.activeLayerId, expectedLayerId);
+    const restoredLayer = layerStore.getActiveLayer();
+    const restoredMat = paletteStore.getActiveMaterial();
+    assert.equal(restoredMat.id, expectedMatId, 'Redo must restore exact same material id');
+    assert.equal(restoredMat.maskIndex, expectedMaskIndex, 'Redo must restore exact same maskIndex');
+    assert.equal(restoredMat.name, '薬瓶');
+    assert.equal(restoredMat.prompt, 'translucent emerald potion bottle with cork');
+    assert.equal(restoredMat.color, expectedColor);
+    assert.equal(engine.brushColor, expectedColor);
+    assert.equal(countByteDiffs(cloneCanvasPixels(restoredLayer.drawingCanvas), placedPixelsBeforeUndo), 0);
+    assert.equal(countByteDiffs(restoredLayer.semanticMask.data, placedMaskBeforeUndo), 0);
+    assert.equal(doc.getElementById('material-list').querySelectorAll('.material-item').length, 3);
+
+    // Follow-up brush stroke + 2x Undo + 2x Redo keeps placed material id/maskIndex & stroke aligned
+    engine.setTool(TOOLS.BRUSH);
+    engine.setBrushSize(4);
+    displayCanvas.dispatchEvent(makePointer('pointerdown', engine, 8, 8));
+    displayCanvas.dispatchEvent(makePointer('pointerup', engine, 8, 8));
+    assert.equal(restoredLayer.semanticMask.get(8, 8), expectedMaskIndex);
+    const afterStrokePixels = cloneCanvasPixels(restoredLayer.drawingCanvas);
+    const afterStrokeMask = restoredLayer.semanticMask.cloneData();
+
+    engine.undo(); // undo stroke
+    engine.undo(); // undo placement
+    assert.equal(layerStore.getLayers().length, 1);
+    assert.equal(paletteStore.getMaterial(expectedMatId), null);
+    assert.equal(paletteStore.activeMaterialId, 'mat_wood');
+
+    engine.redo(); // redo placement
+    engine.redo(); // redo stroke
+    assert.equal(paletteStore.activeMaterialId, expectedMatId);
+    assert.equal(paletteStore.getActiveMaterial().maskIndex, expectedMaskIndex);
+    assert.equal(countByteDiffs(cloneCanvasPixels(layerStore.getActiveLayer().drawingCanvas), afterStrokePixels), 0);
+    assert.equal(countByteDiffs(layerStore.getActiveLayer().semanticMask.data, afterStrokeMask), 0);
+
+    expectedPixels = afterStrokePixels;
+    expectedMask = afterStrokeMask;
+
+    // (a) Auto-save & reopen via ProjectSessionCoordinator + ProjectLibraryStore
+    const libraryStore = new ProjectLibraryStore({
+      adapter: createMemoryProjectLibraryAdapter(),
+    });
+    const coordinator = new ProjectSessionCoordinator({
+      libraryStore,
+      app,
+      decodePng: async (b64) => decodePngBase64ToSoftCanvas(b64),
+      autoSaveEnabled: true,
+      autoSaveDebounceMs: 10,
+    });
+    try {
+      const created = await coordinator.createAndOpenProject({
+        name: 'Potion Autosave',
+        projectData: serializeProject(app),
+      });
+      assert.equal(created.ok, true);
+      const projectId = created.project.id;
+
+      // Place image inside the active auto-saved project, rename, and flush auto-save!
+      const potionAuto = makePotionBottleFixture(doc);
+      assert.equal(engine.beginImagePlacement(potionAuto, 'Potion Auto').ok, true);
+      win.dispatchKeyDown({ key: 'Enter' });
+      const autoLayer = layerStore.getActiveLayer();
+      const autoMat = paletteStore.getActiveMaterial();
+      engine.updateMaterial(autoMat.id, { name: '薬瓶', prompt: 'autosaved potion glass' });
+      const autoPixels = cloneCanvasPixels(autoLayer.drawingCanvas);
+      const autoMask = autoLayer.semanticMask.cloneData();
+      assert.equal(coordinator.isDirty, true, 'Placement + rename must mark project dirty for auto-save');
+
+      const flushRes = await coordinator.flushAutoSave();
+      assert.equal(flushRes.ok, true);
+
+      // Force-reload the auto-saved project from library storage -> verify identical layer, mask, and Object Palette entry!
+      const reopenRes = await coordinator.requestSwitchProject(projectId, { forceReload: true });
+      assert.equal(reopenRes.ok, true);
+      const reloadedLayer = layerStore.getLayer(autoLayer.id);
+      const reloadedMat = paletteStore.getMaterial(autoMat.id);
+      assert.ok(reloadedLayer && reloadedMat);
+      assert.equal(reloadedLayer.autoPreviewEnabled, false);
+      assert.equal(reloadedMat.id, autoMat.id);
+      assert.equal(reloadedMat.maskIndex, autoMat.maskIndex);
+      assert.equal(reloadedMat.name, '薬瓶');
+      assert.equal(reloadedMat.prompt, 'autosaved potion glass');
+      assert.equal(countByteDiffs(cloneCanvasPixels(reloadedLayer.drawingCanvas), autoPixels), 0);
+      assert.equal(countByteDiffs(reloadedLayer.semanticMask.data, autoMask), 0);
+    } finally {
+      coordinator.destroy();
+    }
+
+    // Restore original state & export .assetink.json for cross-instance reload verification
+    engine.newDocument(64, 64);
+    paletteStore.deserialize({
+      version: 1,
+      idSeq: 0,
+      maskIndexSeq: 2,
+      globalPrompt: '',
+      negativePrompt: '',
+      referenceImage: null,
+      activeMaterialId: 'mat_wood',
+      materials: [
+        {
+          id: 'mat_wood',
+          maskIndex: 1,
+          name: 'Wood Handle',
+          prompt: 'warm carved cedar wood handle',
+          color: '#8B5A2B',
+          paletteColors: ['#8B5A2B'],
+          opacity: 1.0,
+        },
+        {
+          id: 'mat_metal',
+          maskIndex: 2,
+          name: 'Metal Ornament',
+          prompt: 'brushed silver metal ornament',
+          color: '#B0B8C1',
+          paletteColors: ['#B0B8C1'],
+          opacity: 1.0,
+        },
+      ],
+    });
+    const potionJson = makePotionBottleFixture(doc);
+    assert.equal(engine.beginImagePlacement(potionJson, 'Potion Export').ok, true);
+    win.dispatchKeyDown({ key: 'Enter' });
+    const exportLayer = layerStore.getActiveLayer();
+    const exportMat = paletteStore.getActiveMaterial();
+    engine.updateMaterial(exportMat.id, { name: '薬瓶', prompt: 'exported potion bottle' });
+    expectedLayerId = exportLayer.id;
+    expectedMatId = exportMat.id;
+    expectedMaskIndex = exportMat.maskIndex;
+    expectedColor = exportMat.color;
+    expectedPixels = cloneCanvasPixels(exportLayer.drawingCanvas);
+    expectedMask = exportLayer.semanticMask.cloneData();
+    savedJson = serializeProjectToJson(app);
+  });
+
+  // (b) Reload .assetink.json into a completely fresh app instance
+  await withTransformStudioApp({ canvasW: 64, canvasH: 64 }, async ({ app }) => {
+    const loadRes = await loadProjectIntoApp(app, savedJson, {
+      decodePng: async (b64) => decodePngBase64ToSoftCanvas(b64),
+    });
+    assert.equal(loadRes.ok, true);
+    const reloadedLayer = app.layerStore.getLayer(expectedLayerId);
+    const reloadedMat = app.paletteStore.getMaterial(expectedMatId);
+    assert.ok(reloadedLayer && reloadedMat);
+    assert.equal(reloadedLayer.autoPreviewEnabled, false);
+    assert.equal(reloadedMat.id, expectedMatId);
+    assert.equal(reloadedMat.maskIndex, expectedMaskIndex);
+    assert.equal(reloadedMat.name, '薬瓶');
+    assert.equal(reloadedMat.prompt, 'exported potion bottle');
+    assert.equal(reloadedMat.color, expectedColor);
+    assert.equal(app.paletteStore.activeMaterialId, expectedMatId);
+    assert.equal(countByteDiffs(cloneCanvasPixels(reloadedLayer.drawingCanvas), expectedPixels), 0);
+    assert.equal(countByteDiffs(reloadedLayer.semanticMask.data, expectedMask), 0);
+
+    const apiPayload = app.layerStore.exportLayerApiInput(reloadedLayer.id);
+    const apiMat = apiPayload.materials.find((m) => m.id === expectedMatId);
+    assert.ok(apiMat);
+    assert.equal(apiMat.name, '薬瓶');
+    assert.equal(apiMat.prompt, 'exported potion bottle');
+  });
+});
+
+test('Issue #227 (4): Zero partial state on cancel, all-transparent, out-of-bounds, load failure, 16-object limit, and 10-layer limit', async () => {
+  await withTransformStudioApp({ canvasW: 64, canvasH: 64 }, async ({ app, doc, win }) => {
+    const { engine, layerStore, paletteStore, lassoTool, history } = app;
+    const baseLayer = layerStore.getActiveLayer();
+    const woodMat = paletteStore.getMaterial('mat_wood');
+    paintRectWithMaterial(baseLayer, 4, 4, 20, 20, '#8B5A2B', woodMat.maskIndex);
+    layerStore.incrementEditRevision(baseLayer.id);
+    lassoTool.setRect({ x: 4, y: 4, width: 20, height: 20 });
+
+    const captureBaseline = () => ({
+      layerIds: layerStore.getLayers().map((l) => l.id),
+      activeLayerId: layerStore.activeLayerId,
+      basePixels: cloneCanvasPixels(baseLayer.drawingCanvas),
+      baseMask: baseLayer.semanticMask.cloneData(),
+      materials: paletteStore.getMaterials().map((m) => ({
+        id: m.id,
+        maskIndex: m.maskIndex,
+        name: m.name,
+        color: m.color,
+      })),
+      activeMaterialId: paletteStore.activeMaterialId,
+      selBounds: { ...lassoTool.getState().maskBounds },
+      undoCount: history.undoCount,
+      redoCount: history.redoCount,
+    });
+
+    const assertMatchesBaseline = (snap, context) => {
+      assert.deepEqual(
+        layerStore.getLayers().map((l) => l.id),
+        snap.layerIds,
+        `${context}: layer list must be unchanged`
+      );
+      assert.equal(layerStore.activeLayerId, snap.activeLayerId, `${context}: active layer unchanged`);
+      assert.equal(countByteDiffs(cloneCanvasPixels(baseLayer.drawingCanvas), snap.basePixels), 0, `${context}: pixels unchanged`);
+      assert.equal(countByteDiffs(baseLayer.semanticMask.data, snap.baseMask), 0, `${context}: semanticMask unchanged`);
+      assert.deepEqual(
+        paletteStore.getMaterials().map((m) => ({
+          id: m.id,
+          maskIndex: m.maskIndex,
+          name: m.name,
+          color: m.color,
+        })),
+        snap.materials,
+        `${context}: palette materials must be unchanged`
+      );
+      assert.equal(paletteStore.activeMaterialId, snap.activeMaterialId, `${context}: active material unchanged`);
+      assert.deepEqual(lassoTool.getState().maskBounds, snap.selBounds, `${context}: selection unchanged`);
+      assert.equal(history.undoCount, snap.undoCount, `${context}: undoCount unchanged`);
+      assert.equal(history.redoCount, snap.redoCount, `${context}: redoCount unchanged`);
+    };
+
+    const baseline = captureBaseline();
+
+    // (a) Before commit & Cancel via Escape
+    assert.equal(engine.beginImagePlacement(makePotionBottleFixture(doc), 'CancelEsc').ok, true);
+    assertMatchesBaseline(baseline, 'before commit');
+    win.dispatchKeyDown({ key: 'Escape' });
+    assert.equal(engine.hasActiveTransform(), false);
+    assertMatchesBaseline(baseline, 'cancel via Escape');
+
+    // (b) Cancel via Cancel button (#btn-transform-cancel)
+    assert.equal(engine.beginImagePlacement(makePotionBottleFixture(doc), 'CancelBtn').ok, true);
+    doc.getElementById('btn-transform-cancel').click();
+    assert.equal(engine.hasActiveTransform(), false);
+    assertMatchesBaseline(baseline, 'cancel via Cancel button');
+
+    // (c) All-transparent image (0 visible pixels) -> empty_image, zero partial state
+    const emptyImg = doc.createElement('canvas');
+    emptyImg.width = 24;
+    emptyImg.height = 24;
+    assert.equal(engine.beginImagePlacement(emptyImg, 'Empty').ok, true);
+    const emptyRes = engine.commitTransform();
+    assert.equal(emptyRes.ok, false);
+    assert.equal(emptyRes.reason, 'empty_image');
+    assert.equal(doc.getElementById('place-image-error').hidden, false);
+    assertMatchesBaseline(baseline, 'all-transparent image');
+
+    // (d) Completely out-of-bounds transform/crop (0 visible pixels inside 64x64 canvas)
+    assert.equal(engine.beginImagePlacement(makePotionBottleFixture(doc), 'OffCanvas').ok, true);
+    engine.updateTransform({ deltaX: 200, deltaY: 200 });
+    const oobRes = engine.commitTransform();
+    assert.equal(oobRes.ok, false);
+    assert.equal(oobRes.reason, 'empty_image');
+    assert.equal(doc.getElementById('place-image-error').hidden, false);
+    assertMatchesBaseline(baseline, 'out-of-bounds crop');
+
+    // (e) Load failure (unsupported MIME type + createImageBitmap failure)
+    const fileInput = doc.getElementById('place-image-file');
+    fileInput.files = [{ type: 'image/gif', name: 'bad.gif' }];
+    fileInput.dispatchEvent({ type: 'change', target: fileInput });
+    assert.equal(doc.getElementById('place-image-error').hidden, false);
+    assertMatchesBaseline(baseline, 'unsupported image MIME type');
+
+    // (f) Object Palette 16-object limit: mid-placement overflow at commit AND beginImagePlacement block
+    while (paletteStore.getMaterials().length < paletteStore.maxMaterials - 1) {
+      engine.addMaterial({ name: `Extra ${paletteStore.getMaterials().length + 1}`, color: '#334155' }, { select: false });
+    }
+    engine.selectMaterial('mat_wood');
+    assert.equal(paletteStore.getMaterials().length, 15);
+    assert.equal(doc.getElementById('btn-place-image').disabled, false);
+
+    // Start placement at 15/16, then fill 16th slot while placement frame is open, then try to commit!
+    assert.equal(engine.beginImagePlacement(makePotionBottleFixture(doc), 'MidLimit').ok, true);
+    assert.equal(
+      engine.addMaterial({ name: 'Slot 16', color: '#475569' }, { select: false }).ok,
+      true
+    );
+    assert.equal(paletteStore.getMaterials().length, 16);
+    const baselineAt16 = captureBaseline();
+    const midLimitRes = engine.commitTransform();
+    assert.equal(midLimitRes.ok, false);
+    assert.equal(midLimitRes.reason, 'max_materials_reached');
+    assert.equal(doc.getElementById('place-image-error').hidden, false);
+    assert.match(doc.getElementById('place-image-error').textContent, /Object palette limit reached/);
+    assertMatchesBaseline(baselineAt16, '16-object limit hit at commit');
+
+    // At 16/16: button disabled with tooltip hint & beginImagePlacement rejects immediately
+    const placeBtn = doc.getElementById('btn-place-image');
+    assert.equal(placeBtn.disabled, true);
+    assert.equal(placeBtn.getAttribute('data-tooltip-disabled-desc'), 'Object palette limit reached');
+    const beginLimitRes = engine.beginImagePlacement(makePotionBottleFixture(doc), 'AtLimit');
+    assert.equal(beginLimitRes.ok, false);
+    assert.equal(beginLimitRes.reason, 'max_materials_reached');
+    assertMatchesBaseline(baselineAt16, '16-object limit hit at begin');
+
+    // Delete 1 material -> button re-enables cleanly!
+    const lastMatId = paletteStore.getMaterials()[paletteStore.getMaterials().length - 1].id;
+    engine.deleteMaterial(lastMatId);
+    assert.equal(paletteStore.getMaterials().length, 15);
+    assert.equal(placeBtn.disabled, false);
+
+    // (g) Layer 10-layer limit (with palette below 16): zero partial layer AND zero partial object!
+    while (layerStore.getLayers().length < layerStore.maxLayers) {
+      engine.addLayer();
+    }
+    engine.setActiveLayer(baseLayer.id);
+    engine.selectMaterial('mat_wood');
+    const baselineAt10Layers = captureBaseline();
+    assert.equal(placeBtn.disabled, true);
+    assert.equal(placeBtn.getAttribute('data-tooltip-disabled-desc'), 'Layer limit reached');
+    const layerLimitRes = engine.beginImagePlacement(makePotionBottleFixture(doc), 'LayerLimit');
+    assert.equal(layerLimitRes.ok, false);
+    assert.equal(layerLimitRes.reason, 'max_layers_reached');
+    assertMatchesBaseline(baselineAt10Layers, '10-layer limit');
   });
 });
