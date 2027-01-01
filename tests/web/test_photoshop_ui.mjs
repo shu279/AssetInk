@@ -1022,11 +1022,16 @@ test('Final Render selects a supported output size without resizing the project 
     ultra.click();
     assert.equal(ultra.getAttribute('aria-pressed'), 'true');
     assert.equal(size.textContent, '1365 × 2048 px');
+    const max = doc.getElementById('render-size-4096');
+    max.click();
+    assert.equal(max.getAttribute('aria-pressed'), 'true');
+    assert.equal(size.textContent, '2731 × 4096 px');
 
     const manager = app.connectionManager;
     manager.capabilities = { resolution: { max_width: 1536, max_height: 1536 } };
     manager.setAutoPreviewPaused(!manager.isAutoPreviewPaused());
     assert.equal(ultra.disabled, true);
+    assert.equal(max.disabled, true);
     doc.getElementById('render-size-1536').click();
     assert.equal(size.textContent, '1024 × 1536 px');
     assert.deepEqual([app.layerStore.width, app.layerStore.height], [683, 1024]);

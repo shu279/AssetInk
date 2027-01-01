@@ -191,7 +191,12 @@ export class SemanticMaskBuffer {
 
   exportMaterialMaskPngBase64(maskIndex, createCanvas) {
     const canvas = this.exportMaterialMaskCanvas(maskIndex, createCanvas);
-    return stripPngPrefix(canvas.toDataURL('image/png'));
+    try {
+      return stripPngPrefix(canvas.toDataURL('image/png'));
+    } finally {
+      // A high-resolution render may encode many material masks per layer.
+      canvas.width = 0;
+    }
   }
 
   /**
