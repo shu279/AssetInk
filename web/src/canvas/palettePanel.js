@@ -390,8 +390,11 @@ export function createPalettePanel(
 
   const colorInfoRow = doc.createElement('div');
   colorInfoRow.className = 'hsv-info-row';
-  const colorChip = doc.createElement('span');
+  const colorChip = doc.createElement('input');
+  colorChip.type = 'color';
+  colorChip.id = 'input-material-color';
   colorChip.className = 'hsv-color-chip';
+  colorChip.setAttribute('aria-label', 'Object color');
   const hsvReadout = doc.createElement('code');
   hsvReadout.id = 'hsv-hex-readout';
   hsvReadout.textContent = '#8B5A2B';
@@ -399,7 +402,12 @@ export function createPalettePanel(
   addSwatchBtn.type = 'button';
   addSwatchBtn.id = 'btn-add-material-color';
   addSwatchBtn.className = 'btn btn-xs';
-  addSwatchBtn.textContent = '+ Save Swatch';
+  addSwatchBtn.textContent = '+ Add Color';
+  setTooltipAttrs(addSwatchBtn, {
+    title: 'Add Color',
+    disabledDesc: 'Pick a new color first',
+    placement: 'top',
+  });
   colorInfoRow.appendChild(colorChip);
   colorInfoRow.appendChild(hsvReadout);
   colorInfoRow.appendChild(addSwatchBtn);
@@ -407,6 +415,8 @@ export function createPalettePanel(
   const matSwatches = doc.createElement('div');
   matSwatches.className = 'material-swatches';
   matSwatches.id = 'material-swatches';
+  matSwatches.setAttribute('role', 'group');
+  matSwatches.setAttribute('aria-label', 'Saved object colors');
 
   pickerBlock.appendChild(svWrap);
   pickerBlock.appendChild(hueRow);
@@ -687,11 +697,14 @@ export function createPalettePanel(
     applyHsvToActiveMaterial();
   });
 
+  colorChip.addEventListener('input', () => {
+    const active = paletteStore.getActiveMaterial();
+    if (active) engine.updateMaterial(active.id, { color: colorChip.value });
+  });
+
   addSwatchBtn.addEventListener('click', () => {
     const active = paletteStore.getActiveMaterial();
-    if (!active) return;
-    const hex = hsvToHex(currentHsv.h, currentHsv.s, currentHsv.v);
-    engine.addMaterialPaletteColor(active.id, hex);
+    if (active) engine.addMaterialPaletteColor(active.id, active.color);
   });
 
   // Material text input wiring (Japanese IME composition-safe + change fallback)
@@ -1036,8 +1049,9 @@ export function createPalettePanel(
     }
 
     hueSlider.value = String(Math.round(currentHsv.h) % 360);
-    colorChip.style.backgroundColor = active.color;
-    hsvReadout.textContent = `${active.color} (H:${Math.round(currentHsv.h)} S:${Math.round(currentHsv.s * 100)} V:${Math.round(currentHsv.v * 100)})`;
+    if (colorChip.value.toUpperCase() !== active.color) colorChip.value = active.color;
+    hsvReadout.textContent = active.color;
+    addSwatchBtn.disabled = active.paletteColors.includes(active.color);
     drawSvCanvas();
 
     const opPct = Math.round(active.opacity * 100);
@@ -1050,6 +1064,7 @@ export function createPalettePanel(
       const btn = doc.createElement('button');
       btn.type = 'button';
       btn.className = 'material-swatch-btn';
+      btn.setAttribute('aria-pressed', String(hex === active.color));
       if (hex === active.color) btn.classList.add('is-selected');
       btn.style.backgroundColor = hex;
       setTooltipAttrs(btn, {
@@ -1124,6 +1139,10 @@ export function createPalettePanel(
 
   return {
     element: wrapper,
+    focusColorPicker() {
+      colorChip.focus();
+      colorInfoRow.scrollIntoView?.({ block: 'center' });
+    },
     destroy() {
       destroyed = true;
       if (feedbackTimer) clearTimeout(feedbackTimer);

@@ -30,6 +30,13 @@ export const VALID_INTERIOR_ALPHA_MODES = Object.freeze([
 ]);
 export const DEFAULT_INTERIOR_ALPHA_MODE = 'preserve';
 
+export const VALID_PREVIEW_MODES = Object.freeze([
+  'poll_5s',
+  'low_latency_sdxl',
+  'stream_diffusion',
+]);
+export const DEFAULT_PREVIEW_MODE = 'poll_5s';
+
 export const FALLBACK_MODE_CONFIG = Object.freeze({
   preview: Object.freeze({
     defaultSteps: 6,
@@ -153,15 +160,46 @@ function normalizeInteriorAlphaMode(mode) {
   return VALID_INTERIOR_ALPHA_MODES.includes(trimmed) ? trimmed : null;
 }
 
+function extractSupportsStreamDiffusion(capabilities) {
+  if (!capabilities || typeof capabilities !== 'object') {
+    return false;
+  }
+  if (capabilities.features && capabilities.features.stream_diffusion === true) {
+    return true;
+  }
+  if (capabilities.stream_preview && capabilities.stream_preview.supported === true) {
+    return true;
+  }
+  if (capabilities.stream_diffusion && capabilities.stream_diffusion.supported === true) {
+    return true;
+  }
+  if (
+    capabilities.modes &&
+    capabilities.modes.stream_preview &&
+    capabilities.modes.stream_preview.supported === true
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function normalizePreviewMode(mode) {
+  if (typeof mode !== 'string') return null;
+  const trimmed = mode.trim();
+  return VALID_PREVIEW_MODES.includes(trimmed) ? trimmed : null;
+}
+
 export class GenerationSettingsStore {
   constructor({
     connectionManager = null,
     capabilities = null,
     strengthOverride = null,
     interiorAlphaMode = DEFAULT_INTERIOR_ALPHA_MODE,
+    previewMode = DEFAULT_PREVIEW_MODE,
   } = {}) {
     this.strengthOverride = null;
     this.interiorAlphaMode = DEFAULT_INTERIOR_ALPHA_MODE;
+    this.previewMode = DEFAULT_PREVIEW_MODE;
     this.version = 0;
     this._capabilities = null;
     this._modeConfigs = {
@@ -183,6 +221,9 @@ export class GenerationSettingsStore {
     }
     if (interiorAlphaMode !== null && interiorAlphaMode !== undefined) {
       this.setInteriorAlphaMode(interiorAlphaMode, { silent: true });
+    }
+    if (previewMode !== null && previewMode !== undefined) {
+      this.setPreviewMode(previewMode, { silent: true });
     }
   }
 
@@ -220,9 +261,12 @@ export class GenerationSettingsStore {
     const nextHasCaps = Boolean(nextCaps);
     const prevSupportsInteriorAlpha = extractSupportsInteriorAlpha(this._capabilities);
     const nextSupportsInteriorAlpha = extractSupportsInteriorAlpha(nextCaps);
+    const prevSupportsStreamDiffusion = extractSupportsStreamDiffusion(this._capabilities);
+    const nextSupportsStreamDiffusion = extractSupportsStreamDiffusion(nextCaps);
     const configsChanged =
       prevHasCaps !== nextHasCaps ||
       prevSupportsInteriorAlpha !== nextSupportsInteriorAlpha ||
+      prevSupportsStreamDiffusion !== nextSupportsStreamDiffusion ||
       !modeConfigEqual(this._modeConfigs.preview, nextPreview) ||
       !modeConfigEqual(this._modeConfigs.finish, nextFinish);
 
@@ -253,8 +297,10 @@ export class GenerationSettingsStore {
         capabilitiesChanged: configsChanged,
         strengthChanged,
         interiorAlphaChanged: false,
+        previewModeChanged: false,
         strengthOverride: this.strengthOverride,
         interiorAlphaMode: this.interiorAlphaMode,
+        previewMode: this.previewMode,
       });
     }
     return true;
@@ -314,8 +360,10 @@ export class GenerationSettingsStore {
         capabilitiesChanged: false,
         strengthChanged: true,
         interiorAlphaChanged: false,
+        previewModeChanged: false,
         strengthOverride: this.strengthOverride,
         interiorAlphaMode: this.interiorAlphaMode,
+        previewMode: this.previewMode,
       });
     }
     return this.strengthOverride;
@@ -337,8 +385,10 @@ export class GenerationSettingsStore {
         capabilitiesChanged: false,
         strengthChanged: true,
         interiorAlphaChanged: false,
+        previewModeChanged: false,
         strengthOverride: null,
         interiorAlphaMode: this.interiorAlphaMode,
+        previewMode: this.previewMode,
       });
     }
     return null;
@@ -376,8 +426,10 @@ export class GenerationSettingsStore {
         capabilitiesChanged: false,
         strengthChanged: false,
         interiorAlphaChanged: true,
+        previewModeChanged: false,
         strengthOverride: this.strengthOverride,
         interiorAlphaMode: this.interiorAlphaMode,
+        previewMode: this.previewMode,
       });
     }
     return this.interiorAlphaMode;
@@ -399,11 +451,79 @@ export class GenerationSettingsStore {
         capabilitiesChanged: false,
         strengthChanged: false,
         interiorAlphaChanged: true,
+        previewModeChanged: false,
         strengthOverride: this.strengthOverride,
         interiorAlphaMode: this.interiorAlphaMode,
+        previewMode: this.previewMode,
       });
     }
     return this.interiorAlphaMode;
+  }
+
+  getPreviewMode() {
+    return this.previewMode;
+  }
+
+  supportsStreamDiffusion() {
+    return extractSupportsStreamDiffusion(this._capabilities);
+  }
+
+  /**
+   * Set the preview pipeline mode (`poll_5s` | `low_latency_sdxl` | `stream_diffusion`).
+   * Passing null/undefined/'' resets back to `'poll_5s'`. Invalid values are ignored.
+   */
+  setPreviewMode(mode, { silent = false } = {}) {
+    if (this._destroyed) return this.previewMode;
+    if (mode === null || mode === undefined || mode === '') {
+      return this.resetPreviewMode({ silent });
+    }
+    const normalized = normalizePreviewMode(mode);
+    if (!normalized) {
+      return this.previewMode;
+    }
+    if (this.previewMode === normalized) {
+      return this.previewMode;
+    }
+    this.previewMode = normalized;
+    this.version += 1;
+    if (!silent) {
+      this._emit({
+        type: 'preview_mode:change',
+        capabilitiesChanged: false,
+        strengthChanged: false,
+        interiorAlphaChanged: false,
+        previewModeChanged: true,
+        strengthOverride: this.strengthOverride,
+        interiorAlphaMode: this.interiorAlphaMode,
+        previewMode: this.previewMode,
+      });
+    }
+    return this.previewMode;
+  }
+
+  /**
+   * Reset preview pipeline mode back to `'poll_5s'` (Condition A 5-second baseline).
+   */
+  resetPreviewMode({ silent = false } = {}) {
+    if (this._destroyed) return this.previewMode;
+    if (this.previewMode === DEFAULT_PREVIEW_MODE) {
+      return this.previewMode;
+    }
+    this.previewMode = DEFAULT_PREVIEW_MODE;
+    this.version += 1;
+    if (!silent) {
+      this._emit({
+        type: 'preview_mode:reset',
+        capabilitiesChanged: false,
+        strengthChanged: false,
+        interiorAlphaChanged: false,
+        previewModeChanged: true,
+        strengthOverride: this.strengthOverride,
+        interiorAlphaMode: this.interiorAlphaMode,
+        previewMode: this.previewMode,
+      });
+    }
+    return this.previewMode;
   }
 
   /**
@@ -552,8 +672,10 @@ export class GenerationSettingsStore {
         capabilitiesChanged: false,
         strengthChanged,
         interiorAlphaChanged,
+        previewModeChanged: false,
         strengthOverride: this.strengthOverride,
         interiorAlphaMode: this.interiorAlphaMode,
+        previewMode: this.previewMode,
       });
     }
     return this.strengthOverride;
@@ -570,6 +692,8 @@ export class GenerationSettingsStore {
       isDefault: this.strengthOverride === null,
       interiorAlphaMode: this.interiorAlphaMode,
       supportsInteriorAlpha: this.supportsInteriorAlpha(),
+      previewMode: this.previewMode,
+      supportsStreamDiffusion: this.supportsStreamDiffusion(),
       hasCapabilities: Boolean(this._capabilities),
       sliderLimits: this.getSliderLimits(),
       preview: {

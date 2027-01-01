@@ -54,7 +54,10 @@ import re
 import threading
 import time
 import unicodedata
-from typing import Any, Collection, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Collection, Mapping, Sequence
+
+if TYPE_CHECKING:
+    from server.inference.material_reference import MaterialReferenceSpec
 
 try:
     import numpy as _NP  # type: ignore[import-not-found]
@@ -73,8 +76,10 @@ from server.inference.base import (
 from server.inference.prompt_i18n import (
     TranslatedPrompt,
     contains_japanese,
+    merge_negative_prompts,
     normalize_english_prompt,
     translate_material_prompt,
+    translate_prompt_to_english,
 )
 from server.inference.regional import feather_mask_weights
 from server.inference.silhouette import (
@@ -349,7 +354,7 @@ class ObjectSynthesisItem:
     enriched_shape_terms: tuple[str, ...]
     positive_prompt: str
     negative_prompt: str
-    reference_image: ReferenceImageSpec | None
+    reference_image: ReferenceImageSpec | MaterialReferenceSpec | None
     reference_dominant_rgb: tuple[int, int, int] | None
     reference_color_distance: float
     has_reference_color_conflict: bool
@@ -1611,6 +1616,7 @@ def _enrich_object_shape_japanese(
             translated=True,
             matched_terms=merged_matched,
             unmatched_japanese=remaining_unmatched,
+            negative_hints=base_translated.negative_hints,
         ),
         tuple(matched_jp),
     )
@@ -1631,7 +1637,8 @@ def resolve_object_prompt(
 
     Follows Issue #86 priority:
     - Uses `mat.prompt` when non-empty, falling back to `mat.name` when blank.
-    - Passes through `server.inference.prompt_i18n.translate_material_prompt` + shape enrichment.
+    - Passes through `server.inference.prompt_i18n.translate_material_prompt` + shape enrichment,
+      preserving Japanese negation `negative_hints` and merging them into the negative prompt.
     - Reinforces user's painted base color when `base_color_priority == "painted_over_reference"`.
     - Adds studio isolation positive/negative cues so single-object crops stay clean on backdrop.
     """
@@ -1666,10 +1673,19 @@ def resolve_object_prompt(
     if pol.allow_lighting_color_variation:
         pos_parts.append("natural dimensional highlights and soft shadows")
 
+    raw_neg = (negative_prompt or "").strip()
+    base_neg = (
+        translate_prompt_to_english(raw_neg).english
+        if raw_neg and contains_japanese(raw_neg)
+        else raw_neg
+    )
+    if enriched_tr.negative_hints:
+        base_neg = merge_negative_prompts(base_neg, enriched_tr.negative_hints)
+
     pos_raw = normalize_english_prompt(", ".join(pos_parts))
     pos, neg = build_silhouette_refinement_prompts(
         pos_raw,
-        negative_prompt,
+        base_neg,
         backdrop_rgb=backdrop_rgb,
         has_region_mask=False,
     )
@@ -1680,7 +1696,7 @@ def resolve_object_prompt(
         if "complex background" not in neg_lower:
             extra_neg.append("complex background")
     if extra_neg:
-        neg = f"{neg}, {', '.join(extra_neg)}" if neg else ", ".join(extra_neg)
+        neg = merge_negative_prompts(neg, extra_neg)
 
     return prompt_source, raw_effective, enriched_tr, shape_terms, pos, neg
 
@@ -1690,7 +1706,7 @@ def resolve_object_prompt(
 # ---------------------------------------------------------------------------
 
 
-def _hash_reference_spec(ref: ReferenceImageSpec | None) -> str:
+def _hash_reference_spec(ref: ReferenceImageSpec | MaterialReferenceSpec | None) -> str:
     if ref is None:
         return "none"
     h = hashlib.sha256()
@@ -1705,8 +1721,8 @@ def compute_object_layout_fingerprints(
     *,
     global_prompt: str = "",
     negative_prompt: str = "",
-    per_material_references: Mapping[str, ReferenceImageSpec] | None = None,
-    global_reference: ReferenceImageSpec | None = None,
+    per_material_references: Mapping[str, ReferenceImageSpec | MaterialReferenceSpec | None] | None = None,
+    global_reference: ReferenceImageSpec | MaterialReferenceSpec | None = None,
     region_mask_weights: bytes | None = None,
     padding_ratio: float = DEFAULT_PADDING_RATIO,
 ) -> dict[str, str]:
@@ -1798,8 +1814,8 @@ def build_object_synthesis_plan(
     global_prompt: str = "",
     negative_prompt: str = "",
     region_mask_weights: bytes | None = None,
-    per_material_references: Mapping[str, ReferenceImageSpec] | None = None,
-    global_reference: ReferenceImageSpec | None = None,
+    per_material_references: Mapping[str, ReferenceImageSpec | MaterialReferenceSpec | None] | None = None,
+    global_reference: ReferenceImageSpec | MaterialReferenceSpec | None = None,
     mode: str = "finish",
     guidance_config: CoarseColorGuidanceConfig | None = None,
     conflict_policy: ConflictResolutionPolicy | None = None,
@@ -1842,12 +1858,10 @@ def build_object_synthesis_plan(
 
     for layout in layouts:
         mat = mat_by_id[layout.material_id]
-        # Strictly scope per-material reference to this material.id (never leak across siblings)
-        ref_spec = (
-            per_material_references.get(mat.id)
-            if per_material_references is not None and mat.id in per_material_references
-            else global_reference
-        )
+        # Strictly scope per-material reference to this material.id (never leak across siblings);
+        # cleared/None per-material entries fall back cleanly to global_reference.
+        mat_ref = per_material_references.get(mat.id) if per_material_references is not None else None
+        ref_spec = mat_ref if mat_ref is not None else global_reference
         ref_dom_rgb = _average_opaque_rgb(ref_spec.image) if ref_spec is not None else None
         ref_dist = (
             _rgb_euclidean_distance(layout.dominant_rgb, ref_dom_rgb)
@@ -1920,21 +1934,31 @@ def build_object_synthesis_plan(
 def build_object_synthesis_plan_from_request(
     req: GenerateRequest,
     *,
-    per_material_references: Mapping[str, ReferenceImageSpec] | None = None,
+    per_material_references: Mapping[str, ReferenceImageSpec | MaterialReferenceSpec | None] | None = None,
     guidance_config: CoarseColorGuidanceConfig | None = None,
     conflict_policy: ConflictResolutionPolicy | None = None,
     dirty_material_ids: Collection[str] | None = None,
     previous_fingerprints: Mapping[str, str] | None = None,
     padding_ratio: float = DEFAULT_PADDING_RATIO,
 ) -> ObjectSynthesisPlan:
-    """Convenience adapter building an `ObjectSynthesisPlan` directly from `GenerateRequest`."""
+    """Convenience adapter building an `ObjectSynthesisPlan` directly from `GenerateRequest`.
+
+    When `per_material_references` is omitted (`None`), automatically extracts non-`None`
+    per-material references from `req.materials[].reference` while leaving unset/cleared
+    materials to fall back cleanly to `req.reference_image`.
+    """
+    resolved_per_mat_refs = (
+        per_material_references
+        if per_material_references is not None
+        else {m.id: m.reference for m in req.materials if m.reference is not None}
+    )
     return build_object_synthesis_plan(
         req.image,
         req.materials,
         global_prompt=req.global_prompt,
         negative_prompt=req.negative_prompt,
         region_mask_weights=req.region_mask_weights,
-        per_material_references=per_material_references,
+        per_material_references=resolved_per_mat_refs,
         global_reference=req.reference_image,
         mode=req.mode,
         guidance_config=guidance_config,
@@ -3268,8 +3292,8 @@ def run_layout_guided_synthesis(
     global_prompt: str = "",
     negative_prompt: str = "",
     region_mask_weights: bytes | None = None,
-    per_material_references: Mapping[str, ReferenceImageSpec] | None = None,
-    global_reference: ReferenceImageSpec | None = None,
+    per_material_references: Mapping[str, ReferenceImageSpec | MaterialReferenceSpec | None] | None = None,
+    global_reference: ReferenceImageSpec | MaterialReferenceSpec | None = None,
     mode: str = "finish",
     seed: int = 42,
     steps: int | None = None,

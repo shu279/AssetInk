@@ -626,9 +626,6 @@ function validatePaletteObject(rawPalette) {
         normPaletteColors.push(nh);
       }
     }
-    if (!normPaletteColors.includes(normColor)) {
-      normPaletteColors.unshift(normColor);
-    }
 
     if (typeof m.opacity !== 'number' || !Number.isFinite(m.opacity) || m.opacity < 0.01 || m.opacity > 1.0) {
       throw new ProjectValidationError(

@@ -19,20 +19,9 @@ import {
 } from './editor/index.js';
 import { initStorage, serializeProject, triggerJsonDownload } from './storage/index.js';
 import { ProjectLibraryStore } from './storage/projectLibraryStore.js';
-import { createTooltipController, setTooltipAttrs } from './ui/tooltip.js';
+import { createTooltipController } from './ui/tooltip.js';
 import { createWorkspaceChrome, STUDIO_TABS } from './ui/workspaceChrome.js';
 import { mountProjectMenuView, describeSaveStatus } from './ui/projectMenuView.js';
-
-const QUICK_SWATCHES = [
-  '#2B6CB0', // cobalt
-  '#8B5A2B', // wood handle
-  '#B0B8C1', // metal ornament
-  '#65BBE9', // sky blue
-  '#0F5474', // deep ocean
-  '#FFFEF2', // cream highlight
-  '#DC2626', // vermilion
-  '#1F2937', // charcoal
-];
 
 const TOOL_LABELS = Object.freeze({
   [TOOLS.BRUSH]: 'Brush',
@@ -129,10 +118,6 @@ export function createAssetInkApp(root = document, options = {}) {
 
   const toolButtons = Array.from(root.querySelectorAll('.tool-btn[data-tool]'));
 
-  const inputColor = root.getElementById('input-color');
-  const colorHexLabel = root.getElementById('color-hex-label');
-  const swatchesEl = root.getElementById('color-swatches');
-
   const inputSize = root.getElementById('input-size');
   const inputSizeNum = root.getElementById('input-size-num');
   const sizePreviewDot = root.getElementById('size-preview-dot');
@@ -160,29 +145,6 @@ export function createAssetInkApp(root = document, options = {}) {
   const btnDiagCopyJson = root.getElementById('btn-diag-copy-json');
   const btnDiagReset = root.getElementById('btn-diag-reset');
   const btnDiagClose = root.getElementById('btn-diag-close');
-
-  // Build quick color swatches
-  const swatchButtons = [];
-  for (const hex of QUICK_SWATCHES) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'swatch-btn';
-    btn.style.backgroundColor = hex;
-    btn.dataset.color = hex.toUpperCase();
-    setTooltipAttrs(btn, {
-      title: `Quick Color ${hex.toUpperCase()}`,
-      desc: 'Click to set the active brush color',
-      placement: 'top',
-    });
-    btn.addEventListener('click', () => {
-      engine.setBrushColor(hex);
-      if (engine.tool !== TOOLS.BRUSH && engine.tool !== TOOLS.FILL) {
-        engine.setTool(TOOLS.BRUSH);
-      }
-    });
-    swatchesEl.appendChild(btn);
-    swatchButtons.push(btn);
-  }
 
   function updateUI(state) {
     docBadge.textContent = `${state.canvasWidth} × ${state.canvasHeight} px`;
@@ -221,15 +183,6 @@ export function createAssetInkApp(root = document, options = {}) {
     );
     displayCanvas.classList.toggle('cursor-default', isMoveMode && !moveHit);
 
-    const upperColor = state.brushColor.toUpperCase();
-    if (inputColor.value.toUpperCase() !== upperColor) {
-      inputColor.value = upperColor;
-    }
-    colorHexLabel.textContent = upperColor;
-    for (const sb of swatchButtons) {
-      sb.classList.toggle('is-selected', sb.dataset.color === upperColor);
-    }
-
     const roundedSize = Math.round(state.brushSize);
     inputSize.value = String(roundedSize);
     inputSizeNum.value = String(roundedSize);
@@ -254,7 +207,7 @@ export function createAssetInkApp(root = document, options = {}) {
       inputFillContiguous.checked = Boolean(state.fillContiguous);
     }
 
-    // Sync Photoshop top options bar, left rail swatch, & studio dock layer count
+    // Sync the toolbar and studio dock layer count
     if (topbarColorSwatch) {
       topbarColorSwatch.classList.toggle('is-lasso', activeSelectionMode === 'lasso');
       topbarColorSwatch.classList.toggle('is-rect', activeSelectionMode === 'rect');
@@ -385,8 +338,6 @@ export function createAssetInkApp(root = document, options = {}) {
   btnZoomIn.addEventListener('click', () => engine.zoomIn());
   btnZoomFit.addEventListener('click', () => engine.fitToViewport());
 
-  inputColor.addEventListener('input', () => engine.setBrushColor(inputColor.value));
-
   inputSize.addEventListener('input', () => engine.setBrushSize(Number(inputSize.value)));
   inputSizeNum.addEventListener('change', () => engine.setBrushSize(Number(inputSizeNum.value)));
 
@@ -506,9 +457,7 @@ export function createAssetInkApp(root = document, options = {}) {
       toggleIfSame: false,
       reason: 'swatch-click',
     });
-    if (inputColor && typeof inputColor.focus === 'function') {
-      inputColor.focus();
-    }
+    palettePanel.focusColorPicker();
   };
   if (topbarColorBtn) {
     topbarColorBtn.addEventListener('click', openBrushColorPanel);

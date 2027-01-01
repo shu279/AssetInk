@@ -598,6 +598,8 @@ test('Zero stale references to removed panel-toggle controls, status bar, or obs
     'btn-toggle-sidebar',
     '#btn-restore-ui',
     'btn-restore-ui',
+    '#btn-lasso-clear',
+    'btn-lasso-clear',
     'Hide All Panels',
     'Toggle Studio Panels',
     'Canvas Focus Mode',
@@ -643,6 +645,7 @@ test('Zero stale references to removed panel-toggle controls, status bar, or obs
     'Save Project',
     'Load Project',
     'New Canvas',
+    '+ Save Swatch',
     'Click to open AI Generate',
   ];
   const htmlHits = [];
@@ -692,7 +695,14 @@ test('web/help.html documents current main tools, Studio tabs, Generation Streng
     'Global Prompt',
     'Server',
     'Save &amp; Export',
-    // Generation & Material features
+    // Object colors (#133)
+    'Object colors',
+    '+ Add Color',
+    // Generation & Material features (#74, #77, #79, #108)
+    'Preview Mode',
+    '5s Interval (A)',
+    'Low-Latency SDXL (B)',
+    'StreamDiffusion Live (C)',
     'Generation Strength',
     'Interior Translucency',
     'Preserve (Opaque / Input Alpha)',
