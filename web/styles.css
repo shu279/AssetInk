@@ -962,15 +962,6 @@ body {
   color: var(--text);
 }
 
-.control-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-  min-width: 0;
-}
-
 .control-block {
   display: flex;
   flex-direction: column;
@@ -990,53 +981,6 @@ body {
   flex-wrap: wrap;
   gap: 8px;
   min-width: 0;
-}
-
-.color-picker-wrap {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.color-picker-wrap input[type="color"] {
-  width: 34px;
-  height: 26px;
-  padding: 0;
-  border: 1px solid var(--border-strong);
-  border-radius: 6px;
-  background: var(--bg-surface);
-  cursor: pointer;
-}
-
-.color-picker-wrap code {
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  color: var(--text-muted);
-}
-
-.swatch-grid {
-  display: grid;
-  grid-template-columns: repeat(8, 1fr);
-  gap: 5px;
-}
-
-.swatch-btn {
-  width: 100%;
-  aspect-ratio: 1;
-  border-radius: 5px;
-  border: 1px solid rgba(15, 23, 42, 0.18);
-  cursor: pointer;
-  padding: 0;
-  transition: transform 0.1s ease;
-}
-
-.swatch-btn:hover {
-  transform: scale(1.08);
-}
-
-.swatch-btn.is-selected {
-  outline: 2px solid var(--text);
-  outline-offset: 1px;
 }
 
 .size-inline {
@@ -1924,29 +1868,32 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
 }
 
 .hsv-color-chip {
-  width: 20px;
-  height: 20px;
-  border-radius: 4px;
-  border: 1px solid rgba(15, 23, 42, 0.22);
-  flex-shrink: 0;
+  width: 28px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+  background: var(--bg-surface);
+  cursor: pointer;
 }
 
 .hsv-info-row code {
-  flex: 1 1 auto;
+  flex: 1;
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 11.5px;
   color: var(--text-muted);
 }
 
 .material-swatches {
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
+  gap: 7px;
+  padding: 3px;
 }
 
 .material-swatch-btn {
-  width: 22px;
-  height: 22px;
+  width: 26px;
+  height: 26px;
   border-radius: 5px;
   border: 1px solid rgba(15, 23, 42, 0.2);
   cursor: pointer;
