@@ -612,6 +612,7 @@ body {
 #inspector-sidebar[data-studio-tab="essentials"] #layers-panel-slot,
 #inspector-sidebar[data-studio-tab="essentials"] #generation-panel-slot,
 #inspector-sidebar[data-studio-tab="essentials"] #reference-panel-slot,
+#inspector-sidebar[data-studio-tab="essentials"] #render-panel-slot,
 #inspector-sidebar[data-studio-tab="essentials"] #storage-panel-slot {
   display: none;
 }
@@ -620,6 +621,7 @@ body {
 #inspector-sidebar[data-studio-tab="layers"] #palette-panel-slot,
 #inspector-sidebar[data-studio-tab="layers"] #generation-panel-slot,
 #inspector-sidebar[data-studio-tab="layers"] #reference-panel-slot,
+#inspector-sidebar[data-studio-tab="layers"] #render-panel-slot,
 #inspector-sidebar[data-studio-tab="layers"] #storage-panel-slot {
   display: none;
 }
@@ -628,6 +630,7 @@ body {
 #inspector-sidebar[data-studio-tab="ai"] #layers-panel-slot,
 #inspector-sidebar[data-studio-tab="ai"] #palette-panel-slot,
 #inspector-sidebar[data-studio-tab="ai"] #reference-panel-slot,
+#inspector-sidebar[data-studio-tab="ai"] #render-panel-slot,
 #inspector-sidebar[data-studio-tab="ai"] #storage-panel-slot {
   display: none;
 }
@@ -636,7 +639,17 @@ body {
 #inspector-sidebar[data-studio-tab="reference"] #layers-panel-slot,
 #inspector-sidebar[data-studio-tab="reference"] #palette-panel-slot,
 #inspector-sidebar[data-studio-tab="reference"] #generation-panel-slot,
+#inspector-sidebar[data-studio-tab="reference"] #render-panel-slot,
 #inspector-sidebar[data-studio-tab="reference"] #storage-panel-slot {
+  display: none;
+}
+
+#inspector-sidebar[data-studio-tab="render"] #brush-panel,
+#inspector-sidebar[data-studio-tab="render"] #layers-panel-slot,
+#inspector-sidebar[data-studio-tab="render"] #palette-panel-slot,
+#inspector-sidebar[data-studio-tab="render"] #generation-panel-slot,
+#inspector-sidebar[data-studio-tab="render"] #reference-panel-slot,
+#inspector-sidebar[data-studio-tab="render"] #storage-panel-slot {
   display: none;
 }
 
@@ -644,7 +657,8 @@ body {
 #inspector-sidebar[data-studio-tab="storage"] #layers-panel-slot,
 #inspector-sidebar[data-studio-tab="storage"] #palette-panel-slot,
 #inspector-sidebar[data-studio-tab="storage"] #generation-panel-slot,
-#inspector-sidebar[data-studio-tab="storage"] #reference-panel-slot {
+#inspector-sidebar[data-studio-tab="storage"] #reference-panel-slot,
+#inspector-sidebar[data-studio-tab="storage"] #render-panel-slot {
   display: none;
 }
 
@@ -1195,16 +1209,80 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   color: var(--text-muted);
 }
 
-.preset-row {
+#menu-new-project-dialog {
+  width: min(500px, 94vw);
+}
+
+#new-project-error:empty {
+  display: none;
+}
+
+.project-ratio-header {
   display: flex;
+  align-items: center;
+  justify-content: space-between;
   flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+
+.project-ratio-orientation {
+  display: flex;
+  padding: 2px;
+  background: var(--bg-surface-2);
+  border-radius: 8px;
+}
+
+.project-ratio-orientation .btn {
+  min-height: 28px;
+  padding: 3px 10px;
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-muted);
+}
+
+.project-ratio-orientation .btn[aria-pressed="true"] {
+  background: var(--bg-surface);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.12);
+  color: var(--text);
+}
+
+.project-ratio-options {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 6px;
 }
 
-.modal-fields {
+.project-ratio-card {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px;
+  grid-template-rows: 24px auto;
+  justify-items: center;
+  padding: 10px 2px 7px;
+  font-size: 12px;
+}
+
+.project-ratio-shape {
+  border: 1.5px solid currentColor;
+  border-radius: 3px;
+  color: var(--text-muted);
+}
+
+.project-ratio-options .btn[aria-pressed="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-hover);
+}
+
+.project-ratio-card[aria-pressed="true"] .project-ratio-shape {
+  background: var(--accent-soft);
+  color: inherit;
+}
+
+@media (max-width: 440px) {
+  .project-ratio-options {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
 }
 
 .field {

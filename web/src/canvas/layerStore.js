@@ -653,7 +653,7 @@ export class LayerStore {
   exportLayerMaterials(
     layerId = this.activeLayerId,
     paletteStore = this.paletteStore,
-    { includeEmpty = false } = {}
+    { includeEmpty = false, semanticMask = null } = {}
   ) {
     const layer = this.getLayer(layerId);
     if (!layer) {
@@ -662,7 +662,8 @@ export class LayerStore {
     if (!paletteStore) {
       return [];
     }
-    const present = layer.semanticMask.getPresentMaskIndices();
+    const mask = semanticMask || layer.semanticMask;
+    const present = mask.getPresentMaskIndices();
     const out = [];
     for (const mat of paletteStore.getMaterials()) {
       if (!includeEmpty && !present.has(mat.maskIndex)) {
@@ -675,10 +676,7 @@ export class LayerStore {
         color: mat.color,
         palette_colors: mat.paletteColors.slice(),
         opacity: mat.opacity,
-        mask_png_base64: layer.semanticMask.exportMaterialMaskPngBase64(
-          mat.maskIndex,
-          this._createCanvas
-        ),
+        mask_png_base64: mask.exportMaterialMaskPngBase64(mat.maskIndex, this._createCanvas),
       });
     }
     return out;
@@ -688,6 +686,7 @@ export class LayerStore {
    * Produce the core layer payload fields matching the #4 POST /generate contract.
    * Always uses committed + drawing composite (excludes previews), includes global &
    * material prompts/masks, and keeps optional lasso `region_mask_png_base64` separate.
+   * Final renders may supply a resampled compositeCanvas and matching semanticMask.
    */
   exportLayerApiInput(layerId = this.activeLayerId, options = {}) {
     const layer = this.getLayer(layerId);
@@ -695,23 +694,29 @@ export class LayerStore {
       throw new Error(`Unknown layerId: ${layerId}`);
     }
     const ps = options.paletteStore || this.paletteStore;
+    const composite = options.compositeCanvas || this.getLayerCompositeCanvas(layer.id);
+    const semanticMask = options.semanticMask || layer.semanticMask;
+    if (semanticMask.width !== composite.width || semanticMask.height !== composite.height) {
+      throw new RangeError('Material mask dimensions must match the image.');
+    }
     return {
       layer_id: layer.id,
       edit_revision: layer.editRevision,
       document_epoch: this.documentEpoch,
-      width: this.width,
-      height: this.height,
+      width: composite.width,
+      height: composite.height,
       auto_preview_enabled: layer.autoPreviewEnabled,
-      image_png_base64: this.exportLayerPngBase64(layer.id),
+      image_png_base64: stripPngDataUrlPrefix(composite.toDataURL('image/png')),
       global_prompt: ps ? ps.globalPrompt : '',
       negative_prompt: ps ? ps.negativePrompt : '',
       materials: ps
         ? this.exportLayerMaterials(layer.id, ps, {
             includeEmpty: Boolean(options.includeEmptyMaterials),
+            semanticMask,
           })
         : [],
       region_mask_png_base64: options.regionMaskCanvas
-        ? exportRegionMaskPngBase64(options.regionMaskCanvas, this.width, this.height)
+        ? exportRegionMaskPngBase64(options.regionMaskCanvas, composite.width, composite.height)
         : null,
       reference_image: ps && ps.referenceImage ? { ...ps.referenceImage } : null,
     };

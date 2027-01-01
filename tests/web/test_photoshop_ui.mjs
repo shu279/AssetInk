@@ -599,6 +599,7 @@ test('Topbar, tool-rail, studio-dock, and extension buttons with hints carry SVG
       'dock-tab-layers',
       'dock-tab-ai',
       'dock-tab-reference',
+      'dock-tab-render',
       'dock-tab-storage',
     ];
 
@@ -1010,6 +1011,30 @@ test('Undo and Redo show arrows without counts or tooltips and stay in sync with
   });
 });
 
+test('Final Render selects a supported output size without resizing the project or starting a job', async () => {
+  await withMockStudioApp({}, async ({ app, doc }) => {
+    app.engine.newDocument(683, 1024);
+    const size = doc.getElementById('render-dimensions');
+    const ultra = doc.getElementById('render-size-2048');
+    const run = doc.getElementById('btn-final-render');
+    assert.equal(size.textContent, '683 × 1024 px');
+    assert.equal(run.disabled, true);
+    ultra.click();
+    assert.equal(ultra.getAttribute('aria-pressed'), 'true');
+    assert.equal(size.textContent, '1365 × 2048 px');
+
+    const manager = app.connectionManager;
+    manager.capabilities = { resolution: { max_width: 1536, max_height: 1536 } };
+    manager.setAutoPreviewPaused(!manager.isAutoPreviewPaused());
+    assert.equal(ultra.disabled, true);
+    doc.getElementById('render-size-1536').click();
+    assert.equal(size.textContent, '1024 × 1536 px');
+    assert.deepEqual([app.layerStore.width, app.layerStore.height], [683, 1024]);
+    assert.equal(app.history.undoCount, 0);
+    assert.equal(manager.getActiveJobs().length, 0);
+  });
+});
+
 test('Rasterize ignores intermediate frames and previews from an earlier prompt', async () => {
   await withMockStudioApp({}, async ({ app, doc }) => {
     const button = doc.getElementById('btn-rasterize');
@@ -1194,18 +1219,19 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
     const dockLayers = doc.getElementById('dock-tab-layers');
     const dockAi = doc.getElementById('dock-tab-ai');
     const dockRef = doc.getElementById('dock-tab-reference');
+    const dockRender = doc.getElementById('dock-tab-render');
     const dockStorage = doc.getElementById('dock-tab-storage');
     const dockAll = doc.getElementById('dock-tab-all');
     const dockLayersBadge = doc.getElementById('dock-layers-badge');
     const topbarStatus = doc.getElementById('editor-topbar-status');
 
-    // All Panels dock tab is removed; the 5 focused studio tabs exist in exact order
+    // All Panels dock tab is removed; the focused studio tabs exist in exact order
     assert.equal(dockAll, null, '#dock-tab-all must be removed from the studio dock');
     const dockBtns = doc.querySelectorAll('.studio-dock-btn[data-studio-tab]');
-    assert.equal(dockBtns.length, 5);
+    assert.equal(dockBtns.length, 6);
     assert.deepEqual(
       dockBtns.map((b) => b.getAttribute('data-studio-tab')),
-      ['essentials', 'layers', 'ai', 'reference', 'storage']
+      ['essentials', 'layers', 'ai', 'reference', 'render', 'storage']
     );
     assert.ok(dockRef, '#dock-tab-reference image icon tab must exist');
 
@@ -1231,7 +1257,12 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
     dockRef.click();
     assert.equal(app.isSidebarOpen(), true);
     assert.equal(app.getStudioTab(), 'reference');
+    dockRender.click();
+    assert.equal(app.getStudioTab(), 'render');
+    assert.equal(headerTitle.textContent, 'Final Render');
+    assert.equal(dockRender.getAttribute('aria-pressed'), 'true');
     dockStorage.click();
+    assert.equal(dockRender.getAttribute('aria-pressed'), 'false');
     assert.equal(app.isSidebarOpen(), true);
     assert.equal(app.getStudioTab(), 'storage');
     assert.equal(headerTitle.textContent, 'Save & Export');
@@ -1249,7 +1280,7 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
     assert.equal(headerTitle.textContent, 'Server');
 
     // All extension mount slots remain mounted in DOM
-    for (const slotId of ['layers-panel-slot', 'palette-panel-slot', 'generation-panel-slot', 'reference-panel-slot', 'storage-panel-slot']) {
+    for (const slotId of ['layers-panel-slot', 'palette-panel-slot', 'generation-panel-slot', 'reference-panel-slot', 'render-panel-slot', 'storage-panel-slot']) {
       const slot = doc.getElementById(slotId);
       assert.ok(slot && slot.children.length > 0, `#${slotId} remains mounted across tab switches`);
     }
@@ -1278,8 +1309,8 @@ test('CSS defines studio tab filtering, omits removed panel-hide rules, and main
   assert.doesNotMatch(css, /\.restore-ui-pill/);
   assert.doesNotMatch(css, /\.status-tab-hint/);
 
-  // Studio tab filtering rules exist for all 5 specialized tabs, and Layers is excluded from essentials
-  for (const tab of ['essentials', 'layers', 'ai', 'reference', 'storage']) {
+  // Studio tab filtering rules exist for all specialized tabs, and Layers is excluded from essentials
+  for (const tab of ['essentials', 'layers', 'ai', 'reference', 'render', 'storage']) {
     assert.match(css, new RegExp(`#inspector-sidebar\\[data-studio-tab="${tab}"\\]`));
   }
   assert.match(css, /#inspector-sidebar\[data-studio-tab="essentials"\]\s+#layers-panel-slot/);

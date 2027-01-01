@@ -748,6 +748,43 @@ function assertCurrentCard(grid, current = grid.querySelector('.project-card')) 
   }
 }
 
+test('New Project uses aspect ratios and resets orientation without changing the current project', async () => {
+  await withMockProjectMenuApp({}, async ({ app, doc }) => {
+    app.projectMenu.openNewProjectDialog();
+    const picker = doc.getElementById('menu-new-project-presets');
+    const portrait = doc.getElementById('btn-new-project-portrait');
+    const landscape = doc.getElementById('btn-new-project-landscape');
+    const buttons = picker.querySelectorAll('button');
+    const labels = () => buttons.map((button) => button.textContent);
+    const selected = () => buttons.filter((b) => b.getAttribute('aria-pressed') === 'true').map((b) => b.textContent);
+    assert.equal(doc.getElementById('input-new-project-width'), null);
+    assert.equal(doc.getElementById('input-new-project-height'), null);
+    assert.deepEqual(labels(), ['1:1', '1:2', '2:3', '3:4', '4:5', '9:16', 'A4']);
+    assert.deepEqual(selected(), ['1:1']);
+    assert.equal(portrait.getAttribute('aria-pressed'), 'true');
+
+    picker.querySelector('[data-ratio="2:3"]').querySelector('.project-ratio-shape').click();
+    landscape.click();
+    assert.equal(portrait.getAttribute('aria-pressed'), 'false');
+    assert.equal(landscape.getAttribute('aria-pressed'), 'true');
+    assert.deepEqual(labels(), ['1:1', '2:1', '3:2', '4:3', '5:4', '16:9', 'A4']);
+    assert.deepEqual(selected(), ['3:2']);
+    portrait.click();
+    assert.deepEqual(selected(), ['2:3']);
+
+    picker.querySelector('[data-ratio="A4"]').click();
+    landscape.click();
+    assert.ok((await app.projectMenu.submitNewProject()).ok);
+    assert.deepEqual([app.layerStore.width, app.layerStore.height], [1024, 724]);
+    await app.returnToProjectMenu();
+    app.projectMenu.openNewProjectDialog();
+    assert.deepEqual(selected(), ['1:1']);
+    assert.equal(portrait.getAttribute('aria-pressed'), 'true');
+    doc.getElementById('btn-cancel-new-project').click();
+    assert.deepEqual([app.layerStore.width, app.layerStore.height], [1024, 724]);
+  });
+});
+
 test('Main Menu mounts over the editor and supports thumbnail open, inline rename, confirmed delete and .assetink.json import/export', async () => {
   await withMockProjectMenuApp({}, async ({ app, doc, libraryStore, downloads, advanceClockMs }) => {
     const menuView = doc.getElementById('project-menu-view');
@@ -779,8 +816,6 @@ test('Main Menu mounts over the editor and supports thumbnail open, inline renam
     const newDialog = doc.getElementById('menu-new-project-dialog');
     assert.equal(newDialog.open, true);
     doc.getElementById('input-new-project-name').value = 'Potion';
-    doc.getElementById('input-new-project-width').value = '512';
-    doc.getElementById('input-new-project-height').value = '512';
     await app.projectMenu.submitNewProject();
 
     assert.equal(newDialog.open, false);
@@ -792,8 +827,8 @@ test('Main Menu mounts over the editor and supports thumbnail open, inline renam
     assert.equal(doc.getElementById('btn-new-canvas'), null);
     assert.equal(doc.getElementById('new-canvas-dialog'), null);
     assert.equal(doc.getElementById('doc-badge'), null);
-    assert.equal(app.layerStore.width, 512);
-    assert.equal(app.layerStore.height, 512);
+    assert.equal(app.layerStore.width, 1024);
+    assert.equal(app.layerStore.height, 1024);
     assert.equal(app.projectSession.activeProjectId, (await libraryStore.listProjects())[0].id);
     assert.equal(app.projectMenu.isAnyModalOpen(), false);
 
@@ -811,13 +846,12 @@ test('Main Menu mounts over the editor and supports thumbnail open, inline renam
     advanceClockMs(60_000);
     doc.getElementById('btn-menu-new-project').click();
     doc.getElementById('input-new-project-name').value = 'Gem';
-    doc.getElementById('input-new-project-width').value = '256';
-    doc.getElementById('input-new-project-height').value = '256';
+    newDialog.querySelector('[data-ratio="1:2"]').click();
     await app.projectMenu.submitNewProject();
     assert.equal(app.projectSession.view, WORKSPACE_VIEWS.EDITOR);
-    assert.equal(app.layerStore.width, 256);
-    assert.equal(app.layerStore.height, 256);
     assert.equal(doc.getElementById('doc-badge'), null);
+    assert.equal(app.layerStore.width, 512);
+    assert.equal(app.layerStore.height, 1024);
     assert.equal(app.layerStore.getLayers().length, 1);
     assert.equal(app.paletteStore.globalPrompt, '');
 
@@ -830,8 +864,8 @@ test('Main Menu mounts over the editor and supports thumbnail open, inline renam
     assertCurrentCard(cardGrid, cards[0]);
     assert.equal(cards[0].querySelector('.project-card-name').textContent, 'Gem', 'Newest project sorted first');
     assert.equal(cards[1].querySelector('.project-card-name').textContent, 'Potion');
-    assert.equal(cards[0].querySelector('.project-card-dims').textContent, '256×256');
-    assert.equal(cards[1].querySelector('.project-card-dims').textContent, '512×512');
+    assert.equal(cards[0].querySelector('.project-card-dims').textContent, '512×1024');
+    assert.equal(cards[1].querySelector('.project-card-dims').textContent, '1024×1024');
 
     // Every card renders thumbnail <img>, project name, and last updated timestamp
     for (const card of cards) {
@@ -846,12 +880,12 @@ test('Main Menu mounts over the editor and supports thumbnail open, inline renam
       assert.equal(card.querySelector('[data-action="rename"]'), null);
     }
 
-    // 3. Open "Potion" from its card -> restores 512x512, 2 layers, and prompt cleanly
+    // 3. Open "Potion" from its card -> restores 1024x1024, 2 layers, and prompt cleanly
     const potionId = cards[1].getAttribute('data-project-id');
     cards[1].querySelector('.project-card-thumb-btn').click();
     await flushMicrotasks();
     assert.equal(app.projectSession.view, WORKSPACE_VIEWS.EDITOR);
-    assert.equal(app.layerStore.width, 512);
+    assert.equal(app.layerStore.width, 1024);
     assert.equal(app.layerStore.getLayers().length, 2);
     assert.equal(app.paletteStore.globalPrompt, 'magical glass potion bottle');
     assert.equal(doc.getElementById('active-project-name').textContent, 'Potion');
@@ -1275,7 +1309,7 @@ test('Auto-save stays silent and only shows Retry and Export Project on failure'
       assert.equal(grid.querySelectorAll('.project-card').length, 1);
       assert.equal(grid.querySelector('.project-card').getAttribute('data-project-id'), activeId);
       assertCurrentCard(grid);
-      assert.equal(grid.querySelector('.project-card-dims').textContent, '512×512');
+      assert.equal(grid.querySelector('.project-card-dims').textContent, '1024×1024');
       assert.equal(grid.querySelector('.project-card-actions'), null);
       assert.equal(grid.querySelector('[data-action="export"]'), null);
       grid.querySelector('.project-card-thumb-btn').click();

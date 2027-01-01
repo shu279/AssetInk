@@ -932,7 +932,8 @@ export class ConnectionManager {
 
     const results = [];
     const stoppedRequestIds = targets.map((j) => j.requestId);
-    const stoppedLayerIds = targets.map((j) => j.layerId).filter(Boolean);
+    // A separate final export must not invalidate an editor preview on the same layer.
+    const stoppedLayerIds = targets.filter(j => j.trigger !== 'final_render').map(j => j.layerId).filter(Boolean);
     for (const job of targets) {
       job.state = 'cancelling';
       this._markCancelledId(job.requestId);
