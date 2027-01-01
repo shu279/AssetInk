@@ -41,9 +41,7 @@ function isTextInputFocused(doc) {
 }
 
 function isModalDialogOpen(doc) {
-  if (!doc || typeof doc.getElementById !== 'function') return false;
-  const dlg = doc.getElementById('new-canvas-dialog');
-  return Boolean(dlg && dlg.open);
+  return Boolean(doc?.querySelector?.('dialog[open]'));
 }
 
 function extractCoalesced(pointerEvent) {

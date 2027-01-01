@@ -581,7 +581,6 @@ async function withMockStudioApp({ width = 1069, height = 744, dpr = 2 } = {}, f
 test('All primary topbar, tool-rail, studio-dock, and extension icon buttons carry SVG icons and rich tooltip metadata', async () => {
   await withMockStudioApp({ width: 1440, height: 900 }, async ({ doc }) => {
     const iconButtonIds = [
-      'btn-new-canvas',
       'btn-undo',
       'btn-redo',
       'btn-clear',
@@ -635,7 +634,7 @@ test('All primary topbar, tool-rail, studio-dock, and extension icon buttons car
     }
 
     // Also verify status pill and zoom-reset have rich tooltip metadata
-    for (const id of ['doc-badge', 'layer-badge', 'btn-zoom-reset', 'editor-topbar-status', 'rail-swatch-btn']) {
+    for (const id of ['layer-badge', 'btn-zoom-reset', 'editor-topbar-status', 'rail-swatch-btn']) {
       const el = doc.getElementById(id);
       assert.ok(el, `Missing control #${id}`);
       assert.ok((el.getAttribute('data-tooltip-title') || '').trim().length > 0, `#${id} needs data-tooltip-title`);

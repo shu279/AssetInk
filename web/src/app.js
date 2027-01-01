@@ -10,7 +10,7 @@
 import { CanvasEngine, TOOLS } from './canvas/engine.js';
 import { createLayersPanel } from './canvas/layersPanel.js';
 import { createPalettePanel, createGlobalPromptPanel } from './canvas/palettePanel.js';
-import { clamp, validateCanvasDimensions } from './canvas/coordinates.js';
+import { clamp } from './canvas/coordinates.js';
 import {
   initEditorConnection,
   ProjectSessionCoordinator,
@@ -96,7 +96,6 @@ export function createAssetInkApp(root = document, options = {}) {
   const layerBadge = root.getElementById('layer-badge');
   const statusChip = root.getElementById('canvas-status-chip');
 
-  const btnNewCanvas = root.getElementById('btn-new-canvas');
   const btnUndo = root.getElementById('btn-undo');
   const btnRedo = root.getElementById('btn-redo');
   const undoCountEl = root.getElementById('undo-count');
@@ -151,15 +150,6 @@ export function createAssetInkApp(root = document, options = {}) {
   const inputFillTolerance = root.getElementById('input-fill-tolerance');
   const inputFillToleranceNum = root.getElementById('input-fill-tolerance-num');
   const inputFillContiguous = root.getElementById('input-fill-contiguous');
-
-  // New canvas modal elements
-  const newCanvasDialog = root.getElementById('new-canvas-dialog');
-  const newCanvasForm = root.getElementById('new-canvas-form');
-  const inputCanvasWidth = root.getElementById('input-canvas-width');
-  const inputCanvasHeight = root.getElementById('input-canvas-height');
-  const newCanvasError = root.getElementById('new-canvas-error');
-  const btnCancelNewCanvas = root.getElementById('btn-cancel-new-canvas');
-  const presetButtons = Array.from(root.querySelectorAll('.preset-btn'));
 
   // Diagnostics HUD elements
   const diagPanel = root.getElementById('diagnostics-panel');
@@ -666,58 +656,6 @@ export function createAssetInkApp(root = document, options = {}) {
     );
   });
 
-  // New canvas modal
-  const openNewCanvasDialog = () => {
-    inputCanvasWidth.value = String(engine.layerStore.width);
-    inputCanvasHeight.value = String(engine.layerStore.height);
-    newCanvasError.textContent = '';
-    if (typeof newCanvasDialog.showModal === 'function') {
-      newCanvasDialog.showModal();
-    } else {
-      newCanvasDialog.setAttribute('open', 'open');
-    }
-  };
-
-  btnNewCanvas.addEventListener('click', openNewCanvasDialog);
-  if (docBadge) {
-    docBadge.addEventListener('click', openNewCanvasDialog);
-  }
-
-  btnCancelNewCanvas.addEventListener('click', () => {
-    if (typeof newCanvasDialog.close === 'function') {
-      newCanvasDialog.close();
-    } else {
-      newCanvasDialog.removeAttribute('open');
-    }
-  });
-
-  for (const pb of presetButtons) {
-    pb.addEventListener('click', () => {
-      inputCanvasWidth.value = pb.dataset.w;
-      inputCanvasHeight.value = pb.dataset.h;
-      newCanvasError.textContent = '';
-    });
-  }
-
-  newCanvasForm.addEventListener('submit', (e) => {
-    e.preventDefault();
-    try {
-      const dims = validateCanvasDimensions(
-        Number(inputCanvasWidth.value),
-        Number(inputCanvasHeight.value)
-      );
-      engine.newDocument(dims.width, dims.height);
-      newCanvasError.textContent = '';
-      if (typeof newCanvasDialog.close === 'function') {
-        newCanvasDialog.close();
-      } else {
-        newCanvasDialog.removeAttribute('open');
-      }
-    } catch (err) {
-      newCanvasError.textContent = err.message;
-    }
-  });
-
   let projectMenu = null;
 
   // Keyboard shortcuts
@@ -729,7 +667,7 @@ export function createAssetInkApp(root = document, options = {}) {
         typeof doc.activeElement.closest === 'function' &&
         doc.activeElement.closest('#project-menu-view')
     );
-    if (newCanvasDialog.open || menuDialogOpen || isTextInputFocused(doc) || focusInMenu) return;
+    if (menuDialogOpen || isTextInputFocused(doc) || focusInMenu) return;
 
     const mod = e.metaKey || e.ctrlKey;
 
