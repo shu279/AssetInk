@@ -1099,16 +1099,21 @@ test('Rasterize ignores intermediate frames and previews from an earlier prompt'
 test('Regenerate follows Rasterize and requires a connected server and a current, visible preview', async () => {
   await withMockStudioApp({}, async ({ app, doc }) => {
     const button = doc.getElementById('btn-regenerate');
-    const [statusSlot, brand] = doc.querySelector('.topbar').children;
-    assert.equal(statusSlot.id, 'topbar-status-slot');
+    const [brand] = doc.querySelector('.topbar').children;
     assert.ok(brand.classList.contains('topbar-brand'));
+    const utilities = doc.querySelector('.topbar-utilities');
+    const [previewSlot, divider, statusSlot, help] = utilities.children;
+    assert.equal(previewSlot.id, 'topbar-ext-slot');
+    assert.ok(divider.classList.contains('btn-divider'));
+    assert.equal(statusSlot.id, 'topbar-status-slot');
+    assert.equal(help.id, 'btn-help');
     const status = statusSlot.querySelector('#editor-topbar-status');
     assert.ok(status.classList.contains('btn'));
     assert.equal(status.querySelector('#editor-topbar-status-text').textContent, 'Offline');
     const actions = doc.querySelector('.topbar-actions');
     assert.deepEqual(actions.children.map(child => child.id), ['btn-undo', 'btn-redo']);
     const widget = doc.getElementById('editor-topbar-widget');
-    assert.ok(widget.closest('.topbar-utilities'));
+    assert.equal(widget.parentNode, previewSlot);
     assert.deepEqual(widget.children.map(child => child.id), [
       'btn-rasterize', 'btn-regenerate',
       'editor-btn-topbar-pause', 'editor-btn-topbar-stop',
