@@ -383,6 +383,52 @@ def compute_mean_l1_rgb_bytes(rgb_a: bytes, rgb_b: bytes) -> float:
     return round(total / float(n_px), 4)
 
 
+def build_protected_sibling_eval_mask(
+    confirmed_image: RgbaImage,
+    sibling_mask: bytes,
+    sibling_generation_box: tuple[int, int, int, int],
+    dirty_masks: Sequence[bytes] = (),
+) -> bytes:
+    """Build pixel mask covering a confirmed protected sibling and its protruding parts.
+
+    Matches `compose_object_synthesis_results` protection semantics: includes every pixel
+    in `sibling_mask` plus every confirmed foreground pixel (`alpha > 0`) inside
+    `sibling_generation_box` outside `dirty_masks`. Clipping out dirty objects' rough
+    masks prevents false-positive drift counts when padded `generation_box`es overlap
+    at small resolutions (e.g. `--size 64`) while still detecting any mutation to the
+    protected sibling's body or protruding spire.
+    """
+    w, h = confirmed_image.width, confirmed_image.height
+    n = w * h
+    if len(sibling_mask) != n:
+        raise ValueError(f"sibling_mask length {len(sibling_mask)} != {n}")
+    for dm in dirty_masks:
+        if len(dm) != n:
+            raise ValueError(f"dirty mask length {len(dm)} != {n}")
+
+    out = bytearray(n)
+    for idx, mv in enumerate(sibling_mask):
+        if mv > 0:
+            out[idx] = 255
+
+    gx0, gy0, gx1, gy1 = sibling_generation_box
+    gx0 = max(0, min(w, gx0))
+    gy0 = max(0, min(h, gy0))
+    gx1 = max(gx0, min(w, gx1))
+    gy1 = max(gy0, min(h, gy1))
+    px = confirmed_image.pixels
+    for y in range(gy0, gy1):
+        row = y * w
+        for x in range(gx0, gx1):
+            idx = row + x
+            if out[idx] > 0 or px[idx * 4 + 3] == 0:
+                continue
+            if any(dm[idx] > 0 for dm in dirty_masks):
+                continue
+            out[idx] = 255
+    return bytes(out)
+
+
 def count_changed_outside_mask(orig: RgbaImage, out: RgbaImage, mask: bytes) -> int:
     po = orig.pixels
     pn = out.pixels
@@ -566,6 +612,7 @@ def run_layout_synthesis_comparison(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     execution_mode = "dry_run" if backend == "stub" else "gpu_diffusers"
+    effective_device = "cpu" if backend == "stub" else (device or "cuda")
     gpu_info: dict[str, Any]
     synthesizer: Any
     if backend == "stub":
@@ -579,7 +626,7 @@ def run_layout_synthesis_comparison(
         synth_gpu = DiffusersLayoutObjectSynthesizer(
             model_id=model_id,
             dtype=dtype,
-            device=device,
+            device=effective_device,
             local_files_only=local_files_only,
         )
         gpu_info = synth_gpu.load()
@@ -827,8 +874,17 @@ def run_layout_synthesis_comparison(
                 seed=seed,
                 steps=mode_steps,
             )
+            protected_crystal_mask = build_protected_sibling_eval_mask(
+                out_floral.image,
+                mask_pair_r,
+                crystal_box,
+                dirty_masks=(mask_pair_l,),
+            )
             _, protected_sibling_changed = compute_mean_l1_rgba(
-                out_floral.image, out_selective.image, region_box=crystal_box
+                out_floral.image,
+                out_selective.image,
+                region_box=crystal_box,
+                mask=protected_crystal_mask,
             )
 
             # Interior handle-hole preservation check on ceramic mug
@@ -1011,7 +1067,7 @@ def run_layout_synthesis_comparison(
         "execution_mode": execution_mode,
         "real_gpu_verified": bool(gpu_info["real_gpu_verified"]),
         "backend": backend,
-        "device": device,
+        "device": effective_device,
         "dtype": dtype,
         "model_id": model_id,
         "gpu_device_name": gpu_info["gpu_device_name"],
@@ -1156,7 +1212,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     backend = "stub" if args.dry_run else args.backend
-    device = args.device or ("cpu" if backend == "stub" else "cuda")
+    device = "cpu" if backend == "stub" else (args.device or "cuda")
     cmd_str = shlex.join([sys.executable, __file__, *(argv if argv is not None else sys.argv[1:])])
 
     result = run_layout_synthesis_comparison(

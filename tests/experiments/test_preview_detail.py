@@ -45,6 +45,7 @@ import types
 import unittest
 from typing import Any
 
+from experiments.compare_layout_synthesis import main as layout_synthesis_cli_main
 from experiments.compare_preview_detail import (
     BASELINE_CONDITION_ID,
     DiffusersPreviewDetailBackend,
@@ -487,6 +488,8 @@ class TestPreviewDetailFixtureAndDryRunCli(unittest.TestCase):
         self.assertEqual(manifest["status"], "ok")
         self.assertEqual(manifest["execution_mode"], "dry_run")
         self.assertFalse(manifest["real_gpu_verified"])
+        self.assertEqual(manifest["config"]["device"], "cpu")
+        self.assertFalse(manifest["gpu"]["available"])
 
         # All 4 single-factor sweeps must be populated
         all_conds = build_detail_sweep_conditions(full_steps_cfg_grid=False)
@@ -575,6 +578,7 @@ class TestPreviewDetailFixtureAndDryRunCli(unittest.TestCase):
         assert mpath is not None and mpath.is_file()
         self.assertEqual(manifest["execution_mode"], "cpu_stub")
         self.assertFalse(manifest["real_gpu_verified"])
+        self.assertEqual(manifest["config"]["device"], "cpu")
         self.assertEqual(manifest["counts"]["succeeded"], 2)
 
         # Validation error: strength too low -> effective steps == 0 for 4-step condition
@@ -613,6 +617,86 @@ class TestPreviewDetailFixtureAndDryRunCli(unittest.TestCase):
         self.assertEqual(proc.returncode, EXIT_ENV_POLICY_ERROR)
         err = json.loads(proc.stderr)
         self.assertEqual(err["error"]["error_code"], "ENVIRONMENT_OR_GPU_POLICY_ERROR")
+
+    def test_dry_run_and_stub_never_claim_cuda_in_manifest_config(self) -> None:
+        cases = (
+            ("dry_run_default_device", ["--dry-run"]),
+            ("dry_run_explicit_cuda_overridden", ["--dry-run", "--device", "cuda"]),
+            ("stub_default_device", ["--backend", "stub"]),
+            ("stub_explicit_cuda_overridden", ["--backend", "stub", "--device", "cuda"]),
+        )
+        for run_id, extra_args in cases:
+            with self.subTest(case=run_id):
+                stdout_buf = io.StringIO()
+                old_stdout = sys.stdout
+                try:
+                    sys.stdout = stdout_buf
+                    code = preview_detail_cli_main(
+                        [
+                            *extra_args,
+                            "--base-size",
+                            "64",
+                            "--high-size",
+                            "64",
+                            "--repeats",
+                            "1",
+                            "--no-warmup",
+                            "--tile-size",
+                            "64",
+                            "--conditions",
+                            BASELINE_CONDITION_ID,
+                            "--output-dir",
+                            str(self.tmp_dir / "device_hygiene"),
+                            "--run-id",
+                            run_id,
+                            "--json-summary",
+                        ]
+                    )
+                finally:
+                    sys.stdout = old_stdout
+
+                self.assertEqual(code, EXIT_OK)
+                manifest = json.loads(stdout_buf.getvalue())
+                self.assertEqual(manifest["config"]["device"], "cpu")
+                self.assertFalse(manifest["gpu"]["available"])
+                self.assertFalse(manifest["real_gpu_verified"])
+                reloaded = json.loads(
+                    Path(manifest["artifacts"]["manifest_json"]).read_text(encoding="utf-8")
+                )
+                self.assertEqual(reloaded["config"]["device"], "cpu")
+                self.assertFalse(reloaded["real_gpu_verified"])
+
+    def test_compare_layout_synthesis_dry_run_size_64_zero_protected_sibling_drift(self) -> None:
+        out_dir = self.tmp_dir / "layout_64"
+        rc = layout_synthesis_cli_main(
+            [
+                "--dry-run",
+                "--size",
+                "64",
+                "--seeds",
+                "42",
+                "--modes",
+                "preview",
+                "finish",
+                "--no-images",
+                "--output-dir",
+                str(out_dir),
+            ]
+        )
+        self.assertEqual(rc, 0)
+        manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["execution_mode"], "dry_run")
+        self.assertFalse(manifest["real_gpu_verified"])
+        self.assertEqual(manifest["device"], "cpu")
+        self.assertEqual(manifest["canvas_size"], {"width": 64, "height": 64})
+        inv = manifest["invariants"]
+        self.assertEqual(inv["protected_sibling_max_changed_pixels"], 0)
+        self.assertEqual(inv["outside_lasso_max_changed_pixels"], 0)
+        self.assertEqual(inv["neighbor_crystal_max_changed_pixels"], 0)
+        self.assertEqual(inv["invalid_transparent_max_pixels"], 0)
+        self.assertTrue(inv["all_painted_color_beat_red_ref"])
+        self.assertGreater(inv["min_bottle_protruding_pixels"], 0)
+        self.assertGreater(inv["min_mug_carved_hole_pixels"], 0)
 
 
 class TestMockedCudaDiffusersPreviewDetailBackend(unittest.TestCase):
@@ -1013,6 +1097,7 @@ class TestMockedCudaDiffusersPreviewDetailBackend(unittest.TestCase):
         assert mpath is not None and mpath.is_file()
         self.assertEqual(manifest["execution_mode"], "gpu_diffusers")
         self.assertTrue(manifest["real_gpu_verified"])
+        self.assertEqual(manifest["config"]["device"], "cuda")
         self.assertEqual(manifest["gpu"]["gpu_policy_matched"], "A100")
 
         # Zero weight reloads for TAESDXL & LCM-LoRA across preview/full-VAE/finish transitions
