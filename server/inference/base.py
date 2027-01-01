@@ -25,7 +25,11 @@ except ImportError:
 
 from server.inference.interior_alpha import VALID_INTERIOR_ALPHA_MODES
 from server.png_codec import RgbaImage
-from server.protocol import GenerateRequest
+from server.protocol import (
+    VALID_CROP_DETAIL_MODES,
+    VALID_SYNTHESIS_MODES,
+    GenerateRequest,
+)
 
 ALLOWED_GPU_SUBSTRINGS = ("A100", "H100")
 DEFAULT_SDXL_MODEL_ID = "stabilityai/stable-diffusion-xl-base-1.0"
@@ -100,6 +104,8 @@ class InferenceEngineConfig:
     latent_feather_px: int = 1
     silhouette_mode: str = "refine"  # "refine" | "preserve"
     interior_alpha_mode: str = "preserve"  # "preserve" | "lace_mesh" | "tinted_glass" | "auto"
+    crop_detail_mode: str = "off"  # "off" | "auto" | "force"
+    synthesis_mode: str = "standard"  # "standard" | "layout_guided"
 
 
 @dataclass(frozen=True)

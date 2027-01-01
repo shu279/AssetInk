@@ -59,9 +59,19 @@ VALID_INTERIOR_ALPHA_MODES: tuple[str, ...] = (
     "tinted_glass",
     "auto",
 )
+VALID_CROP_DETAIL_MODES: tuple[str, ...] = ("off", "auto", "force")
+VALID_SYNTHESIS_MODES: tuple[str, ...] = ("standard", "layout_guided")
 VALID_MATERIAL_REFERENCE_MODES: tuple[str, ...] = ("style", "texture", "pattern")
 ALLOWED_SETTINGS_KEYS = frozenset(
-    {"steps", "strength", "guidance_scale", "seed", "interior_alpha_mode"}
+    {
+        "steps",
+        "strength",
+        "guidance_scale",
+        "seed",
+        "interior_alpha_mode",
+        "crop_detail_mode",
+        "synthesis_mode",
+    }
 )
 ALLOWED_MATERIAL_KEYS = frozenset(
     {
@@ -130,6 +140,8 @@ def default_mock_capabilities(
     mock_fault_injection: bool = True,
     preview_supports_negative_prompt: bool = True,
     interior_alpha_mode: str = "preserve",
+    crop_detail_mode: str = "off",
+    synthesis_mode: str = "standard",
 ) -> dict[str, Any]:
     """Build a canonical GET /capabilities document."""
     return {
@@ -137,6 +149,10 @@ def default_mock_capabilities(
         "server_kind": server_kind,
         "interior_alpha_mode": interior_alpha_mode,
         "interior_alpha_modes": list(VALID_INTERIOR_ALPHA_MODES),
+        "crop_detail_mode": crop_detail_mode,
+        "crop_detail_modes": list(VALID_CROP_DETAIL_MODES),
+        "synthesis_mode": synthesis_mode,
+        "synthesis_modes": list(VALID_SYNTHESIS_MODES),
         "coordinate_system": {
             "origin": "top_left",
             "pixel_center_offset": 0.5,
@@ -217,6 +233,8 @@ def default_mock_capabilities(
             "supports_reference_image": True,
             "supports_per_material_reference": True,
             "interior_alpha_translucency": True,
+            "crop_detail_refinement": True,
+            "layout_guided_synthesis": True,
         },
     }
 
@@ -252,6 +270,8 @@ class GenerationSettings:
     guidance_scale: float
     seed: int
     interior_alpha_mode: str | None = None
+    crop_detail_mode: str | None = None
+    synthesis_mode: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -262,6 +282,10 @@ class GenerationSettings:
         }
         if self.interior_alpha_mode is not None:
             out["interior_alpha_mode"] = self.interior_alpha_mode
+        if self.crop_detail_mode is not None:
+            out["crop_detail_mode"] = self.crop_detail_mode
+        if self.synthesis_mode is not None:
+            out["synthesis_mode"] = self.synthesis_mode
         return out
 
 
@@ -993,12 +1017,62 @@ def parse_generate_request(
             )
         interior_alpha_mode = raw_interior_alpha
 
+    raw_crop_detail = raw_settings.get("crop_detail_mode")
+    crop_detail_mode: str | None = None
+    if raw_crop_detail is not None:
+        if (
+            not isinstance(raw_crop_detail, str)
+            or raw_crop_detail not in VALID_CROP_DETAIL_MODES
+        ):
+            raise ApiError(
+                422,
+                "UNSUPPORTED_SETTING",
+                f"Setting 'crop_detail_mode' must be one of {list(VALID_CROP_DETAIL_MODES)}",
+                details={
+                    "field": "settings.crop_detail_mode",
+                    "value": (
+                        raw_crop_detail
+                        if isinstance(raw_crop_detail, str)
+                        else type(raw_crop_detail).__name__
+                    ),
+                    "supported_modes": list(VALID_CROP_DETAIL_MODES),
+                },
+                request_id=request_id,
+            )
+        crop_detail_mode = raw_crop_detail
+
+    raw_synthesis_mode = raw_settings.get("synthesis_mode")
+    synthesis_mode: str | None = None
+    if raw_synthesis_mode is not None:
+        if (
+            not isinstance(raw_synthesis_mode, str)
+            or raw_synthesis_mode not in VALID_SYNTHESIS_MODES
+        ):
+            raise ApiError(
+                422,
+                "UNSUPPORTED_SETTING",
+                f"Setting 'synthesis_mode' must be one of {list(VALID_SYNTHESIS_MODES)}",
+                details={
+                    "field": "settings.synthesis_mode",
+                    "value": (
+                        raw_synthesis_mode
+                        if isinstance(raw_synthesis_mode, str)
+                        else type(raw_synthesis_mode).__name__
+                    ),
+                    "supported_modes": list(VALID_SYNTHESIS_MODES),
+                },
+                request_id=request_id,
+            )
+        synthesis_mode = raw_synthesis_mode
+
     settings = GenerationSettings(
         steps=int(steps),
         strength=float(strength),
         guidance_scale=float(guidance_scale),
         seed=int(seed),
         interior_alpha_mode=interior_alpha_mode,
+        crop_detail_mode=crop_detail_mode,
+        synthesis_mode=synthesis_mode,
     )
 
     # Optional mock fault control (body + headers)
