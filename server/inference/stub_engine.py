@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
+import math
 import threading
 import time
 from typing import Any
@@ -46,9 +48,21 @@ from server.inference.material_reference import (
     resolve_regional_references,
 )
 from server.inference.presets import LoadedPresets, load_inference_presets
+from server.inference.prompt_i18n import contains_japanese
 from server.inference.regional import (
+    MaterialRegionPlan,
+    RegionalConditioningPlan,
     build_regional_conditioning_plan,
     composite_regional_rgb,
+)
+from server.inference.scene_cohesion import (
+    CLIP_MAX_TOKENS,
+    CompiledObjectConditioning,
+    SceneCohesionPlan,
+    SceneLightingProfile,
+    SceneObjectInput,
+    build_scene_cohesion_plan,
+    fit_prompt_to_clip_budget,
 )
 from server.inference.stream_preview import (
     SdxlStreamBatchConfig,
@@ -291,6 +305,398 @@ def _stylize_rgb_with_prompt(
     return bytes(out)
 
 
+def _split_clauses_lower(text: str) -> set[str]:
+    return {
+        " ".join(part.split()).strip(" \t\r\n.,;:").lower()
+        for part in (text or "").split(",")
+        if part.strip(" \t\r\n.,;:")
+    }
+
+
+def _should_enrich_with_scene_cohesion(
+    req: GenerateRequest,
+    cohesion_plan: SceneCohesionPlan,
+) -> bool:
+    """Return True when scene-level lighting/style or cross-layer category cohesion should enrich prompts."""
+    if not req.global_prompt.strip() or not req.materials:
+        return False
+    lighting = cohesion_plan.lighting
+    has_lighting_or_setting = bool(
+        lighting.direction_explicit
+        or lighting.temperature_explicit
+        or lighting.hardness_explicit
+        or lighting.shadow_explicit
+        or lighting.scene_setting
+    )
+    has_explicit_scene_style = bool(
+        lighting.art_style_explicit
+        and (
+            lighting.art_style != "stylized game background illustration"
+            or any(t in ("ゲーム背景", "game background") for t in lighting.matched_terms)
+        )
+    )
+    has_shared_category = bool(cohesion_plan.category_cohesion)
+    has_frosted_override = any(
+        "frosted" in obj.overrides_applied for obj in cohesion_plan.objects.values()
+    )
+    return (
+        has_lighting_or_setting
+        or has_explicit_scene_style
+        or has_shared_category
+        or has_frosted_override
+    )
+
+
+def _build_scene_cohesion_context(
+    req: GenerateRequest,
+    *,
+    ref_supported: bool,
+) -> tuple[SceneCohesionPlan, bool, dict[str, Any]]:
+    cohesion_objects = [
+        SceneObjectInput(
+            object_id=m.id,
+            name=m.name,
+            prompt=m.prompt,
+            color=m.color,
+            layer_id=req.layer_id,
+            palette_colors=m.palette_colors,
+            opacity=m.opacity,
+        )
+        for m in req.materials
+    ]
+    cohesion_plan = build_scene_cohesion_plan(
+        req.global_prompt,
+        cohesion_objects,
+        negative_prompt=req.negative_prompt,
+        global_reference=(req.reference_image if ref_supported else None),
+    )
+    enrichment_active = _should_enrich_with_scene_cohesion(req, cohesion_plan)
+    summary = cohesion_plan.to_applied_settings()
+    summary["enrichment_applied"] = enrichment_active
+    return cohesion_plan, enrichment_active, summary
+
+
+def _enrich_regional_plan_with_scene_cohesion(
+    plan: RegionalConditioningPlan,
+    cohesion_plan: SceneCohesionPlan,
+    *,
+    raw_global_prompt: str,
+) -> RegionalConditioningPlan:
+    """Enrich a `RegionalConditioningPlan` with scene lighting & cross-layer cohesion within 77 CLIP tokens."""
+    enriched_global_pos = cohesion_plan.global_compiled_prompt
+
+    global_neg_clauses: list[tuple[int, str]] = []
+    if cohesion_plan.global_negative_prompt:
+        global_neg_clauses.append((1, cohesion_plan.global_negative_prompt))
+    if plan.negative_prompt:
+        global_neg_clauses.append((2, plan.negative_prompt))
+    enriched_global_neg = (
+        fit_prompt_to_clip_budget(global_neg_clauses, max_tokens=CLIP_MAX_TOKENS)[0]
+        if global_neg_clauses
+        else ""
+    )
+    global_neg_seen = _split_clauses_lower(enriched_global_neg)
+
+    enriched_regions: list[MaterialRegionPlan] = []
+    for region in plan.regions:
+        obj = cohesion_plan.objects.get(region.material_id)
+        if obj is None:
+            enriched_regions.append(region)
+            continue
+
+        obj_neg_clauses: list[tuple[int, str]] = []
+        if enriched_global_neg:
+            obj_neg_clauses.append((1, enriched_global_neg))
+        if obj.compiled_negative_prompt:
+            obj_neg_clauses.append((2, obj.compiled_negative_prompt))
+        if region.negative_prompt_hints:
+            obj_neg_clauses.append((2, ", ".join(region.negative_prompt_hints)))
+
+        if obj_neg_clauses:
+            fitted_full_neg, _, _ = fit_prompt_to_clip_budget(
+                obj_neg_clauses,
+                max_tokens=CLIP_MAX_TOKENS,
+            )
+            region_only_hints: list[str] = []
+            seen_reg = set(global_neg_seen)
+            for raw_sub in fitted_full_neg.split(","):
+                sub = " ".join(raw_sub.split()).strip(" \t\r\n.,;:")
+                if not sub:
+                    continue
+                key = sub.lower()
+                if key not in seen_reg:
+                    seen_reg.add(key)
+                    region_only_hints.append(sub)
+            new_neg_hints = tuple(region_only_hints)
+        else:
+            new_neg_hints = ()
+
+        eff_mat_en = obj.profile.english_description or region.effective_material_prompt
+        if contains_japanese(eff_mat_en):
+            eff_mat_en = obj.category.replace("_", " ")
+        mat_was_jp = contains_japanese(region.original_material_prompt)
+
+        enriched_regions.append(
+            replace(
+                region,
+                combined_prompt=obj.compiled_prompt,
+                translated_prompt=(
+                    eff_mat_en
+                    if (region.translated_prompt is not None or mat_was_jp)
+                    else region.translated_prompt
+                ),
+                prompt_translated=bool(region.prompt_translated or mat_was_jp),
+                negative_prompt_hints=new_neg_hints,
+            )
+        )
+
+    raw_g = raw_global_prompt.strip()
+    global_was_jp = contains_japanese(raw_g)
+    return replace(
+        plan,
+        global_prompt=enriched_global_pos,
+        negative_prompt=enriched_global_neg,
+        regions=tuple(enriched_regions),
+        original_global_prompt=(
+            raw_g if (global_was_jp and not plan.original_global_prompt) else plan.original_global_prompt
+        ),
+        global_prompt_translated=bool(plan.global_prompt_translated or global_was_jp),
+    )
+
+
+def _enrich_layout_plan_with_scene_cohesion(
+    obj_plan: Any,
+    cohesion_plan: SceneCohesionPlan,
+    *,
+    neg_allowed: bool,
+) -> Any:
+    """Enrich `layout_guided` per-object prompts with scene lighting & cohesion within 77 CLIP tokens."""
+    updated_items = []
+    for item in obj_plan.items:
+        obj = cohesion_plan.objects.get(item.material_id)
+        if obj is None:
+            updated_items.append(item)
+            continue
+
+        pos_clauses: list[tuple[int, str]] = []
+        missing_shapes = [
+            sc for sc in obj.profile.shape_cues if sc.lower() not in obj.compiled_prompt.lower()
+        ]
+        if missing_shapes:
+            pos_clauses.append((1, ", ".join(missing_shapes)))
+        pos_clauses.append((1, obj.compiled_prompt))
+        if item.positive_prompt:
+            pos_clauses.append((7, item.positive_prompt))
+        new_pos, _, _ = fit_prompt_to_clip_budget(pos_clauses, max_tokens=CLIP_MAX_TOKENS)
+
+        if neg_allowed:
+            neg_clauses: list[tuple[int, str]] = []
+            if obj.compiled_negative_prompt:
+                neg_clauses.append((1, obj.compiled_negative_prompt))
+            if item.negative_prompt:
+                neg_clauses.append((2, item.negative_prompt))
+            new_neg = (
+                fit_prompt_to_clip_budget(neg_clauses, max_tokens=CLIP_MAX_TOKENS)[0]
+                if neg_clauses
+                else ""
+            )
+        else:
+            new_neg = ""
+
+        updated_items.append(
+            replace(item, positive_prompt=new_pos, negative_prompt=new_neg)
+        )
+    return replace(obj_plan, items=tuple(updated_items))
+
+
+def _apply_scene_cohesion_directional_shading(
+    rgb_bytes: bytes,
+    width: int,
+    height: int,
+    mask_weights: bytes,
+    bbox: tuple[int, int, int, int],
+    lighting: SceneLightingProfile,
+    obj: CompiledObjectConditioning,
+    *,
+    eff_strength: float,
+) -> bytes:
+    """Apply subtle deterministic directional lighting & material-specific finish shading inside `mask_weights`.
+
+    Reflects `lighting.light_vector_2d`, `lighting.light_temperature` (warm vs cool), and
+    per-object finish overrides (`frosted` glass diffused scatter vs clear glass crisp specular
+    vs soft diffuse wood grain) strictly inside `mask_weights > 0` with zero bleed outside.
+    """
+    x0, y0, x1, y1 = bbox
+    if x1 <= x0 or y1 <= y0:
+        return rgb_bytes
+
+    lx, ly = lighting.light_vector_2d
+    is_warm = lighting.light_temperature == "warm"
+    is_cool = lighting.light_temperature == "cool"
+    tr, tg, tb = (
+        (30.0, 8.0, -26.0)
+        if is_warm
+        else ((-24.0, 6.0, 30.0) if is_cool else (0.0, 0.0, 0.0))
+    )
+    amb_r, amb_g, amb_b = (
+        (10.0, 3.0, -9.0)
+        if is_warm
+        else ((-9.0, 2.0, 10.0) if is_cool else (0.0, 0.0, 0.0))
+    )
+    s = max(0.25, min(1.0, float(eff_strength)))
+
+    category = obj.category
+    overrides = frozenset(obj.overrides_applied)
+    is_frosted_glass = category == "glass" and "frosted" in overrides
+    is_clear_glass = (
+        category == "glass"
+        and not is_frosted_glass
+        and "matte" not in overrides
+        and "opaque" not in overrides
+    )
+    is_wood = category == "wood"
+    is_metal = category == "metal" and "matte" not in overrides and "worn" not in overrides
+
+    bw = max(1, x1 - x0)
+    bh = max(1, y1 - y0)
+    cx = x0 + (bw - 1) * 0.5
+    cy = y0 + (bh - 1) * 0.5
+    hx = max(1.0, bw * 0.5)
+    hy = max(1.0, bh * 0.5)
+
+    if _NP is not None:
+        arr = _NP.frombuffer(rgb_bytes, dtype=_NP.uint8).reshape(height, width, 3).copy()
+        mw_roi = _NP.frombuffer(mask_weights, dtype=_NP.uint8).reshape(height, width)[y0:y1, x0:x1]
+        nz = mw_roi > 0
+        if not bool(nz.any()):
+            return rgb_bytes
+
+        roi = arr[y0:y1, x0:x1].astype(_NP.float64)
+        ys = _NP.arange(y0, y1, dtype=_NP.float64)[:, None]
+        xs = _NP.arange(x0, x1, dtype=_NP.float64)[None, :]
+        nx = (xs - cx) / hx
+        ny = (ys - cy) / hy
+        dot = _NP.clip(nx * lx + ny * ly, -1.0, 1.0)
+        lit_w = (0.5 + 0.5 * dot) * s
+
+        if is_clear_glass:
+            luma_shift = dot * (22.0 * s)
+            spec = _NP.square(_NP.maximum(0.0, dot - 0.35) / 0.65) * (34.0 * s)
+            base_add = luma_shift + spec
+            target_r = roi[:, :, 0] + base_add + tr * lit_w + amb_r * s
+            target_g = roi[:, :, 1] + base_add + tg * lit_w + amb_g * s
+            target_b = roi[:, :, 2] + base_add + tb * lit_w + amb_b * s
+        elif is_frosted_glass:
+            veil = 0.16 * s
+            inv_veil = 1.0 - veil
+            luma_shift = dot * (13.0 * s)
+            tint_w = lit_w * 0.75
+            target_r = roi[:, :, 0] * inv_veil + 218.0 * veil + luma_shift + tr * tint_w + amb_r * s
+            target_g = roi[:, :, 1] * inv_veil + 220.0 * veil + luma_shift + tg * tint_w + amb_g * s
+            target_b = roi[:, :, 2] * inv_veil + 222.0 * veil + luma_shift + tb * tint_w + amb_b * s
+        elif is_wood:
+            luma_shift = dot * (15.0 * s)
+            grain = _NP.sin(ys * 0.75 + xs * 0.12) * (5.0 * s)
+            tint_w = lit_w * 0.75
+            base_add = luma_shift + grain
+            target_r = roi[:, :, 0] + base_add + tr * tint_w + amb_r * s
+            target_g = roi[:, :, 1] + base_add + tg * tint_w + amb_g * s
+            target_b = roi[:, :, 2] + base_add + tb * tint_w + amb_b * s
+        elif is_metal:
+            luma_shift = dot * (24.0 * s)
+            spec = _NP.square(_NP.maximum(0.0, dot - 0.35) / 0.65) * (30.0 * s)
+            base_add = luma_shift + spec
+            target_r = roi[:, :, 0] + base_add + tr * lit_w + amb_r * s
+            target_g = roi[:, :, 1] + base_add + tg * lit_w + amb_g * s
+            target_b = roi[:, :, 2] + base_add + tb * lit_w + amb_b * s
+        else:
+            luma_shift = dot * (16.0 * s)
+            tint_w = lit_w * 0.80
+            target_r = roi[:, :, 0] + luma_shift + tr * tint_w + amb_r * s
+            target_g = roi[:, :, 1] + luma_shift + tg * tint_w + amb_g * s
+            target_b = roi[:, :, 2] + luma_shift + tb * tint_w + amb_b * s
+
+        w_norm = mw_roi.astype(_NP.float64) / 255.0
+        inv_w = 1.0 - w_norm
+        out_r = _NP.clip(_NP.rint(roi[:, :, 0] * inv_w + target_r * w_norm), 0, 255).astype(_NP.uint8)
+        out_g = _NP.clip(_NP.rint(roi[:, :, 1] * inv_w + target_g * w_norm), 0, 255).astype(_NP.uint8)
+        out_b = _NP.clip(_NP.rint(roi[:, :, 2] * inv_w + target_b * w_norm), 0, 255).astype(_NP.uint8)
+
+        sub = arr[y0:y1, x0:x1]
+        sub[:, :, 0] = _NP.where(nz, out_r, sub[:, :, 0])
+        sub[:, :, 1] = _NP.where(nz, out_g, sub[:, :, 1])
+        sub[:, :, 2] = _NP.where(nz, out_b, sub[:, :, 2])
+        return arr.tobytes()
+
+    out = bytearray(rgb_bytes)
+    veil = 0.16 * s
+    inv_veil = 1.0 - veil
+    for y in range(y0, y1):
+        ny = (y - cy) / hy
+        row_off = y * width
+        for x in range(x0, x1):
+            px_idx = row_off + x
+            mw = mask_weights[px_idx]
+            if mw == 0:
+                continue
+            nx = (x - cx) / hx
+            dot = nx * lx + ny * ly
+            if dot < -1.0:
+                dot = -1.0
+            elif dot > 1.0:
+                dot = 1.0
+            lit_w = (0.5 + 0.5 * dot) * s
+            off3 = px_idx * 3
+            r0 = float(rgb_bytes[off3])
+            g0 = float(rgb_bytes[off3 + 1])
+            b0 = float(rgb_bytes[off3 + 2])
+
+            if is_clear_glass:
+                luma_shift = dot * (22.0 * s)
+                spec_d = (dot - 0.35) / 0.65 if dot > 0.35 else 0.0
+                base_add = luma_shift + (spec_d * spec_d) * (34.0 * s)
+                target_r = r0 + base_add + tr * lit_w + amb_r * s
+                target_g = g0 + base_add + tg * lit_w + amb_g * s
+                target_b = b0 + base_add + tb * lit_w + amb_b * s
+            elif is_frosted_glass:
+                luma_shift = dot * (13.0 * s)
+                tint_w = lit_w * 0.75
+                target_r = r0 * inv_veil + 218.0 * veil + luma_shift + tr * tint_w + amb_r * s
+                target_g = g0 * inv_veil + 220.0 * veil + luma_shift + tg * tint_w + amb_g * s
+                target_b = b0 * inv_veil + 222.0 * veil + luma_shift + tb * tint_w + amb_b * s
+            elif is_wood:
+                luma_shift = dot * (15.0 * s)
+                grain = math.sin(y * 0.75 + x * 0.12) * (5.0 * s)
+                tint_w = lit_w * 0.75
+                base_add = luma_shift + grain
+                target_r = r0 + base_add + tr * tint_w + amb_r * s
+                target_g = g0 + base_add + tg * tint_w + amb_g * s
+                target_b = b0 + base_add + tb * tint_w + amb_b * s
+            elif is_metal:
+                luma_shift = dot * (24.0 * s)
+                spec_d = (dot - 0.35) / 0.65 if dot > 0.35 else 0.0
+                base_add = luma_shift + (spec_d * spec_d) * (30.0 * s)
+                target_r = r0 + base_add + tr * lit_w + amb_r * s
+                target_g = g0 + base_add + tg * lit_w + amb_g * s
+                target_b = b0 + base_add + tb * lit_w + amb_b * s
+            else:
+                luma_shift = dot * (16.0 * s)
+                tint_w = lit_w * 0.80
+                target_r = r0 + luma_shift + tr * tint_w + amb_r * s
+                target_g = g0 + luma_shift + tg * tint_w + amb_g * s
+                target_b = b0 + luma_shift + tb * tint_w + amb_b * s
+
+            w_norm = mw / 255.0
+            inv_w = 1.0 - w_norm
+            rv = int(round(r0 * inv_w + target_r * w_norm))
+            gv = int(round(g0 * inv_w + target_g * w_norm))
+            bv = int(round(b0 * inv_w + target_b * w_norm))
+            out[off3] = 0 if rv < 0 else (255 if rv > 255 else rv)
+            out[off3 + 1] = 0 if gv < 0 else (255 if gv > 255 else gv)
+            out[off3 + 2] = 0 if bv < 0 else (255 if bv > 255 else bv)
+    return bytes(out)
+
+
 class StubInferenceEngine:
     """Deterministic resident stub engine supporting Issue #8 presets & Issue #11 regional masks."""
 
@@ -463,6 +869,16 @@ class StubInferenceEngine:
 
         mode_preset = self._presets.finish if req.mode == "finish" else self._presets.preview
         plan = build_regional_conditioning_plan(req)
+        ref_supported = self._presets.reference_style.method != "disabled"
+        scene_cohesion_plan, scene_cohesion_active, scene_cohesion_summary = (
+            _build_scene_cohesion_context(req, ref_supported=ref_supported)
+        )
+        if scene_cohesion_active:
+            plan = _enrich_regional_plan_with_scene_cohesion(
+                plan,
+                scene_cohesion_plan,
+                raw_global_prompt=req.global_prompt,
+            )
         effective_steps = max(1, int(req.settings.steps * req.settings.strength))
 
         warnings: list[str] = []
@@ -672,6 +1088,8 @@ class StubInferenceEngine:
                     "region_mask_applied": False,
                     "material_ids_applied": [m.id for m in req.materials],
                     **plan_applied,
+                    "scene_cohesion_applied": scene_cohesion_active,
+                    "scene_cohesion": scene_cohesion_summary,
                     "regional_pass_count": 1,
                     "regional_feather_radius_px": self._config.regional_feather_radius_px,
                     "stream_preview_applied": True,
@@ -752,7 +1170,6 @@ class StubInferenceEngine:
             raise JobCancelledError("Cancelled after stub denoising steps")
 
         # Resolve global & per-material references (strict priority + unsupported-server guard)
-        ref_supported = self._presets.reference_style.method != "disabled"
         ref_resolution = resolve_regional_references(
             {m.id: m.reference for m in req.materials},
             req.reference_image,
@@ -811,6 +1228,12 @@ class StubInferenceEngine:
                     global_reference=req.reference_image if ref_supported else None,
                     mode=req.mode,
                 )
+                if scene_cohesion_active:
+                    obj_plan = _enrich_layout_plan_with_scene_cohesion(
+                        obj_plan,
+                        scene_cohesion_plan,
+                        neg_allowed=neg_allowed,
+                    )
                 synth = StubLayoutObjectSynthesizer()
                 obj_results = {}
                 for item in obj_plan.items:
@@ -884,6 +1307,17 @@ class StubInferenceEngine:
                     cropped_reg = crop_rgb(
                         styled_pad, pad_w, pad_h, req.image.width, req.image.height
                     )
+                    if scene_cohesion_active and region.material_id in scene_cohesion_plan.objects:
+                        cropped_reg = _apply_scene_cohesion_directional_shading(
+                            cropped_reg,
+                            req.image.width,
+                            req.image.height,
+                            region.mask_weights,
+                            region.bbox,
+                            scene_cohesion_plan.lighting,
+                            scene_cohesion_plan.objects[region.material_id],
+                            eff_strength=eff_strength,
+                        )
                     regional_passes.append((region.mask_weights, cropped_reg))
 
                 fallback_rgb = rgb_in
@@ -947,6 +1381,17 @@ class StubInferenceEngine:
                         mat_cropped = crop_rgb(
                             styled_mat_pad, pad_w, pad_h, req.image.width, req.image.height
                         )
+                        if scene_cohesion_active and region.material_id in scene_cohesion_plan.objects:
+                            mat_cropped = _apply_scene_cohesion_directional_shading(
+                                mat_cropped,
+                                req.image.width,
+                                req.image.height,
+                                region.mask_weights,
+                                region.bbox,
+                                scene_cohesion_plan.lighting,
+                                scene_cohesion_plan.objects[region.material_id],
+                                eff_strength=eff_strength,
+                            )
                         cropped_rgb = _overlay_masked_rgb_exact(
                             cropped_rgb, mat_cropped, region.mask_weights
                         )
@@ -981,6 +1426,21 @@ class StubInferenceEngine:
                     ref_digest=single_ref_digest,
                 )
                 cropped_rgb = crop_rgb(styled_pad, pad_w, pad_h, req.image.width, req.image.height)
+                if (
+                    scene_cohesion_active
+                    and single_mat is not None
+                    and single_mat.material_id in scene_cohesion_plan.objects
+                ):
+                    cropped_rgb = _apply_scene_cohesion_directional_shading(
+                        cropped_rgb,
+                        req.image.width,
+                        req.image.height,
+                        single_mat.mask_weights,
+                        single_mat.bbox,
+                        scene_cohesion_plan.lighting,
+                        scene_cohesion_plan.objects[single_mat.material_id],
+                        eff_strength=eff_strength,
+                    )
                 pass_count = 1
 
             if effective_interior_alpha_mode != "preserve" and req.materials:
@@ -1066,9 +1526,15 @@ class StubInferenceEngine:
                         if (neg_allowed and reg_obj is not None)
                         else effective_neg
                     )
-                    detail_prompt = (
-                        f"{mat.prompt}, crisp fine detail" if mat.prompt else "crisp fine detail"
-                    )
+                    if scene_cohesion_active and mat.prompt:
+                        detail_prompt = fit_prompt_to_clip_budget(
+                            [(1, mat.prompt), (2, "crisp fine detail")],
+                            max_tokens=CLIP_MAX_TOKENS,
+                        )[0]
+                    else:
+                        detail_prompt = (
+                            f"{mat.prompt}, crisp fine detail" if mat.prompt else "crisp fine detail"
+                        )
                     return _stylize_rgb_with_prompt(
                         crop_rgb_in,
                         mode=req.mode,
@@ -1157,6 +1623,8 @@ class StubInferenceEngine:
             "region_mask_applied": req.region_mask_weights is not None,
             "material_ids_applied": [m.id for m in req.materials],
             **plan_applied,
+            "scene_cohesion_applied": scene_cohesion_active,
+            "scene_cohesion": scene_cohesion_summary,
             "regional_pass_count": pass_count,
             "regional_feather_radius_px": self._config.regional_feather_radius_px,
             "stream_preview_applied": stream_preview_applied,
