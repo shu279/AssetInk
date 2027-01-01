@@ -784,7 +784,7 @@ test('web/help.html documents current main tools, Studio tabs, #153-#172 UI upda
     'legacy <code>.assetink.json</code> files still open safely',
     // Local Prompt Suggestions (#158)
     '<strong>Prompt Suggestions</strong>',
-    '<code>Material Prompt</code>',
+    '<code>Description</code>',
     '<code>Global Prompt</code>',
     '<code>Negative Prompt</code> is excluded',
     '3 tappable suggestion chips',
