@@ -780,25 +780,26 @@ test('ProjectLibraryStore: CRUD, newest-first sorting, isolation, and simulated 
   assert.equal(potionAfterRename.name, 'Potion');
   assert.equal(potionAfterRename.updatedAt, updatedPotion.updatedAt);
 
-  // Duplicate Potion -> fresh ID, completely isolated from original
-  const dup = await store2.duplicateProject(potion.id);
-  assert.notEqual(dup.id, potion.id);
-  assert.equal(dup.name, 'Potion Copy');
-  await store2.saveProject(dup.id, {
+  // Reimport an exported project under a fresh ID. Edits must not affect the original.
+  const exported = await store2.exportProjectFileJson(potion.id);
+  const imported = await store2.importProjectFileJson(exported.jsonText, { name: 'Potion Variant' });
+  assert.notEqual(imported.id, potion.id);
+  assert.equal(imported.name, 'Potion Variant');
+  await store2.saveProject(imported.id, {
     projectData: buildValidProjectFixture({ pixelRgba: [0, 255, 0, 255], globalPrompt: 'poison variant' }),
   });
-  const originalAfterDupEdit = await store2.getProject(potion.id);
-  assert.equal(originalAfterDupEdit.project.palette.globalPrompt, 'healing potion v2');
+  const originalAfterImportEdit = await store2.getProject(potion.id);
+  assert.equal(originalAfterImportEdit.project.palette.globalPrompt, 'healing potion v2');
 
   // Delete confirmation metadata & isolated deletion
-  const prompt = await store2.prepareDeleteConfirmation(dup.id);
-  assert.equal(prompt.projectName, 'Potion Copy');
-  assert.ok(prompt.title.includes('Potion Copy'));
+  const prompt = await store2.prepareDeleteConfirmation(imported.id);
+  assert.equal(prompt.projectName, 'Potion Variant');
+  assert.ok(prompt.title.includes('Potion Variant'));
   assert.ok(prompt.message.includes('.assetink.json'));
 
-  const cancelledDel = await store2.deleteProject(dup.id, {
+  const cancelledDel = await store2.deleteProject(imported.id, {
     onConfirmDelete: async (p) => {
-      assert.equal(p.projectName, 'Potion Copy');
+      assert.equal(p.projectName, 'Potion Variant');
       return false;
     },
   });
@@ -806,11 +807,11 @@ test('ProjectLibraryStore: CRUD, newest-first sorting, isolation, and simulated 
   assert.equal(cancelledDel.cancelled, true);
 
   await assert.rejects(
-    () => store2.deleteProject(dup.id, { expectedName: 'Wrong Name' }),
+    () => store2.deleteProject(imported.id, { expectedName: 'Wrong Name' }),
     { code: 'DELETE_CONFIRMATION_MISMATCH' }
   );
 
-  const confirmedDel = await store2.deleteProject(dup.id, {
+  const confirmedDel = await store2.deleteProject(imported.id, {
     confirmation: prompt.confirmationToken,
   });
   assert.equal(confirmedDel.deleted, true);
@@ -2154,7 +2155,7 @@ test('ProjectSessionCoordinator: manual stop in Menu syncs Editor and full offli
     assert.equal(coordinator.getEditorViewState().gpu.stopReason, 'manual');
     assert.equal(harness.connectionManager.connectionState, CONNECTION_STATES.DISCONNECTED);
 
-    // Execute FULL offline workflow (create, open, draw, auto-save on returnToMenu, rename, duplicate, delete)
+    // Execute FULL offline workflow (create, open, draw, auto-save on returnToMenu, rename, export, import, delete)
     const activityBeforeOffline = studioLog.activity.length;
     const created = await coordinator.createAndOpenProject({
       name: 'Offline Sketch',
@@ -2176,12 +2177,13 @@ test('ProjectSessionCoordinator: manual stop in Menu syncs Editor and full offli
     assert.equal(renamed.name, 'Offline Sketch Final');
     assert.equal(coordinator.activeProjectName, 'Offline Sketch Final');
 
-    const duplicated = await coordinator.duplicateProject(created.projectId);
-    assert.equal(duplicated.name, 'Offline Sketch Final Copy');
+    const backup = coordinator.exportActiveProjectBackupJson();
+    const imported = await store.importProjectFileJson(backup.jsonText, { name: 'Imported Sketch' });
+    assert.notEqual(imported.id, created.projectId);
 
-    const delPrompt = await coordinator.prepareDeleteConfirmation(duplicated.id);
-    assert.equal(delPrompt.projectName, 'Offline Sketch Final Copy');
-    const delRes = await coordinator.deleteProject(duplicated.id, {
+    const delPrompt = await coordinator.prepareDeleteConfirmation(imported.id);
+    assert.equal(delPrompt.projectName, 'Imported Sketch');
+    const delRes = await coordinator.deleteProject(imported.id, {
       confirmation: delPrompt.confirmationToken,
     });
     assert.equal(delRes.deleted, true);

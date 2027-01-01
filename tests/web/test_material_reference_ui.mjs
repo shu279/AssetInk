@@ -1603,12 +1603,10 @@ test('6. Lossless .assetink.json save/reload, legacy v1 backward-compat load, co
       Object.keys(reParsed.palette.materialReferences.byMaterialId).sort(),
       ['mat_lace', 'mat_metal', 'mat_wood']
     );
-    const duplicated = await library.duplicateProject(created.id);
-    const dupLoaded = await library.getProject(duplicated.id);
     assert.deepEqual(
-      JSON.parse(dupLoaded.projectJson).palette.materialReferences,
       reParsed.palette.materialReferences,
-      'ProjectLibraryStore.duplicateProject must preserve per-material references losslessly'
+      canonicalProject.palette.materialReferences,
+      'ProjectLibraryStore.exportProjectFileJson must preserve per-material references losslessly'
     );
     const imported = await library.importProjectFileJson(exportedJson.jsonText, {
       name: 'Re-imported Material Ref Prop',

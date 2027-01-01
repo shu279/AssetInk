@@ -2204,14 +2204,39 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   min-width: 0;
 }
 
-.project-card-name {
+.project-card-name,
+.project-card-name-input {
   margin: 0;
+  padding: 0;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  font: inherit;
   font-size: 13.5px;
   font-weight: 600;
   color: var(--text);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+button.project-card-name {
+  cursor: text;
+  touch-action: manipulation;
+}
+
+.project-card-name-input {
+  width: 100%;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.project-card-name:focus-visible,
+.project-card-name-input:focus {
+  border-radius: 3px;
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 2px;
 }
 
 .project-card-meta {
@@ -2238,11 +2263,6 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   gap: 4px;
   padding-top: 6px;
   border-top: 1px solid var(--border);
-}
-
-.project-card-actions-end {
-  display: flex;
-  gap: inherit;
 }
 
 .project-card-actions .btn-xs {

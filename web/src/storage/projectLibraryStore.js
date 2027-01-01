@@ -11,7 +11,7 @@
  * - Atomic validation & writes: corrupt project records throw a clean typed error without
  *   mutating any other project or active canvas state; failed saves leave prior stored data intact.
  * - Full CRUD (`listProjects`, `createProject`, `getProject`, `saveProject`, `renameProject`,
- *   `duplicateProject`, `deleteProject`) + delete confirmation metadata + `.assetink.json` interop.
+ *   `deleteProject`) + delete confirmation metadata + `.assetink.json` interop.
  */
 
 import {
@@ -982,22 +982,6 @@ export function createDefaultProjectLibraryAdapter(options = {}) {
   return createMemoryProjectLibraryAdapter(options);
 }
 
-function buildUniqueDuplicateName(baseName, existingNames) {
-  const cleanBase = baseName.trim();
-  const existingSet = new Set(existingNames.map((n) => String(n).trim().toLowerCase()));
-  const firstCandidate = `${cleanBase} Copy`;
-  if (!existingSet.has(firstCandidate.toLowerCase())) {
-    return firstCandidate.slice(0, MAX_PROJECT_NAME_LENGTH);
-  }
-  for (let i = 2; i < 1000; i += 1) {
-    const candidate = `${cleanBase} Copy ${i}`;
-    if (!existingSet.has(candidate.toLowerCase())) {
-      return candidate.slice(0, MAX_PROJECT_NAME_LENGTH);
-    }
-  }
-  return `${cleanBase.slice(0, MAX_PROJECT_NAME_LENGTH - 10)} Copy ${Date.now().toString(36)}`;
-}
-
 /**
  * Project Library Store managing browser-persisted AssetInk projects with thumbnails,
  * timestamps, strict secret isolation, corrupt-record protection, and `.assetink.json` interop.
@@ -1308,54 +1292,6 @@ export class ProjectLibraryStore {
 
     const result = cloneRecord(updatedRecord);
     this._emit('project:rename', { project: toProjectSummary(result), previousName: existing.name });
-    return result;
-  }
-
-  /**
-   * Deep-clone an existing project under a brand-new project ID, completely isolated from the original.
-   */
-  async duplicateProject(id, { newName = undefined } = {}) {
-    const source = await this.getProject(id);
-    const existingList = await this.listProjects();
-    const resolvedName =
-      newName !== undefined
-        ? normalizeProjectName(newName)
-        : buildUniqueDuplicateName(
-            source.name,
-            existingList.map((p) => p.name)
-          );
-
-    const timestamp = resolveIsoTimestamp(this._now);
-    const clonedCanonical = buildCanonicalProjectObject(source.validatedProject, {
-      savedAt: timestamp,
-    });
-    const newId = await this._allocateUniqueId();
-
-    const duplicateRecord = {
-      id: newId,
-      name: resolvedName,
-      createdAt: timestamp,
-      updatedAt: timestamp,
-      thumbnailDataUrl: source.thumbnailDataUrl,
-      width: source.width,
-      height: source.height,
-      layerCount: source.layerCount,
-      projectJson: JSON.stringify(clonedCanonical),
-    };
-
-    assertRecordContainsNoSecrets(duplicateRecord);
-
-    try {
-      await this._adapter.put(duplicateRecord);
-    } catch (err) {
-      throw mapStorageError(err, 'STORAGE_WRITE_FAILED', `Failed to duplicate project "${source.name}".`);
-    }
-
-    const result = cloneRecord(duplicateRecord);
-    this._emit('project:duplicate', {
-      sourceId: source.id,
-      project: toProjectSummary(result),
-    });
     return result;
   }
 
