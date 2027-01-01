@@ -6,6 +6,7 @@ Run standalone:
 
 from __future__ import annotations
 
+import array
 import json
 from pathlib import Path
 import subprocess
@@ -133,6 +134,11 @@ class _FakePilImageInstance:
         src_w, src_h = self.size
         if self.mode == "L":
             out = cd._resample_plane_stdlib(self._data, src_w, src_h, dst_w, dst_h)
+        elif self.mode == "F":
+            buf = array.array("f")
+            buf.frombytes(self._data)
+            res = cd._resample_float_plane_stdlib(list(buf), src_w, src_h, dst_w, dst_h)
+            out = array.array("f", res).tobytes()
         elif self.mode == "RGB":
             out = cd._resample_rgb_bytes(
                 self._data, src_w, src_h, dst_w, dst_h, resample="stdlib", use_numpy=False
@@ -162,6 +168,7 @@ class _FakePilModule:
         LANCZOS = "LANCZOS"
         BICUBIC = "BICUBIC"
         BILINEAR = "BILINEAR"
+        HAMMING = "HAMMING"
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, tuple[int, int]]] = []
@@ -434,6 +441,104 @@ class TestCoordinateAlignmentRoundTrip(unittest.TestCase):
                     my_sum += (y + 0.5) * mv
         self.assertLess(abs(mx_sum / mw_sum - cx_img), 0.1)
         self.assertLess(abs(my_sum / mw_sum - cy_img), 0.1)
+
+    def test_low_alpha_transparent_border_upscale_and_downscale_no_quantization_darkening(self) -> None:
+        """Regression test (Issue #76): Pillow 8-bit premul quantization must never darken low-alpha borders."""
+        w, h = 128, 128
+        # Bright ivory square with EVERY low alpha value 1..32 on canonical transparent (0, 0, 0, 0)
+        ivory = (240, 232, 210)
+        buf = bytearray(w * h * 4)
+        for y in range(44, 76):
+            for x in range(44, 76):
+                o = (y * w + x) * 4
+                alpha = 1 + ((x - 44) % 32)
+                buf[o : o + 4] = bytes((ivory[0], ivory[1], ivory[2], alpha))
+        img = RgbaImage(width=w, height=h, pixels=bytes(buf))
+        mask = _make_rect_mask(w, h, [(44, 44, 76, 76)])
+        roi = plan_material_crop_rois(w, h, mask, target_crop_size=256, min_pad_px=16)[0]
+
+        for mode in ("auto", "bicubic", "lanczos", "bilinear", "stdlib"):
+            with self.subTest(stage="upscale_low_alpha", resample=mode):
+                up_img, up_mask = extract_upscaled_crop(img, mask, roi, resample=mode)
+                low_alpha_seen = 0
+                for i in range(up_img.width * up_img.height):
+                    o = i * 4
+                    a = up_img.pixels[o + 3]
+                    if a == 0:
+                        self.assertEqual(up_img.pixels[o : o + 4], b"\x00\x00\x00\x00")
+                    else:
+                        if a <= 32:
+                            low_alpha_seen += 1
+                        self.assertEqual(
+                            (up_img.pixels[o], up_img.pixels[o + 1], up_img.pixels[o + 2]),
+                            ivory,
+                            f"Low-alpha quantization darkening/drift at alpha={a} ({mode})",
+                        )
+                self.assertGreater(low_alpha_seen, 0)
+                self.assertEqual(len(up_mask), roi.upscaled_w * roi.upscaled_h)
+
+            with self.subTest(stage="downscale_low_alpha", resample=mode):
+                # Non-integer downscale of low-alpha ivory patch on transparent background
+                dn_img = cd._resample_rgba_image(up_img, 63, 63, resample=mode)
+                dn_low_alpha_seen = 0
+                for i in range(63 * 63):
+                    o = i * 4
+                    a = dn_img.pixels[o + 3]
+                    if a == 0:
+                        self.assertEqual(dn_img.pixels[o : o + 4], b"\x00\x00\x00\x00")
+                    else:
+                        if a <= 32:
+                            dn_low_alpha_seen += 1
+                        self.assertEqual(
+                            (dn_img.pixels[o], dn_img.pixels[o + 1], dn_img.pixels[o + 2]),
+                            ivory,
+                            f"Downscale low-alpha darkening/drift at alpha={a} ({mode})",
+                        )
+                self.assertGreater(dn_low_alpha_seen, 0)
+
+            with self.subTest(stage="roundtrip_composite_transparent_rgba", resample=mode):
+                # Round-trip compositing an RgbaImage with transparent border must also avoid dark halos
+                out = composite_crop_back(img, up_img, roi, feather_px=0, resample=mode)
+                for y in range(44, 76):
+                    for x in range(44, 76):
+                        o = (y * w + x) * 4
+                        self.assertEqual(
+                            (out.pixels[o], out.pixels[o + 1], out.pixels[o + 2]),
+                            ivory,
+                            f"Composite round-trip halo at ({x}, {y}) ({mode})",
+                        )
+                        self.assertEqual(out.pixels[o + 3], img.pixels[o + 3])
+
+        # Multi-tone transparent silhouette: semi-transparent bright rim (alpha=14) around dark interior
+        # Verifies strictly non-negative filtering prevents black (0, 0, 0) negative-lobe ringing halos.
+        rim_buf = bytearray(64 * 64 * 4)
+        for y in range(16, 48):
+            for x in range(16, 48):
+                o = (y * 64 + x) * 4
+                on_rim = x in (16, 47) or y in (16, 47)
+                if on_rim:
+                    rim_buf[o : o + 4] = bytes((240, 232, 210, 14))
+                else:
+                    rim_buf[o : o + 4] = bytes((30, 35, 40, 255))
+        rim_img = RgbaImage(width=64, height=64, pixels=bytes(rim_buf))
+        for mode in ("auto", "bicubic", "lanczos", "bilinear", "stdlib"):
+            with self.subTest(stage="multitone_rim_no_ringing_halo", resample=mode):
+                up_rim = cd._resample_rgba_image(rim_img, 256, 256, resample=mode)
+                dn_rim = cd._resample_rgba_image(up_rim, 63, 63, resample=mode)
+                for res_img in (up_rim, dn_rim):
+                    for i in range(res_img.width * res_img.height):
+                        o = i * 4
+                        a = res_img.pixels[o + 3]
+                        if a == 0:
+                            self.assertEqual(res_img.pixels[o : o + 4], b"\x00\x00\x00\x00")
+                        else:
+                            # Convex hull of {(240,232,210), (30,35,40)} => R in [30, 240], G in [35, 232], B in [40, 210]
+                            self.assertGreaterEqual(res_img.pixels[o], 30)
+                            self.assertLessEqual(res_img.pixels[o], 240)
+                            self.assertGreaterEqual(res_img.pixels[o + 1], 35)
+                            self.assertLessEqual(res_img.pixels[o + 1], 232)
+                            self.assertGreaterEqual(res_img.pixels[o + 2], 40)
+                            self.assertLessEqual(res_img.pixels[o + 2], 210)
 
 
 # ---------------------------------------------------------------------------
@@ -719,6 +824,20 @@ class TestBackendParity(unittest.TestCase):
         )
         self.assertEqual(out_pil.pixels, out_std.pixels)
 
+        # Also exercise fake_pil on a crop touching the transparent border (F-mode premultiplied path)
+        edge_mask = _make_rect_mask(w, h, [(10, 10, 34, 34)])
+        edge_roi = plan_material_crop_rois(w, h, edge_mask, target_crop_size=192, min_pad_px=12)[0]
+        fake_pil_edge = _FakePilModule()
+        edge_pil, edge_mask_pil = extract_upscaled_crop(
+            base, edge_mask, edge_roi, resample="auto", pil_module=fake_pil_edge
+        )
+        edge_std, edge_mask_std = extract_upscaled_crop(
+            base, edge_mask, edge_roi, resample="stdlib", use_numpy=False
+        )
+        self.assertTrue(any(mode == "F" for mode, _ in fake_pil_edge.calls))
+        self.assertEqual(edge_pil.pixels, edge_std.pixels)
+        self.assertEqual(edge_mask_pil, edge_mask_std)
+
         # Also exercise real Pillow if installed in this environment
         if crop_detail_backends()["pillow"]:
             crop_real_pil, mask_real_pil = extract_upscaled_crop(base, mask, roi, resample="bicubic")
@@ -729,6 +848,16 @@ class TestBackendParity(unittest.TestCase):
             self.assertEqual(inv["outside_material_changed_pixels"], 0)
             self.assertEqual(inv["transparent_bg_changed_pixels"], 0)
             self.assertEqual(inv["alpha_mismatched_pixels"], 0)
+
+            # Verify Pillow + NumPy (when present) and Pillow-only (with _NP patched to None) match bit-for-bit
+            if crop_detail_backends()["numpy"]:
+                edge_pil_np, _ = extract_upscaled_crop(
+                    base, edge_mask, edge_roi, resample="auto", use_numpy=True
+                )
+                edge_pil_py, _ = extract_upscaled_crop(
+                    base, edge_mask, edge_roi, resample="auto", use_numpy=False
+                )
+                self.assertEqual(edge_pil_np.pixels, edge_pil_py.pixels)
 
     def test_numpy_and_stdlib_parity(self) -> None:
         w, h = 128, 128
