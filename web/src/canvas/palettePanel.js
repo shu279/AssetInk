@@ -419,6 +419,24 @@ function createBrushControl(doc, { id, label, min, max, preview, onChange }) {
   return { block, sync };
 }
 
+function createTrashIcon(doc) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = doc.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', '15');
+  svg.setAttribute('height', '15');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.8');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  const path = doc.createElementNS(ns, 'path');
+  path.setAttribute('d', 'M3 6h18M9 6V3h6v3M5 6l1 13a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2l1-13M10 10v7m4-7v7');
+  svg.appendChild(path);
+  return svg;
+}
+
 export function createPalettePanel(
   engine,
   {
@@ -617,9 +635,13 @@ export function createPalettePanel(
   editor.appendChild(size.block);
   editor.appendChild(overlayLabel);
 
+  const listScroll = doc.createElement('div');
+  listScroll.className = 'material-list-scroll';
+  listScroll.appendChild(listEl);
+  listScroll.appendChild(addBtn);
+
   section.appendChild(header);
-  section.appendChild(listEl);
-  section.appendChild(addBtn);
+  section.appendChild(listScroll);
   section.appendChild(feedbackEl);
   section.appendChild(editor);
 
@@ -1197,7 +1219,7 @@ export function createPalettePanel(
       showFeedback(`Maximum of ${res.maxMaterials} materials reached.`, true);
     } else if (res.ok) {
       showFeedback('');
-      listEl.querySelector('.is-active')?.scrollIntoView?.({ block: 'nearest' });
+      listScroll.scrollTop = listScroll.scrollHeight;
     }
   });
 
@@ -1226,14 +1248,15 @@ export function createPalettePanel(
 
       const delBtn = doc.createElement('button');
       delBtn.type = 'button';
-      delBtn.className = 'btn btn-xs layer-del-btn';
-      delBtn.textContent = '×';
+      delBtn.className = 'material-delete-btn';
+      delBtn.appendChild(createTrashIcon(doc));
+      delBtn.disabled = state.materials.length <= 1;
       setTooltipAttrs(delBtn, {
-        title: state.materials.length <= 1 ? 'Cannot Delete' : 'Delete Material',
-        desc: state.materials.length <= 1 ? 'At least 1 material is required' : 'Remove this material from the palette',
+        title: 'Delete Object',
+        disabledDesc: 'At least one object is required',
         placement: 'left',
       });
-      delBtn.disabled = state.materials.length <= 1;
+      delBtn.setAttribute('aria-label', `Delete ${mat.name}`);
       delBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         engine.deleteMaterial(mat.id);

@@ -731,6 +731,7 @@ function installHeadlessDom() {
   doc.activeElement = doc.body;
   doc.createElement = (tag) =>
     tag.toLowerCase() === 'canvas' ? new MiniCanvas(doc) : new MiniElement(tag, doc);
+  doc.createElementNS = (_ns, tag) => doc.createElement(tag);
   doc.getElementById = (id) => doc.body.querySelector(`#${id}`);
 
   const win = new MiniEventTarget();
