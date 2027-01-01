@@ -2257,14 +2257,15 @@ class TestIssue86A100VisualFailureFixes(unittest.TestCase):
         self.assertEqual(already_out.pixels, already_blue.pixels)
 
         # NumPy <-> stdlib 0-LSB parity for chroma guard
+        assert item_b.reference_dominant_rgb is not None
         if ls_mod._NP is not None:
             saved_np = ls_mod._NP
             try:
                 ls_mod._NP = None
                 ext_g_std = apply_hue_preserving_chroma_guard(
                     ext_raw,
-                    LIGHT_BLUE_RGB,
-                    (225, 42, 42),
+                    item_b.layout.dominant_rgb,
+                    item_b.reference_dominant_rgb,
                     seed_alpha=lay.crop_seed_rgba.pixels[3::4],
                     coarse_alpha_mask=lay.coarse_alpha_mask,
                     policy=pol_default,
