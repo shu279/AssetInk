@@ -40,6 +40,53 @@ export function isTestServer(health) {
   );
 }
 
+/**
+ * Cleanly normalize and extract optional IP-Adapter preload & load-count telemetry
+ * from /health responses (Issues #149, #66).
+ * Safely defaults to null if omitted by older servers or invalid payloads.
+ */
+export function normalizeIpAdapterHealthTelemetry(health) {
+  if (!health || typeof health !== 'object') {
+    return {
+      ipAdapterLoadCount: null,
+      ipAdapterPreloadMode: null,
+      ipAdapterPreloadState: null,
+      ipAdapterPreloadMs: null,
+    };
+  }
+
+  const rawCount = health.ip_adapter_load_count;
+  const ipAdapterLoadCount =
+    typeof rawCount === 'number' && Number.isFinite(rawCount)
+      ? Math.max(0, Math.floor(rawCount))
+      : null;
+
+  const rawMode = health.ip_adapter_preload_mode;
+  const ipAdapterPreloadMode =
+    typeof rawMode === 'string' && rawMode.trim()
+      ? rawMode.trim().toLowerCase()
+      : null;
+
+  const rawState = health.ip_adapter_preload_state;
+  const ipAdapterPreloadState =
+    typeof rawState === 'string' && rawState.trim()
+      ? rawState.trim().toLowerCase()
+      : null;
+
+  const rawMs = health.ip_adapter_preload_ms;
+  const ipAdapterPreloadMs =
+    typeof rawMs === 'number' && Number.isFinite(rawMs)
+      ? Math.max(0, rawMs)
+      : null;
+
+  return {
+    ipAdapterLoadCount,
+    ipAdapterPreloadMode,
+    ipAdapterPreloadState,
+    ipAdapterPreloadMs,
+  };
+}
+
 export const DEFAULT_SERVERS = Object.freeze([
   Object.freeze({
     id: 'default-local-mock',
@@ -1238,7 +1285,7 @@ export class ConnectionManager {
   }
 
   /**
-   * Single-sketch manual test send ("1枚生成テスト").
+   * Single-sketch manual test send.
    * Exports the active layer via layerStore.exportLayerApiInput(), sends ONLY to the selected
    * server, and renders the returned result strictly in the display-only preview overlay
    * without touching layer.drawingCanvas or Undo/Redo history.
@@ -1383,6 +1430,7 @@ export class ConnectionManager {
   getState() {
     const selectedServer = this.getSelectedServer();
     const activeJobs = this.getActiveJobs();
+    const ipAdapterTelemetry = normalizeIpAdapterHealthTelemetry(this.health);
     return {
       servers: this.getServers(),
       selectedServerId: this.selectedServerId,
@@ -1395,6 +1443,10 @@ export class ConnectionManager {
       isGeneratable: this.isGeneratable(),
       health: this.health,
       capabilities: this.capabilities,
+      ipAdapterLoadCount: ipAdapterTelemetry.ipAdapterLoadCount,
+      ipAdapterPreloadMode: ipAdapterTelemetry.ipAdapterPreloadMode,
+      ipAdapterPreloadState: ipAdapterTelemetry.ipAdapterPreloadState,
+      ipAdapterPreloadMs: ipAdapterTelemetry.ipAdapterPreloadMs,
       supportsPerMaterialReference: this.supportsPerMaterialReference(),
       lastMaterialReferenceWarnings: this.lastMaterialReferenceWarnings.slice(),
       autoPreviewPaused: this.autoPreviewPaused,
