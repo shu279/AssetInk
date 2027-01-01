@@ -313,8 +313,8 @@
       <nav class="help-nav" aria-label="Help sections">
         <a href="#workspace">Workspace</a>
         <a href="#tools">Tools</a>
-        <a href="#layers-palette">Layers &amp; Palette</a>
-        <a href="#ai">AI &amp; Server</a>
+        <a href="#layers-palette">Palette &amp; Layers</a>
+        <a href="#ai">Server</a>
         <a href="#save-export">Save &amp; Export</a>
         <a href="#shortcuts">Shortcuts</a>
       </nav>
@@ -335,7 +335,7 @@
       <div class="help-grid">
         <div class="help-tile">
           <strong>Studio Icon Dock (Far Right)</strong>
-          <p>Switch cleanly between five focused panels: Paint &amp; Palette, Layers, AI Generate &amp; Server, Style Reference, and Save &amp; Export. Click an active dock icon again to collapse the sidebar.</p>
+          <p>Switch cleanly between five focused panels: Paint &amp; Palette (Object Palette above Brush &amp; Fill), Layers, Server, Global Prompt (Global Style Prompts and Style Reference), and Save &amp; Export. Click an active dock icon again to collapse the sidebar.</p>
         </div>
         <div class="help-tile">
           <strong>Canvas Focus Mode (<kbd>Tab</kbd>)</strong>
@@ -369,25 +369,27 @@
     </section>
 
     <section id="layers-palette" class="help-card">
-      <h2>Layers, Global Prompts &amp; Object Palette</h2>
+      <h2>Object Palette, Layers &amp; Global Prompt</h2>
       <ul>
-        <li><strong>Layers (up to 10)</strong>: Displayed top-to-bottom in stacking order. Double-click any layer name to rename it. Use the eye icon to toggle visibility, arrows to reorder, and the <strong>Auto</strong> checkbox to include or exclude a layer from 5-second auto-previews.</li>
-        <li><strong>Uncommitted Previews (<code>PV</code>)</strong>: Preview overlays never alter your hand-drawn or committed pixels and can be hidden or cleared at any time.</li>
-        <li><strong>Global &amp; Negative Prompts</strong>: Shared across all layers during both auto-preview and manual finish generation.</li>
+        <li><strong>Paint &amp; Palette Tab</strong>: Opens with <strong>Object Palette</strong> at the top so you can immediately select materials and edit per-material prompts and colors, with <strong>Brush &amp; Fill</strong> controls directly underneath.</li>
         <li><strong>Object Palette &amp; Material Masks (up to 16)</strong>: Assign distinct semantic materials even when two materials share the exact same hex color. <strong>Renaming a material or editing its prompt keeps existing painted masks intact.</strong></li>
         <li><strong>Saved Material Swatches</strong>: Click <strong>+ Save Swatch</strong> to store multiple colors per material; click a swatch to select it or right-click to remove it. Toggle <strong>Masks</strong> in the Object Palette header to inspect color-coded material regions on the active layer.</li>
+        <li><strong>Layers Tab (up to 10)</strong>: Dedicated tab showing layers top-to-bottom in stacking order. Double-click any layer name to rename it. Use the eye icon to toggle visibility, arrows to reorder, and the <strong>Auto</strong> checkbox to include or exclude a layer from 5-second auto-previews.</li>
+        <li><strong>Uncommitted Previews (<code>PV</code>)</strong>: Preview overlays never alter your hand-drawn or committed pixels and can be hidden or cleared at any time.</li>
+        <li><strong>Global Prompt Tab (Image Icon)</strong>: Houses <strong>Global Style Prompts</strong> (<code>Global Prompt</code> and <code>Negative Prompt</code>, shared across all layers) at the top, followed by <strong>Style Reference</strong> (drag-and-drop or browse for a PNG, JPEG, or WebP reference image, replace/clear, and Strength slider) underneath.</li>
       </ul>
     </section>
 
     <section id="ai" class="help-card">
-      <h2>AI Generation, GPU Server &amp; Offline Mode</h2>
+      <h2>Server, AI Generation &amp; Offline Mode</h2>
       <ul>
+        <li><strong>Server Tab (Rack Icon)</strong>: Open the <strong>Server</strong> tab in the far-right dock (or click the server status pill in the top bar) to connect to a GPU server, manage endpoints, pause or stop auto-preview, adjust <strong>Generation Strength</strong>, and run <strong>Manual Finish</strong>.</li>
         <li><strong>Works Offline</strong>: Drawing, erasing, Undo/Redo, layers, material painting, project save/load, and direct PNG export all work with zero server connection. Connection or generation errors never overwrite or alter your strokes or committed artwork.</li>
         <li><strong>Server URLs</strong>: Never embed credentials, tokens, query parameters, or hash fragments in a server URL. Use a local mock server (<code>http://127.0.0.1:18000</code>) or an SSH port-forwarded GPU tunnel address. Switching servers or reconnecting advances the connection epoch so delayed responses from older sessions are discarded automatically.</li>
         <li><strong>Test Server vs GPU Server</strong>: A local mock server shows <code>No AI (Test)</code> in the top bar and returns simulated results without AI stylization. Connect to a GPU server (or use the local Studio A100 controller when running <code>server.web_server --gpu-project</code>) for real AI generation.</li>
         <li><strong>Auto-Preview vs Manual Generation</strong>: When connected, auto-preview refreshes modified layers every 5 seconds non-destructively. Pausing auto-preview stops background requests while keeping <strong>Manual Finish</strong> and <strong>One-Shot Test</strong> available. Click <strong>Stop</strong> to cancel active or queued server jobs.</li>
         <li><strong>Manual Finish &amp; Commit</strong>: Select <strong>Whole Canvas</strong> or <strong>Inside Lasso</strong>, run finish generation, compare the candidate against your original artwork, and click <strong>Confirm &amp; Apply</strong> to commit in a single undoable step—or <strong>Discard</strong> to leave the canvas untouched.</li>
-        <li><strong>Style Reference Tab (Image Icon)</strong>: Open the dedicated Style Reference tab in the far-right dock to drag and drop (or browse for) a PNG, JPEG, or WebP reference image and adjust its strength slider. If the connected server does not support reference images, generation automatically uses prompts only.</li>
+        <li><strong>Style Reference (in Global Prompt Tab)</strong>: Open the <strong>Global Prompt</strong> tab (image icon) in the far-right dock to edit Global Style Prompts and drag and drop (or browse for) a PNG, JPEG, or WebP reference image and adjust its strength slider. If the connected server does not support reference images, generation automatically uses prompts only.</li>
       </ul>
       <div class="help-warn">
         <strong>Stale Candidate Guard:</strong> If you edit or delete a layer while a finish generation is running or awaiting review, that candidate becomes stale and cannot be committed—simply regenerate to apply changes to your latest strokes.

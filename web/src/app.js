@@ -9,7 +9,7 @@
 
 import { CanvasEngine, TOOLS } from './canvas/engine.js';
 import { createLayersPanel } from './canvas/layersPanel.js';
-import { createPalettePanel } from './canvas/palettePanel.js';
+import { createPalettePanel, createGlobalPromptPanel } from './canvas/palettePanel.js';
 import { clamp, validateCanvasDimensions } from './canvas/coordinates.js';
 import { initEditorConnection } from './editor/index.js';
 import { initStorage } from './storage/index.js';
@@ -866,7 +866,8 @@ export function createAssetInkApp(root = document) {
   });
 
   const layersPanel = createLayersPanel(engine);
-  const palettePanel = createPalettePanel(engine);
+  const palettePanel = createPalettePanel(engine, { includeGlobalPrompts: false });
+  const globalPromptPanel = createGlobalPromptPanel(engine);
 
   let unsubLassoTool = null;
 
@@ -926,6 +927,7 @@ export function createAssetInkApp(root = document) {
       if (app.editor) {
         app.editor.destroy();
       }
+      globalPromptPanel.destroy();
       palettePanel.destroy();
       layersPanel.destroy();
       workspaceChrome.destroy();
@@ -938,6 +940,7 @@ export function createAssetInkApp(root = document) {
 
   app.registerPanel('layers', layersPanel.element);
   app.registerPanel('palette', palettePanel.element);
+  app.registerPanel('reference', globalPromptPanel.element);
   initEditorConnection(app, { root });
   if (app.lassoTool) {
     engine.setSelectionController(app.lassoTool);
