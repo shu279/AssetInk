@@ -1133,7 +1133,8 @@ test('Issue #251: Single unified Export dock tab, clean editor separation, intac
   const jpRe = /[\u3040-\u30ff\u4e00-\u9fff]/;
 
   // Compact responsive CSS rules for Sidecar (1069x744) and narrow (768x600) viewports
-  assert.match(stylesCss, /#inspector-sidebar\[data-studio-tab="export"\]\s+#brush-panel/);
+  assert.match(stylesCss, /#inspector-sidebar\[data-studio-tab="export"\]\s+#layers-panel-slot/);
+  assert.match(stylesCss, /#inspector-sidebar\[data-studio-tab="export"\]\s+#palette-panel-slot/);
   assert.doesNotMatch(stylesCss, /data-studio-tab="render"/);
   assert.doesNotMatch(stylesCss, /data-studio-tab="storage"/);
   assert.match(editorCss, /\.export-panel\s*\{[\s\S]*?min-width:\s*0;[\s\S]*?max-width:\s*100%;/);

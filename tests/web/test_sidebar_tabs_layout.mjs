@@ -8,7 +8,7 @@
  * 2. Front-facing rack-mounted Server SVG icon (2 stacked horizontal units + left LED dots,
  *    matching stroke style) positioned cleanly without overlapping #dock-ai-dot at desktop,
  *    Sidecar 1069px, and narrow <= 900px viewports.
- * 3. Palette tab displays Object Palette at the very top followed by Brush & Fill,
+ * 3. Palette tab groups object, brush and fill controls in a single panel,
  *    with Layers and Global Style Prompts strictly removed, while preserving Material Prompt
  *    IME composition and Safari focus-retained material switching (#73).
  * 4. Layers panel appears ONLY in the Layers tab and retains all layer actions.
@@ -395,6 +395,7 @@ class MockElement {
     if (this.ownerDocument && this.ownerDocument.activeElement === this) {
       this.ownerDocument.activeElement = null;
     }
+    this.dispatchEvent({ type: 'blur', target: this, bubbles: false });
     this.dispatchEvent({ type: 'focusout', target: this, bubbles: true });
   }
 
@@ -716,6 +717,8 @@ test('Right-dock tabs keep their order, labels and tooltips without stale copy',
     const helpHtml = readText(HELP_HTML_PATH);
     for (const stale of [
       'Show Brush settings, Object Palette, and Layers together',
+      'Brush &amp; Fill',
+      'Show Object Areas',
       'Layers together',
       'AI Generate & Server',
       'AI Generate &amp; Server',
@@ -811,7 +814,7 @@ test('Server tab uses a 2-unit front-facing rack server SVG with left status LED
 // 3. Panel Order, Tab Isolation, Zero Duplicate Inputs, & Layers Actions
 // =============================================================================
 
-test('Palette and Layers keep a labelled plus button directly below each scrollable list', async () => {
+test('The object list scrolls with its add button and both lists keep labelled plus buttons', async () => {
   await withMockStudioApp({ width: 1069, height: 744 }, async ({ doc }) => {
     const header = doc.getElementById('object-palette-panel').querySelector('.panel-header-row');
     const title = header.querySelector('.panel-title');
@@ -828,6 +831,11 @@ test('Palette and Layers keep a labelled plus button directly below each scrolla
       const list = doc.getElementById(listId);
       const button = doc.getElementById(buttonId);
       const siblings = Array.from(list.parentNode.children);
+      if (listId === 'material-list') {
+        assert.ok(list.parentNode.classList.contains('material-list-scroll'));
+        assert.equal(siblings.at(-1), button);
+        assert.match(readText(STYLES_CSS_PATH), /\.material-list-scroll\s*\{[^}]*overflow-y:\s*auto\b/);
+      }
       assert.equal(siblings[siblings.indexOf(list) + 1], button);
       assert.equal(button.textContent, '+');
       assert.equal(button.getAttribute('aria-label'), label);
@@ -841,7 +849,7 @@ test('Palette and Layers keep a labelled plus button directly below each scrolla
   });
 });
 
-test('Object rows omit metadata and the editor labels its fields Name and Description', async () => {
+test('Object rows omit metadata and the editor keeps Description without a separate Name field', async () => {
   await withMockStudioApp({}, async ({ app, doc }) => {
     const rows = doc.getElementById('material-list').children;
     const { materials } = app.paletteStore.getState();
@@ -852,33 +860,168 @@ test('Object rows omit metadata and the editor labels its fields Name and Descri
       assert.equal(swatch.style.backgroundColor, material.color);
       assert.equal(swatch.style.opacity, String(material.opacity));
       assert.equal(row.querySelector('.material-name').textContent, material.name);
-      assert.equal(row.querySelector('button').textContent, '×');
-      assert.equal(row.textContent, `${material.name}×`, 'Hide the ID, hex code and opacity');
+      const remove = row.querySelector('.material-delete-btn');
+      assert.equal(remove?.tagName, 'BUTTON');
+      assert.ok(remove.querySelector('svg'));
+      assert.equal(remove.textContent, '');
+      assert.ok(remove.getAttribute('aria-label').includes(material.name));
+      assert.equal(row.textContent, material.name, 'Hide the ID, hex code and opacity');
     }
-    for (const [id, caption] of [['input-material-name', 'Name'], ['input-material-prompt', 'Description']]) {
-      const label = doc.getElementById(id).parentNode;
-      assert.equal(label.tagName, 'LABEL');
-      assert.equal(label.querySelector('span').textContent, caption);
-    }
+    const editor = doc.querySelector('.material-editor');
+    assert.ok(!doc.querySelector('#input-material-name'));
+    assert.ok(!editor.querySelectorAll('label').some((label) => label.textContent.trim() === 'Name'));
+    const description = editor.querySelector('#input-material-prompt').parentNode;
+    assert.equal(description.tagName, 'LABEL');
+    assert.equal(description.querySelector('span').textContent, 'Description');
   });
 });
 
-test('Show Object Areas follows material opacity and toggles the active layer overlay', async () => {
+test('Object names edit in place after double-click, with IME-safe Enter and blur to commit', async () => {
+  await withMockStudioApp({}, async ({ app, doc }) => {
+    const list = doc.getElementById('material-list');
+    const [wood, metal] = app.paletteStore.getState().materials;
+    list.children[1].querySelector('.material-name').click();
+    assert.equal(app.paletteStore.activeMaterialId, metal.id);
+    assert.ok(!list.querySelector('#input-material-name'));
+
+    list.children[0].querySelector('.material-name').dispatchEvent({ type: 'dblclick' });
+    assert.equal(app.paletteStore.activeMaterialId, wood.id);
+    const input = list.children[0].querySelector('#input-material-name');
+    assert.ok(input && doc.activeElement === input);
+    assert.equal(input.value, wood.name);
+    input.dispatchEvent({ type: 'compositionstart' });
+    input.value = 'かさ';
+    input.dispatchEvent({ type: 'input', isComposing: true });
+    input.dispatchEvent({ type: 'keydown', key: 'Enter', isComposing: true });
+    assert.equal(app.paletteStore.getActiveMaterial().name, wood.name);
+    assert.ok(list.querySelector('#input-material-name') === input);
+    input.value = '傘';
+    input.dispatchEvent({ type: 'compositionend' });
+    input.dispatchEvent({ type: 'keydown', key: 'Enter' });
+    assert.ok(!list.querySelector('#input-material-name'));
+    assert.equal(list.children[0].querySelector('.material-name').textContent, '傘');
+    assert.equal(app.paletteStore.getMaterial(wood.id).name, '傘');
+    assert.equal(app.paletteStore.getMaterial(metal.id).name, metal.name);
+
+    list.children[0].querySelector('.material-name').dispatchEvent({ type: 'dblclick' });
+    const draft = list.children[0].querySelector('#input-material-name');
+    draft.value = 'Brown umbrella';
+    draft.dispatchEvent({ type: 'input' });
+    assert.equal(app.paletteStore.getActiveMaterial().name, '傘');
+    draft.blur();
+    assert.ok(!list.querySelector('#input-material-name'));
+    assert.equal(app.paletteStore.getActiveMaterial().name, 'Brown umbrella');
+  });
+});
+
+test('Object rename ignores Escape, blank names and late blur after switching objects', async () => {
+  await withMockStudioApp({}, async ({ app, doc }) => {
+    const list = doc.getElementById('material-list');
+    const [wood, metal] = app.paletteStore.getState().materials;
+    for (const [value, key] of [['Discard', 'Escape'], ['   ', 'Enter']]) {
+      list.children[0].querySelector('.material-name').dispatchEvent({ type: 'dblclick' });
+      const input = list.querySelector('#input-material-name');
+      input.value = value;
+      input.dispatchEvent({ type: 'input' });
+      input.dispatchEvent({ type: 'keydown', key });
+      assert.ok(!list.querySelector('#input-material-name'));
+      assert.equal(app.paletteStore.getActiveMaterial().name, wood.name);
+    }
+    list.children[0].querySelector('.material-name').dispatchEvent({ type: 'dblclick' });
+    const pending = list.querySelector('#input-material-name');
+    pending.value = 'Stale input';
+    app.engine.selectMaterial(metal.id);
+    pending.blur();
+    assert.equal(app.paletteStore.getActiveMaterial().name, metal.name);
+    assert.ok(!list.querySelector('#input-material-name'));
+  });
+});
+
+test('Object trash removes only the targeted row without selecting it and protects the last object', async () => {
+  await withMockStudioApp({}, async ({ app, doc }) => {
+    const list = doc.getElementById('material-list');
+    const [wood, metal] = list.children;
+    const { paletteStore } = app;
+    assert.equal(paletteStore.activeMaterialId, wood.dataset.materialId);
+    let rowClicked = false;
+    metal.addEventListener('click', () => { rowClicked = true; });
+    const remove = metal.querySelector('.material-delete-btn');
+    assert.ok(remove);
+    remove.click();
+    assert.equal(rowClicked, false, 'The trash click must not bubble to the object row');
+    assert.equal(paletteStore.activeMaterialId, wood.dataset.materialId);
+    assert.equal(paletteStore.getMaterial(metal.dataset.materialId), null);
+    assert.equal(list.children.length, 1);
+    assert.equal(list.querySelector('.material-delete-btn').disabled, true);
+    doc.getElementById('btn-material-add').click();
+    assert.equal(list.children.length, 2);
+    assert.equal(list.querySelector('.material-delete-btn').disabled, false);
+  });
+});
+
+test('Object groups brush and fill controls in order and keeps them synchronized with the engine', async () => {
   await withMockStudioApp({}, async ({ app, doc }) => {
     const panel = doc.getElementById('object-palette-panel');
     const editor = panel.querySelector('.material-editor');
-    const opacity = editor.querySelector('#input-material-opacity').parentNode;
+    const picker = editor.querySelector('.hsv-picker');
+    const description = editor.querySelector('#input-material-prompt')?.parentNode;
+    const suggestions = editor.querySelector('#material-prompt-suggestions');
+    const opacity = editor.querySelector('#input-material-opacity')?.parentNode;
+    const size = editor.querySelector('#input-size')?.parentNode;
+    const tolerance = editor.querySelector('#input-fill-tolerance');
+    assert.ok(tolerance, 'Fill Tolerance must be inside Object');
+    const toleranceBlock = tolerance.parentNode;
+    const toleranceNum = toleranceBlock.querySelector('#input-fill-tolerance-num');
     const toggle = editor.querySelector('.palette-overlay-toggle');
+    const brush = editor.querySelector('#brush-panel');
     const controls = Array.from(editor.children);
-    assert.ok(controls.includes(opacity));
-    assert.equal(controls[controls.indexOf(opacity) + 1], toggle);
+    assert.ok(controls.includes(picker) && picker.querySelector('#material-swatches'));
+    const afterPicker = [description, suggestions, opacity, size, toleranceBlock, toggle, brush];
+    for (const [i, control] of afterPicker.entries()) {
+      assert.equal(controls.indexOf(control), controls.indexOf(picker) + 1 + i);
+    }
+    assert.ok(!toleranceBlock.classList.contains('control-divider-top'));
+    assert.ok(!brush.classList.contains('panel'));
+    assert.ok(!brush.querySelector('.panel-title'));
+    assert.doesNotMatch(panel.textContent, /Brush &(?:amp;)? Fill/);
+    const contiguous = brush.querySelector('#input-fill-contiguous');
+    const pressure = brush.querySelector('#input-pressure-size');
+    assert.ok(brush.children[0] === contiguous.parentNode);
+    assert.ok(brush.children[1] === pressure.parentNode);
+    assert.equal(brush.children[brush.children.length - 1].id, 'btn-toggle-diagnostics');
+    assert.ok(opacity.querySelector('#input-material-opacity-num'));
+    assert.ok(size.querySelector('#input-size-num'));
+    assert.ok(size.querySelector('#size-preview-dot'));
+    for (const id of [
+      'input-material-opacity', 'input-material-opacity-num', 'input-size', 'input-size-num',
+      'input-fill-tolerance', 'input-fill-tolerance-num', 'input-show-semantic-overlay',
+      'input-fill-contiguous', 'input-pressure-size',
+    ]) {
+      assert.equal(doc.querySelectorAll('#' + id).length, 1, id);
+    }
+    assert.equal(doc.getElementById('input-opacity'), null);
+    assert.equal(doc.getElementById('input-opacity-num'), null);
     assert.equal(toggle.tagName, 'LABEL');
-    assert.equal(toggle.textContent.trim(), 'Show Object Areas');
-    const checkbox = toggle.querySelector('#input-show-semantic-overlay');
-    for (const enabled of [true, false]) {
-      checkbox.checked = enabled;
-      checkbox.dispatchEvent({ type: 'change', bubbles: true });
-      assert.equal(app.engine.showSemanticOverlay, enabled);
+    assert.equal(toggle.textContent.trim(), 'Highlight Objects');
+    tolerance.value = '77';
+    tolerance.dispatchEvent({ type: 'input', bubbles: true });
+    assert.equal(app.engine.fillTolerance, 77);
+    assert.equal(toleranceNum.value, '77');
+    toleranceNum.value = '12';
+    toleranceNum.dispatchEvent({ type: 'change', bubbles: true });
+    assert.equal(app.engine.fillTolerance, 12);
+    assert.equal(tolerance.value, '12');
+    for (const [checkbox, property] of [
+      [toggle.querySelector('#input-show-semantic-overlay'), 'showSemanticOverlay'],
+      [contiguous, 'fillContiguous'],
+      [pressure, 'pressureAffectsSize'],
+    ]) {
+      const initial = app.engine[property];
+      for (const enabled of [!initial, initial]) {
+        checkbox.checked = enabled;
+        checkbox.dispatchEvent({ type: 'change', bubbles: true });
+        assert.equal(app.engine[property], enabled, property);
+      }
     }
   });
 });
@@ -950,7 +1093,7 @@ test('Dragging the left handle reorders top-first rows once and preserves the se
   });
 });
 
-test('Palette shows Object Palette above Brush & Fill (no Layers/Global Prompts); Layers tab is isolated; Global Prompt puts Global Style Prompts above Style Reference with 0 duplicates', async () => {
+test('Palette uses one Object panel; Layers tab is isolated; Global Prompt puts Global Style Prompts above Style Reference with 0 duplicates', async () => {
   const css = readText(STYLES_CSS_PATH);
 
   await withMockStudioApp({ width: 1069, height: 744 }, async ({ app, doc }) => {
@@ -962,13 +1105,13 @@ test('Palette shows Object Palette above Brush & Fill (no Layers/Global Prompts)
     const refSlot = doc.getElementById('reference-panel-slot');
     const exportSlot = doc.getElementById('export-panel-slot');
 
-    // 1. Palette DOM order: Object Palette slot immediately follows header and precedes Brush & Fill
+    // 1. The first slot contains Object and its brush controls.
     const directIds = sidebar.children.map((c) => c.id || c.className);
     const headerIdx = directIds.indexOf('studio-sidebar-header');
     const paletteIdx = directIds.indexOf('palette-panel-slot');
-    const brushIdx = directIds.indexOf('brush-panel');
     assert.ok(headerIdx >= 0 && paletteIdx === headerIdx + 1, 'Object Palette slot must be the very first panel in Palette');
-    assert.ok(paletteIdx < brushIdx, 'Object Palette must appear BEFORE Brush & Fill');
+    assert.ok(!directIds.includes('brush-panel'));
+    assert.ok(brushPanel && paletteSlot.querySelector('#brush-panel') === brushPanel);
 
     // Inside Palette slot: Object Palette present, Global Style Prompts & Layers absent
     assert.ok(paletteSlot.querySelector('#object-palette-panel'));
@@ -980,14 +1123,13 @@ test('Palette shows Object Palette above Brush & Fill (no Layers/Global Prompts)
     // 2. CSS visibility matrix for all tabs
     const allSlots = [
       'palette-panel-slot',
-      'brush-panel',
       'layers-panel-slot',
       'generation-panel-slot',
       'reference-panel-slot',
       'export-panel-slot',
     ];
     const expectedVisibleByTab = {
-      essentials: ['palette-panel-slot', 'brush-panel'],
+      essentials: ['palette-panel-slot'],
       layers: ['layers-panel-slot'],
       ai: ['generation-panel-slot'],
       reference: ['reference-panel-slot'],
@@ -1041,7 +1183,6 @@ test('Palette shows Object Palette above Brush & Fill (no Layers/Global Prompts)
 
     // 5. Material Prompt IME composition + Safari focus-retained switch (#73) still intact inside Palette
     const matPromptInput = doc.getElementById('input-material-prompt');
-    const matNameInput = doc.getElementById('input-material-name');
     matPromptInput.focus();
     matPromptInput.dispatchEvent({ type: 'compositionstart' });
     matPromptInput.value = 'かれは';
@@ -1054,7 +1195,8 @@ test('Palette shows Object Palette above Brush & Fill (no Layers/Global Prompts)
     // Safari focus retention: adding a material while prompt input keeps focus syncs inputs immediately
     doc.getElementById('btn-material-add').click();
     assert.equal(matPromptInput.value, '');
-    assert.equal(matNameInput.value, app.paletteStore.getActiveMaterial().name);
+    const activeRow = doc.getElementById('material-list').querySelector('.is-active');
+    assert.equal(activeRow.querySelector('.material-name').textContent, app.paletteStore.getActiveMaterial().name);
   });
 });
 
@@ -1066,7 +1208,7 @@ test('Tab switching preserves prompts, material, layer, reference image & streng
   await withMockStudioApp({ width: 1069, height: 744 }, async ({ app, doc }) => {
     const globalInput = doc.getElementById('input-global-prompt');
     const negInput = doc.getElementById('input-negative-prompt');
-    const matNameInput = doc.getElementById('input-material-name');
+    const activeName = () => doc.getElementById('material-list').querySelector('.is-active').querySelector('.material-name');
     const matPromptInput = doc.getElementById('input-material-prompt');
     const dropzone = doc.getElementById('editor-ref-dropzone');
     const refWeightInput = doc.getElementById('editor-input-ref-weight');
@@ -1128,8 +1270,11 @@ test('Tab switching preserves prompts, material, layer, reference image & streng
     doc.getElementById('dock-tab-essentials').click();
     doc.getElementById('btn-material-add').click();
     const activeMatId = app.paletteStore.activeMaterialId;
+    activeName().dispatchEvent({ type: 'dblclick' });
+    const matNameInput = doc.querySelector('#input-material-name');
     matNameInput.value = 'Silk Ribbon';
     matNameInput.dispatchEvent({ type: 'input', isComposing: false });
+    matNameInput.dispatchEvent({ type: 'keydown', key: 'Enter' });
     matPromptInput.value = 'glossy crimson silk ribbon with stitched hem';
     matPromptInput.dispatchEvent({ type: 'input', isComposing: false });
 
@@ -1158,7 +1303,7 @@ test('Tab switching preserves prompts, material, layer, reference image & streng
     assert.equal(globalInput.value, 'hand-painted RPG icon, soft studio light');
     assert.equal(negInput.value, 'blurry, photorealistic, text');
     assert.equal(app.paletteStore.activeMaterialId, activeMatId);
-    assert.equal(matNameInput.value, 'Silk Ribbon');
+    assert.equal(activeName().textContent, 'Silk Ribbon');
     assert.equal(matPromptInput.value, 'glossy crimson silk ribbon with stitched hem');
     assert.equal(app.layerStore.activeLayerId, activeLayerId);
     assert.equal(app.paletteStore.referenceImage.image_png_base64, refB64Before);
@@ -1186,7 +1331,7 @@ test('Tab switching preserves prompts, material, layer, reference image & streng
     assert.equal(globalInput.value, 'hand-painted RPG icon, soft studio light');
     assert.equal(negInput.value, 'blurry, photorealistic, text');
     assert.equal(app.paletteStore.activeMaterialId, activeMatId);
-    assert.equal(matNameInput.value, 'Silk Ribbon');
+    assert.equal(activeName().textContent, 'Silk Ribbon');
     assert.equal(matPromptInput.value, 'glossy crimson silk ribbon with stitched hem');
     assert.equal(app.layerStore.activeLayerId, activeLayerId);
     assert.equal(app.layerStore.getLayers().length, 2);
@@ -1209,7 +1354,9 @@ test('web/help.html documents updated Server & Global Prompt tabs, Sidecar 1069p
   for (const needle of [
     '<strong>Palette Tab</strong>',
     '<strong>Object</strong>',
-    'Brush &amp; Fill',
+    'Highlight Objects',
+    'Fill Tolerance',
+    'Contiguous fill',
     'Layers Tab',
     'Server Tab (Rack Icon)',
     'Global Prompt Tab (Image Icon)',

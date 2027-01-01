@@ -2735,10 +2735,17 @@ test('Issue #227 (2): Masks overlay, brush/repaint/erase parity, rename/prompt e
       // (e) Rename placed object to Japanese name "薬瓶" & edit Material Prompt -> maskIndex preserved!
       const maskBeforeRename = placedLayer.semanticMask.cloneData();
       engine.selectMaterial(placedMat.id);
-      const nameInput = doc.getElementById('input-material-name');
+      const list = doc.getElementById('material-list');
+      const row = list.querySelector('.is-active');
+      assert.equal(row.dataset.materialId, placedMat.id);
+      row.querySelector('.material-name').dispatchEvent({ type: 'dblclick' });
+      const nameInput = row.querySelector('#input-material-name');
+      assert.ok(nameInput, 'Double-click must open the name editor in the placed object row');
       const promptInput = doc.getElementById('input-material-prompt');
       nameInput.value = '薬瓶';
       nameInput.dispatchEvent({ type: 'input', target: nameInput });
+      nameInput.dispatchEvent({ type: 'keydown', key: 'Enter' });
+      assert.equal(list.querySelector('.is-active').querySelector('.material-name').textContent, '薬瓶');
       promptInput.value = 'emerald glass potion bottle, aged paper label, cork stopper';
       promptInput.dispatchEvent({ type: 'input', target: promptInput });
 

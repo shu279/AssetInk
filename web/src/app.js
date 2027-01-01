@@ -239,15 +239,7 @@ export function createAssetInkApp(root = document, options = {}) {
 
   const toolButtons = Array.from(root.querySelectorAll('.tool-btn[data-tool]'));
 
-  const inputSize = root.getElementById('input-size');
-  const inputSizeNum = root.getElementById('input-size-num');
-  const sizePreviewDot = root.getElementById('size-preview-dot');
-
-  const inputOpacity = root.getElementById('input-opacity');
-  const inputOpacityNum = root.getElementById('input-opacity-num');
   const inputPressureSize = root.getElementById('input-pressure-size');
-  const inputFillTolerance = root.getElementById('input-fill-tolerance');
-  const inputFillToleranceNum = root.getElementById('input-fill-tolerance-num');
   const inputFillContiguous = root.getElementById('input-fill-contiguous');
 
   const shapeToolOptions = root.getElementById('shape-tool-options');
@@ -321,26 +313,8 @@ export function createAssetInkApp(root = document, options = {}) {
     displayCanvas.classList.toggle('cursor-nesw', axis === 3);
     displayCanvas.classList.toggle('cursor-default', isMoveMode && !moveHit);
 
-    const roundedSize = Math.round(state.brushSize);
-    inputSize.value = String(roundedSize);
-    inputSizeNum.value = String(roundedSize);
-    const dotPx = clamp(state.brushSize, 4, 24);
-    sizePreviewDot.style.width = `${dotPx}px`;
-    sizePreviewDot.style.height = `${dotPx}px`;
-    sizePreviewDot.style.backgroundColor = state.tool === TOOLS.ERASER ? '#dc2626' : state.brushColor;
-
-    const opacityPct = Math.round(state.brushOpacity * 100);
-    inputOpacity.value = String(opacityPct);
-    inputOpacityNum.value = String(opacityPct);
     inputPressureSize.checked = state.pressureAffectsSize;
 
-    const fillTol = Math.round(state.fillTolerance);
-    if (inputFillTolerance) {
-      inputFillTolerance.value = String(fillTol);
-    }
-    if (inputFillToleranceNum) {
-      inputFillToleranceNum.value = String(fillTol);
-    }
     if (inputFillContiguous) {
       inputFillContiguous.checked = Boolean(state.fillContiguous);
     }
@@ -523,28 +497,10 @@ export function createAssetInkApp(root = document, options = {}) {
     zoomTimer = setTimeout(hideZoomIndicator, 600);
   });
 
-  inputSize.addEventListener('input', () => engine.setBrushSize(Number(inputSize.value)));
-  inputSizeNum.addEventListener('change', () => engine.setBrushSize(Number(inputSizeNum.value)));
-
-  inputOpacity.addEventListener('input', () => engine.setBrushOpacity(Number(inputOpacity.value) / 100));
-  inputOpacityNum.addEventListener('change', () =>
-    engine.setBrushOpacity(clamp(Number(inputOpacityNum.value), 1, 100) / 100)
-  );
-
   inputPressureSize.addEventListener('change', () =>
     engine.setPressureAffectsSize(inputPressureSize.checked)
   );
 
-  if (inputFillTolerance) {
-    inputFillTolerance.addEventListener('input', () =>
-      engine.setFillTolerance(Number(inputFillTolerance.value))
-    );
-  }
-  if (inputFillToleranceNum) {
-    inputFillToleranceNum.addEventListener('change', () =>
-      engine.setFillTolerance(Number(inputFillToleranceNum.value))
-    );
-  }
   if (inputFillContiguous) {
     inputFillContiguous.addEventListener('change', () =>
       engine.setFillContiguous(inputFillContiguous.checked)
@@ -930,7 +886,10 @@ export function createAssetInkApp(root = document, options = {}) {
   });
 
   const layersPanel = createLayersPanel(engine);
-  const palettePanel = createPalettePanel(engine, { includeGlobalPrompts: false });
+  const palettePanel = createPalettePanel(engine, {
+    includeGlobalPrompts: false,
+    brushPanel: root.getElementById('brush-panel'),
+  });
   const globalPromptPanel = createGlobalPromptPanel(engine);
 
   let unsubLassoTool = null;

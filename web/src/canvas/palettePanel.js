@@ -10,6 +10,8 @@
  */
 
 import { clamp } from './coordinates.js';
+import { TOOLS } from './engine.js';
+import { MIN_BRUSH_SIZE, MAX_BRUSH_SIZE } from './stroke.js';
 import { hexToHsv, hsvToHex } from './paletteStore.js';
 import { setTooltipAttrs } from '../ui/tooltip.js';
 import { PROMPT_SUGGESTION_STATUS } from '../editor/promptSuggestionController.js';
@@ -363,10 +365,84 @@ export function createGlobalPromptPanel(engine) {
   };
 }
 
+function createBrushControl(doc, { id, label, min, max, preview, description, onChange }) {
+  const block = doc.createElement('div');
+  block.className = 'control-block';
+  const header = doc.createElement('div');
+  header.className = 'control-header';
+  const caption = doc.createElement('label');
+  caption.htmlFor = id;
+  caption.textContent = label;
+  if (description) setTooltipAttrs(caption, { title: label, desc: description, placement: 'left' });
+  header.appendChild(caption);
+
+  const slider = doc.createElement('input');
+  slider.type = 'range';
+  slider.id = id;
+  const number = doc.createElement('input');
+  number.type = 'number';
+  number.id = `${id}-num`;
+  number.className = 'num-input';
+  number.setAttribute('aria-label', label);
+  for (const input of [slider, number]) {
+    input.min = String(min);
+    input.max = String(max);
+    input.step = '1';
+  }
+
+  if (preview) {
+    const inline = doc.createElement('div');
+    inline.className = 'size-inline';
+    inline.appendChild(preview);
+    inline.appendChild(number);
+    header.appendChild(inline);
+  } else {
+    header.appendChild(number);
+  }
+  block.appendChild(header);
+  block.appendChild(slider);
+
+  slider.addEventListener('input', () => onChange(Number(slider.value)));
+  number.addEventListener('change', () => {
+    const value = number.value === '' ? Number(slider.value) : clamp(Number(number.value), min, max);
+    number.value = String(Math.round(value));
+    onChange(Number(number.value));
+  });
+
+  let lastValue;
+  function sync(value) {
+    const rounded = Math.round(value);
+    if (lastValue === rounded) return;
+    lastValue = rounded;
+    slider.value = String(rounded);
+    number.value = slider.value;
+  }
+  return { block, sync };
+}
+
+function createTrashIcon(doc) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = doc.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', '15');
+  svg.setAttribute('height', '15');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.8');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  const path = doc.createElementNS(ns, 'path');
+  path.setAttribute('d', 'M3 6h18M9 6V3h6v3M5 6l1 13a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2l1-13M10 10v7m4-7v7');
+  svg.appendChild(path);
+  return svg;
+}
+
 export function createPalettePanel(
   engine,
   {
     includeGlobalPrompts = true,
+    brushPanel = null,
     promptSuggestions = null,
     connectionManager = null,
     getProjectContext = null,
@@ -421,17 +497,6 @@ export function createPalettePanel(
   // Active Material Editor
   const editor = doc.createElement('div');
   editor.className = 'material-editor';
-
-  const nameField = doc.createElement('label');
-  nameField.className = 'palette-field';
-  const nameLabel = doc.createElement('span');
-  nameLabel.textContent = 'Name';
-  const nameInput = doc.createElement('input');
-  nameInput.type = 'text';
-  nameInput.id = 'input-material-name';
-  nameInput.className = 'palette-text-input';
-  nameField.appendChild(nameLabel);
-  nameField.appendChild(nameInput);
 
   const promptField = doc.createElement('label');
   promptField.className = 'palette-field';
@@ -514,33 +579,38 @@ export function createPalettePanel(
   pickerBlock.appendChild(colorInfoRow);
   pickerBlock.appendChild(matSwatches);
 
-  // Material Opacity slider
-  const opacityBlock = doc.createElement('div');
-  opacityBlock.className = 'control-block';
-  const opacityHead = doc.createElement('div');
-  opacityHead.className = 'control-header';
-  const opacityLabel = doc.createElement('label');
-  opacityLabel.htmlFor = 'input-material-opacity';
-  opacityLabel.textContent = 'Opacity (%)';
-  const opacityNum = doc.createElement('input');
-  opacityNum.type = 'number';
-  opacityNum.id = 'input-material-opacity-num';
-  opacityNum.className = 'num-input';
-  opacityNum.min = '1';
-  opacityNum.max = '100';
-  opacityNum.value = '100';
-  opacityHead.appendChild(opacityLabel);
-  opacityHead.appendChild(opacityNum);
+  const opacity = createBrushControl(doc, {
+    id: 'input-material-opacity',
+    label: 'Opacity (%)',
+    min: 1,
+    max: 100,
+    onChange(percent) {
+      const active = paletteStore.getActiveMaterial();
+      if (active) engine.updateMaterial(active.id, { opacity: percent / 100 });
+    },
+  });
 
-  const opacitySlider = doc.createElement('input');
-  opacitySlider.type = 'range';
-  opacitySlider.id = 'input-material-opacity';
-  opacitySlider.min = '1';
-  opacitySlider.max = '100';
-  opacitySlider.step = '1';
-  opacitySlider.value = '100';
-  opacityBlock.appendChild(opacityHead);
-  opacityBlock.appendChild(opacitySlider);
+  const sizeDot = doc.createElement('span');
+  sizeDot.id = 'size-preview-dot';
+  sizeDot.className = 'size-preview-dot';
+  sizeDot.setAttribute('aria-hidden', 'true');
+  const size = createBrushControl(doc, {
+    id: 'input-size',
+    label: 'Size (px)',
+    min: MIN_BRUSH_SIZE,
+    max: MAX_BRUSH_SIZE,
+    preview: sizeDot,
+    onChange: (px) => engine.setBrushSize(px),
+  });
+
+  const tolerance = createBrushControl(doc, {
+    id: 'input-fill-tolerance',
+    label: 'Fill Tolerance',
+    description: 'Color and alpha similarity range (0–255) for Paint Bucket fills',
+    min: 0,
+    max: 255,
+    onChange: (value) => engine.setFillTolerance(value),
+  });
 
   const overlayLabel = doc.createElement('label');
   overlayLabel.className = 'checkbox-row palette-overlay-toggle';
@@ -548,7 +618,7 @@ export function createPalettePanel(
   overlayCb.type = 'checkbox';
   overlayCb.id = 'input-show-semantic-overlay';
   const overlayText = doc.createElement('span');
-  overlayText.textContent = 'Show Object Areas';
+  overlayText.textContent = 'Highlight Objects';
   setTooltipAttrs(overlayLabel, {
     title: overlayText.textContent,
     desc: 'Highlight each object on the active layer in a different color without changing your artwork.',
@@ -557,16 +627,22 @@ export function createPalettePanel(
   overlayLabel.appendChild(overlayCb);
   overlayLabel.appendChild(overlayText);
 
-  editor.appendChild(nameField);
+  editor.appendChild(pickerBlock);
   editor.appendChild(promptField);
   editor.appendChild(matSuggest.container);
-  editor.appendChild(pickerBlock);
-  editor.appendChild(opacityBlock);
+  editor.appendChild(opacity.block);
+  editor.appendChild(size.block);
+  editor.appendChild(tolerance.block);
   editor.appendChild(overlayLabel);
+  if (brushPanel) editor.appendChild(brushPanel);
+
+  const listScroll = doc.createElement('div');
+  listScroll.className = 'material-list-scroll';
+  listScroll.appendChild(listEl);
+  listScroll.appendChild(addBtn);
 
   section.appendChild(header);
-  section.appendChild(listEl);
-  section.appendChild(addBtn);
+  section.appendChild(listScroll);
   section.appendChild(feedbackEl);
   section.appendChild(editor);
 
@@ -779,7 +855,7 @@ export function createPalettePanel(
   });
 
   // Material text input wiring (Japanese IME composition-safe + change fallback)
-  let nameComposing = false;
+  let nameEdit = null;
   let promptComposing = false;
   let promptFocused = false;
   let suggestionController = null;
@@ -830,7 +906,7 @@ export function createPalettePanel(
     return {
       fieldKind: 'material',
       materialId: active ? active.id : null,
-      materialName: active ? (nameInput.value.trim() || active.name || '') : '',
+      materialName: active?.name || '',
       currentText: promptInput.value,
       globalStyle: paletteStore.globalPrompt || '',
       projectId: proj.projectId,
@@ -870,7 +946,7 @@ export function createPalettePanel(
       lastMaterialAppliedCount = state.stats.responsesApplied;
       lastReadyMaterialSnapshot = {
         materialId: active.id,
-        materialName: nameInput.value.trim() || active.name || '',
+        materialName: active.name,
         text: promptInput.value,
         projectId: proj.projectId,
         projectSwitchEpoch: proj.projectSwitchEpoch,
@@ -886,7 +962,7 @@ export function createPalettePanel(
       lastReadyMaterialSnapshot &&
         active &&
         lastReadyMaterialSnapshot.materialId === active.id &&
-        lastReadyMaterialSnapshot.materialName === (nameInput.value.trim() || active.name || '') &&
+        lastReadyMaterialSnapshot.materialName === active.name &&
         lastReadyMaterialSnapshot.text === promptInput.value &&
         lastReadyMaterialSnapshot.projectId === proj.projectId &&
         lastReadyMaterialSnapshot.projectSwitchEpoch === proj.projectSwitchEpoch
@@ -965,12 +1041,6 @@ export function createPalettePanel(
 
   section._assetInkAttachPromptSuggestions = attachPromptSuggestions;
 
-  const commitMaterialName = () => {
-    const active = paletteStore.getActiveMaterial();
-    if (active && nameInput.value.trim()) {
-      engine.updateMaterial(active.id, { name: nameInput.value });
-    }
-  };
   const commitMaterialPrompt = () => {
     const active = paletteStore.getActiveMaterial();
     if (active) {
@@ -979,13 +1049,10 @@ export function createPalettePanel(
   };
 
   function triggerMaterialNameSuggestions() {
-    commitMaterialName();
     if (!suggestionController || !isMaterialSuggestionsEnabled()) {
       renderMaterialSuggestions();
       return;
     }
-    const active = paletteStore.getActiveMaterial();
-    if (!active || !nameInput.value.trim()) return;
     const ctx = buildMaterialSuggestionContext();
     const connEpoch =
       suggestionConnManager && typeof suggestionConnManager.getConnectionEpoch === 'function'
@@ -1006,36 +1073,6 @@ export function createPalettePanel(
     lastReadyMaterialSnapshot = null;
     suggestionController.handleMaterialNameCommitted(ctx, { immediate: true });
   }
-
-  nameInput.addEventListener('compositionstart', () => {
-    nameComposing = true;
-  });
-  nameInput.addEventListener('compositionend', () => {
-    nameComposing = false;
-    lastCommittedNameTriggerKey = null;
-    commitMaterialName();
-  });
-  nameInput.addEventListener('input', (e) => {
-    if (nameComposing || (e && e.isComposing)) return;
-    lastCommittedNameTriggerKey = null;
-    commitMaterialName();
-    renderMaterialSuggestions();
-  });
-  nameInput.addEventListener('keydown', (e) => {
-    if (!e || nameComposing || e.isComposing || e.keyCode === 229) return;
-    if (e.key === 'Enter') {
-      triggerMaterialNameSuggestions();
-    }
-  });
-  nameInput.addEventListener('change', () => {
-    triggerMaterialNameSuggestions();
-  });
-  const handleNameBlur = () => {
-    if (nameComposing) return;
-    triggerMaterialNameSuggestions();
-  };
-  nameInput.addEventListener('blur', handleNameBlur);
-  nameInput.addEventListener('focusout', handleNameBlur);
 
   const handlePromptFocus = () => {
     if (promptFocused) return;
@@ -1115,19 +1152,6 @@ export function createPalettePanel(
   });
   promptInput.addEventListener('change', commitMaterialPrompt);
 
-  opacitySlider.addEventListener('input', () => {
-    const active = paletteStore.getActiveMaterial();
-    if (active) {
-      engine.updateMaterial(active.id, { opacity: Number(opacitySlider.value) / 100 });
-    }
-  });
-  opacityNum.addEventListener('change', () => {
-    const active = paletteStore.getActiveMaterial();
-    if (active) {
-      engine.updateMaterial(active.id, { opacity: clamp(Number(opacityNum.value), 1, 100) / 100 });
-    }
-  });
-
   overlayCb.addEventListener('change', () => {
     engine.setShowSemanticOverlay(overlayCb.checked);
   });
@@ -1157,56 +1181,141 @@ export function createPalettePanel(
       showFeedback(`Maximum of ${res.maxMaterials} materials reached.`, true);
     } else if (res.ok) {
       showFeedback('');
-      listEl.querySelector('.is-active')?.scrollIntoView?.({ block: 'nearest' });
+      listScroll.scrollTop = listScroll.scrollHeight;
     }
   });
 
+  function startRename(id, button) {
+    if (nameEdit?.id === id) return;
+    nameEdit?.cancel();
+    if (paletteStore.activeMaterialId !== id) engine.selectMaterial(id);
+    const material = paletteStore.getMaterial(id);
+    if (!material || paletteStore.activeMaterialId !== id) return;
+
+    const input = doc.createElement('input');
+    input.type = 'text';
+    input.id = 'input-material-name';
+    input.className = 'palette-text-input material-name-input';
+    input.setAttribute('aria-label', 'Object name');
+    input.setAttribute('autocomplete', 'off');
+    input.value = material.name;
+    let composing = false;
+
+    function finish(save, restoreFocus = false) {
+      // Removing the focused input can fire blur again, even after Escape.
+      if (nameEdit?.input !== input) return;
+      nameEdit = null;
+      const name = input.value.trim();
+      button.parentNode.removeChild(input);
+      button.hidden = false;
+      if (restoreFocus) button.focus();
+      if (!save || !name || name === material.name || paletteStore.activeMaterialId !== id) return;
+      engine.updateMaterial(id, { name });
+      triggerMaterialNameSuggestions();
+    }
+
+    nameEdit = { id, input, cancel: () => finish(false) };
+    input.addEventListener('click', (e) => e.stopPropagation());
+    input.addEventListener('compositionstart', () => { composing = true; });
+    input.addEventListener('compositionend', () => { composing = false; });
+    input.addEventListener('keydown', (e) => {
+      if (composing || e.isComposing || e.keyCode === 229) return;
+      if (e.key !== 'Enter' && e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      finish(e.key === 'Enter', true);
+    });
+    input.addEventListener('change', () => { if (!composing) finish(true); });
+    input.addEventListener('blur', () => finish(!composing));
+    input.addEventListener('focusout', () => finish(!composing));
+    button.hidden = true;
+    button.parentNode.appendChild(input);
+    input.focus();
+    input.select?.();
+  }
+
+  function createMaterialRow(id) {
+    const li = doc.createElement('li');
+    li.className = 'material-item';
+    li.dataset.materialId = id;
+    const dot = doc.createElement('span');
+    dot.className = 'material-color-dot';
+
+    const slot = doc.createElement('span');
+    slot.className = 'material-name-slot';
+    const name = doc.createElement('button');
+    name.type = 'button';
+    name.className = 'material-name';
+    slot.appendChild(name);
+    let lastTap = null;
+    const rename = () => {
+      lastTap = null;
+      startRename(id, name);
+    };
+    name.addEventListener('dblclick', rename);
+    name.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== 'F2') return;
+      e.preventDefault();
+      e.stopPropagation();
+      rename();
+    });
+    name.addEventListener('click', (e) => {
+      // Stylus and touch taps may not produce a native dblclick.
+      if (e.pointerType !== 'pen' && e.pointerType !== 'touch') return;
+      if (lastTap !== null && e.timeStamp - lastTap < 400) {
+        e.stopPropagation();
+        rename();
+      } else {
+        lastTap = e.timeStamp;
+      }
+    });
+
+    const delBtn = doc.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'material-delete-btn';
+    delBtn.appendChild(createTrashIcon(doc));
+    setTooltipAttrs(delBtn, {
+      title: 'Delete Object',
+      disabledDesc: 'At least one object is required',
+      placement: 'left',
+    });
+    delBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      engine.deleteMaterial(id);
+    });
+    li.appendChild(dot);
+    li.appendChild(slot);
+    li.appendChild(delBtn);
+    li.addEventListener('click', () => engine.selectMaterial(id));
+    listEl.appendChild(li);
+    return { id, li, dot, name, delBtn };
+  }
+
+  let rows = [];
   function render(event) {
     const state = paletteStore.getState();
     const forceSync = Boolean(event && event.type === 'palette:restore');
     count.textContent = `${state.materials.length} / ${state.maxMaterials}`;
     overlayCb.checked = engine.showSemanticOverlay;
 
-    // Material list
-    listEl.innerHTML = '';
-    for (const mat of state.materials) {
-      const li = doc.createElement('li');
-      li.className = 'material-item';
-      li.dataset.materialId = mat.id;
-      if (mat.id === state.activeMaterialId) li.classList.add('is-active');
-
-      const dot = doc.createElement('span');
-      dot.className = 'material-color-dot';
+    // Preserve the click target between the first click (selection) and dblclick.
+    const { materials, activeMaterialId } = state;
+    const rebuild = forceSync || rows.length !== materials.length ||
+      materials.some((mat, index) => rows[index].id !== mat.id);
+    if (rebuild || nameEdit?.id !== activeMaterialId) nameEdit?.cancel();
+    if (rebuild) {
+      listEl.innerHTML = '';
+      rows = materials.map((mat) => createMaterialRow(mat.id));
+    }
+    materials.forEach((mat, index) => {
+      const { li, dot, name, delBtn } = rows[index];
+      li.classList.toggle('is-active', mat.id === activeMaterialId);
       dot.style.backgroundColor = mat.color;
       dot.style.opacity = String(mat.opacity);
-
-      const mName = doc.createElement('span');
-      mName.className = 'material-name';
-      mName.textContent = mat.name;
-
-      const delBtn = doc.createElement('button');
-      delBtn.type = 'button';
-      delBtn.className = 'btn btn-xs layer-del-btn';
-      delBtn.textContent = '×';
-      setTooltipAttrs(delBtn, {
-        title: state.materials.length <= 1 ? 'Cannot Delete' : 'Delete Material',
-        desc: state.materials.length <= 1 ? 'At least 1 material is required' : 'Remove this material from the palette',
-        placement: 'left',
-      });
-      delBtn.disabled = state.materials.length <= 1;
-      delBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        engine.deleteMaterial(mat.id);
-      });
-
-      li.appendChild(dot);
-      li.appendChild(mName);
-      li.appendChild(delBtn);
-      li.addEventListener('click', () => {
-        engine.selectMaterial(mat.id);
-      });
-      listEl.appendChild(li);
-    }
+      name.textContent = mat.name;
+      delBtn.disabled = materials.length <= 1;
+      delBtn.setAttribute('aria-label', `Delete ${mat.name}`);
+    });
 
     const active = paletteStore.getActiveMaterial();
     if (!active) return;
@@ -1216,9 +1325,6 @@ export function createPalettePanel(
       pendingAddFromPicker = null;
       lastCommittedNameTriggerKey = null;
       lastReadyMaterialSnapshot = null;
-    }
-    if ((materialSwitched || forceSync || doc.activeElement !== nameInput) && nameInput.value !== active.name) {
-      nameInput.value = active.name;
     }
     if ((materialSwitched || forceSync || doc.activeElement !== promptInput) && promptInput.value !== active.prompt) {
       promptInput.value = active.prompt;
@@ -1259,10 +1365,6 @@ export function createPalettePanel(
     addSwatchBtn.disabled = false;
     drawSvCanvas();
 
-    const opPct = Math.round(active.opacity * 100);
-    opacitySlider.value = String(opPct);
-    opacityNum.value = String(opPct);
-
     // Multi-color swatches for the active object + single trailing '+' add button
     const hadAddFocus = doc.activeElement === addSwatchBtn;
     matSwatches.innerHTML = '';
@@ -1295,11 +1397,22 @@ export function createPalettePanel(
     }
   }
 
-  const unsubPalette = paletteStore.subscribe(render);
-  const unsubEngine = engine.on('state', () => {
+  function syncBrushControls() {
+    // Older projects can restore a brush opacity override after the palette.
+    opacity.sync(engine.brushOpacity * 100);
+    matSwatches.style.setProperty?.('--swatch-opacity', String(engine.brushOpacity));
+    size.sync(engine.brushSize);
+    tolerance.sync(engine.fillTolerance);
+    const dotPx = clamp(engine.brushSize, 4, 24);
+    sizeDot.style.width = sizeDot.style.height = `${dotPx}px`;
+    sizeDot.style.backgroundColor = engine.tool === TOOLS.ERASER ? '#dc2626' : engine.brushColor;
     overlayCb.checked = engine.showSemanticOverlay;
-  });
+  }
+
+  const unsubPalette = paletteStore.subscribe(render);
+  const unsubEngine = engine.on('state', syncBrushControls);
   render();
+  syncBrushControls();
 
   if (promptSuggestions) {
     attachPromptSuggestions({
@@ -1316,6 +1429,7 @@ export function createPalettePanel(
       pendingAddFromPicker = null;
       detachPromptSuggestions();
       delete section._assetInkAttachPromptSuggestions;
+      nameEdit?.cancel();
       if (feedbackTimer) clearTimeout(feedbackTimer);
       unsubPalette();
       unsubEngine();

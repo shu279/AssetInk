@@ -2547,16 +2547,18 @@ test('7. 1024x1024 Chained E2E Workflow (#71, #80, #89, #91): draw -> Rect Marqu
     const metalMat = paletteStore.getMaterial('mat_metal');
     const validIds = new Set([0, woodMat.maskIndex, metalMat.maskIndex]);
 
-    // Verify Issue #91 / #251 right-sidebar tabs & Object Palette above Brush & Fill
+    // Verify Issue #91 / #251 right-sidebar tabs and the combined Object controls
     const dockButtons = doc.querySelectorAll('.studio-dock-btn');
     assert.equal(dockButtons.length, 5, 'Expected five right-dock tabs including unified Export');
     const sidebar = doc.getElementById('inspector-sidebar');
     assert.ok(sidebar, '#inspector-sidebar exists (#91)');
     assert.equal(sidebar.dataset.studioTab, 'essentials', 'Default right-sidebar tab is Paint & Palette (essentials)');
     const sidebarChildrenIds = sidebar.children.map((c) => c.id);
-    const palSlotIdx = sidebarChildrenIds.indexOf('palette-panel-slot');
-    const brushIdx = sidebarChildrenIds.indexOf('brush-panel');
-    assert.ok(palSlotIdx >= 0 && brushIdx > palSlotIdx, 'Object Palette must sit strictly above Brush & Fill (#91)');
+    assert.ok(sidebarChildrenIds.includes('palette-panel-slot'));
+    assert.ok(!sidebarChildrenIds.includes('brush-panel'));
+    const paletteEditor = doc.getElementById('object-palette-panel').querySelector('.material-editor');
+    assert.ok(paletteEditor.querySelector('#input-fill-tolerance'));
+    assert.ok(paletteEditor.querySelector('#brush-panel').querySelector('#input-fill-contiguous'));
     assert.equal(doc.getElementById('btn-lasso-clear'), null, '#btn-lasso-clear strictly absent');
     const eraser = doc.getElementById('tool-eraser');
     assert.equal(doc.getElementById('btn-lasso-delete'), null);
