@@ -12,7 +12,13 @@ from server.png_codec import (
     Base64DecodeError,
     PngDecodeError,
     RgbaImage,
+    _can_use_pillow_decode,
+    _decode_png_pixels_pillow,
+    _decode_png_pixels_stdlib,
     _paeth_predictor,
+    _unfilter_scanlines,
+    _validate_and_parse_png_chunks,
+    codec_backends,
     extract_mask_weights,
     mask_weights_to_rgba_image,
 )
@@ -200,6 +206,109 @@ class TestPngCodec(unittest.TestCase):
         # Invalid base64 characters
         with self.assertRaises(Base64DecodeError):
             RgbaImage.from_base64("!!!not-base64!!!")
+
+    def test_swar_unfilter_zero_lsb_parity_all_bpp_and_filters(self) -> None:
+        # Verify SWAR Filter 1 (Sub) & Filter 2 (Up) + mixed filters match reference exact math
+        for bpp in (1, 2, 3, 4):
+            width, height = 37, 25
+            row_bytes = width * bpp
+            rows = [
+                bytes([(y * 41 + i * 17 + (i ^ y)) & 0xFF for i in range(row_bytes)])
+                for y in range(height)
+            ]
+            # Test uniform Filter 1, uniform Filter 2, and mixed Filter 0..4
+            for pattern in ("all_sub", "all_up", "mixed"):
+                raw_scanlines = bytearray()
+                prev = bytes(row_bytes)
+                for y, row in enumerate(rows):
+                    if pattern == "all_sub":
+                        ftype = 1
+                    elif pattern == "all_up":
+                        ftype = 2
+                    else:
+                        ftype = y % 5
+                    raw_scanlines.append(ftype)
+                    for i in range(row_bytes):
+                        left = row[i - bpp] if i >= bpp else 0
+                        up = prev[i]
+                        up_left = prev[i - bpp] if i >= bpp else 0
+                        if ftype == 0:
+                            val = row[i]
+                        elif ftype == 1:
+                            val = (row[i] - left) & 0xFF
+                        elif ftype == 2:
+                            val = (row[i] - up) & 0xFF
+                        elif ftype == 3:
+                            val = (row[i] - ((left + up) >> 1)) & 0xFF
+                        else:
+                            val = (row[i] - _paeth_predictor(left, up, up_left)) & 0xFF
+                        raw_scanlines.append(val)
+                    prev = row
+
+                unfiltered = _unfilter_scanlines(
+                    bytes(raw_scanlines), height=height, row_bytes=row_bytes, bpp=bpp
+                )
+                self.assertEqual(
+                    bytes(unfiltered),
+                    b"".join(rows),
+                    f"Mismatch for bpp={bpp}, pattern={pattern}",
+                )
+
+    def test_indexed_out_of_range_palette_index_rejected(self) -> None:
+        plte = bytes([10, 20, 30, 40, 50, 60])
+        bad_idx_png = _encode_custom_png(
+            2,
+            1,
+            8,
+            3,
+            b"\x00\x00\x05",
+            extra_chunks=[(b"PLTE", plte)],
+        )
+        with self.assertRaises(PngDecodeError):
+            RgbaImage.from_png_bytes(bad_idx_png)
+
+    def test_pillow_vs_stdlib_zero_lsb_parity_if_installed(self) -> None:
+        backends = codec_backends()
+        if not backends["pillow"]:
+            self.skipTest("Pillow not installed on this host")
+        from PIL import Image as pil_image_mod  # type: ignore[import-not-found]
+
+        # Test color types 6 (RGBA), 4 (Gray+Alpha), 2 (RGB), 0 (Grayscale)
+        cases = [
+            (6, 4, bytes([(i * 13) & 0xFF for i in range(16 * 16 * 4)])),
+            (4, 2, bytes([(i * 19) & 0xFF for i in range(16 * 16 * 2)])),
+            (2, 3, bytes([(i * 23) & 0xFF for i in range(16 * 16 * 3)])),
+            (0, 1, bytes([(i * 29) & 0xFF for i in range(16 * 16)])),
+        ]
+        for color_type, bpp, pixels in cases:
+            row_bytes = 16 * bpp
+            raw = bytearray()
+            for y in range(16):
+                raw.append(y % 5)
+                row = pixels[y * row_bytes : (y + 1) * row_bytes]
+                prev = pixels[(y - 1) * row_bytes : y * row_bytes] if y > 0 else bytes(row_bytes)
+                ftype = y % 5
+                for i in range(row_bytes):
+                    left = row[i - bpp] if i >= bpp else 0
+                    up = prev[i]
+                    up_left = prev[i - bpp] if i >= bpp else 0
+                    if ftype == 0:
+                        val = row[i]
+                    elif ftype == 1:
+                        val = (row[i] - left) & 0xFF
+                    elif ftype == 2:
+                        val = (row[i] - up) & 0xFF
+                    elif ftype == 3:
+                        val = (row[i] - ((left + up) >> 1)) & 0xFF
+                    else:
+                        val = (row[i] - _paeth_predictor(left, up, up_left)) & 0xFF
+                    raw.append(val)
+            png_bytes = _encode_custom_png(16, 16, 8, color_type, bytes(raw))
+            parsed = _validate_and_parse_png_chunks(png_bytes, max_pixels=1024)
+            self.assertTrue(_can_use_pillow_decode(parsed))
+            stdlib_px = _decode_png_pixels_stdlib(parsed)
+            pillow_px = _decode_png_pixels_pillow(png_bytes, parsed, pil_image_mod)
+            self.assertEqual(pillow_px, stdlib_px, f"0-LSB parity mismatch for color_type={color_type}")
 
 
 if __name__ == "__main__":

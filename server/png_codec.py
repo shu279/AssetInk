@@ -79,7 +79,7 @@ def _unfilter_scanlines(
     height: int,
     row_bytes: int,
     bpp: int,
-) -> bytearray:
+) -> bytes | bytearray:
     expected = (row_bytes + 1) * height
     if len(raw) != expected:
         raise PngDecodeError(
@@ -91,7 +91,7 @@ def _unfilter_scanlines(
     if raw[0::stride] == b"\x00" * height:
         if _NP is not None:
             arr = _NP.frombuffer(raw, dtype=_NP.uint8).reshape(height, stride)[:, 1:]
-            return bytearray(_NP.ascontiguousarray(arr).tobytes())
+            return arr.tobytes()
         out = bytearray(height * row_bytes)
         raw_view = memoryview(raw)
         in_pos = 1
@@ -102,11 +102,23 @@ def _unfilter_scanlines(
             out_pos += row_bytes
         return out
 
+    # Fast path when every scanline uses Filter 2 (Up) and NumPy is available
+    if _NP is not None and raw[0::stride] == b"\x02" * height:
+        arr = _NP.frombuffer(raw, dtype=_NP.uint8).reshape(height, stride)[:, 1:]
+        return _NP.cumsum(arr, axis=0, dtype=_NP.uint8).tobytes()
+
     out = bytearray(height * row_bytes)
     raw_view = memoryview(raw)
     prev: bytes | bytearray = bytes(row_bytes)
+    prev_i: int | None = 0
     in_pos = 0
     out_pos = 0
+
+    # Lazily initialized SWAR constants for C-speed bytewise Filter 1 (Sub) & Filter 2 (Up)
+    mask7 = 0
+    mask8 = 0
+    full_mask = 0
+    sub_shifts: list[int] | None = None
 
     for _ in range(height):
         filter_type = raw[in_pos]
@@ -117,6 +129,54 @@ def _unfilter_scanlines(
             recon_slice = raw_view[in_pos:scan_end]
             out[out_pos : out_pos + row_bytes] = recon_slice
             prev = out[out_pos : out_pos + row_bytes]
+            prev_i = None
+            in_pos = scan_end
+            out_pos += row_bytes
+            continue
+
+        if filter_type == 1:
+            if _NP is not None and row_bytes % bpp == 0:
+                scan_arr = _NP.frombuffer(
+                    raw_view[in_pos:scan_end], dtype=_NP.uint8
+                ).reshape(-1, bpp)
+                recon_bytes = _NP.cumsum(scan_arr, axis=0, dtype=_NP.uint8).tobytes()
+            else:
+                if sub_shifts is None:
+                    if mask7 == 0:
+                        mask7 = int.from_bytes(b"\x7f" * row_bytes, "little")
+                        mask8 = int.from_bytes(b"\x80" * row_bytes, "little")
+                    total_bits = row_bytes * 8
+                    full_mask = (1 << total_bits) - 1
+                    sub_shifts = []
+                    step = bpp * 8
+                    while step < total_bits:
+                        sub_shifts.append(step)
+                        step <<= 1
+                x = int.from_bytes(raw_view[in_pos:scan_end], "little")
+                for sh in sub_shifts:
+                    y = (x << sh) & full_mask
+                    x = ((x & mask7) + (y & mask7)) ^ ((x ^ y) & mask8)
+                prev_i = x
+                recon_bytes = x.to_bytes(row_bytes, "little")
+            out[out_pos : out_pos + row_bytes] = recon_bytes
+            prev = recon_bytes
+            if _NP is not None:
+                prev_i = None
+            in_pos = scan_end
+            out_pos += row_bytes
+            continue
+
+        if filter_type == 2:
+            if mask7 == 0:
+                mask7 = int.from_bytes(b"\x7f" * row_bytes, "little")
+                mask8 = int.from_bytes(b"\x80" * row_bytes, "little")
+            if prev_i is None:
+                prev_i = int.from_bytes(prev, "little")
+            si = int.from_bytes(raw_view[in_pos:scan_end], "little")
+            prev_i = ((si & mask7) + (prev_i & mask7)) ^ ((si ^ prev_i) & mask8)
+            recon_bytes = prev_i.to_bytes(row_bytes, "little")
+            out[out_pos : out_pos + row_bytes] = recon_bytes
+            prev = recon_bytes
             in_pos = scan_end
             out_pos += row_bytes
             continue
@@ -125,15 +185,7 @@ def _unfilter_scanlines(
         in_pos = scan_end
         recon = bytearray(row_bytes)
 
-        if filter_type == 1:
-            for i in range(bpp):
-                recon[i] = scan[i]
-            for i in range(bpp, row_bytes):
-                recon[i] = (scan[i] + recon[i - bpp]) & 0xFF
-        elif filter_type == 2:
-            for i in range(row_bytes):
-                recon[i] = (scan[i] + prev[i]) & 0xFF
-        elif filter_type == 3:
+        if filter_type == 3:
             for i in range(bpp):
                 recon[i] = (scan[i] + (prev[i] >> 1)) & 0xFF
             for i in range(bpp, row_bytes):
@@ -168,6 +220,7 @@ def _unfilter_scanlines(
         out[out_pos : out_pos + row_bytes] = recon
         out_pos += row_bytes
         prev = recon
+        prev_i = None
 
     return out
 
@@ -191,9 +244,11 @@ def _unpack_subbyte_row(
 
 def decode_base64_png_bytes(b64_str: str) -> bytes:
     """Decode raw standard Base64 string to PNG bytes (rejects data URI prefixes)."""
-    if not isinstance(b64_str, str) or not b64_str.strip():
+    if not isinstance(b64_str, str):
         raise Base64DecodeError("Base64 PNG string must be a non-empty string")
     stripped = b64_str.strip()
+    if not stripped:
+        raise Base64DecodeError("Base64 PNG string must be a non-empty string")
     if stripped.startswith("data:"):
         raise Base64DecodeError(
             "Base64 PNG field must be raw standard Base64 without a 'data:image/png;base64,' prefix"
@@ -349,7 +404,11 @@ def _decode_png_pixels_pillow(
     pil_image_mod: Any,
 ) -> bytes:
     """Decode validated standard 8-bit PNG pixels via Pillow while preserving straight alpha."""
-    png_slice = bytes(memoryview(data)[: parsed.iend_end])
+    png_slice = (
+        data
+        if (parsed.iend_end == len(data) and isinstance(data, bytes))
+        else bytes(memoryview(data)[: parsed.iend_end])
+    )
     try:
         with pil_image_mod.open(io.BytesIO(png_slice)) as pil_img:
             pil_img.load()
@@ -403,7 +462,7 @@ def _decode_png_pixels_stdlib(parsed: _ParsedPngChunks) -> bytes:
     total_pixels = width * height
 
     if color_type == 6:
-        return bytes(unfiltered)
+        return unfiltered if isinstance(unfiltered, bytes) else bytes(unfiltered)
 
     if color_type == 2:
         trns_rgb: tuple[int, int, int] | None = None
@@ -514,16 +573,27 @@ def _decode_png_pixels_stdlib(parsed: _ParsedPngChunks) -> bytes:
     if color_type == 3:
         assert palette is not None
         pal_len = len(palette)
+        if bit_depth == 8:
+            if unfiltered and max(unfiltered) >= pal_len:
+                raise PngDecodeError(
+                    f"Palette index {max(unfiltered)} out of range ({pal_len})"
+                )
+            lut = [
+                bytes((
+                    palette[i][0],
+                    palette[i][1],
+                    palette[i][2],
+                    trns[i] if (trns is not None and i < len(trns)) else 255,
+                ))
+                for i in range(pal_len)
+            ]
+            return b"".join(lut[idx_val] for idx_val in unfiltered)
         out = bytearray(total_pixels * 4)
         dst = 0
         view = memoryview(unfiltered)
         for y in range(height):
             row_slice = view[y * row_bytes : (y + 1) * row_bytes]
-            indices = (
-                list(row_slice)
-                if bit_depth == 8
-                else _unpack_subbyte_row(row_slice, width, bit_depth)
-            )
+            indices = _unpack_subbyte_row(row_slice, width, bit_depth)
             for idx_val in indices:
                 if idx_val >= pal_len:
                     raise PngDecodeError(f"Palette index {idx_val} out of range ({pal_len})")
@@ -655,6 +725,8 @@ class RgbaImage:
             normalized = _normalize_transparent_numpy(self.pixels)
         else:
             normalized = _normalize_transparent_stdlib(self.pixels)
+        if normalized is self.pixels:
+            return self
         return RgbaImage(
             width=self.width,
             height=self.height,
