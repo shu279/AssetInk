@@ -335,7 +335,7 @@
       <ul>
         <li>In the editor, tap the AssetInk icon or project name to open the library. Tap a thumbnail to resume editing.</li>
         <li>Double-tap a project name to rename it. Press Enter or tap outside the field to save, or press Esc to cancel.</li>
-        <li>Each project has one canvas. Choose <strong>New Project</strong> to start a separate canvas and set its width and height (64–4096 px).</li>
+        <li>Each project has one canvas. Choose <strong>New Project</strong> to pick an aspect ratio and orientation. The long edge is 1024 px while you edit. Existing projects keep their dimensions.</li>
         <li>Edits save automatically in this browser. If saving fails, use <strong>Retry</strong> or <strong>Export Project</strong> before closing the tab.</li>
         <li>In the library, <strong>Import Project</strong> adds a separate copy. <strong>Export</strong> on a project card downloads an editable <code>.assetink.json</code> file. Deleting a project only removes the browser copy. For PNG images, open the project and select <a href="#save-export">Save &amp; Export</a>.</li>
         <li>GPU connections stay active when you switch projects. <strong>Stop GPU</strong> disconnects all projects.</li>
@@ -348,7 +348,7 @@
       <div class="help-grid">
         <div class="help-tile">
           <strong>Studio Icon Dock (Far Right)</strong>
-          <p>Switch cleanly between five focused panels: Palette (Object Palette above Brush &amp; Fill), Layers, Server, Global Prompt (Global Style Prompts and Style Reference), and Save &amp; Export. On narrow screens (&le; 960 px), tap a dock icon to open the drawer and tap the backdrop or active icon to close it.</p>
+          <p>Choose Palette, Layers, Server, Global Prompt, Final Render, or Save &amp; Export. On narrow screens (&le; 960 px), tap a dock icon to open the drawer and tap the backdrop or active icon to close it.</p>
         </div>
         <div class="help-tile">
           <strong>Hover Tooltips</strong>
@@ -400,6 +400,7 @@
         <li><strong>Interior Translucency</strong>: Opt-in interior alpha mode in the Server tab for lace openwork and translucent tinted glass. Choose <strong>Preserve (Opaque / Input Alpha)</strong> (default, keeps input alpha unchanged), <strong>Auto (Lace &amp; Glass by Material)</strong>, <strong>Lace Mesh (Openwork)</strong>, or <strong>Tinted Glass (Translucent)</strong>. On servers that do not advertise translucency support, the setting is omitted automatically.</li>
         <li><strong>Synthesis Mode</strong>: Opt-in generation strategy in the Server tab. Choose <strong>Standard (Regional)</strong> (default, runs regional img2img generation) or <strong>Layout-Guided Objects</strong> (synthesizes each material object independently from its layout). On servers that do not advertise layout-guided synthesis support, the setting is omitted automatically.</li>
         <li><strong>Small-Region Detail</strong>: Opt-in crop-and-upscale detail pass in the Server tab for refining small material masks. Choose <strong>Off</strong> (default), <strong>Auto (Small Masks)</strong>, or <strong>Force (All Masks)</strong>. Applies only in <strong>Standard (Regional)</strong> synthesis mode (disabled when <strong>Layout-Guided Objects</strong> is selected) and is omitted automatically on servers that do not advertise crop-detail support.</li>
+        <li><strong>Final Render</strong> renders the visible layers at the selected output resolution. Pick Standard (1024 px), High (1536 px), or Ultra (2048 px) for the long edge. The other edge follows your canvas proportions. The server processes each visible, nonempty layer using its drawing and confirmed pixels. Use Rasterize first to include a temporary auto-preview. Choose <strong>Render Visible Layers</strong>, then <strong>Download PNG</strong> to save one transparent image. Rendering leaves the editable project unchanged.</li>
         <li><strong>Manual Finish &amp; Commit</strong>: Select <strong>Whole Canvas</strong> or <strong>Inside Lasso</strong>, run finish generation, compare the candidate against your original artwork, and click <strong>Confirm &amp; Apply</strong> to commit in a single undoable step—or <strong>Discard</strong> to leave the canvas untouched.</li>
         <li><strong>Style Reference (in Global Prompt Tab)</strong>: Open the <strong>Global Prompt</strong> tab (image icon) in the far-right dock to edit Global Style Prompts (shared scene lighting, style, and cohesive texture across layers) and manage the unified Style Reference frame: click or drop a PNG, JPEG, or WebP image onto the empty <strong>+</strong> slot to add, click or drop onto the thumbnail to replace, click the top-right <strong>×</strong> button to remove, and adjust the <strong>Strength</strong> slider. If the connected server does not support reference images, generation automatically uses prompts only.</li>
       </ul>

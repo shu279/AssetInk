@@ -11,6 +11,7 @@ import { CanvasEngine, TOOLS } from './canvas/engine.js';
 import { createLayersPanel } from './canvas/layersPanel.js';
 import { createPalettePanel, createGlobalPromptPanel } from './canvas/palettePanel.js';
 import { clamp } from './canvas/coordinates.js';
+import { mountFinalRender } from './editor/finalRenderPanel.js';
 import {
   initEditorConnection,
   computeLayerSettingsFingerprint,
@@ -676,6 +677,7 @@ export function createAssetInkApp(root = document, options = {}) {
     palette: root.getElementById('palette-panel-slot'),
     generation: root.getElementById('generation-panel-slot'),
     reference: root.getElementById('reference-panel-slot'),
+    render: root.getElementById('render-panel-slot'),
     storage: root.getElementById('storage-panel-slot'),
   });
 
@@ -725,6 +727,7 @@ export function createAssetInkApp(root = document, options = {}) {
     },
     destroy() {
       appDestroyed = true;
+      unmountFinalRender();
       hideZoomIndicator();
       if (sidebarSyncRafId !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(sidebarSyncRafId);
@@ -1178,6 +1181,7 @@ export function createAssetInkApp(root = document, options = {}) {
   app.returnToEditor = returnToEditor;
   app.exportActiveProjectBackup = exportActiveProjectBackup;
   app.stopSharedGpu = stopSharedGpu;
+  const unmountFinalRender = mountFinalRender(app, root);
 
   return app;
 }

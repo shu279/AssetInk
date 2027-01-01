@@ -696,3 +696,52 @@
 .studio-session-controls { margin-top: 10px; }
 .studio-session-controls button { flex: 1; min-height: 32px; }
 .studio-session-controls #studio-stop { color: var(--danger); }
+
+/* Final render */
+.render-quality {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.render-quality .btn {
+  flex-direction: column;
+  padding: 8px 2px;
+  gap: 3px;
+  font-size: 12px;
+}
+
+.render-quality .btn[aria-pressed="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.render-quality .btn span,
+#render-dimensions {
+  font: 11px var(--font-mono);
+  color: var(--text-muted);
+}
+
+.render-quality .btn[aria-pressed="true"] span {
+  color: inherit;
+}
+
+#render-status {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+#render-status:empty,
+#render-result:empty,
+#btn-render-download.is-hidden {
+  display: none;
+}
+
+#render-result canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 6px;
+  background: repeating-conic-gradient(#e5e8ef 0 25%, white 0 50%) 0 0 / 16px 16px;
+}

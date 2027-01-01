@@ -3,7 +3,7 @@
  *   "Object Palette を最上段に置き、レイヤー操作と全体の画風設定を専用タブにまとめる"
  *
  * Verifies:
- * 1. Exact 5 right-dock tabs in exact positions with unified English labels, tooltips,
+ * 1. Right-dock tabs in exact positions with unified English labels, tooltips,
  *    aria-labels, panel headings, and topbar status pill prompt (zero stale strings).
  * 2. Front-facing rack-mounted Server SVG icon (2 stacked horizontal units + left LED dots,
  *    matching stroke style) positioned cleanly without overlapping #dock-ai-dot at desktop,
@@ -663,19 +663,20 @@ async function withMockStudioApp({ width = 1069, height = 744, dpr = 2 } = {}, f
 // 1. Tab Structure, Order, Unified Labels, Tooltips & Topbar Prompt
 // =============================================================================
 
-test('Right-dock tabs keep exact 5 positions with unified Palette, Layers, Server, Global Prompt, Save & Export names and zero stale copy', async () => {
+test('Right-dock tabs keep their order, labels and tooltips without stale copy', async () => {
   await withMockStudioApp({ width: 1069, height: 744 }, async ({ app, doc }) => {
     const dockBtns = doc.querySelectorAll('.studio-dock-btn[data-studio-tab]');
-    assert.equal(dockBtns.length, 5);
 
     const expected = [
       { id: 'dock-tab-essentials', tab: 'essentials', label: 'Palette' },
       { id: 'dock-tab-layers', tab: 'layers', label: 'Layers' },
       { id: 'dock-tab-ai', tab: 'ai', label: 'Server' },
       { id: 'dock-tab-reference', tab: 'reference', label: 'Global Prompt' },
+      { id: 'dock-tab-render', tab: 'render', label: 'Final Render' },
       { id: 'dock-tab-storage', tab: 'storage', label: 'Save & Export' },
     ];
 
+    assert.equal(dockBtns.length, expected.length);
     const headerTitle = doc.getElementById('studio-panel-header-title');
     for (let i = 0; i < expected.length; i += 1) {
       const btn = dockBtns[i];
@@ -924,13 +925,14 @@ test('Palette shows Object Palette above Brush & Fill (no Layers/Global Prompts)
     assert.equal(paletteSlot.querySelector('#global-prompt-panel'), null);
     assert.equal(paletteSlot.querySelector('#layers-panel'), null);
 
-    // 2. CSS visibility matrix for all 5 tabs
+    // 2. CSS visibility matrix for all tabs
     const allSlots = [
       'palette-panel-slot',
       'brush-panel',
       'layers-panel-slot',
       'generation-panel-slot',
       'reference-panel-slot',
+      'render-panel-slot',
       'storage-panel-slot',
     ];
     const expectedVisibleByTab = {
@@ -938,6 +940,7 @@ test('Palette shows Object Palette above Brush & Fill (no Layers/Global Prompts)
       layers: ['layers-panel-slot'],
       ai: ['generation-panel-slot'],
       reference: ['reference-panel-slot'],
+      render: ['render-panel-slot'],
       storage: ['storage-panel-slot'],
     };
     for (const [tab, expectedVisible] of Object.entries(expectedVisibleByTab)) {
@@ -1091,6 +1094,7 @@ test('Tab switching preserves prompts, material, layer, reference image & streng
       'dock-tab-layers',
       'dock-tab-ai',
       'dock-tab-reference',
+      'dock-tab-render',
       'dock-tab-storage',
       'dock-tab-reference',
       'dock-tab-reference', // collapse sidebar

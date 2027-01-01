@@ -15,6 +15,7 @@
  */
 
 import { validateCanvasDimensions } from '../canvas/coordinates.js';
+import { ASPECT_RATIOS, fitLongEdge } from '../canvas/renderDimensions.js';
 import { LayerStore, stripPngDataUrlPrefix } from '../canvas/layerStore.js';
 import { PaletteStore } from '../canvas/paletteStore.js';
 import { CONNECTION_STATES } from '../editor/connectionManager.js';
@@ -22,13 +23,6 @@ import { SAVE_STATUSES, WORKSPACE_VIEWS } from '../editor/projectSessionCoordina
 import { PROJECT_FORMAT, PROJECT_SCHEMA_VERSION } from '../storage/projectFormat.js';
 import { readFileAsText, triggerJsonDownload } from '../storage/projectStorage.js';
 import { setTooltipAttrs } from './tooltip.js';
-
-const CANVAS_PRESETS = Object.freeze([
-  { w: 512, h: 512, label: '512 × 512' },
-  { w: 768, h: 768, label: '768 × 768' },
-  { w: 1024, h: 1024, label: '1024 × 1024' },
-  { w: 1024, h: 768, label: '1024 × 768' },
-]);
 
 const STARTING_STUDIO_PHASES = new Set([
   'checking',
@@ -56,6 +50,88 @@ function createEl(doc, tag, { className = '', id = '', text = '', attrs = null }
     }
   }
   return el;
+}
+
+function createAspectRatioPicker(doc) {
+  const element = createEl(doc, 'div', { className: 'project-ratio-picker' });
+  const header = createEl(doc, 'div', { className: 'project-ratio-header' });
+  header.appendChild(createEl(doc, 'span', { id: 'project-ratio-label', text: 'Aspect Ratio' }));
+  const orientation = createEl(doc, 'div', {
+    className: 'project-ratio-orientation',
+    attrs: { role: 'group', 'aria-label': 'Orientation' },
+  });
+  const portrait = createEl(doc, 'button', {
+    className: 'btn', id: 'btn-new-project-portrait', text: 'Portrait', attrs: { type: 'button' },
+  });
+  const landscape = createEl(doc, 'button', {
+    className: 'btn', id: 'btn-new-project-landscape', text: 'Landscape', attrs: { type: 'button' },
+  });
+  orientation.appendChild(portrait);
+  orientation.appendChild(landscape);
+  header.appendChild(orientation);
+  element.appendChild(header);
+
+  const options = createEl(doc, 'div', {
+    id: 'menu-new-project-presets',
+    className: 'project-ratio-options',
+    attrs: { role: 'group', 'aria-labelledby': 'project-ratio-label' },
+  });
+  element.appendChild(options);
+  const cards = ASPECT_RATIOS.map((ratio) => {
+    const button = createEl(doc, 'button', {
+      className: 'btn project-ratio-card', attrs: { type: 'button', 'data-ratio': ratio.label },
+    });
+    const shape = createEl(doc, 'span', {
+      className: 'project-ratio-shape', attrs: { 'aria-hidden': 'true' },
+    });
+    const label = createEl(doc, 'span');
+    button.appendChild(shape);
+    button.appendChild(label);
+    options.appendChild(button);
+    return { ratio, button, shape, label };
+  });
+
+  let selected = ASPECT_RATIOS[0];
+  let horizontal = false;
+
+  function update() {
+    portrait.setAttribute('aria-pressed', String(!horizontal));
+    landscape.setAttribute('aria-pressed', String(horizontal));
+    for (const { ratio, button, shape, label } of cards) {
+      button.setAttribute('aria-pressed', String(selected === ratio));
+      label.textContent = horizontal && ratio.label.includes(':') ? `${ratio.h}:${ratio.w}` : ratio.label;
+      const { width, height } = fitLongEdge(ratio.w, ratio.h, 24);
+      shape.style.width = `${horizontal ? height : width}px`;
+      shape.style.height = `${horizontal ? width : height}px`;
+    }
+  }
+
+  function choose(event) {
+    const button = event.target.closest('button');
+    if (button === portrait || button === landscape) {
+      horizontal = button === landscape;
+    } else {
+      const card = cards.find((item) => item.button === button);
+      if (!card) return;
+      selected = card.ratio;
+    }
+    update();
+  }
+  element.addEventListener('click', choose);
+  return {
+    element,
+    reset() {
+      selected = ASPECT_RATIOS[0];
+      horizontal = false;
+      update();
+    },
+    dimensions() {
+      return horizontal ? fitLongEdge(selected.h, selected.w) : fitLongEdge(selected.w, selected.h);
+    },
+    destroy() {
+      element.removeEventListener('click', choose);
+    },
+  };
 }
 
 function openDialog(dlg) {
@@ -597,45 +673,8 @@ export function mountProjectMenuView({
   newNameField.appendChild(inputNewProjectName);
   newProjectForm.appendChild(newNameField);
 
-  const newPresetRow = createEl(doc, 'div', {
-    id: 'menu-new-project-presets',
-    className: 'preset-row',
-  });
-  const newPresetButtons = [];
-  for (const preset of CANVAS_PRESETS) {
-    const pb = createEl(doc, 'button', {
-      className: 'btn btn-xs preset-btn',
-      text: preset.label,
-      attrs: {
-        type: 'button',
-        'data-w': String(preset.w),
-        'data-h': String(preset.h),
-      },
-    });
-    newPresetRow.appendChild(pb);
-    newPresetButtons.push(pb);
-  }
-  newProjectForm.appendChild(newPresetRow);
-
-  const newDimsFields = createEl(doc, 'div', { className: 'modal-fields' });
-  const newWidthLabel = createEl(doc, 'label', { className: 'field' });
-  newWidthLabel.appendChild(createEl(doc, 'span', { text: 'Width (px)' }));
-  const inputNewProjectWidth = createEl(doc, 'input', {
-    id: 'input-new-project-width',
-    attrs: { type: 'number', min: '64', max: '4096', step: '1', value: '512', required: 'required' },
-  });
-  newWidthLabel.appendChild(inputNewProjectWidth);
-
-  const newHeightLabel = createEl(doc, 'label', { className: 'field' });
-  newHeightLabel.appendChild(createEl(doc, 'span', { text: 'Height (px)' }));
-  const inputNewProjectHeight = createEl(doc, 'input', {
-    id: 'input-new-project-height',
-    attrs: { type: 'number', min: '64', max: '4096', step: '1', value: '512', required: 'required' },
-  });
-  newHeightLabel.appendChild(inputNewProjectHeight);
-  newDimsFields.appendChild(newWidthLabel);
-  newDimsFields.appendChild(newHeightLabel);
-  newProjectForm.appendChild(newDimsFields);
+  const ratioPicker = createAspectRatioPicker(doc);
+  newProjectForm.appendChild(ratioPicker.element);
 
   const newProjectError = createEl(doc, 'p', {
     id: 'new-project-error',
@@ -988,8 +1027,7 @@ export function mountProjectMenuView({
 
   function openNewProjectDialog() {
     inputNewProjectName.value = suggestNextUntitledName(cachedProjects);
-    inputNewProjectWidth.value = '512';
-    inputNewProjectHeight.value = '512';
+    ratioPicker.reset();
     newProjectError.textContent = '';
     openDialog(newProjectDialog);
     if (typeof inputNewProjectName.focus === 'function') {
@@ -1003,21 +1041,9 @@ export function mountProjectMenuView({
       newProjectError.textContent = 'Project name cannot be empty.';
       return { ok: false };
     }
-    let dims;
-    try {
-      dims = validateCanvasDimensions(
-        Number(inputNewProjectWidth.value),
-        Number(inputNewProjectHeight.value)
-      );
-    } catch (err) {
-      newProjectError.textContent = err && err.message ? err.message : 'Invalid dimensions.';
-      return { ok: false };
-    }
-
     newProjectError.textContent = '';
     const bundle = buildBlankProjectBundle({
-      width: dims.width,
-      height: dims.height,
+      ...ratioPicker.dimensions(),
       createCanvas: app && app.layerStore ? app.layerStore._createCanvas : null,
     });
 
@@ -1277,17 +1303,6 @@ export function mountProjectMenuView({
   deleteForm.addEventListener('submit', onDeleteSubmit);
   btnCancelDelete.addEventListener('click', onCancelDelete);
 
-  const presetHandlers = [];
-  for (const pb of newPresetButtons) {
-    const handler = () => {
-      inputNewProjectWidth.value = pb.getAttribute('data-w') || '512';
-      inputNewProjectHeight.value = pb.getAttribute('data-h') || '512';
-      newProjectError.textContent = '';
-    };
-    pb.addEventListener('click', handler);
-    presetHandlers.push({ pb, handler });
-  }
-
   // Subscribe to coordinator & library updates
   const unsubCoordState = coordinator.subscribe((state) => {
     syncCoordinatorState(state);
@@ -1362,9 +1377,7 @@ export function mountProjectMenuView({
       deleteForm.removeEventListener('submit', onDeleteSubmit);
       btnCancelDelete.removeEventListener('click', onCancelDelete);
 
-      for (const { pb, handler } of presetHandlers) {
-        pb.removeEventListener('click', handler);
-      }
+      ratioPicker.destroy();
 
       if (viewEl.parentNode) {
         viewEl.parentNode.removeChild(viewEl);

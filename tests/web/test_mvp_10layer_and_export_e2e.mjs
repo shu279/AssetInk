@@ -1094,6 +1094,8 @@ function installHeadlessDom() {
 const restoreDom = installHeadlessDom();
 
 // Import REAL production ES modules AFTER headless DOM globals are installed
+const { ASPECT_RATIOS, fitLongEdge } = await import('../../web/src/canvas/renderDimensions.js');
+const { renderOptions, renderVisibleLayers } = await import('../../web/src/editor/finalRender.js');
 const { LayerStore, MAX_LAYERS } = await import('../../web/src/canvas/layerStore.js');
 const { PaletteStore } = await import('../../web/src/canvas/paletteStore.js');
 const { CanvasEngine, TOOLS } = await import('../../web/src/canvas/engine.js');
@@ -1408,6 +1410,69 @@ test.after(async () => {
     }
   } finally {
     restoreDom();
+  }
+});
+
+test('Final Render preserves preset ratios and respects each server dimension limit', () => {
+  for (const { w, h } of ASPECT_RATIOS) {
+    for (const [x, y] of [[w, h], [h, w]]) {
+      const editing = fitLongEdge(x, y);
+      assert.equal(Math.max(editing.width, editing.height), 1024);
+      for (const { width, height, edge } of renderOptions(editing)) {
+        assert.equal(Math.max(width, height), edge);
+        assert.ok(Math.abs(width - x * edge / Math.max(x, y)) <= 0.5);
+        assert.ok(Math.abs(height - y * edge / Math.max(x, y)) <= 0.5);
+      }
+    }
+  }
+  const caps = { resolution: { max_width: 1536, max_height: 1024 } };
+  assert.deepEqual(renderOptions(fitLongEdge(3, 2), caps).map(o => o.supported), [true, true, false]);
+  assert.deepEqual(renderOptions(fitLongEdge(2, 3), caps).map(o => o.supported), [true, false, false]);
+  assert.ok(renderOptions({ width: 4096, height: 64 }).every(o => !o.supported));
+  assert.ok(renderOptions(fitLongEdge(1, 1), { modes: { finish: { supported: false } } }).every(o => !o.supported));
+});
+
+test('Final Render sends only visible artwork for finish and exports one transparent PNG without changing edits', async () => {
+  await fetch(`${mockServer.baseUrl}/_mock/reset`, { method: 'POST' });
+  const ws = createE2EWorkspace({ width: 128, height: 64, serverUrl: mockServer.baseUrl });
+  try {
+    const { connectionManager, layerStore, engine } = ws;
+    assert.ok((await connectionManager.connect()).ok);
+    const jobs = [];
+    connectionManager.on('generation:start', job => jobs.push([job.layerId, job.mode]));
+    const bottom = layerStore.getActiveLayer();
+    const top = engine.addLayer().layer;
+    const hidden = engine.addLayer().layer;
+    engine.setLayerVisible(hidden.id, false);
+    engine.addLayer();
+    paintRectOnLayer(layerStore, hidden.id, 0, 0, 128, 64, '#FFFFFF');
+    const render = (signal = new AbortController().signal) => renderVisibleLayers(ws.app, 1024, { signal });
+    await assert.rejects(render(), /No visible artwork/);
+    assert.equal(jobs.length, 0);
+    paintRectOnLayer(layerStore, bottom.id, 10, 10, 30, 30, '#ff8844');
+    paintRectOnLayer(layerStore, top.id, 80, 10, 30, 30, '#0088ff');
+    const snapshot = () => layerStore.getLayers().map(l => layerStore.exportLayerApiInput(l.id));
+    const before = snapshot();
+    const history = engine.history.undoCount;
+    const { blob } = await render();
+    const png = decodePngToRgba(new Uint8Array(await blob.arrayBuffer()));
+    assert.deepEqual([png.width, png.height], [1024, 512]);
+    assert.deepEqual(jobs, [[bottom.id, 'finish'], [top.id, 'finish']]);
+    const alpha = (x, y) => png.pixels[(y * png.width + x) * 4 + 3];
+    assert.equal(alpha(0, 0), 0);
+    assert.equal(alpha(160, 160), 255);
+    assert.equal(alpha(720, 160), 255);
+    assert.deepEqual(snapshot(), before);
+    assert.equal(engine.history.undoCount, history);
+
+    const controller = new AbortController();
+    const pending = render(controller.signal);
+    controller.abort();
+    await assert.rejects(pending, { name: 'AbortError' });
+    assert.equal(jobs.length, 3, 'cancel stops before the next visible layer');
+    assert.deepEqual(snapshot(), before);
+  } finally {
+    ws.cleanup();
   }
 });
 

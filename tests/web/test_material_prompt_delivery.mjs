@@ -753,6 +753,9 @@ installHeadlessDom();
 
 // Import real AssetInk ES modules AFTER headless DOM globals are installed
 const { CanvasEngine, TOOLS } = await import('../../web/src/canvas/engine.js');
+const { buildFinalRenderInput } = await import('../../web/src/canvas/finalRenderInput.js');
+const { LayerStore } = await import('../../web/src/canvas/layerStore.js');
+const { PaletteStore } = await import('../../web/src/canvas/paletteStore.js');
 const { createPalettePanel } = await import('../../web/src/canvas/palettePanel.js');
 const { ConnectionManager } = await import('../../web/src/editor/connectionManager.js');
 const { AutoPreviewScheduler } = await import('../../web/src/editor/autoPreviewScheduler.js');
@@ -955,6 +958,62 @@ async function waitForHealth(baseUrl, timeoutMs = 15000) {
 // =============================================================================
 // 4. Test Cases
 // =============================================================================
+
+test('Final render scales committed and drawn pixels and disjoint material masks without editing the layer', () => {
+  const store = new LayerStore({ width: 96, height: 64 });
+  const palette = new PaletteStore();
+  store.setPaletteStore(palette);
+  const layer = store.getActiveLayer();
+  const preview = document.createElement('canvas');
+  preview.width = 96;
+  preview.height = 64;
+  preview.getContext('2d').fillRect(0, 0, 96, 64);
+  assert.ok(store.applyPreview(layer.id, layer.editRevision, preview).accepted);
+  assert.equal(buildFinalRenderInput(store, layer.id, { width: 144, height: 96 }), null);
+
+  palette.setGlobalPrompt('game prop');
+  palette.setNegativePrompt('blur');
+  palette.setReferenceImage({ image_png_base64: store.exportLayerPngBase64(), mode: 'style', weight: 0.8 });
+  const [wood, metal] = palette.getMaterials();
+  layer.committedCtx.fillStyle = wood.color;
+  layer.committedCtx.fillRect(0, 0, 41, 63);
+  layer.drawingCtx.fillStyle = metal.color;
+  layer.drawingCtx.fillRect(41, 0, 55, 63);
+  for (let y = 0; y < 63; y += 1) {
+    for (let x = 0; x < 96; x += 1) {
+      layer.semanticMask.set(x, y, x < 41 ? wood.maskIndex : metal.maskIndex);
+    }
+  }
+
+  const before = store.exportLayerApiInput(layer.id);
+  assert.deepEqual(buildFinalRenderInput(store, layer.id, { width: 96, height: 64 }), before);
+  const result = buildFinalRenderInput(store, layer.id, { width: 144, height: 96 });
+  const image = decodePngBase64ToRgba(result.image_png_base64);
+  assert.deepEqual([result.width, result.height], [144, 96]);
+  assert.deepEqual([image.width, image.height], [144, 96]);
+  assert.deepEqual([...image.data.slice(0, 4)], [139, 90, 43, 255]);
+  assert.deepEqual([...image.data.slice(143 * 4, 144 * 4)], [176, 184, 193, 255]);
+  assert.equal(image.data.at(-1), 0, 'the display-only preview is excluded');
+
+  const metadata = ({ width, height, image_png_base64, materials, ...rest }) => ({
+    ...rest, materials: materials.map(({ mask_png_base64, ...material }) => material),
+  });
+  assert.deepEqual(metadata(result), metadata(before));
+  const masks = result.materials.map((mat) => decodePngBase64ToRgba(mat.mask_png_base64));
+  assert.deepEqual(masks.map(({ width, height }) => [width, height]), [[144, 96], [144, 96]]);
+  // At 1.5×, pixel centers x=61 and y=94 land on the source boundaries x=41 and y=63.
+  for (let y = 0; y < 96; y += 1) {
+    for (let x = 0; x < 144; x += 1) {
+      const offset = (y * 144 + x) * 4;
+      for (let c = 0; c < 4; c += 1) {
+        assert.equal(masks[0].data[offset + c], y < 94 && x < 61 ? 255 : 0);
+        assert.equal(masks[1].data[offset + c], y < 94 && x >= 61 ? 255 : 0);
+      }
+    }
+  }
+  assert.deepEqual(store.exportLayerApiInput(layer.id), before);
+  assert.ok(store.hasFreshPreview(layer.id));
+});
 
 test('1. 512x512 3-material #72/#73 strokes build strictly disjoint masks and semantic overlay', () => {
   const { engine, panel, displayCanvas } = create512EngineWithPanel();

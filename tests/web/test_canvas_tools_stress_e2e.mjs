@@ -2549,7 +2549,7 @@ test('7. 1024x1024 Chained E2E Workflow (#71, #80, #89, #91): draw -> Rect Marqu
 
     // Verify Issue #91 right-sidebar tabs & Object Palette above Brush & Fill
     const dockButtons = doc.querySelectorAll('.studio-dock-btn');
-    assert.equal(dockButtons.length, 5, 'Expected 5 right-dock tabs (#91)');
+    assert.equal(dockButtons.length, 6, 'Expected six right-dock tabs including Final Render');
     const sidebar = doc.getElementById('inspector-sidebar');
     assert.ok(sidebar, '#inspector-sidebar exists (#91)');
     assert.equal(sidebar.dataset.studioTab, 'essentials', 'Default right-sidebar tab is Paint & Palette (essentials)');
