@@ -15,6 +15,8 @@ import {
 } from './streamPreviewController.js';
 import { LassoTool, mountLassoToolButton } from './lassoTool.js';
 import { ManualFinishController } from './manualFinishController.js';
+import { PromptSuggestionController } from './promptSuggestionController.js';
+import { isPromptSuggestionsSupported } from '../canvas/palettePanel.js';
 import { mountStudio } from './studioSession.js';
 import { mountEditorPanels } from './connectionPanel.js';
 
@@ -67,6 +69,21 @@ export {
   createBeforeAfterCommitSample,
 } from './manualFinishController.js';
 export { mountEditorPanels } from './connectionPanel.js';
+export {
+  PromptSuggestionController,
+  VALID_FIELD_KINDS,
+  PROMPT_SUGGESTION_STATUS,
+  PROMPT_SUGGESTION_MESSAGES,
+  DEFAULT_SUGGESTION_CONFIG,
+  containsJapaneseText,
+  detectPromptLanguage,
+  splitPromptClauses,
+  normalizeSuggestionClause,
+  hasSuggestionPhrase,
+  appendSuggestionText,
+  sanitizeSuggestionList,
+} from './promptSuggestionController.js';
+export { isPromptSuggestionsSupported } from '../canvas/palettePanel.js';
 export {
   ProjectSessionCoordinator,
   WORKSPACE_VIEWS,
@@ -305,6 +322,151 @@ export function initEditorConnection(app, options = {}) {
   const initialDispatchCoalesced = Boolean(autoPreview._dispatchCoalescedOnSettle);
   let resumeAutoPreviewOnPollMode = autoStartEnabled;
   let destroyed = false;
+  let localSuggestionResetEpoch = 0;
+
+  const getSuggestionProjectContext = () => {
+    const ps = options.projectSessionCoordinator || app.projectSession || null;
+    const psEpoch =
+      ps && Number.isInteger(ps.projectSwitchEpoch) ? ps.projectSwitchEpoch : 0;
+    return {
+      projectId: ps ? ps.activeProjectId ?? null : null,
+      projectSwitchEpoch: psEpoch * 100000 + localSuggestionResetEpoch,
+    };
+  };
+
+  const getSuggestionConnectionState = () => {
+    const selected = manager.getSelectedServer();
+    const caps = manager.capabilities || null;
+    const supported = isPromptSuggestionsSupported(caps);
+    return {
+      connected: manager.isConnected(),
+      serverUrl: selected && typeof selected.url === 'string' ? selected.url : null,
+      capabilities: caps
+        ? {
+            ...caps,
+            features: {
+              ...(caps.features && typeof caps.features === 'object' ? caps.features : {}),
+              prompt_suggestions: supported,
+            },
+            prompt_suggestions: {
+              ...(caps.prompt_suggestions && typeof caps.prompt_suggestions === 'object'
+                ? caps.prompt_suggestions
+                : {}),
+              supported,
+            },
+          }
+        : {
+            features: { prompt_suggestions: false },
+            prompt_suggestions: { supported: false },
+          },
+      connectionEpoch: manager.getConnectionEpoch(),
+    };
+  };
+
+  const promptSuggestionOpts = options.promptSuggestionOptions || {};
+  const promptSuggestions =
+    options.promptSuggestions ||
+    new PromptSuggestionController({
+      fetchImpl: promptSuggestionOpts.fetchImpl || options.fetchImpl || null,
+      connectionManager: manager,
+      getConnectionState: getSuggestionConnectionState,
+      getProjectContext: getSuggestionProjectContext,
+      getAutoPreviewEnabled: () => !manager.isAutoPreviewPaused(),
+      onHoldAutoPreview: ({ reason }) => {
+        if (destroyed) return;
+        if (autoPreview && typeof autoPreview.setInputSuggestionHold === 'function') {
+          autoPreview.setInputSuggestionHold(true, { reason });
+        }
+      },
+      onReleaseAutoPreview: ({ reason, shouldResumeAutoPreview }) => {
+        if (destroyed) return;
+        if (autoPreview && typeof autoPreview.setInputSuggestionHold === 'function') {
+          autoPreview.setInputSuggestionHold(false, {
+            reason,
+            shouldResumeAutoPreview,
+          });
+        }
+      },
+      ...(options.nowMs ? { nowMs: options.nowMs } : {}),
+      ...(options.scheduleTimeout ? { setTimeoutFn: options.scheduleTimeout } : {}),
+      ...(options.clearTimeoutFn ? { clearTimeoutFn: options.clearTimeoutFn } : {}),
+      ...promptSuggestionOpts,
+    });
+
+  const handleSuggestionProjectReset = () => {
+    if (destroyed) return;
+    localSuggestionResetEpoch += 1;
+    const proj = getSuggestionProjectContext();
+    promptSuggestions.handleProjectSwitch(proj.projectId, proj.projectSwitchEpoch);
+    if (autoPreview && typeof autoPreview.setInputSuggestionHold === 'function') {
+      autoPreview.setInputSuggestionHold(false, {
+        reason: 'project_switch',
+        shouldResumeAutoPreview: false,
+      });
+    }
+  };
+
+  const onDrawResume = () => {
+    if (destroyed) return;
+    promptSuggestions.handleDrawResume();
+  };
+
+  const unsubAutoPreviewUserChange = manager.on('autoPreview:change', ({ paused }) => {
+    if (destroyed) return;
+    promptSuggestions.notifyUserAutoPreviewChanged(!paused);
+  });
+  const unsubSuggestDisconnect = manager.on('disconnect', () => {
+    if (destroyed) return;
+    promptSuggestions.handleDisconnect();
+    if (autoPreview && typeof autoPreview.setInputSuggestionHold === 'function') {
+      autoPreview.setInputSuggestionHold(false, {
+        reason: 'disconnect',
+        shouldResumeAutoPreview: false,
+      });
+    }
+  });
+  const unsubSuggestConnError = manager.on('connection:error', () => {
+    if (destroyed) return;
+    promptSuggestions.handleDisconnect();
+    if (autoPreview && typeof autoPreview.setInputSuggestionHold === 'function') {
+      autoPreview.setInputSuggestionHold(false, {
+        reason: 'disconnect',
+        shouldResumeAutoPreview: false,
+      });
+    }
+  });
+  const unsubStrokeStart =
+    app.engine && typeof app.engine.on === 'function'
+      ? app.engine.on('stroke:start', onDrawResume)
+      : () => {};
+  const unsubFillCommit =
+    app.engine && typeof app.engine.on === 'function'
+      ? app.engine.on('fill:commit', onDrawResume)
+      : () => {};
+  const unsubTransformStart =
+    app.engine && typeof app.engine.on === 'function'
+      ? app.engine.on('transform:start', onDrawResume)
+      : () => {};
+  const displayCanvasEl = app.engine && app.engine.displayCanvas ? app.engine.displayCanvas : null;
+  if (displayCanvasEl && typeof displayCanvasEl.addEventListener === 'function') {
+    displayCanvasEl.addEventListener('pointerdown', onDrawResume);
+  }
+  const unsubLayerResetSuggest =
+    app.layerStore && typeof app.layerStore.subscribe === 'function'
+      ? app.layerStore.subscribe((event) => {
+          if (event && event.type === 'document:reset') {
+            handleSuggestionProjectReset();
+          }
+        })
+      : () => {};
+  const unsubPaletteRestoreSuggest =
+    paletteStore && typeof paletteStore.subscribe === 'function'
+      ? paletteStore.subscribe((event) => {
+          if (event && event.type === 'palette:restore') {
+            handleSuggestionProjectReset();
+          }
+        })
+      : () => {};
 
   function cancelAutoPreviewPendingGuards() {
     if (!autoPreview || !autoPreview._layerTrackers) return;
@@ -379,6 +541,8 @@ export function initEditorConnection(app, options = {}) {
     manualFinish,
     paletteStore,
     generationSettings,
+    promptSuggestions,
+    getProjectContext: getSuggestionProjectContext,
     root,
   });
 
@@ -481,6 +645,7 @@ export function initEditorConnection(app, options = {}) {
     if (streamPreview && typeof streamPreview.markLoadedClean === 'function') {
       streamPreview.markLoadedClean();
     }
+    handleSuggestionProjectReset();
 
     return {
       ok: true,
@@ -495,6 +660,7 @@ export function initEditorConnection(app, options = {}) {
     streamPreview,
     lassoTool,
     manualFinish,
+    promptSuggestions,
     lassoButton,
     panels,
     studioBridge,
@@ -508,8 +674,20 @@ export function initEditorConnection(app, options = {}) {
       if (destroyed) return;
       destroyed = true;
       unsubPreviewMode();
+      unsubAutoPreviewUserChange();
+      unsubSuggestDisconnect();
+      unsubSuggestConnError();
+      unsubStrokeStart();
+      unsubFillCommit();
+      unsubTransformStart();
+      unsubLayerResetSuggest();
+      unsubPaletteRestoreSuggest();
+      if (displayCanvasEl && typeof displayCanvasEl.removeEventListener === 'function') {
+        displayCanvasEl.removeEventListener('pointerdown', onDrawResume);
+      }
       studioBridge.destroy();
       unmountStudio();
+      promptSuggestions.destroy();
       manualFinish.destroy();
       lassoButton.destroy();
       lassoTool.destroy();
@@ -527,6 +705,7 @@ export function initEditorConnection(app, options = {}) {
   app.streamPreview = streamPreview;
   app.lassoTool = lassoTool;
   app.manualFinish = manualFinish;
+  app.promptSuggestions = promptSuggestions;
   app.editor = handle;
   return handle;
 }
