@@ -24,11 +24,13 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 import hashlib
 import inspect
+from itertools import compress
 import math
 import sys
 import threading
 import time
 from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
+import weakref
 
 try:
     import numpy as _NP  # type: ignore[import-not-found]
@@ -73,25 +75,30 @@ def _compute_average_opaque_rgb_numpy(image: RgbaImage) -> tuple[int, int, int]:
     count = int(_NP.count_nonzero(opaque))
     if count == 0:
         return (128, 128, 128)
-    rgb = arr[opaque, :3].astype(_NP.int64)
-    sums = rgb.sum(axis=0)
+    if count == arr.shape[0]:
+        sums = arr[:, :3].sum(axis=0, dtype=_NP.int64)
+    else:
+        sums = arr[opaque, :3].sum(axis=0, dtype=_NP.int64)
     return (int(sums[0]) // count, int(sums[1]) // count, int(sums[2]) // count)
 
 
 def _compute_average_opaque_rgb_stdlib(image: RgbaImage) -> tuple[int, int, int]:
     pixels = image.pixels
-    r_sum = 0
-    g_sum = 0
-    b_sum = 0
-    count = 0
-    for idx in range(0, len(pixels), 4):
-        if pixels[idx + 3] > 0:
-            r_sum += pixels[idx]
-            g_sum += pixels[idx + 1]
-            b_sum += pixels[idx + 2]
-            count += 1
+    alpha = pixels[3::4]
+    total_pixels = len(alpha)
+    zero_count = alpha.count(0)
+    count = total_pixels - zero_count
     if count == 0:
         return (128, 128, 128)
+    if zero_count == 0:
+        return (
+            sum(pixels[0::4]) // count,
+            sum(pixels[1::4]) // count,
+            sum(pixels[2::4]) // count,
+        )
+    r_sum = sum(compress(pixels[0::4], alpha))
+    g_sum = sum(compress(pixels[1::4], alpha))
+    b_sum = sum(compress(pixels[2::4], alpha))
     return (r_sum // count, g_sum // count, b_sum // count)
 
 
@@ -142,10 +149,7 @@ class MaterialReferenceSpec:
 
     def image_digest(self) -> str:
         """Return a short deterministic SHA-256 digest of decoded image dimensions + pixels."""
-        hasher = hashlib.sha256()
-        hasher.update(f"{self.image.width}x{self.image.height}:".encode("ascii"))
-        hasher.update(self.image.pixels)
-        return hasher.hexdigest()[:16]
+        return _get_cached_image_digest(self.image, None)[:16]
 
     def to_audit_dict(self) -> dict[str, Any]:
         """Return a telemetry-safe summary with strictly zero Base64 image data."""
@@ -612,19 +616,61 @@ def _canonical_device_key(device: Any) -> str:
     return str(device).strip().lower()
 
 
+_IMAGE_DIGEST_CACHE_LOCK = threading.Lock()
+_IMAGE_DIGEST_CACHE: dict[
+    int,
+    tuple[weakref.ref[RgbaImage], bytes, dict[tuple[int, int, int] | None, str]],
+] = {}
+
+
+def _evict_digest_cache_entry(obj_id: int, dead_ref: weakref.ref[RgbaImage]) -> None:
+    with _IMAGE_DIGEST_CACHE_LOCK:
+        entry = _IMAGE_DIGEST_CACHE.get(obj_id)
+        if entry is not None and entry[0] is dead_ref:
+            _IMAGE_DIGEST_CACHE.pop(obj_id, None)
+
+
+def _get_cached_image_digest(
+    image: RgbaImage,
+    background_rgb: tuple[int, int, int] | None,
+) -> str:
+    obj_id = id(image)
+    pixels = image.pixels
+    with _IMAGE_DIGEST_CACHE_LOCK:
+        entry = _IMAGE_DIGEST_CACHE.get(obj_id)
+        if entry is not None and entry[0]() is image and entry[1] is pixels:
+            cached = entry[2].get(background_rgb)
+            if cached is not None:
+                return cached
+
+    hasher = hashlib.sha256()
+    if background_rgb is None:
+        hasher.update(f"{image.width}x{image.height}:".encode("ascii"))
+    else:
+        hasher.update(
+            f"{image.width}x{image.height}:{background_rgb[0]},{background_rgb[1]},{background_rgb[2]}:".encode(
+                "ascii"
+            )
+        )
+    hasher.update(pixels)
+    digest = hasher.hexdigest()
+
+    with _IMAGE_DIGEST_CACHE_LOCK:
+        entry = _IMAGE_DIGEST_CACHE.get(obj_id)
+        if entry is not None and entry[0]() is image and entry[1] is pixels:
+            entry[2][background_rgb] = digest
+        else:
+            ref = weakref.ref(image, lambda dead, oid=obj_id: _evict_digest_cache_entry(oid, dead))
+            _IMAGE_DIGEST_CACHE[obj_id] = (ref, pixels, {background_rgb: digest})
+    return digest
+
+
 def _compute_reference_image_sha256(
     image: RgbaImage,
     background_rgb: tuple[int, int, int],
 ) -> str:
     """Return full 64-char SHA-256 hex digest of reference image dimensions, backdrop, and pixels."""
-    hasher = hashlib.sha256()
-    hasher.update(
-        f"{image.width}x{image.height}:{background_rgb[0]},{background_rgb[1]},{background_rgb[2]}:".encode(
-            "ascii"
-        )
-    )
-    hasher.update(image.pixels)
-    return hasher.hexdigest()
+    return _get_cached_image_digest(image, background_rgb)
 
 
 def _estimate_embeds_bytes(obj: Any, *, _seen: set[int] | None = None) -> int:

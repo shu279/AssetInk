@@ -304,43 +304,48 @@ def _build_regional_conditioning_plan_numpy(
     else:
         rm_active = None
 
+    has_expanded = expanded_masks is not None
     covered = _NP.zeros((height, width), dtype=_NP.uint8)
-    orig_covered = _NP.zeros((height, width), dtype=_NP.uint8)
+    orig_covered = _NP.zeros((height, width), dtype=_NP.uint8) if has_expanded else covered
     regions: list[MaterialRegionPlan] = []
 
     for mat in req.materials:
         raw_mat = _NP.frombuffer(mat.mask_weights, dtype=_NP.uint8).reshape(height, width)
-        _NP.maximum(orig_covered, _NP.where(active, raw_mat, _NP.uint8(0)), out=orig_covered)
-        if expanded_masks is not None and mat.id in expanded_masks:
+        if has_expanded and mat.id in expanded_masks:
+            _NP.maximum(orig_covered, _NP.where(active, raw_mat, _NP.uint8(0)), out=orig_covered)
             eff = _NP.frombuffer(expanded_masks[mat.id], dtype=_NP.uint8).reshape(height, width)
             if rm_active is not None:
                 eff = _NP.where(rm_active, eff, _NP.uint8(0))
         else:
             eff = _NP.where(active, raw_mat, _NP.uint8(0))
+            if has_expanded:
+                _NP.maximum(orig_covered, eff, out=orig_covered)
         nz = eff > 0
-        count = int(_NP.count_nonzero(nz))
-        if count > 0:
+        ys = _NP.flatnonzero(nz.any(axis=1))
+        if ys.size > 0:
+            y0 = int(ys[0])
+            y1 = int(ys[-1]) + 1
+            nz_crop = nz[y0:y1]
+            xs = _NP.flatnonzero(nz_crop.any(axis=0))
+            x0 = int(xs[0])
+            x1 = int(xs[-1]) + 1
+            count = int(_NP.count_nonzero(nz_crop[:, x0:x1]))
             _NP.maximum(covered, eff, out=covered)
-            ys = _NP.flatnonzero(nz.any(axis=1))
-            xs = _NP.flatnonzero(nz.any(axis=0))
             regions.append(
                 _build_material_region_plan(
                     mat,
                     base_global=base_global,
                     prioritize_material_prompt=prioritize_material_prompt,
                     pixel_count=count,
-                    bbox=(int(xs[0]), int(ys[0]), int(xs[-1]) + 1, int(ys[-1]) + 1),
+                    bbox=(x0, y0, x1, y1),
                     mask_weights=eff.tobytes(),
                 )
             )
 
-    if expanded_masks is not None:
-        unassigned_mask = active & (orig_covered < 255)
-    else:
-        unassigned_mask = active & (covered < 255)
+    cov_ref = orig_covered if has_expanded else covered
+    unassigned_mask = active & (cov_ref < 255)
     unassigned_count = int(_NP.count_nonzero(unassigned_mask))
     if unassigned_count > 0:
-        cov_ref = orig_covered if expanded_masks is not None else covered
         unassigned_arr = _NP.where(unassigned_mask, _NP.uint8(255) - cov_ref, _NP.uint8(0))
         unassigned_bytes: bytes | None = unassigned_arr.tobytes()
     else:
@@ -430,6 +435,7 @@ def _build_regional_conditioning_plan_stdlib(
             global_negative_prompt_hints=global_negative_prompt_hints,
         )
 
+    has_expanded = expanded_masks is not None
     all_ones = int.from_bytes(b"\xff" * total_pixels, "little")
     zero_row = b"\x00" * width
     covered_i = 0
@@ -440,7 +446,7 @@ def _build_regional_conditioning_plan_stdlib(
 
     for mat in req.materials:
         raw_orig_i = int.from_bytes(mat.mask_weights, "little") & active_i
-        if raw_orig_i != 0:
+        if has_expanded and raw_orig_i != 0:
             raw_orig_b = raw_orig_i.to_bytes(total_pixels, "little")
             raw_orig_nz_i = int.from_bytes(raw_orig_b.translate(_NONZERO_TO_FF), "little")
             ov_o = orig_covered_nz_i & raw_orig_nz_i
@@ -462,7 +468,7 @@ def _build_regional_conditioning_plan_stdlib(
                 orig_covered_i = int.from_bytes(buf_o, "little")
             orig_covered_nz_i |= raw_orig_nz_i
 
-        if expanded_masks is not None and mat.id in expanded_masks:
+        if has_expanded and mat.id in expanded_masks:
             eff_i = int.from_bytes(expanded_masks[mat.id], "little")
             if rm_i is not None:
                 eff_i &= rm_i
@@ -474,24 +480,30 @@ def _build_regional_conditioning_plan_stdlib(
         count = total_pixels - eff_bytes.count(0)
         eff_nz = eff_bytes.translate(_NONZERO_TO_FF)
 
-        min_y = height
-        max_y = -1
-        min_x = width
-        max_x = -1
-        row_off = 0
-        for y in range(height):
-            row = eff_nz[row_off : row_off + width]
-            row_off += width
-            if row != zero_row:
-                if y < min_y:
-                    min_y = y
-                max_y = y
-                fx = row.find(255)
-                if fx < min_x:
-                    min_x = fx
-                lx = row.rfind(255)
-                if lx > max_x:
-                    max_x = lx
+        first_nz = eff_nz.find(255)
+        last_nz = eff_nz.rfind(255)
+        min_y = first_nz // width
+        max_y = last_nz // width
+        first_x = first_nz % width
+        last_x = last_nz % width
+        min_x = first_x if first_x <= last_x else last_x
+        max_x = last_x if last_x >= first_x else first_x
+        if min_y < max_y and (min_x > 0 or max_x < width - 1):
+            row_off = min_y * width
+            for _ in range(min_y, max_y + 1):
+                row = eff_nz[row_off : row_off + width]
+                row_off += width
+                if row != zero_row:
+                    if min_x > 0:
+                        fx = row.find(255, 0, min_x)
+                        if fx != -1:
+                            min_x = fx
+                    if max_x < width - 1:
+                        lx = row.rfind(255, max_x + 1)
+                        if lx != -1:
+                            max_x = lx
+                    if min_x == 0 and max_x == width - 1:
+                        break
 
         eff_nz_i = int.from_bytes(eff_nz, "little")
         ov_i = covered_nz_i & eff_nz_i

@@ -1569,5 +1569,57 @@ class TestResidentIpAdapterAndEmbedCache(unittest.TestCase):
         self.assertEqual(direct_unet.deprecated_getattr_calls, [])
 
 
+class TestMaterialReferencePerfAndParity(unittest.TestCase):
+    def test_compute_average_opaque_rgb_mixed_transparent_and_opaque_parity(self) -> None:
+        # All transparent -> (128, 128, 128)
+        all_trans = RgbaImage(
+            width=2,
+            height=2,
+            pixels=bytes([10, 20, 30, 0, 40, 50, 60, 0, 70, 80, 90, 0, 100, 110, 120, 0]),
+        )
+        self.assertEqual(_compute_average_opaque_rgb_stdlib(all_trans), (128, 128, 128))
+        self.assertEqual(compute_average_opaque_rgb(all_trans), (128, 128, 128))
+
+        # All opaque -> exact integer floor division
+        all_opaque = RgbaImage(
+            width=2,
+            height=2,
+            pixels=bytes([10, 20, 30, 255, 11, 21, 31, 1, 12, 22, 32, 128, 14, 24, 34, 255]),
+        )
+        self.assertEqual(_compute_average_opaque_rgb_stdlib(all_opaque), (47 // 4, 87 // 4, 127 // 4))
+        self.assertEqual(compute_average_opaque_rgb(all_opaque), (47 // 4, 87 // 4, 127 // 4))
+
+        # Mixed transparent (non-zero RGB under alpha=0) + opaque
+        mixed = RgbaImage(
+            width=2,
+            height=2,
+            pixels=bytes([250, 250, 250, 0, 10, 20, 30, 255, 200, 200, 200, 0, 21, 41, 61, 128]),
+        )
+        self.assertEqual(_compute_average_opaque_rgb_stdlib(mixed), (31 // 2, 61 // 2, 91 // 2))
+        self.assertEqual(compute_average_opaque_rgb(mixed), (31 // 2, 61 // 2, 91 // 2))
+
+    def test_image_digest_weakref_cache_hit_and_gc_eviction(self) -> None:
+        import gc
+
+        img = _make_rgba_image(16, 16, (120, 90, 60, 255), accent_rgba=(10, 20, 30, 255))
+        obj_id = id(img)
+        spec = MaterialReferenceSpec(image=img, mode="texture", weight=0.6)
+        d1 = spec.image_digest()
+        d2 = spec.image_digest()
+        sha1 = mat_ref_mod._compute_reference_image_sha256(img, (255, 255, 255))
+        sha2 = mat_ref_mod._compute_reference_image_sha256(img, (255, 255, 255))
+        self.assertEqual(d1, d2)
+        self.assertEqual(sha1, sha2)
+        self.assertEqual(len(d1), 16)
+        self.assertEqual(len(sha1), 64)
+        self.assertNotEqual(d1, sha1[:16])
+        self.assertIn(obj_id, mat_ref_mod._IMAGE_DIGEST_CACHE)
+
+        del spec
+        del img
+        gc.collect()
+        self.assertNotIn(obj_id, mat_ref_mod._IMAGE_DIGEST_CACHE)
+
+
 if __name__ == "__main__":
     unittest.main()

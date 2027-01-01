@@ -23,6 +23,7 @@ prompt normalizer tailored to AssetInk's art/material/pattern/texture/style voca
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import re
 import unicodedata
 from typing import Any, Sequence
@@ -720,12 +721,8 @@ def _filter_conflicting_negative_hints(
     return tuple(out)
 
 
-def merge_negative_prompts(base_negative: str, extra_hints: Sequence[str]) -> str:
-    """Append deduplicated negative prompt hints without mutating `base_negative`."""
-    base = (base_negative or "").strip()
-    if not extra_hints:
-        return base
-
+@lru_cache(maxsize=1024)
+def _merge_negative_prompts_cached(base: str, hints_key: tuple[str, ...]) -> str:
     seen: set[str] = set()
     if base:
         for clause in base.split(","):
@@ -734,10 +731,8 @@ def merge_negative_prompts(base_negative: str, extra_hints: Sequence[str]) -> st
                 seen.add(norm)
 
     additions: list[str] = []
-    for raw_hint in extra_hints:
-        if not raw_hint:
-            continue
-        for sub in str(raw_hint).split(","):
+    for raw_hint in hints_key:
+        for sub in raw_hint.split(","):
             cleaned = _WHITESPACE_RE.sub(" ", sub).strip(" \t\r\n,;")
             if not cleaned:
                 continue
@@ -754,14 +749,33 @@ def merge_negative_prompts(base_negative: str, extra_hints: Sequence[str]) -> st
     return f"{base}, {', '.join(additions)}"
 
 
+def merge_negative_prompts(base_negative: str, extra_hints: Sequence[str]) -> str:
+    """Append deduplicated negative prompt hints without mutating `base_negative`."""
+    base = (base_negative or "").strip()
+    if not extra_hints:
+        return base
+    hints_key = tuple(str(h) for h in extra_hints if h)
+    if not hints_key:
+        return base
+    return _merge_negative_prompts_cached(base, hints_key)
+
+
+@lru_cache(maxsize=1024)
+def _contains_japanese_cached(text: str) -> bool:
+    return _JAPANESE_CHAR_RE.search(text) is not None
+
+
 def contains_japanese(text: str) -> bool:
     """Return True if `text` contains Hiragana, Katakana, or Kanji characters."""
     if not text:
         return False
+    if isinstance(text, str):
+        return _contains_japanese_cached(text)
     return _JAPANESE_CHAR_RE.search(text) is not None
 
 
-def normalize_english_prompt(text: str) -> str:
+@lru_cache(maxsize=1024)
+def _normalize_english_prompt_cached(text: str) -> str:
     """Normalize comma-separated English SDXL clauses and remove duplicate clauses."""
     raw_clauses = re.split(r"[,;\n]+", text)
     out: list[str] = []
@@ -776,6 +790,13 @@ def normalize_english_prompt(text: str) -> str:
         seen.add(key)
         out.append(cleaned)
     return ", ".join(out)
+
+
+def normalize_english_prompt(text: str) -> str:
+    """Normalize comma-separated English SDXL clauses and remove duplicate clauses."""
+    if isinstance(text, str):
+        return _normalize_english_prompt_cached(text)
+    return _normalize_english_prompt_cached(str(text))
 
 
 def _dedupe_clauses(clauses: list[str]) -> str:
@@ -794,19 +815,8 @@ def _dedupe_clauses(clauses: list[str]) -> str:
     return ", ".join(out)
 
 
-def translate_prompt_to_english(text: str) -> TranslatedPrompt:
-    """Translate a Japanese (or mixed JP+EN) art/material prompt into English for SDXL CLIP.
-
-    - Empty/whitespace strings return `TranslatedPrompt(original, "", False, ())`.
-    - Pure ASCII/English strings pass through verbatim with `translated=False`.
-    - Japanese and mixed JP+EN prompts translate Japanese art/material/pattern/texture/style
-      vocabulary deterministically via longest-match-first lookup while preserving any
-      embedded English clauses and hex colors cleanly.
-    - If a Japanese string contains zero translatable vocabulary and zero English clauses,
-      returns `original.strip()` with `translated=False` and populates `unmatched_japanese`
-      rather than silently erasing the prompt to empty.
-    """
-    original = "" if text is None else str(text)
+@lru_cache(maxsize=1024)
+def _translate_prompt_to_english_cached(original: str) -> TranslatedPrompt:
     stripped = original.strip()
     if not stripped:
         return TranslatedPrompt(original=original, english="", translated=False, matched_terms=())
@@ -934,24 +944,28 @@ def translate_prompt_to_english(text: str) -> TranslatedPrompt:
     )
 
 
-def translate_material_prompt(
-    prompt: str,
-    name: str = "",
-    *,
-    global_prompt: str = "",
-    default_global_prompt: str = DEFAULT_FALLBACK_STYLE_PROMPT,
-) -> TranslatedPrompt:
-    """Translate and combine optional global prompt + material prompt/name for regional SDXL.
+def translate_prompt_to_english(text: str) -> TranslatedPrompt:
+    """Translate a Japanese (or mixed JP+EN) art/material prompt into English for SDXL CLIP.
 
-    When `global_prompt` is blank and a material prompt is present, the translated material
-    texture/pattern tokens are placed first before the neutral fallback style phrase so CLIP
-    gives full attention weight to the user's material description.
-
-    Pure English inputs pass through losslessly without modifying punctuation or wording.
+    - Empty/whitespace strings return `TranslatedPrompt(original, "", False, ())`.
+    - Pure ASCII/English strings pass through verbatim with `translated=False`.
+    - Japanese and mixed JP+EN prompts translate Japanese art/material/pattern/texture/style
+      vocabulary deterministically via longest-match-first lookup while preserving any
+      embedded English clauses and hex colors cleanly.
+    - If a Japanese string contains zero translatable vocabulary and zero English clauses,
+      returns `original.strip()` with `translated=False` and populates `unmatched_japanese`
+      rather than silently erasing the prompt to empty.
     """
-    raw_global = (global_prompt or "").strip()
-    raw_mat = (prompt or "").strip() or (name or "").strip()
+    original = "" if text is None else str(text)
+    return _translate_prompt_to_english_cached(original)
 
+
+@lru_cache(maxsize=1024)
+def _translate_material_prompt_cached(
+    raw_global: str,
+    raw_mat: str,
+    default_global: str,
+) -> TranslatedPrompt:
     t_global = translate_prompt_to_english(raw_global) if raw_global else None
     t_mat = translate_prompt_to_english(raw_mat) if raw_mat else None
 
@@ -977,14 +991,14 @@ def translate_material_prompt(
         # Place user's material description first when global_prompt is blank so CLIP
         # prioritizes concrete material/pattern tokens over the generic fallback style.
         clauses.append(t_mat.english)
-        if default_global_prompt.strip():
-            clauses.append(default_global_prompt.strip())
+        if default_global:
+            clauses.append(default_global)
         matched.extend(t_mat.matched_terms)
         unmatched.extend(t_mat.unmatched_japanese)
         neg_hints.extend(t_mat.negative_hints)
         any_translated = any_translated or t_mat.translated
     else:
-        fallback = default_global_prompt.strip() or DEFAULT_FALLBACK_STYLE_PROMPT
+        fallback = default_global or DEFAULT_FALLBACK_STYLE_PROMPT
         clauses.append(fallback)
 
     orig_parts = [p for p in (raw_global, raw_mat) if p]
@@ -1002,3 +1016,33 @@ def translate_material_prompt(
         unmatched_japanese=dedup_unmatched,
         negative_hints=filtered_neg,
     )
+
+
+def translate_material_prompt(
+    prompt: str,
+    name: str = "",
+    *,
+    global_prompt: str = "",
+    default_global_prompt: str = DEFAULT_FALLBACK_STYLE_PROMPT,
+) -> TranslatedPrompt:
+    """Translate and combine optional global prompt + material prompt/name for regional SDXL.
+
+    When `global_prompt` is blank and a material prompt is present, the translated material
+    texture/pattern tokens are placed first before the neutral fallback style phrase so CLIP
+    gives full attention weight to the user's material description.
+
+    Pure English inputs pass through losslessly without modifying punctuation or wording.
+    """
+    raw_global = (global_prompt or "").strip()
+    raw_mat = (prompt or "").strip() or (name or "").strip()
+    default_global = (default_global_prompt or "").strip()
+    return _translate_material_prompt_cached(raw_global, raw_mat, default_global)
+
+
+def clear_prompt_i18n_caches() -> None:
+    """Clear all bounded LRU caches in `prompt_i18n`."""
+    _merge_negative_prompts_cached.cache_clear()
+    _contains_japanese_cached.cache_clear()
+    _normalize_english_prompt_cached.cache_clear()
+    _translate_prompt_to_english_cached.cache_clear()
+    _translate_material_prompt_cached.cache_clear()

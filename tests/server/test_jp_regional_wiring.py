@@ -1151,5 +1151,68 @@ class TestLiveStubAndGpuServerJapaneseWiring(unittest.TestCase):
             runtime.shutdown()
 
 
+class RegionalPlanBboxParityTests(unittest.TestCase):
+    def test_single_row_and_disjoint_bbox_extraction_exact(self) -> None:
+        w, h = 16, 16
+        px = bytearray(w * h * 4)
+        m0 = bytearray(w * h)
+        m1 = bytearray(w * h)
+        # Single-row non-contiguous mask on y=3: x in {2, 11}
+        for x in (2, 11):
+            idx = 3 * w + x
+            px[idx * 4 : idx * 4 + 4] = b"\x80\x40\x20\xff"
+            m0[idx] = 255
+        # Multi-row diagonal mask: (10, 5) and (4, 9) -> first_x > last_x
+        for x, y in ((10, 5), (4, 9)):
+            idx = y * w + x
+            px[idx * 4 : idx * 4 + 4] = b"\x20\x60\xa0\xff"
+            m1[idx] = 255
+
+        img = RgbaImage(width=w, height=h, pixels=bytes(px))
+        mats = (
+            MaterialSpec(
+                id="m0",
+                name="Wood",
+                prompt="木目",
+                color="#804020",
+                palette_colors=("#804020",),
+                opacity=1.0,
+                mask_image=mask_weights_to_rgba_image(w, h, bytes(m0)),
+                mask_weights=bytes(m0),
+            ),
+            MaterialSpec(
+                id="m1",
+                name="Metal",
+                prompt="金属",
+                color="#2060A0",
+                palette_colors=("#2060A0",),
+                opacity=1.0,
+                mask_image=mask_weights_to_rgba_image(w, h, bytes(m1)),
+                mask_weights=bytes(m1),
+            ),
+        )
+        req = GenerateRequest(
+            request_id="req-bbox-parity",
+            layer_id="layer_01",
+            edit_revision=1,
+            mode="finish",
+            image=img,
+            global_prompt="",
+            negative_prompt="",
+            materials=mats,
+            region_mask_image=None,
+            region_mask_weights=None,
+            reference_image=None,
+            settings=GenerationSettings(steps=4, strength=0.5, guidance_scale=7.5, seed=1),
+        )
+        plan = build_regional_conditioning_plan(req)
+        self.assertEqual(len(plan.regions), 2)
+        self.assertEqual(plan.regions[0].bbox, (2, 3, 12, 4))
+        self.assertEqual(plan.regions[0].pixel_count, 2)
+        self.assertEqual(plan.regions[1].bbox, (4, 5, 11, 10))
+        self.assertEqual(plan.regions[1].pixel_count, 2)
+        self.assertEqual(plan.unassigned_pixel_count, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
