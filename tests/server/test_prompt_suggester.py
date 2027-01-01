@@ -1185,6 +1185,208 @@ class TestLocalTransformersPromptSuggester(unittest.TestCase):
         self.assertEqual(res_glossy.suggestions[:2], ("表面の細かな凹凸", "乾いたコルクの栓"))
         self.assertTrue(evaluate_suggestion_quality(req_frosted, res_glossy.suggestions)["passed"])
 
+    def test_wave4_qwen3b_edge_cases_and_fallback_reduction(self) -> None:
+        """Reproduce exact Wave 4 A100 Qwen2.5-3B outputs and verify zero unnecessary fallback."""
+        cfg = LocalTransformersSuggesterConfig(device="cpu", enforce_gpu_policy=False)
+
+        # 1. Exact Wave 4 raw candidates for en_mat_initial_bottle:
+        # Potion bottle empty text with smart quotes / trailing punctuation / prefix formatting
+        req_en_mat_init = PromptSuggestionRequest(
+            field_kind="material",
+            material_name="potion bottle",
+            current_text="",
+            user_language="en",
+        )
+        wave4_en_init_raw = (
+            '["“thick blown glass”,", '
+            '"‘tapered cork stopper’", '
+            '"handwritten parchment label,"]'
+        )
+        sug_en_init = LocalTransformersPromptSuggester(
+            cfg,
+            model=_FakeLocalModel(wave4_en_init_raw),
+            tokenizer=_FakeTokenizer(),
+        )
+        sug_en_init.load()
+        res_en_init = sug_en_init.suggest(req_en_mat_init)
+        self.assertFalse(res_en_init.fallback_used)
+        self.assertEqual(
+            res_en_init.suggestions,
+            ("thick blown glass", "tapered cork stopper", "handwritten parchment label"),
+        )
+        self.assertTrue(evaluate_suggestion_quality(req_en_mat_init, res_en_init.suggestions)["passed"])
+
+        # 2. JSON object dictionary wrapper recovery (e.g. {"suggestions": [...]} or {"1": ...})
+        for dict_payload, is_rep in (
+            (
+                json.dumps(
+                    {
+                        "suggestions": [
+                            "thick blown glass",
+                            "tapered cork stopper",
+                            "handwritten parchment label",
+                        ]
+                    }
+                ),
+                True,
+            ),
+            (
+                json.dumps(
+                    {
+                        "options": [
+                            "thick blown glass",
+                            "tapered cork stopper",
+                            "handwritten parchment label",
+                        ]
+                    }
+                ),
+                True,
+            ),
+            (
+                json.dumps(
+                    {
+                        "1": "thick blown glass",
+                        "2": "tapered cork stopper",
+                        "3": "handwritten parchment label",
+                    }
+                ),
+                True,
+            ),
+            (
+                json.dumps(
+                    {
+                        "案1": "厚手のガラス",
+                        "案2": "コルクの栓",
+                        "案3": "手書きのラベル",
+                    },
+                    ensure_ascii=False,
+                ),
+                True,
+            ),
+        ):
+            with self.subTest(payload=dict_payload[:30]):
+                items, rep = parse_llm_suggestions_with_repair(dict_payload)
+                self.assertTrue(rep)
+                self.assertEqual(len(items), 3)
+
+        # 3. Clean numbered/option/candidate lists without JSON brackets
+        list_raw = (
+            "Option 1: thick blown glass\n"
+            "Option 2: tapered cork stopper\n"
+            "Option 3: handwritten parchment label"
+        )
+        items_list, rep_list = parse_llm_suggestions_with_repair(list_raw)
+        self.assertTrue(rep_list)
+        self.assertEqual(
+            items_list,
+            ["thick blown glass", "tapered cork stopper", "handwritten parchment label"],
+        )
+
+        jp_list_raw = (
+            "案1: 厚手のガラス\n"
+            "案2: コルクの栓\n"
+            "案3: 手書きのラベル"
+        )
+        items_jp_list, rep_jp_list = parse_llm_suggestions_with_repair(jp_list_raw)
+        self.assertTrue(rep_jp_list)
+        self.assertEqual(
+            items_jp_list,
+            ["厚手のガラス", "コルクの栓", "手書きのラベル"],
+        )
+
+        # 4. Partial output: 2 valid LLM items + 1 diverse fallback fills strictly 3
+        # without duplicating current_text, previous_suggestions, or chosen items
+        req_frosted = PromptSuggestionRequest(
+            field_kind="material",
+            material_name="薬瓶",
+            current_text="すりガラス",
+            previous_suggestions=("底に小さな気泡", "瓶口の丸い縁", "光が屈折する厚い底"),
+            user_language="ja",
+        )
+        sug_partial_jp = LocalTransformersPromptSuggester(
+            cfg,
+            model=_FakeLocalModel(
+                '["ガラスの窪みに手が滑る", "薄く揺れる月光が透かす"]'
+            ),
+            tokenizer=_FakeTokenizer(),
+        )
+        sug_partial_jp.load()
+        res_partial_jp = sug_partial_jp.suggest(req_frosted)
+        self.assertTrue(res_partial_jp.fallback_used)
+        self.assertEqual(res_partial_jp.fallback_reason, "partial_llm_output_2_of_3")
+        self.assertEqual(len(res_partial_jp.suggestions), 3)
+        self.assertEqual(res_partial_jp.suggestions[0], "ガラスの窪みに手が滑る")
+        self.assertEqual(res_partial_jp.suggestions[1], "薄く揺れる月光が透かす")
+        # 3rd item filled from frosted glass heuristic pool
+        self.assertEqual(res_partial_jp.suggestions[2], "表面の細かな凹凸")
+        qual_jp = evaluate_suggestion_quality(req_frosted, res_partial_jp.suggestions)
+        self.assertTrue(qual_jp["passed"])
+        self.assertTrue(qual_jp["exact_count_3"])
+        self.assertEqual(qual_jp["contradiction_count"], 0)
+        self.assertEqual(qual_jp["duplicate_count"], 0)
+
+        # 5. Partial output EN: 2 valid LLM items + 1 diverse fallback fills strictly 3
+        req_en_tap = PromptSuggestionRequest(
+            field_kind="material",
+            material_name="potion bottle",
+            current_text="thick blown glass",
+            previous_suggestions=(
+                "thick blown glass",
+                "tapered cork stopper",
+                "handwritten parchment label",
+            ),
+            user_language="en",
+        )
+        sug_partial_en = LocalTransformersPromptSuggester(
+            cfg,
+            model=_FakeLocalModel(
+                '["pearl-gold band around waist", "smoky quartz stopper fitting"]'
+            ),
+            tokenizer=_FakeTokenizer(),
+        )
+        sug_partial_en.load()
+        res_partial_en = sug_partial_en.suggest(req_en_tap)
+        self.assertTrue(res_partial_en.fallback_used)
+        self.assertEqual(res_partial_en.fallback_reason, "partial_llm_output_2_of_3")
+        self.assertEqual(len(res_partial_en.suggestions), 3)
+        self.assertEqual(res_partial_en.suggestions[0], "pearl-gold band around waist")
+        self.assertEqual(res_partial_en.suggestions[1], "smoky quartz stopper fitting")
+        self.assertEqual(res_partial_en.suggestions[2], "tiny trapped air bubbles")
+        qual_en = evaluate_suggestion_quality(req_en_tap, res_partial_en.suggestions)
+        self.assertTrue(qual_en["passed"])
+        self.assertTrue(qual_en["exact_count_3"])
+        self.assertEqual(qual_en["contradiction_count"], 0)
+        self.assertEqual(qual_en["duplicate_count"], 0)
+
+        # 6. Strict contradiction filters remain 100% enforced:
+        # - glossy/shiny on frosted/matte glass is ALWAYS rejected
+        # - transparent/clear on frosted glass is ALWAYS rejected
+        # - ceramic/wood vessel on glass bottle is ALWAYS rejected
+        # - bare placeholders (案1, option 1, <提案>) are ALWAYS rejected
+        for bad_cand, req, reason_tag in (
+            ("光沢のある表面", req_frosted, "glossy_on_frosted"),
+            ("glossy surface", req_frosted, "glossy_on_frosted_en"),
+            ("透明なガラス", req_frosted, "transparent_on_frosted"),
+            ("透き通った水面", req_frosted, "clear_on_frosted"),
+            ("crystal-clear glass", req_frosted, "clear_on_frosted_en"),
+            ("ceramic flask", req_en_tap, "ceramic_drift"),
+            ("wooden vial", req_en_tap, "wood_drift"),
+            ("案1", req_frosted, "bare_placeholder_jp"),
+            ("option 1", req_en_tap, "bare_placeholder_en"),
+            ("<phrase 1>", req_en_tap, "angle_bracket_placeholder"),
+        ):
+            with self.subTest(bad_cand=bad_cand, tag=reason_tag):
+                res_filtered, fb_used, _ = sanitize_and_select_suggestions(
+                    [bad_cand, "表面の細かな凹凸", "乾いたコルクの栓"]
+                    if req.resolved_language() == "ja"
+                    else [bad_cand, "smoky quartz stopper", "brass neck ring"],
+                    req,
+                )
+                self.assertNotIn(bad_cand, res_filtered)
+                qual = evaluate_suggestion_quality(req, res_filtered)
+                self.assertEqual(qual["contradiction_count"], 0)
+                self.assertTrue(qual["passed"])
+
 
 class TestGpuShareArbitrator(unittest.TestCase):
     """Thread-safe 1-GPU arbitration tests covering Issue #158 invariants."""
