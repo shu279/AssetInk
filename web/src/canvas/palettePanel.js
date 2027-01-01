@@ -627,9 +627,9 @@ export function createPalettePanel(
   overlayLabel.appendChild(overlayCb);
   overlayLabel.appendChild(overlayText);
 
+  editor.appendChild(pickerBlock);
   editor.appendChild(promptField);
   editor.appendChild(matSuggest.container);
-  editor.appendChild(pickerBlock);
   editor.appendChild(opacity.block);
   editor.appendChild(size.block);
   editor.appendChild(tolerance.block);

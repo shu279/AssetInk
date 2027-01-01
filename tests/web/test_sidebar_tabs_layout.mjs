@@ -964,6 +964,9 @@ test('Object groups brush and fill controls in order and keeps them synchronized
   await withMockStudioApp({}, async ({ app, doc }) => {
     const panel = doc.getElementById('object-palette-panel');
     const editor = panel.querySelector('.material-editor');
+    const picker = editor.querySelector('.hsv-picker');
+    const description = editor.querySelector('#input-material-prompt')?.parentNode;
+    const suggestions = editor.querySelector('#material-prompt-suggestions');
     const opacity = editor.querySelector('#input-material-opacity')?.parentNode;
     const size = editor.querySelector('#input-size')?.parentNode;
     const tolerance = editor.querySelector('#input-fill-tolerance');
@@ -973,9 +976,10 @@ test('Object groups brush and fill controls in order and keeps them synchronized
     const toggle = editor.querySelector('.palette-overlay-toggle');
     const brush = editor.querySelector('#brush-panel');
     const controls = Array.from(editor.children);
-    assert.ok(controls.includes(opacity), 'Opacity must be inside Object');
-    for (const [i, control] of [size, toleranceBlock, toggle, brush].entries()) {
-      assert.equal(controls.indexOf(control), controls.indexOf(opacity) + 1 + i);
+    assert.ok(controls.includes(picker) && picker.querySelector('#material-swatches'));
+    const afterPicker = [description, suggestions, opacity, size, toleranceBlock, toggle, brush];
+    for (const [i, control] of afterPicker.entries()) {
+      assert.equal(controls.indexOf(control), controls.indexOf(picker) + 1 + i);
     }
     assert.ok(!toleranceBlock.classList.contains('control-divider-top'));
     assert.ok(!brush.classList.contains('panel'));
