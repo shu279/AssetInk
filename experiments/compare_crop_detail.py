@@ -44,6 +44,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
@@ -53,6 +54,7 @@ from typing import Any, Protocol, Sequence
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from experiments.hf_revision import resolve_hf_commit_hash
 from experiments.png_utils import (
     sha256_file,
     write_png_file,
@@ -88,24 +90,56 @@ from server.inference.latent_multidiffusion import (
 )
 from server.png_codec import RgbaImage
 
+CLIP_MAX_TOKENS = 77
+DEFAULT_LCM_LORA_REPO = "latent-consistency/lcm-lora-sdxl"
+DEFAULT_TAESDXL_REPO = "madebyollin/taesdxl"
+_CLIP_TOKEN_CHUNK_RE = re.compile(r"[A-Za-z0-9]+|[^\sA-Za-z0-9]")
+
 DEFAULT_GLOBAL_PROMPT = (
-    "stylized game asset illustration, crisp painterly shading, "
-    "consistent top-left studio lighting, clean silhouette, isolated object"
+    "stylized game asset, painterly shading, studio lighting, clean silhouette"
 )
 DEFAULT_NEGATIVE_PROMPT = (
     "text, watermark, signature, photographic, blurry, lowres, deformed, busy background"
 )
 DEFAULT_CLOTH_PROMPT = (
-    "matte deep plum woven wool garment panel, soft subtle directional fabric folds"
+    "matte plum woven wool panel, subtle fabric folds"
 )
 DEFAULT_LACE_PROMPT = (
-    "delicate ivory floral lace embroidery band, fine intersecting thread weave crossings, "
-    "intricate scalloped floral motif"
+    "ivory floral lace embroidery band, fine thread weave, scalloped floral trim"
 )
 DEFAULT_METAL_PROMPT = (
-    "small antique brushed brass metal clasp fitting, crisp beveled edge specular highlights, "
-    "fine engraved corner filigree"
+    "antique brushed brass metal clasp, beveled specular edge, engraved filigree"
 )
+
+
+def estimate_clip_token_count(text: str) -> int:
+    """Deterministic conservative upper-bound CLIP BPE token count (including BOS + EOS).
+
+    Splits words and punctuation like OpenAI CLIP's regex tokenizer, adds +2 for
+    `<|startoftext|>` and `<|endoftext|>`, and conservatively splits long alphabetic
+    words (`len >= 8`) into `ceil(len / 6)` BPE subword pieces so prompts well below
+    `CLIP_MAX_TOKENS` (77) never suffer silent CLIP-L / OpenCLIP-G truncation.
+    """
+    cleaned = text.strip()
+    if not cleaned:
+        return 2
+    parts = _CLIP_TOKEN_CHUNK_RE.findall(cleaned)
+    total = 2  # <|startoftext|> + <|endoftext|>
+    for part in parts:
+        if part.isalpha() and len(part) >= 8:
+            total += max(1, (len(part) + 5) // 6)
+        else:
+            total += 1
+    return total
+
+
+def _box_overlap_pixels(
+    box_a: tuple[int, int, int, int],
+    box_b: tuple[int, int, int, int],
+) -> int:
+    ox = max(0, min(box_a[2], box_b[2]) - max(box_a[0], box_b[0]))
+    oy = max(0, min(box_a[3], box_b[3]) - max(box_a[1], box_b[1]))
+    return ox * oy
 
 _FONT_5X7: dict[str, tuple[str, ...]] = {
     "A": ("01110", "10001", "10001", "11111", "10001", "10001", "10001"),
@@ -223,8 +257,9 @@ def render_crop_detail_fixture(size: int = 512) -> CropDetailFixture:
     )  # touches x == 0 strictly, ~0.0165 area ratio
     fit_a_box = _rect_box(size, 0.06, 0.06, 0.13, 0.13)     # top-left fitting (~0.49%)
     fit_b_box = _rect_box(size, 0.80, 0.80, 0.88, 0.88)     # bottom-right fitting (~0.64%)
-    # Unrelated stroke box on bottom-left cloth well clear of edge_box, narrow_box, fit_a, fit_b
-    stroke_box = _rect_box(size, 0.22, 0.80, 0.42, 0.87)
+    # Unrelated stroke box on top-right cloth strictly outside wide_box AND every ROI's
+    # squared context_pad crop_bbox (edge_box, narrow_box, fit_a, fit_b) across all sizes.
+    stroke_box = _rect_box(size, 0.875, 0.05, 0.935, 0.12)
 
     # Lasso covers narrow band + Fitting B only (strictly disjoint from wide, edge, Fitting A)
     lasso_narrow_box = _rect_box(size, 0.20, 0.52, 0.78, 0.65)
@@ -470,6 +505,9 @@ class StubCropDetailBackend:
             "real_gpu_verified": False,
             "device_name": self.device_name,
             "model_id": "stub-crop-detail-v1",
+            "model_revision": None,
+            "lcm_lora_loaded": False,
+            "taesdxl_loaded": False,
             "load_wall_ms": 0.0,
         }
 
@@ -583,6 +621,7 @@ class DiffusersCropDetailBackend:
         self,
         *,
         model_id: str = DEFAULT_MODEL_ID,
+        model_revision: str | None = None,
         dtype: str = "bf16",
         scheduler: str = "euler",
         device: str = "cuda",
@@ -593,6 +632,7 @@ class DiffusersCropDetailBackend:
                 f"DiffusersCropDetailBackend requires --device cuda on A100/H100, got '{device}'."
             )
         self.model_id = model_id
+        self.model_revision = model_revision
         self.dtype = dtype
         self.scheduler = scheduler
         self.device = device
@@ -619,12 +659,17 @@ class DiffusersCropDetailBackend:
         torch_dtype = dtype_map[self.dtype]
 
         t0 = time.perf_counter()
+        load_kwargs: dict[str, Any] = {
+            "torch_dtype": torch_dtype,
+            "variant": "fp16" if self.dtype in ("bf16", "fp16") else None,
+            "use_safetensors": True,
+            "local_files_only": self.local_files_only,
+        }
+        if self.model_revision:
+            load_kwargs["revision"] = self.model_revision
         pipe = diffusers.StableDiffusionXLImg2ImgPipeline.from_pretrained(
             self.model_id,
-            torch_dtype=torch_dtype,
-            variant="fp16" if self.dtype in ("bf16", "fp16") else None,
-            use_safetensors=True,
-            local_files_only=self.local_files_only,
+            **load_kwargs,
         )
         sched_map = {
             "euler": diffusers.EulerDiscreteScheduler,
@@ -641,6 +686,11 @@ class DiffusersCropDetailBackend:
         pipe = pipe.to(device=self.device, dtype=torch_dtype)
         pipe.set_progress_bar_config(disable=True)
         load_ms = (time.perf_counter() - t0) * 1000.0
+        resolved_revision = resolve_hf_commit_hash(
+            self.model_id,
+            requested_revision=self.model_revision,
+            pipe=pipe,
+        )
 
         self._torch = torch
         self._pil_image = Image
@@ -652,6 +702,9 @@ class DiffusersCropDetailBackend:
             "device_name": dev_name,
             "gpu_policy_matched": policy_token,
             "model_id": self.model_id,
+            "model_revision": str(resolved_revision) if resolved_revision else None,
+            "lcm_lora_loaded": False,
+            "taesdxl_loaded": False,
             "dtype": self.dtype,
             "scheduler": self.scheduler,
             "load_wall_ms": round(load_ms, 3),
@@ -1039,6 +1092,7 @@ class CropDetailBenchmarkConfig:
     device: str = "cpu"  # "cpu" | "cuda"
     dry_run: bool = False
     model_id: str = DEFAULT_MODEL_ID
+    model_revision: str | None = None
     dtype: str = "bf16"
     scheduler: str = "euler"
     local_files_only: bool = False
@@ -1089,6 +1143,82 @@ def _compose_material_prompt(global_prompt: str, mat_prompt: str) -> str:
     return g or m or "clean stylized game asset illustration"
 
 
+def resolve_crop_detail_model_revision(
+    *,
+    backend_name: str,
+    real_gpu_verified: bool,
+    model_id: str,
+    requested_revision: str | None = None,
+    load_info: dict[str, Any] | None = None,
+    pipe: Any = None,
+    cache_dir: str | Path | None = None,
+) -> str | None:
+    """Resolve base SDXL commit SHA on real Diffusers/CUDA runs (strictly None on CPU stub/dry-run)."""
+    if backend_name != "diffusers" or not real_gpu_verified:
+        return None
+    if isinstance(load_info, dict):
+        from_info = load_info.get("model_revision")
+        if isinstance(from_info, str) and from_info.strip():
+            return from_info.strip()
+    rev = resolve_hf_commit_hash(
+        model_id,
+        requested_revision=requested_revision,
+        pipe=pipe,
+        cache_dir=cache_dir,
+    )
+    return str(rev) if rev else None
+
+
+def resolve_crop_detail_auxiliary_revisions(
+    *,
+    backend_name: str,
+    real_gpu_verified: bool,
+    lcm_lora_repo: str | None = DEFAULT_LCM_LORA_REPO,
+    lcm_lora_revision: str | None = None,
+    lcm_lora_loaded: bool = False,
+    taesdxl_repo: str | None = DEFAULT_TAESDXL_REPO,
+    taesdxl_loaded: bool = False,
+    taesdxl_vae: Any = None,
+    cache_dir: str | Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Resolve auxiliary HF commit SHAs (`lcm_lora_sdxl`, `taesdxl`) on real Diffusers/CUDA runs.
+
+    Stays strictly `None` (`loaded=False`) on CPU `--dry-run` / `--backend stub`, and keeps
+    `revision=None` for any auxiliary repo not loaded in the run.
+    """
+    is_real_diffusers = backend_name == "diffusers" and bool(real_gpu_verified)
+    lcm_rev = (
+        resolve_hf_commit_hash(
+            lcm_lora_repo,
+            requested_revision=lcm_lora_revision,
+            cache_dir=cache_dir,
+        )
+        if (is_real_diffusers and lcm_lora_repo and lcm_lora_loaded)
+        else None
+    )
+    taesdxl_rev = (
+        resolve_hf_commit_hash(
+            taesdxl_repo,
+            pipe=taesdxl_vae,
+            cache_dir=cache_dir,
+        )
+        if (is_real_diffusers and taesdxl_repo and taesdxl_loaded)
+        else None
+    )
+    return {
+        "lcm_lora_sdxl": {
+            "repo_id": lcm_lora_repo,
+            "revision": str(lcm_rev) if lcm_rev else None,
+            "loaded": bool(lcm_lora_loaded) if is_real_diffusers else False,
+        },
+        "taesdxl": {
+            "repo_id": taesdxl_repo,
+            "revision": str(taesdxl_rev) if taesdxl_rev else None,
+            "loaded": bool(taesdxl_loaded) if is_real_diffusers else False,
+        },
+    }
+
+
 def run_crop_detail_comparison(
     config: CropDetailBenchmarkConfig,
     *,
@@ -1105,6 +1235,7 @@ def run_crop_detail_comparison(
         else:
             backend = DiffusersCropDetailBackend(
                 model_id=config.model_id,
+                model_revision=config.model_revision,
                 dtype=config.dtype,
                 scheduler=config.scheduler,
                 device=config.device,
@@ -1112,6 +1243,28 @@ def run_crop_detail_comparison(
             )
 
     load_info = backend.load()
+    effective_backend_name = str(load_info.get("backend", config.backend))
+    resolved_model_id = str(load_info.get("model_id", config.model_id))
+    resolved_model_revision = resolve_crop_detail_model_revision(
+        backend_name=effective_backend_name,
+        real_gpu_verified=bool(backend.real_gpu_verified),
+        model_id=config.model_id,
+        requested_revision=config.model_revision,
+        load_info=load_info,
+        pipe=getattr(backend, "_pipe", None),
+    )
+    tiny_vae_mgr = getattr(backend, "_tiny_vae_mgr", None)
+    tiny_vae_obj = getattr(tiny_vae_mgr, "tiny_vae", None) if tiny_vae_mgr is not None else None
+    auxiliary_model_revisions = resolve_crop_detail_auxiliary_revisions(
+        backend_name=effective_backend_name,
+        real_gpu_verified=bool(backend.real_gpu_verified),
+        lcm_lora_repo=load_info.get("lcm_lora_repo", DEFAULT_LCM_LORA_REPO),
+        lcm_lora_revision=load_info.get("lcm_lora_revision"),
+        lcm_lora_loaded=bool(load_info.get("lcm_lora_loaded", False)),
+        taesdxl_repo=load_info.get("taesdxl_repo", DEFAULT_TAESDXL_REPO),
+        taesdxl_loaded=bool(load_info.get("taesdxl_loaded", False)),
+        taesdxl_vae=tiny_vae_obj,
+    )
 
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     run_id = config.run_id or f"crop_detail_{ts}_{config.size}_{config.mode}_{backend.execution_mode}"
@@ -1267,20 +1420,52 @@ def run_crop_detail_comparison(
         allowed_change_mask=lasso_allowed,
         region_mask_weights=fixture.lasso_mask,
     )
-    stroke_stability = {
-        reg_name: compute_mask_pixel_drift(
+    stroke_stability: dict[str, dict[str, Any]] = {}
+    for reg_name in ("narrow_band", "edge_band", "fitting_a", "fitting_b"):
+        drift = compute_mask_pixel_drift(
             before_stroke_res.image,
             after_stroke_res.image,
             fixture.region_masks[reg_name],
         )
-        for reg_name in ("narrow_band", "edge_band", "fitting_a", "fitting_b")
-    }
+        reg_box = fixture.region_boxes[reg_name]
+        matched_rois = [
+            roi
+            for roi in before_stroke_res.rois
+            if roi.qualifies and _box_overlap_pixels(roi.mask_bbox, reg_box) > 0
+        ]
+        overlap_px = sum(
+            _box_overlap_pixels(roi.crop_bbox, fixture.unrelated_stroke_box)
+            for roi in matched_rois
+        )
+        stroke_stability[reg_name] = {
+            **drift,
+            "crop_bbox": list(matched_rois[0].crop_bbox) if matched_rois else None,
+            "unrelated_stroke_box": list(fixture.unrelated_stroke_box),
+            "crop_bbox_overlap_pixels": overlap_px,
+            "crop_bbox_overlaps_unrelated_stroke": overlap_px > 0,
+        }
     unrelated_regions_changed_total = sum(
         int(v["changed_pixels"]) for v in stroke_stability.values()
+    )
+    any_crop_bbox_overlaps_unrelated_stroke = any(
+        bool(v["crop_bbox_overlaps_unrelated_stroke"]) for v in stroke_stability.values()
     )
 
     # Pass 5: Issue #48 adjacent wood/metal boundary comparison
     wood_metal_report: dict[str, Any] | None = None
+    prompt_token_estimates: dict[str, int] = {
+        "whole_canvas": estimate_clip_token_count(whole_prompt),
+        "cloth_crop": estimate_clip_token_count(
+            _compose_material_prompt(fixture.global_prompt, DEFAULT_CLOTH_PROMPT)
+        ),
+        "lace_crop": estimate_clip_token_count(
+            _compose_material_prompt(fixture.global_prompt, DEFAULT_LACE_PROMPT)
+        ),
+        "metal_crop": estimate_clip_token_count(
+            _compose_material_prompt(fixture.global_prompt, DEFAULT_METAL_PROMPT)
+        ),
+        "negative": estimate_clip_token_count(fixture.negative_prompt),
+    }
     if config.include_wood_metal:
         wm_fix = render_adjacent_wood_metal_1024(same_color=False, size=config.size)
         # Small metal clasp ROI abutting the wood/metal seam on the metal side strictly (x >= seam_x)
@@ -1300,9 +1485,14 @@ def run_crop_detail_comparison(
             prompt=wm_fix.metal_prompt,
             mask_weights=bytes(clasp_mask),
         )
+        wm_whole_prompt = _compose_material_prompt(fixture.global_prompt, wm_fix.metal_prompt)
+        prompt_token_estimates["wood_metal_whole"] = estimate_clip_token_count(wm_whole_prompt)
+        prompt_token_estimates["wood_metal_clasp"] = estimate_clip_token_count(
+            _compose_material_prompt(fixture.global_prompt, clasp_mat.prompt)
+        )
         wm_whole_stats = backend.stylize_rgb(
             wm_fix.image,
-            prompt=_compose_material_prompt(wm_fix.global_prompt, wm_fix.metal_prompt),
+            prompt=wm_whole_prompt,
             negative_prompt=wm_fix.negative_prompt,
             seed=config.seed,
             strength=config.strength,
@@ -1400,6 +1590,23 @@ def run_crop_detail_comparison(
 
     suite_wall_ms = round((time.perf_counter() - t_suite_0) * 1000.0, 3)
 
+    artifact_entries = {
+        "input_fixture_png": {"path": str(p_input), "sha256": sha256_file(p_input)},
+        "whole_canvas_png": {"path": str(p_whole), "sha256": sha256_file(p_whole)},
+        "crop_detail_png": {"path": str(p_crop), "sha256": sha256_file(p_crop)},
+        "crop_detail_lasso_png": {"path": str(p_lasso), "sha256": sha256_file(p_lasso)},
+        "contact_sheet_png": {"path": str(p_contact), "sha256": sha256_file(p_contact)},
+    }
+    png_files_list = [
+        {
+            "name": key,
+            "path": entry["path"],
+            "relative_path": Path(entry["path"]).relative_to(out_dir).as_posix(),
+            "sha256": entry["sha256"],
+        }
+        for key, entry in artifact_entries.items()
+    ]
+
     manifest: dict[str, Any] = {
         "schema_version": "crop_detail_compare_v1",
         "issue": 76,
@@ -1408,6 +1615,9 @@ def run_crop_detail_comparison(
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "execution_mode": backend.execution_mode,
         "real_gpu_verified": backend.real_gpu_verified,
+        "model_id": resolved_model_id,
+        "model_revision": resolved_model_revision,
+        "auxiliary_model_revisions": auxiliary_model_revisions,
         "command": command_line or " ".join(shlex.quote(a) for a in sys.argv),
         "git": _git_metadata(),
         "environment": {
@@ -1421,6 +1631,8 @@ def run_crop_detail_comparison(
             "backend": config.backend,
             "device": config.device,
             "dry_run": config.dry_run,
+            "model_id": resolved_model_id,
+            "model_revision": resolved_model_revision,
             "seed": config.seed,
             "strength": config.strength,
             "steps": config.steps,
@@ -1435,8 +1647,10 @@ def run_crop_detail_comparison(
             "include_wood_metal": config.include_wood_metal,
             "global_prompt": fixture.global_prompt,
             "negative_prompt": fixture.negative_prompt,
+            "cloth_prompt": DEFAULT_CLOTH_PROMPT,
             "lace_prompt": DEFAULT_LACE_PROMPT,
             "metal_prompt": DEFAULT_METAL_PROMPT,
+            "prompt_token_estimates": prompt_token_estimates,
         },
         "timings": {
             "whole_canvas_gpu_ms": whole_stats.gpu_ms,
@@ -1465,6 +1679,7 @@ def run_crop_detail_comparison(
             ),
             "base_image_mutated": base_image_mutated,
             "unrelated_regions_changed_pixels": unrelated_regions_changed_total,
+            "crop_bbox_overlaps_unrelated_stroke": any_crop_bbox_overlaps_unrelated_stroke,
             "all_invariants_passed": (
                 crop_invariance["outside_material_changed_pixels"] == 0
                 and lasso_invariance["outside_lasso_changed_pixels"] == 0
@@ -1474,6 +1689,7 @@ def run_crop_detail_comparison(
                 and lasso_invariance["alpha_mismatched_pixels"] == 0
                 and (not base_image_mutated)
                 and unrelated_regions_changed_total == 0
+                and (not any_crop_bbox_overlaps_unrelated_stroke)
             ),
         },
         "stroke_addition_stability": stroke_stability,
@@ -1481,11 +1697,8 @@ def run_crop_detail_comparison(
         "recommendation": recommendation,
         "artifacts": {
             "output_dir": str(out_dir),
-            "input_fixture_png": {"path": str(p_input), "sha256": sha256_file(p_input)},
-            "whole_canvas_png": {"path": str(p_whole), "sha256": sha256_file(p_whole)},
-            "crop_detail_png": {"path": str(p_crop), "sha256": sha256_file(p_crop)},
-            "crop_detail_lasso_png": {"path": str(p_lasso), "sha256": sha256_file(p_lasso)},
-            "contact_sheet_png": {"path": str(p_contact), "sha256": sha256_file(p_contact)},
+            **artifact_entries,
+            "png_files": png_files_list,
         },
     }
 
@@ -1496,6 +1709,7 @@ def run_crop_detail_comparison(
         f"# Issue #76 Crop-Detail Comparison Summary (`{run_id}`)",
         "",
         f"- **Execution mode**: `{manifest['execution_mode']}` (`real_gpu_verified={manifest['real_gpu_verified']}`)",
+        f"- **Model**: `{manifest['model_id']}` (`revision={manifest['model_revision']}`)",
         f"- **Canvas**: `{config.size}x{config.size}` | **Target crop**: `{config.target_crop_size}` | **Feather**: `{config.feather_px} px`",
         f"- **Fixed parameters**: `seed={config.seed}`, `strength={config.strength}`, `steps={config.steps}`, `guidance_scale={config.guidance_scale}`",
         f"- **ROIs processed**: `{crop_result.rois_processed}` | **Scale factors**: `{[round(s, 3) for s in crop_result.scale_factors]}`",
@@ -1510,6 +1724,7 @@ def run_crop_detail_comparison(
         f"| Transparent background changed pixels | {manifest['invariants']['transparent_bg_changed_pixels']} | 0 |",
         f"| Straight-alpha mismatched pixels | {manifest['invariants']['alpha_mismatched_pixels']} | 0 |",
         f"| Stroke-addition unrelated drift pixels | {manifest['invariants']['unrelated_regions_changed_pixels']} | 0 |",
+        f"| Unrelated stroke overlaps any ROI crop_bbox | {manifest['invariants']['crop_bbox_overlaps_unrelated_stroke']} | False |",
         f"| Base image mutated in-place | {manifest['invariants']['base_image_mutated']} | False |",
         "",
         "## Per-Region Detail & Seam Comparison",
@@ -1575,6 +1790,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--feather-px", type=int, default=3, help="Inward seam feather width in pixels.")
     parser.add_argument("--no-wood-metal", action="store_true", help="Skip Issue #48 wood/metal seam check.")
     parser.add_argument("--model-id", default=DEFAULT_MODEL_ID, help="HuggingFace SDXL model ID.")
+    parser.add_argument("--model-revision", default=None, help="Optional HuggingFace SDXL revision / commit SHA.")
     parser.add_argument("--dtype", choices=VALID_DTYPES, default="bf16", help="Torch dtype for diffusers.")
     parser.add_argument("--scheduler", choices=VALID_SCHEDULERS, default="euler", help="Scheduler for diffusers.")
     parser.add_argument("--local-files-only", action="store_true", help="Disallow network download in diffusers.")
@@ -1604,6 +1820,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         device=effective_device,
         dry_run=args.dry_run,
         model_id=args.model_id,
+        model_revision=args.model_revision,
         dtype=args.dtype,
         scheduler=args.scheduler,
         local_files_only=args.local_files_only,
