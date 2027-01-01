@@ -2,6 +2,7 @@
 
 from server.inference.base import (
     ALLOWED_GPU_SUBSTRINGS,
+    VALID_SILHOUETTE_MODES,
     ConditioningPlan,
     EngineLoadError,
     EngineRuntimeError,
@@ -37,11 +38,25 @@ from server.inference.regional import (
     composite_regional_rgb,
     feather_mask_weights,
 )
+from server.inference.silhouette import (
+    DEFAULT_DARK_BACKDROP_RGB,
+    DEFAULT_LIGHT_BACKDROP_RGB,
+    SilhouetteContext,
+    analyze_silhouette_context,
+    build_silhouette_refinement_prompts,
+    compute_refinement_margin_px,
+    expand_material_masks_for_refinement,
+    extract_refined_foreground_alpha,
+    prepare_shape_guide_rgb,
+    select_studio_backdrop_rgb,
+)
 from server.inference.stub_engine import StubInferenceEngine
 
 __all__ = [
     "ALLOWED_GPU_SUBSTRINGS",
     "ConditioningPlan",
+    "DEFAULT_DARK_BACKDROP_RGB",
+    "DEFAULT_LIGHT_BACKDROP_RGB",
     "DEFAULT_PRESETS_PATH",
     "DiffusersInferenceEngine",
     "EngineLoadError",
@@ -58,18 +73,27 @@ __all__ = [
     "ModelMetadata",
     "ReferenceStylePreset",
     "RegionalConditioningPlan",
+    "SilhouetteContext",
     "StubInferenceEngine",
+    "VALID_SILHOUETTE_MODES",
     "analyze_material_swap",
+    "analyze_silhouette_context",
     "build_capabilities_from_presets",
     "build_conditioning_plan",
     "build_regional_conditioning_plan",
+    "build_silhouette_refinement_prompts",
     "check_allowed_gpu_name",
     "compose_material_prompt",
     "compose_output_rgba",
     "composite_regional_rgb",
     "composite_rgba_over_rgb",
+    "compute_refinement_margin_px",
     "crop_rgb",
+    "expand_material_masks_for_refinement",
+    "extract_refined_foreground_alpha",
     "feather_mask_weights",
     "load_inference_presets",
     "pad_rgb_to_multiple",
+    "prepare_shape_guide_rgb",
+    "select_studio_backdrop_rgb",
 ]
