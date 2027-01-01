@@ -1345,11 +1345,15 @@ test('2. ConnectionPanel DOM sync: order, options, tooltips, layout-guided disab
     assert.ok(section.querySelector('#editor-select-synthesis-mode'));
     assert.ok(section.querySelector('#editor-select-crop-detail'));
 
-    // Exact DOM order: right below #editor-interior-alpha-field inside #editor-gen-strength-section
-    const iaIdx = section.children.indexOf(iaField);
-    const synthIdx = section.children.indexOf(synthField);
-    const cropIdx = section.children.indexOf(cropField);
-    assert.ok(iaIdx >= 0, 'Interior alpha field inside gen-strength section');
+    // Advanced settings preserve the creative controls' order.
+    const advanced = section.querySelector('#editor-advanced-settings');
+    assert.equal(advanced.open, false);
+    assert.equal(advanced.querySelector('#editor-interior-alpha-field'), iaField);
+    const fields = iaField.parentNode.children;
+    const iaIdx = fields.indexOf(iaField);
+    const synthIdx = fields.indexOf(synthField);
+    const cropIdx = fields.indexOf(cropField);
+    assert.ok(iaIdx >= 0, 'Interior alpha field inside advanced settings');
     assert.equal(synthIdx, iaIdx + 1, 'Synthesis Mode placed right below Interior Translucency');
     assert.equal(cropIdx, synthIdx + 1, 'Small-Region Detail placed right below Synthesis Mode');
 

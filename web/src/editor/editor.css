@@ -647,7 +647,8 @@
   font: 13px var(--font-mono);
   color: var(--text);
 }
-.studio-session [data-note] { margin-top: 4px; }
+.studio-session [data-cost] { white-space: nowrap; }
+.studio-session [data-note]:not(:empty) { margin-top: 4px; }
 .studio-session-controls { margin-top: 10px; }
 .studio-session-controls button { flex: 1; min-height: 32px; }
 .studio-session-controls #studio-stop { color: var(--danger); }

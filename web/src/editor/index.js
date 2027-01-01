@@ -564,6 +564,7 @@ export function initEditorConnection(app, options = {}) {
 
   const unmountStudio = mountStudio({
     panel: panels.panelEl,
+    onAvailable: panels.onStudioAvailable,
     manager,
     autoPreview: activePreviewForStudio,
     layerStore: app.layerStore,
