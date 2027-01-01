@@ -90,6 +90,10 @@ from server.inference.latent_multidiffusion import (
     LatentRegionSpec,
     run_latent_multidiffusion_rgba,
 )
+from server.inference.material_texture_prior import (
+    MaterialTexturePriorResult,
+    apply_material_texture_prior_with_report,
+)
 from server.inference.preview_accel import (
     DEFAULT_TAESDXL_REPO,
     TinyVaePreviewManager,
@@ -171,12 +175,20 @@ class DetailSweepCondition:
     scheduler: str  # "lcm" | "euler" | "dpmpp_2m_karras"
     description: str
     strength_override: float | None = None
+    enable_texture_prior: bool | None = None
 
     def resolve_size(self, config: "PreviewDetailConfig") -> int:
         return config.base_size if self.size_tier == "base" else config.high_size
 
     def resolve_strength(self, config: "PreviewDetailConfig") -> float:
         return self.strength_override if self.strength_override is not None else config.strength
+
+    def resolve_enable_texture_prior(self, config: "PreviewDetailConfig") -> bool:
+        return (
+            self.enable_texture_prior
+            if self.enable_texture_prior is not None
+            else config.enable_texture_prior
+        )
 
 
 def _build_strength_sweep_conditions() -> tuple[DetailSweepCondition, ...]:
@@ -339,11 +351,42 @@ NONLCM_PREVIEW_CONDITION_IDS: tuple[str, ...] = tuple(
 )
 
 
+def _build_texture_prior_comparison_conditions() -> tuple[DetailSweepCondition, ...]:
+    """Build opt-in texture-prior comparison condition for Issue #75."""
+    return (
+        DetailSweepCondition(
+            condition_id="nonlcm_dpmpp_s10_cfg5_str070_512_prior",
+            short_label="512 DPMK .70+PR",
+            sweep_groups=("texture_prior",),
+            role="preview",
+            size_tier="base",
+            num_inference_steps=10,
+            guidance_scale=5.0,
+            vae_kind="full",
+            use_lcm_lora=False,
+            scheduler="dpmpp_2m_karras",
+            strength_override=0.70,
+            enable_texture_prior=True,
+            description=(
+                "Fast non-LCM high-CFG preview with flat-region texture prior: "
+                "DPM++ 2M Karras, Full SDXL VAE, 512x512, 10 steps (eff 7), "
+                "strength=0.70, CFG 5.0, LCM-LoRA disabled, texture_prior=True"
+            ),
+        ),
+    )
+
+
+TEXTURE_PRIOR_COMPARISON_CONDITION_IDS: tuple[str, ...] = tuple(
+    c.condition_id for c in _build_texture_prior_comparison_conditions()
+)
+
+
 def build_detail_sweep_conditions(
     *,
     full_steps_cfg_grid: bool = False,
     include_strength_sweep: bool = False,
     include_nonlcm_preview_sweep: bool = False,
+    include_texture_prior_comparison: bool = False,
 ) -> tuple[DetailSweepCondition, ...]:
     """Construct the ordered Issue #75 single-factor sweep matrix."""
     conds: list[DetailSweepCondition] = [
@@ -529,6 +572,8 @@ def build_detail_sweep_conditions(
         conds.extend(_build_strength_sweep_conditions())
     if include_nonlcm_preview_sweep:
         conds.extend(_build_nonlcm_preview_conditions())
+    if include_texture_prior_comparison:
+        conds.extend(_build_texture_prior_comparison_conditions())
     return tuple(conds)
 
 
@@ -566,6 +611,8 @@ class PreviewDetailConfig:
     full_steps_cfg_grid: bool = False
     include_strength_sweep: bool = False
     include_nonlcm_preview_sweep: bool = False
+    enable_texture_prior: bool = False
+    include_texture_prior_comparison: bool = False
     conditions: tuple[str, ...] | None = None
     tile_size: int = 160
     json_summary: bool = False
@@ -1578,11 +1625,13 @@ def validate_preview_detail_config(
         full_steps_cfg_grid=config.full_steps_cfg_grid,
         include_strength_sweep=config.include_strength_sweep,
         include_nonlcm_preview_sweep=config.include_nonlcm_preview_sweep,
+        include_texture_prior_comparison=config.include_texture_prior_comparison,
     )
     known_conds = build_detail_sweep_conditions(
         full_steps_cfg_grid=config.full_steps_cfg_grid,
         include_strength_sweep=True,
         include_nonlcm_preview_sweep=True,
+        include_texture_prior_comparison=True,
     )
     by_id = {c.condition_id: c for c in known_conds}
 
@@ -1696,7 +1745,8 @@ def _build_summary_markdown(manifest: dict[str, Any]) -> str:
     lines.append(
         f"- **Fixed Controls**: `strength={manifest['config']['strength']}`, "
         f"`seed={manifest['config']['seed']}`, `dtype={manifest['config']['dtype']}`, "
-        f"`repeats={manifest['config']['repeats']}`"
+        f"`repeats={manifest['config']['repeats']}`, "
+        f"`enable_texture_prior={manifest['config'].get('enable_texture_prior', False)}`"
     )
     if manifest.get("disclaimer"):
         lines.append("")
@@ -1725,20 +1775,21 @@ def _build_summary_markdown(manifest: dict[str, Any]) -> str:
         lines.append(f"## {title}")
         lines.append("")
         lines.append(
-            "| Condition | Res | Steps (Eff) | Str | CFG | VAE | Cold ms | Warm Med ms | Warm P95 ms | "
+            "| Condition | Res | Steps (Eff) | Str | CFG | VAE | Prior | Cold ms | Warm Med ms | Warm P95 ms | "
             "Peak VRAM MiB | Lace HF | Wood Aniso | Metal Rim | Floral vs Plain Sep | Untouched Stability |"
         )
         lines.append(
-            "| --- | --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+            "| --- | --- | --- | ---: | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
         )
         for cid in cond_ids:
             rec = by_id.get(cid)
             if rec is None:
                 continue
+            prior_label = "Yes" if rec.get("texture_prior_applied") else "No"
             if rec["status"] != "ok":
                 lines.append(
                     f"| `{cid}` | {rec['resolution']} | {rec['num_inference_steps']} ({rec['effective_steps']}) | "
-                    f"{rec['strength']:.2f} | {rec['guidance_scale']} | {rec['vae_kind']} | "
+                    f"{rec['strength']:.2f} | {rec['guidance_scale']} | {rec['vae_kind']} | {prior_label} | "
                     "FAILED | - | - | - | - | - | - | - | - |"
                 )
                 continue
@@ -1747,7 +1798,7 @@ def _build_summary_markdown(manifest: dict[str, Any]) -> str:
             sm = rec["detail_report"]["summary"]
             lines.append(
                 f"| `{cid}` | {rec['resolution']} | {rec['num_inference_steps']} ({rec['effective_steps']}) | "
-                f"{rec['strength']:.2f} | {rec['guidance_scale']:.1f} | {rec['vae_kind']} | "
+                f"{rec['strength']:.2f} | {rec['guidance_scale']:.1f} | {rec['vae_kind']} | {prior_label} | "
                 f"{_format_float(tm['cold_gpu_ms'], 2)} | {_format_float(tm['median_warm_gpu_ms'], 2)} | "
                 f"{_format_float(tm['p95_warm_gpu_ms'], 2)} | {_format_float(vr['peak_allocated_mib'], 1)} | "
                 f"{_format_float(sm['lace_high_freq_energy'], 4)} | "
@@ -1778,6 +1829,10 @@ def _build_summary_markdown(manifest: dict[str, Any]) -> str:
         f"Sweep 6: Fast Non-LCM High-CFG Preview (DPM++ 2M Karras, Full VAE, {bsz}x{bsz})",
         sweeps.get("nonlcm_preview", []),
     )
+    _emit_sweep_table(
+        f"Sweep 7: Flat-Region Material Texture Prior ({bsz}x{bsz})",
+        sweeps.get("texture_prior", []),
+    )
 
     lines.append("")
     lines.append("## Invariants & Artifacts")
@@ -1788,6 +1843,11 @@ def _build_summary_markdown(manifest: dict[str, Any]) -> str:
         for c in manifest["conditions"]
     )
     lines.append(f"- Strict alpha & transparent-background invariance (0px changed): `{inv_ok}`")
+    prior_cids = [c["condition_id"] for c in manifest["conditions"] if c.get("texture_prior_applied")]
+    lines.append(
+        f"- `texture_prior_applied` conditions ({len(prior_cids)}/{len(manifest['conditions'])}): "
+        f"`{', '.join(prior_cids) if prior_cids else 'none'}`"
+    )
     for k, v in manifest["artifacts"].items():
         if k in ("png_files", "sha256"):
             continue
@@ -1950,6 +2010,7 @@ def run_preview_detail_benchmark(
         sz = cond.resolve_size(config)
         cond_strength = cond.resolve_strength(config)
         cond_eff_steps = int(cond.num_inference_steps * cond_strength)
+        cond_enable_prior = cond.resolve_enable_texture_prior(config)
         fx = fixtures_by_size[sz]
         floral_regions = [
             LatentRegionSpec("mat_wood", fx.wood_prompt, fx.mat_wood_mask),
@@ -1962,6 +2023,41 @@ def run_preview_detail_benchmark(
             LatentRegionSpec("mat_lace", fx.plain_cloth_prompt, fx.mat_lace_mask),
         ]
 
+        floral_prior_res: MaterialTexturePriorResult | None = None
+        plain_prior_res: MaterialTexturePriorResult | None = None
+        step2_prior_res: MaterialTexturePriorResult | None = None
+        if cond_enable_prior:
+            floral_prior_res = apply_material_texture_prior_with_report(
+                fx.image,
+                floral_regions,
+                enable_texture_prior=True,
+            )
+            plain_prior_res = apply_material_texture_prior_with_report(
+                fx.image,
+                plain_regions,
+                enable_texture_prior=True,
+            )
+            step2_prior_res = apply_material_texture_prior_with_report(
+                fx.step2_image,
+                floral_regions,
+                enable_texture_prior=True,
+            )
+            floral_input_image = floral_prior_res.image
+            plain_input_image = plain_prior_res.image
+            step2_input_image = step2_prior_res.image
+            texture_prior_applied = bool(floral_prior_res.applied)
+            texture_prior_report: dict[str, Any] | None = {
+                "floral": floral_prior_res.to_telemetry_dict(),
+                "plain_control": plain_prior_res.to_telemetry_dict(),
+                "step2": step2_prior_res.to_telemetry_dict(),
+            }
+        else:
+            floral_input_image = fx.image
+            plain_input_image = fx.image
+            step2_input_image = fx.step2_image
+            texture_prior_applied = False
+            texture_prior_report = None
+
         try:
             cold_gpu_ms: float | None = None
             cold_wall_ms: float | None = None
@@ -1972,7 +2068,7 @@ def run_preview_detail_benchmark(
             # 1) Cold / warmup pass separated from warm steady-state repeats
             if config.warmup:
                 cold_res = active_backend.run_pass(
-                    input_image=fx.image,
+                    input_image=floral_input_image,
                     regions=floral_regions,
                     condition=cond,
                     config=config,
@@ -1990,7 +2086,7 @@ def run_preview_detail_benchmark(
             floral_out: DetailPassOutput | None = None
             for rep in range(config.repeats):
                 res = active_backend.run_pass(
-                    input_image=fx.image,
+                    input_image=floral_input_image,
                     regions=floral_regions,
                     condition=cond,
                     config=config,
@@ -2006,7 +2102,7 @@ def run_preview_detail_benchmark(
 
             # 3) Contrast control: plain #FFD4D4 pink cloth on identical pixels & masks
             plain_out = active_backend.run_pass(
-                input_image=fx.image,
+                input_image=plain_input_image,
                 regions=plain_regions,
                 condition=cond,
                 config=config,
@@ -2017,7 +2113,7 @@ def run_preview_detail_benchmark(
 
             # 4) Step-2 incremental stroke pass (localized stroke added to lower metal band)
             step2_out = active_backend.run_pass(
-                input_image=fx.step2_image,
+                input_image=step2_input_image,
                 regions=floral_regions,
                 condition=cond,
                 config=config,
@@ -2052,6 +2148,8 @@ def run_preview_detail_benchmark(
                     "vae": cond.vae_kind,
                     "use_lcm_lora": cond.use_lcm_lora,
                     "scheduler": cond.scheduler,
+                    "enable_texture_prior": cond_enable_prior,
+                    "texture_prior_applied": texture_prior_applied,
                 },
             )
             # Also evaluate strict adjacent-material bleed between floral-lace and plain-cloth runs
@@ -2124,6 +2222,9 @@ def run_preview_detail_benchmark(
                     "lora_active": floral_out.lora_active,
                     "scheduler": cond.scheduler,
                     "scheduler_active": floral_out.scheduler_active,
+                    "enable_texture_prior": cond_enable_prior,
+                    "texture_prior_applied": texture_prior_applied,
+                    "texture_prior_report": texture_prior_report,
                     "timings": {
                         "timing_method": timing_method,
                         "cold_gpu_ms": cold_gpu_ms,
@@ -2188,6 +2289,8 @@ def run_preview_detail_benchmark(
                     "vae_kind": cond.vae_kind,
                     "use_lcm_lora": cond.use_lcm_lora,
                     "scheduler": cond.scheduler,
+                    "enable_texture_prior": cond_enable_prior,
+                    "texture_prior_applied": texture_prior_applied,
                     "error": exc.to_dict(),
                 }
             )
@@ -2282,6 +2385,15 @@ def run_preview_detail_benchmark(
         if anchors:
             nonlcm_preview_ids = [*anchors, *nonlcm_preview_ids]
 
+    texture_prior_ids = [
+        c.condition_id for c in selected_conditions if "texture_prior" in c.sweep_groups
+    ]
+    if texture_prior_ids:
+        selected_id_set = {c.condition_id for c in selected_conditions}
+        anchor_id = "nonlcm_dpmpp_s10_cfg5_str070_512"
+        if anchor_id in selected_id_set and anchor_id not in texture_prior_ids:
+            texture_prior_ids = [anchor_id, *texture_prior_ids]
+
     sweeps_map: dict[str, list[str]] = {
         "steps_cfg": [c.condition_id for c in selected_conditions if "steps_cfg" in c.sweep_groups],
         "vae": [c.condition_id for c in selected_conditions if "vae" in c.sweep_groups],
@@ -2291,6 +2403,7 @@ def run_preview_detail_benchmark(
         ],
         "strength_vae": strength_vae_ids,
         "nonlcm_preview": nonlcm_preview_ids,
+        "texture_prior": texture_prior_ids,
     }
 
     succeeded = sum(1 for r in condition_records if r["status"] == "ok")
@@ -2359,6 +2472,8 @@ def run_preview_detail_benchmark(
             "latent_feather_px": config.latent_feather_px,
             "include_strength_sweep": config.include_strength_sweep,
             "include_nonlcm_preview_sweep": config.include_nonlcm_preview_sweep,
+            "enable_texture_prior": config.enable_texture_prior,
+            "include_texture_prior_comparison": config.include_texture_prior_comparison,
             "model_id": config.model_id,
             "lcm_lora_repo": config.lcm_lora_repo,
             "taesdxl_repo": config.taesdxl_repo,
@@ -2481,6 +2596,22 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument(
+        "--enable-texture-prior",
+        action="store_true",
+        help=(
+            "Opt-in deterministic flat-region material texture prior before inference "
+            "(default: False for 100%% backward compatibility)."
+        ),
+    )
+    p.add_argument(
+        "--include-texture-prior-comparison",
+        action="store_true",
+        help=(
+            "Append opt-in texture-prior comparison condition "
+            "(nonlcm_dpmpp_s10_cfg5_str070_512_prior) alongside existing conditions."
+        ),
+    )
+    p.add_argument(
         "--conditions",
         type=str,
         default=None,
@@ -2534,6 +2665,8 @@ def main(argv: list[str] | None = None) -> int:
         full_steps_cfg_grid=bool(args.full_steps_cfg_grid),
         include_strength_sweep=bool(args.include_strength_sweep),
         include_nonlcm_preview_sweep=bool(args.include_nonlcm_preview_sweep),
+        enable_texture_prior=bool(args.enable_texture_prior),
+        include_texture_prior_comparison=bool(args.include_texture_prior_comparison),
         conditions=cond_tuple,
         tile_size=int(args.tile_size),
         json_summary=bool(args.json_summary),
