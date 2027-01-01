@@ -739,6 +739,15 @@ async function withMockProjectMenuApp(
 // 1. Main Menu Mount, Project Cards, CRUD, Delete Confirmation, & Import/Export
 // =============================================================================
 
+function assertCurrentCard(grid, current = grid.querySelector('.project-card')) {
+  assert.ok(current);
+  assert.equal(grid.querySelector('.project-card-active-badge'), null);
+  for (const card of grid.querySelectorAll('.project-card')) {
+    assert.equal(card.classList.contains('is-active'), card === current);
+    assert.equal(card.getAttribute('aria-current'), card === current ? 'true' : null);
+  }
+}
+
 test('Main Menu mounts over the editor and supports thumbnail open, inline rename, confirmed delete and .assetink.json import/export', async () => {
   await withMockProjectMenuApp({}, async ({ app, doc, libraryStore, downloads, advanceClockMs }) => {
     const menuView = doc.getElementById('project-menu-view');
@@ -818,6 +827,7 @@ test('Main Menu mounts over the editor and supports thumbnail open, inline renam
 
     const cards = cardGrid.querySelectorAll('.project-card');
     assert.equal(cards.length, 2, 'Two project cards rendered');
+    assertCurrentCard(cardGrid, cards[0]);
     assert.equal(cards[0].querySelector('.project-card-name').textContent, 'Gem', 'Newest project sorted first');
     assert.equal(cards[1].querySelector('.project-card-name').textContent, 'Potion');
     assert.equal(cards[0].querySelector('.project-card-dims').textContent, '256×256');
@@ -852,6 +862,7 @@ test('Main Menu mounts over the editor and supports thumbnail open, inline renam
 
     // 4. Rename "Potion" -> "Healing Potion"
     const potionCard = cardGrid.querySelector(`[data-project-id="${potionId}"]`);
+    assertCurrentCard(cardGrid, potionCard);
     potionCard.querySelector('.project-card-name').dispatchEvent({ type: 'dblclick' });
     const input = potionCard.querySelector('.project-card-name-input');
     assert.equal(input.value, 'Potion');
@@ -991,7 +1002,7 @@ test('A visited canvas has a card without a save label or a blank project in sto
     await app.returnToProjectMenu();
     await app.projectMenu.refreshProjects();
     assert.equal(count.textContent, '1 project');
-    assert.equal(grid.querySelector('.project-card-active-badge').textContent, 'Active');
+    assertCurrentCard(grid);
     assert.equal(grid.querySelector('.project-card-name').textContent, 'Untitled Project');
     assert.equal(grid.querySelector('.project-card-thumb-btn').getAttribute('aria-label'), 'Open Untitled Project');
     assert.equal(grid.querySelector('.project-card-updated'), null);
@@ -1005,7 +1016,7 @@ test('A visited canvas has a card without a save label or a blank project in sto
     await app.projectMenu.refreshProjects();
     assert.equal((await libraryStore.listProjects()).length, 1);
     assert.equal(count.textContent, '1 project');
-    assert.equal(grid.querySelector('.project-card-active-badge').textContent, 'Active');
+    assertCurrentCard(grid);
     assert.ok(grid.querySelector('[data-action="export"]'));
   });
 });
@@ -1261,7 +1272,7 @@ test('Auto-save stays silent and only shows Retry and Export Project on failure'
       const grid = doc.getElementById('project-card-grid');
       assert.equal(grid.querySelectorAll('.project-card').length, 1);
       assert.equal(grid.querySelector('.project-card').getAttribute('data-project-id'), activeId);
-      assert.equal(grid.querySelector('.project-card-active-badge').textContent, 'Active');
+      assertCurrentCard(grid);
       assert.equal(grid.querySelector('.project-card-dims').textContent, '512×512');
       assert.equal(grid.querySelector('.project-card-actions'), null);
       assert.equal(grid.querySelector('[data-action="export"]'), null);
@@ -1702,7 +1713,7 @@ test('Startup scratch QuotaExceededError surfaces "Save failed" (never "Saved") 
       const grid = doc.getElementById('project-card-grid');
       assert.equal((await libraryStore.listProjects()).length, 0);
       assert.equal(doc.getElementById('menu-project-count').textContent, '1 project');
-      assert.equal(grid.querySelector('.project-card-active-badge').textContent, 'Active');
+      assertCurrentCard(grid);
       assert.match(grid.querySelector('.project-card-thumb').getAttribute('src'), /^data:image\/png/);
       assert.equal(grid.querySelector('[data-action="delete"]'), null);
       grid.querySelector('.project-card-thumb-btn').click();
@@ -1736,7 +1747,7 @@ test('Startup scratch QuotaExceededError surfaces "Save failed" (never "Saved") 
       assert.equal(stored.project.palette.globalPrompt, 'unsaved scratch artwork');
       assert.equal(stored.project.layers.length, 2);
       assert.equal(grid.querySelectorAll('.project-card').length, 1);
-      assert.equal(grid.querySelector('.project-card-active-badge').textContent, 'Active');
+      assertCurrentCard(grid);
     }
   );
 });

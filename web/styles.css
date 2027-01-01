@@ -2183,7 +2183,6 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
 }
 
 .project-card-thumb-btn {
-  position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2219,19 +2218,6 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   border-radius: 6px;
   background: rgba(255, 255, 255, 0.9);
   border: 1px solid var(--border);
-}
-
-.project-card-active-badge {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  padding: 2px 7px;
-  border-radius: 999px;
-  background: var(--accent);
-  color: #ffffff;
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
 }
 
 .project-card-body {
