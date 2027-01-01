@@ -216,7 +216,7 @@ test('Core layout CSS invariants (.app-shell, .topbar, .workspace, .tool-rail, .
     assert.equal(decls.get('min-width'), '0', `${sel} must set min-width: 0`);
   }
 
-  // Status pill & layer badge bounded with ellipsis truncation
+  // Status and project title truncate before crowding the toolbar
   const statusPill = getEffectiveDeclarations(combinedRules, '.editor-status-pill');
   assert.ok(parsePx(statusPill.get('max-width')) > 0, '.editor-status-pill must have bounded max-width');
   assert.equal(statusPill.get('overflow'), 'hidden');
@@ -225,10 +225,16 @@ test('Core layout CSS invariants (.app-shell, .topbar, .workspace, .tool-rail, .
   assert.equal(statusText.get('text-overflow'), 'ellipsis');
   assert.equal(statusText.get('overflow'), 'hidden');
 
-  const layerBadge = getEffectiveDeclarations(combinedRules, '#layer-badge');
-  assert.ok(parsePx(layerBadge.get('max-width')) > 0, '#layer-badge must have bounded max-width');
-  assert.equal(layerBadge.get('text-overflow'), 'ellipsis');
-  assert.equal(layerBadge.get('overflow'), 'hidden');
+  const projectTitle = getEffectiveDeclarations(combinedRules, '.project-title');
+  assert.ok(parsePx(projectTitle.get('max-width')) > 0, '.project-title must have bounded max-width');
+  assert.equal(projectTitle.get('text-overflow'), 'ellipsis');
+  assert.equal(projectTitle.get('overflow'), 'hidden');
+  assert.equal(projectTitle.get('white-space'), 'nowrap');
+  const brandTitle = getEffectiveDeclarations(combinedRules, '.project-menu-title');
+  for (const prop of ['font-family', 'font-size', 'font-weight', 'letter-spacing']) {
+    assert.ok(brandTitle.has(prop));
+    assert.equal(projectTitle.get(prop), brandTitle.get(prop), 'Project title must match AssetInk: ' + prop);
+  }
 
   // .workspace: flex: 1 1 auto + min-height: 0 so wrapping .topbar never pushes canvas off-screen
   const workspace = getEffectiveDeclarations(combinedRules, '.workspace');
@@ -289,7 +295,7 @@ test('Responsive media queries cover Sidecar (1069x744) and narrow windows (1024
     const rootVars = getEffectiveDeclarations(combinedRules, ':root', vp);
     const topbarBtn = getEffectiveDeclarations(combinedRules, '.topbar .btn', vp);
     const statusPill = getEffectiveDeclarations(combinedRules, '.editor-status-pill', vp);
-    const layerBadge = getEffectiveDeclarations(combinedRules, '#layer-badge', vp);
+    const projectTitle = getEffectiveDeclarations(combinedRules, '.project-title', vp);
     const toolRail = getEffectiveDeclarations(combinedRules, '.tool-rail', vp);
     const toolBtn = getEffectiveDeclarations(combinedRules, '.tool-btn', vp);
     const sidebar = getEffectiveDeclarations(combinedRules, '.sidebar', vp);
@@ -302,8 +308,8 @@ test('Responsive media queries cover Sidecar (1069x744) and narrow windows (1024
     const pillMaxW = parsePx(statusPill.get('max-width'));
     assert.ok(pillMaxW > 0 && pillMaxW <= 150, `${vp.name}: .editor-status-pill max-width (${pillMaxW}px) must be compact`);
 
-    const layerMaxW = parsePx(layerBadge.get('max-width'));
-    assert.ok(layerMaxW > 0 && layerMaxW <= 140, `${vp.name}: #layer-badge max-width (${layerMaxW}px) must be compact`);
+    const titleMaxW = parsePx(projectTitle.get('max-width'));
+    assert.ok(titleMaxW > 0 && titleMaxW <= 140, `${vp.name}: .project-title max-width (${titleMaxW}px) must be compact`);
 
     // Compact sidebar width (<= 256px inline at Sidecar/1024) or overlay drawer at <= 960px
     const sidebarWidthVar = parsePx(rootVars.get('--sidebar-width'));

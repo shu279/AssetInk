@@ -131,8 +131,6 @@ export function createAssetInkApp(root = document, options = {}) {
   const btnTopbarSaveRetry = root.getElementById('btn-topbar-save-retry');
   const btnTopbarSaveBackup = root.getElementById('btn-topbar-save-backup');
   const projectMenuSlot = root.getElementById('project-menu-slot');
-  const docBadge = root.getElementById('doc-badge');
-  const layerBadge = root.getElementById('layer-badge');
 
   const btnUndo = root.getElementById('btn-undo');
   const btnRedo = root.getElementById('btn-redo');
@@ -186,9 +184,6 @@ export function createAssetInkApp(root = document, options = {}) {
   const btnDiagClose = root.getElementById('btn-diag-close');
 
   function updateUI(state) {
-    docBadge.textContent = `${state.canvasWidth} × ${state.canvasHeight} px`;
-    layerBadge.textContent = state.activeLayerName ?? '';
-
     btnUndo.disabled = !state.history.canUndo;
     btnRedo.disabled = !state.history.canRedo;
 
