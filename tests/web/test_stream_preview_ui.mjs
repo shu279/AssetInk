@@ -1390,6 +1390,34 @@ test('2. Runtime mutual exclusion across A <-> B <-> C switches (0 duplicate GPU
   }
 });
 
+test('Rasterizing a completed preview does not dispatch another generation in any preview mode', async () => {
+  const mockNet = createMockFetch({ capabilitiesProvider: () => makeCapabilities({ streamDiffusionFeature: true }) });
+  const harness = createAppHarness({ fetchImpl: mockNet.fetchImpl });
+  try {
+    const { engine, editor, drawStrokeOnActiveLayer } = harness;
+    const { manager, generationSettings, autoPreview, streamPreview } = editor;
+    assert.ok((await manager.connect()).ok);
+    for (const mode of VALID_PREVIEW_MODES) {
+      generationSettings.setPreviewMode(mode);
+      const before = mockNet.requests.length;
+      drawStrokeOnActiveLayer();
+      if (mode === 'poll_5s') await Promise.all(autoPreview.tick().promises);
+      else await streamPreview.waitForIdle();
+
+      const layer = engine.getVisibleActivePreviewLayer();
+      assert.ok(layer?.previewMeta.settingsFingerprint, mode);
+      assert.equal(mockNet.requests.length, before + 1, mode);
+      assert.ok(engine.commitLayerGeneration(layer.id, layer.previewCanvas).ok);
+      assert.equal(engine.getVisibleActivePreviewLayer(), null);
+      assert.equal(autoPreview.tick().dispatched.length, 0, mode);
+      assert.equal(streamPreview.tick().dispatched.length, 0, mode);
+      assert.equal(mockNet.requests.length, before + 1, mode);
+    }
+  } finally {
+    harness.cleanup();
+  }
+});
+
 test('3. Server panel DOM <select id="editor-select-preview-mode">, tooltips, sync, and fallback note visibility', async () => {
   let caps = makeCapabilities({ streamDiffusionFeature: false });
   const mockNet = createMockFetch({

@@ -375,6 +375,8 @@ export class AutoPreviewScheduler {
           }
 
           if (type === 'layer:revision' && detail && detail.layerId) {
+            // The following layer:commit event marks this revision clean. Never queue it as an edit.
+            if (detail.generationCommit) return;
             const layer = this._layerStore.getLayer(detail.layerId);
             if (!layer) return;
             const tracker = this._getOrCreateTracker(layer);
@@ -1242,6 +1244,7 @@ export class AutoPreviewScheduler {
       {
         documentEpoch: entry.docEpoch,
         requestId: entry.requestId,
+        settingsFingerprint: entry.settingsFingerprint,
       }
     );
     const displayedAtMs = this._nowMs();

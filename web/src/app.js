@@ -13,6 +13,8 @@ import { createPalettePanel, createGlobalPromptPanel } from './canvas/palettePan
 import { clamp } from './canvas/coordinates.js';
 import {
   initEditorConnection,
+  computeLayerSettingsFingerprint,
+  STREAM_PHASES,
   ProjectSessionCoordinator,
   WORKSPACE_VIEWS,
   SAVE_STATUSES,
@@ -46,6 +48,62 @@ function isNarrowViewport() {
     window.innerWidth > 0 &&
     window.innerWidth <= NARROW_SIDEBAR_BREAKPOINT_PX
   );
+}
+
+function bindRasterizeButton(app, button) {
+  const { engine, generationSettings, manualFinish, connectionManager: manager } = app;
+  // Checking the fingerprint scans the material mask. Cache it across viewport and hover updates.
+  let checkedPreview = null;
+  let settingsMatch = false;
+
+  function getTarget() {
+    const layer = engine.getVisibleActivePreviewLayer();
+    const meta = layer?.previewMeta;
+    if (!meta || meta.progressive || meta.phase === STREAM_PHASES.STROKE_STREAM) return null;
+    if (manualFinish.activeRequest || (manualFinish.candidate && !manualFinish.candidate.stale)) return null;
+    if (manager.lastPreview && manager.previewOverlayVisible && manager.previewOverlayOpacity > 0) return null;
+
+    if (checkedPreview !== meta) {
+      checkedPreview = meta;
+      settingsMatch =
+        meta.settingsFingerprint == null ||
+        meta.settingsFingerprint === computeLayerSettingsFingerprint(layer, app.paletteStore, generationSettings);
+    }
+    return settingsMatch ? layer : null;
+  }
+
+  function sync() {
+    const disabled = !getTarget();
+    if (button.disabled !== disabled) button.disabled = disabled;
+  }
+
+  function settingsChanged() {
+    checkedPreview = null;
+    sync();
+  }
+
+  function rasterize() {
+    // Revalidate at click time, then use the unscaled layer image, never the viewport composite.
+    checkedPreview = null;
+    const layer = getTarget();
+    if (layer) engine.commitLayerGeneration(layer.id, layer.previewCanvas, { label: 'Rasterize' });
+    sync();
+  }
+
+  const unsubscribers = [
+    engine.on('state', sync),
+    engine.on('stroke:start', sync),
+    engine.on('palette', settingsChanged),
+    generationSettings.subscribe(settingsChanged),
+    manualFinish.subscribe(sync),
+    manager.subscribe(sync),
+  ];
+  button.addEventListener('click', rasterize);
+  sync();
+  return () => {
+    button.removeEventListener('click', rasterize);
+    for (const unsubscribe of unsubscribers) unsubscribe();
+  };
 }
 
 export function createAssetInkApp(root = document, options = {}) {
@@ -733,6 +791,7 @@ export function createAssetInkApp(root = document, options = {}) {
       if (app.storage) {
         app.storage.destroy();
       }
+      unbindRasterize();
       if (app.editor) {
         app.editor.destroy();
       }
@@ -751,6 +810,7 @@ export function createAssetInkApp(root = document, options = {}) {
   app.registerPanel('palette', palettePanel.element);
   app.registerPanel('reference', globalPromptPanel.element);
   initEditorConnection(app, { root, ...(options.editorOptions || {}) });
+  const unbindRasterize = bindRasterizeButton(app, root.getElementById('btn-rasterize'));
   if (app.lassoTool) {
     engine.setSelectionController(app.lassoTool);
     if (typeof app.lassoTool.subscribe === 'function') {

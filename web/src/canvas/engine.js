@@ -599,6 +599,16 @@ export class CanvasEngine {
     return this.applyLayerPreview(layerId, expectedEditRevision, img, meta);
   }
 
+  getVisibleActivePreviewLayer() {
+    const layer = this.layerStore.getActiveLayer();
+    if (!layer?.visible || layer.opacity <= 0 || this._activeStroke || this.hasActiveTransform()) {
+      return null;
+    }
+    return this.showPreviews && layer.previewVisible && this.layerStore.hasFreshPreview(layer.id)
+      ? layer
+      : null;
+  }
+
   clearLayerPreview(layerId) {
     const cleared = this.layerStore.clearPreview(layerId);
     if (cleared) {
@@ -676,7 +686,7 @@ export class CanvasEngine {
 
     const afterDrawing = this.layerStore.getLayerDrawingImageData(layer.id, rect);
     const afterCommitted = this.layerStore.getLayerCommittedImageData(layer.id, rect);
-    const editRevision = this.layerStore.incrementEditRevision(layer.id);
+    const editRevision = this.layerStore.incrementEditRevision(layer.id, { generationCommit: true });
 
     this.history.push({
       type: 'commit',

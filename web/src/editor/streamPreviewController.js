@@ -694,6 +694,8 @@ export class StreamPreviewController {
           }
 
           if (type === 'layer:revision' && detail && detail.layerId) {
+            // The following layer:commit event marks this revision clean. Never queue it as an edit.
+            if (detail.generationCommit) return;
             const layer = this._layerStore.getLayer(detail.layerId);
             if (!layer) return;
             const tracker = this._getOrCreateTracker(layer);
@@ -2401,6 +2403,7 @@ export class StreamPreviewController {
 
     const applyMeta = {
       documentEpoch: entry.docEpoch,
+      settingsFingerprint: entry.settingsFingerprint,
       requestId: entry.requestId,
       phase: entry.phase,
       streamMode: entry.streamMode,
