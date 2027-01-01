@@ -2251,23 +2251,10 @@ class DiffusersInferenceEngine:
         else:
             output_image = compose_output_rgba(req.image, cropped_rgb, req.region_mask_weights)
 
-        interior_materials = (
-            req.materials if layout_guided_applied else (plan.regions if is_refine else req.materials)
-        )
-        interior_alpha_applied = False
-        if effective_interior_alpha_mode != "preserve" and interior_materials:
-            output_image = apply_interior_material_translucency(
-                req.image,
-                output_image,
-                interior_materials,
-                backdrop_rgb=backdrop_rgb,
-                region_mask_weights=req.region_mask_weights,
-                mode_overrides=effective_interior_alpha_mode,
-                exterior_refined=(is_refine or layout_guided_applied),
-            )
-            interior_alpha_applied = any(m != "preserve" for m in material_interior_modes.values())
-
-        # Issue #76: opt-in small-region crop-upscale detail refinement (standard mode only)
+        # Issue #76: opt-in small-region crop-upscale detail refinement (standard mode only).
+        # Runs BEFORE Issue #77 interior material translucency on the opaque/base straight-alpha
+        # output_image so zoomed lace threads & openwork pores are present when interior alpha
+        # is carved.
         if (
             not layout_guided_applied
             and effective_synthesis_mode == "standard"
@@ -2389,6 +2376,23 @@ class DiffusersInferenceEngine:
                         details=details,
                     ) from exc
                 raise EngineRuntimeError(f"SDXL crop-detail refinement failed: {exc}") from exc
+
+        # Issue #77: interior material translucency (runs AFTER Issue #76 crop-detail refinement)
+        interior_materials = (
+            req.materials if layout_guided_applied else (plan.regions if is_refine else req.materials)
+        )
+        interior_alpha_applied = False
+        if effective_interior_alpha_mode != "preserve" and interior_materials:
+            output_image = apply_interior_material_translucency(
+                req.image,
+                output_image,
+                interior_materials,
+                backdrop_rgb=backdrop_rgb,
+                region_mask_weights=req.region_mask_weights,
+                mode_overrides=effective_interior_alpha_mode,
+                exterior_refined=(is_refine or layout_guided_applied),
+            )
+            interior_alpha_applied = any(m != "preserve" for m in material_interior_modes.values())
 
         plan_applied = plan.to_applied_settings(
             negative_prompt_allowed=neg_allowed,
