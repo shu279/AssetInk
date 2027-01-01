@@ -47,6 +47,7 @@ integration guarded by `check_allowed_gpu_name` (NVIDIA A100/H100 only).
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 import hashlib
 import math
@@ -2765,18 +2766,16 @@ def _evaluate_bg_field_rgb(model: _CropBackdropModel, width: int, height: int) -
     return bytes(out)
 
 
-def _compute_field_bg_candidates_01(
+def _compute_field_bg_strict_and_relax_01(
     generated_rgb: bytes,
     bg_field_rgb: bytes,
     width: int,
     height: int,
     model: _CropBackdropModel,
-) -> bytes:
-    """Classify per-pixel background candidates against local `bg_field_rgb` + smoothness guard.
+) -> tuple[bytes, bytes, int]:
+    """Classify per-pixel strict and relaxed-smooth background candidates against `bg_field_rgb`.
 
-    Combines a strict local-backdrop match with a relaxed gradient-continuity match (requiring
-    low chroma excess and locally smooth cardinal neighbors so smooth studio shading/vignettes
-    flood cleanly while sharp object boundaries remain intact). Bit-for-bit NumPy/stdlib parity.
+    Returns `(strict_01, relax_01, step_thresh_int)` with strict 0-LSB NumPy/stdlib parity.
     """
     n = width * height
     strict_thresh = max(12.0, min(38.0, 12.0 + 1.8 * model.bg_spread + 1.6 * model.bg_local_var))
@@ -2818,13 +2817,18 @@ def _compute_field_bg_candidates_01(
                 dy_ok = _NP.max(_NP.abs(gen_i[1:, :, :] - gen_i[:-1, :, :]), axis=2) <= step_thresh_int
                 smooth_cnt[1:, :] += dy_ok.astype(_NP.uint8)
                 smooth_cnt[:-1, :] += dy_ok.astype(_NP.uint8)
-            cand = strict_m | (relax_cand & (smooth_cnt >= 2))
+            relax_m = relax_cand & (smooth_cnt >= 2)
         else:
-            cand = strict_m
-        return _NP.where(cand, _NP.uint8(1), _NP.uint8(0)).tobytes()
+            relax_m = _NP.zeros((height, width), dtype=bool)
+        return (
+            _NP.where(strict_m, _NP.uint8(1), _NP.uint8(0)).tobytes(),
+            _NP.where(relax_m, _NP.uint8(1), _NP.uint8(0)).tobytes(),
+            step_thresh_int,
+        )
 
     # Pure-Python stdlib path (exact bit-for-bit parity with NumPy path)
-    out = bytearray(n)
+    strict_out = bytearray(n)
+    relax_out = bytearray(n)
     relax_list: list[int] = []
     if model.is_uniform:
         er, eg, eb = model.bg_rgb
@@ -2848,7 +2852,7 @@ def _compute_field_bg_candidates_01(
             & int.from_bytes(gen_g.translate(_lut(eg, sure_ch)), "little")
             & int.from_bytes(gen_b.translate(_lut(eb, sure_ch)), "little")
         )
-        out[:] = sure_i.to_bytes(n, "little").translate(_NONZERO_TO_01)
+        strict_out[:] = sure_i.to_bytes(n, "little").translate(_NONZERO_TO_01)
         ambig_i = near_i ^ sure_i
         if ambig_i:
             ambig_b = ambig_i.to_bytes(n, "little")
@@ -2857,7 +2861,7 @@ def _compute_field_bg_candidates_01(
                 rv, gv, bv = gen_r[pos], gen_g[pos], gen_b[pos]
                 d = _perceptual_distance(rv, gv, bv, er, eg, eb, chroma_bg)
                 if d <= strict_thresh:
-                    out[pos] = 1
+                    strict_out[pos] = 1
                 elif d <= relax_thresh:
                     c_hi = rv if rv >= gv else gv
                     if bv > c_hi:
@@ -2882,7 +2886,7 @@ def _compute_field_bg_candidates_01(
             c_bg = b_hi - b_lo
             d = _perceptual_distance(rv, gv, bv, br_v, bg_v, bb_v, c_bg)
             if d <= strict_thresh:
-                out[pos] = 1
+                strict_out[pos] = 1
             elif d <= relax_thresh:
                 c_hi = rv if rv >= gv else gv
                 if bv > c_hi:
@@ -2932,9 +2936,406 @@ def _compute_field_bg_candidates_01(
             ):
                 smooth_cnt += 1
         if smooth_cnt >= 2:
-            out[pos] = 1
+            relax_out[pos] = 1
 
-    return bytes(out)
+    return bytes(strict_out), bytes(relax_out), step_thresh_int
+
+
+def _compute_field_bg_candidates_01(
+    generated_rgb: bytes,
+    bg_field_rgb: bytes,
+    width: int,
+    height: int,
+    model: _CropBackdropModel,
+) -> bytes:
+    """Classify per-pixel background candidates against local `bg_field_rgb` + smoothness guard.
+
+    Combines a strict local-backdrop match with a relaxed gradient-continuity match (requiring
+    low chroma excess and locally smooth cardinal neighbors so smooth studio shading/vignettes
+    flood cleanly while sharp object boundaries remain intact). Bit-for-bit NumPy/stdlib parity.
+    """
+    strict_01, relax_01, _ = _compute_field_bg_strict_and_relax_01(
+        generated_rgb, bg_field_rgb, width, height, model
+    )
+    if _NP is not None:
+        s_arr = _NP.frombuffer(strict_01, dtype=_NP.uint8)
+        r_arr = _NP.frombuffer(relax_01, dtype=_NP.uint8)
+        return _NP.where((s_arr | r_arr) > 0, _NP.uint8(1), _NP.uint8(0)).tobytes()
+    n = width * height
+    out_i = int.from_bytes(strict_01, "little") | int.from_bytes(relax_01, "little")
+    return out_i.to_bytes(n, "little")
+
+
+def _flood_fill_bg_with_relax_continuity_01(
+    strict_01: bytes,
+    relax_01: bytes,
+    generated_rgb: bytes,
+    width: int,
+    height: int,
+    seeds: list[tuple[int, int]],
+    step_thresh_int: int,
+) -> bytes:
+    """Flood-fill outer background from `seeds`, gating relaxed candidates on local edge continuity.
+
+    Pixels in `strict_01` flood unconditionally (4-connected). Pixels in `relax_01` can only be
+    entered from an already-reached background neighbor whose RGB channel difference is within
+    `step_thresh_int`, preventing flood-fill from jumping across weak/bright specular edges on
+    object silhouettes (e.g. bright specular mug rims) while still flooding smooth studio shading.
+    """
+    n = width * height
+    if not seeds or n == 0:
+        return b"\x00" * n
+    if relax_01.find(1) == -1:
+        return _scanline_flood_fill_01(strict_01, width, height, seeds, connectivity=4)
+
+    vis = bytearray(n)
+    queue: deque[int] = deque()
+    for sy, sx in seeds:
+        if 0 <= sy < height and 0 <= sx < width:
+            p = sy * width + sx
+            if not vis[p] and (strict_01[p] or relax_01[p]):
+                vis[p] = 1
+                queue.append(p)
+
+    gen_r = generated_rgb[0::3]
+    gen_g = generated_rgb[1::3]
+    gen_b = generated_rgb[2::3]
+    while queue:
+        cur = queue.popleft()
+        cy = cur // width
+        cx = cur - cy * width
+        cr, cg, cb = gen_r[cur], gen_g[cur], gen_b[cur]
+
+        if cx > 0:
+            nb = cur - 1
+            if not vis[nb]:
+                if strict_01[nb]:
+                    vis[nb] = 1
+                    queue.append(nb)
+                elif relax_01[nb]:
+                    if (
+                        abs(gen_r[nb] - cr) <= step_thresh_int
+                        and abs(gen_g[nb] - cg) <= step_thresh_int
+                        and abs(gen_b[nb] - cb) <= step_thresh_int
+                    ):
+                        vis[nb] = 1
+                        queue.append(nb)
+        if cx + 1 < width:
+            nb = cur + 1
+            if not vis[nb]:
+                if strict_01[nb]:
+                    vis[nb] = 1
+                    queue.append(nb)
+                elif relax_01[nb]:
+                    if (
+                        abs(gen_r[nb] - cr) <= step_thresh_int
+                        and abs(gen_g[nb] - cg) <= step_thresh_int
+                        and abs(gen_b[nb] - cb) <= step_thresh_int
+                    ):
+                        vis[nb] = 1
+                        queue.append(nb)
+        if cy > 0:
+            nb = cur - width
+            if not vis[nb]:
+                if strict_01[nb]:
+                    vis[nb] = 1
+                    queue.append(nb)
+                elif relax_01[nb]:
+                    if (
+                        abs(gen_r[nb] - cr) <= step_thresh_int
+                        and abs(gen_g[nb] - cg) <= step_thresh_int
+                        and abs(gen_b[nb] - cb) <= step_thresh_int
+                    ):
+                        vis[nb] = 1
+                        queue.append(nb)
+        if cy + 1 < height:
+            nb = cur + width
+            if not vis[nb]:
+                if strict_01[nb]:
+                    vis[nb] = 1
+                    queue.append(nb)
+                elif relax_01[nb]:
+                    if (
+                        abs(gen_r[nb] - cr) <= step_thresh_int
+                        and abs(gen_g[nb] - cg) <= step_thresh_int
+                        and abs(gen_b[nb] - cb) <= step_thresh_int
+                    ):
+                        vis[nb] = 1
+                        queue.append(nb)
+
+    return bytes(vis)
+
+
+def _recover_concave_specular_highlights_01(
+    fg_kept_01: bytes,
+    strict_01: bytes,
+    generated_rgb: bytes,
+    bg_field_rgb: bytes,
+    seed_alpha: bytes,
+    width: int,
+    height: int,
+) -> bytes:
+    """Restore bright specular object highlights inside `seed_alpha > 0` that sit in concave silhouette pockets."""
+    bbox = _bbox_from_mask_bytes(fg_kept_01, width, height)
+    if bbox is None:
+        return fg_kept_01
+    x0, y0, x1, y1 = bbox
+    ray_len = max(12, min(width, height) // 2)
+    out_fg = bytearray(fg_kept_01)
+    dirs = ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1))
+
+    for y in range(y0, y1 + 1):
+        ro = y * width
+        for x in range(x0, x1 + 1):
+            p = ro + x
+            if fg_kept_01[p] or seed_alpha[p] == 0:
+                continue
+            o3 = p * 3
+            rv, gv, bv = generated_rgb[o3], generated_rgb[o3 + 1], generated_rgb[o3 + 2]
+            lum_px = (77 * rv + 150 * gv + 29 * bv) >> 8
+            if lum_px < 220:
+                continue
+            br_v, bg_v, bb_v = bg_field_rgb[o3], bg_field_rgb[o3 + 1], bg_field_rgb[o3 + 2]
+            lum_bg = (77 * br_v + 150 * bg_v + 29 * bb_v) >> 8
+            c_px = max(rv, gv, bv) - min(rv, gv, bv)
+            c_bg = max(br_v, bg_v, bb_v) - min(br_v, bg_v, bb_v)
+            if strict_01[p] and lum_px <= lum_bg + 4 and (c_px - c_bg) <= 6:
+                continue
+
+            hits = 0
+            for dx, dy in dirs:
+                cx, cy = x + dx, y + dy
+                steps = 0
+                while steps < ray_len and 0 <= cx < width and 0 <= cy < height:
+                    if fg_kept_01[cy * width + cx]:
+                        hits += 1
+                        break
+                    cx += dx
+                    cy += dy
+                    steps += 1
+                if hits >= 5:
+                    out_fg[p] = 1
+                    break
+
+    return bytes(out_fg)
+
+
+def _peel_outer_pale_mist_01(
+    fg_kept_01: bytes,
+    bg_reached_01: bytes,
+    generated_rgb: bytes,
+    bg_field_rgb: bytes,
+    width: int,
+    height: int,
+    model: _CropBackdropModel,
+    *,
+    max_depth: int = 5,
+) -> bytes:
+    """Peel thin outer-boundary pale tinted mist halos connected to outer background without touching interiors.
+
+    Only peels pixels strictly connected to `bg_reached_01` within `max_depth` pixels that have high
+    luminance, low chroma, moderate proximity to `bg_field_rgb` (beyond `relax_thresh`), and smooth
+    local gradient. Any connected pale region extending deeper than `max_depth` is preserved intact
+    so solid pale/white objects are never eroded. Strict 0-LSB NumPy/stdlib parity.
+    """
+    n = width * height
+    if n == 0:
+        return fg_kept_01
+
+    strict_thresh = max(12.0, min(38.0, 12.0 + 1.8 * model.bg_spread + 1.6 * model.bg_local_var))
+    relax_thresh = max(strict_thresh + 10.0, min(60.0, strict_thresh * 1.55 + 6.0))
+    min_mist_d = max(relax_thresh + 6.0, 32.0)
+    max_mist_d = 76.0
+    max_mist_chroma_excess = 42.0
+    max_entry_step = 42
+    max_inner_step = 36
+
+    if _NP is not None:
+        fg_arr = _NP.frombuffer(fg_kept_01, dtype=_NP.uint8) > 0
+        if not bool(fg_arr.any()):
+            return fg_kept_01
+        gen_u8 = _NP.frombuffer(generated_rgb, dtype=_NP.uint8).reshape(n, 3)
+        bg_u8 = _NP.frombuffer(bg_field_rgb, dtype=_NP.uint8).reshape(n, 3)
+        gen_i = gen_u8.astype(_NP.int32)
+        bg_i = bg_u8.astype(_NP.int32)
+        lum_px = (77 * gen_i[:, 0] + 150 * gen_i[:, 1] + 29 * gen_i[:, 2]) >> 8
+        lum_bg = (77 * bg_i[:, 0] + 150 * bg_i[:, 1] + 29 * bg_i[:, 2]) >> 8
+        c_hi = _NP.maximum(_NP.maximum(gen_u8[:, 0], gen_u8[:, 1]), gen_u8[:, 2]).astype(_NP.int32)
+        c_lo = _NP.minimum(_NP.minimum(gen_u8[:, 0], gen_u8[:, 1]), gen_u8[:, 2]).astype(_NP.int32)
+        b_hi = _NP.maximum(_NP.maximum(bg_u8[:, 0], bg_u8[:, 1]), bg_u8[:, 2]).astype(_NP.int32)
+        b_lo = _NP.minimum(_NP.minimum(bg_u8[:, 0], bg_u8[:, 1]), bg_u8[:, 2]).astype(_NP.int32)
+        chroma_px = c_hi - c_lo
+        chroma_bg = b_hi - b_lo
+        chroma_excess = chroma_px - chroma_bg
+
+        gen_f = gen_u8.astype(_NP.float64)
+        bg_f = bg_u8.astype(_NP.float64)
+        dr = gen_f[:, 0] - bg_f[:, 0]
+        dg = gen_f[:, 1] - bg_f[:, 1]
+        db = gen_f[:, 2] - bg_f[:, 2]
+        r_bar = 0.5 * (gen_f[:, 0] + bg_f[:, 0])
+        w_r = 2.0 + r_bar / 256.0
+        w_b = 2.0 + (255.0 - r_bar) / 256.0
+        rgb_d = _NP.sqrt((w_r * dr * dr + 4.0 * dg * dg + w_b * db * db) / 3.0)
+        chroma_bonus = _NP.where(chroma_excess > 0, chroma_excess.astype(_NP.float64) * 0.35, 0.0)
+        d_field = rgb_d + chroma_bonus
+
+        lum_floor = _NP.maximum(_NP.int32(185), lum_bg - _NP.int32(52))
+        chroma_cap = _NP.maximum(_NP.int32(46), chroma_bg + _NP.int32(38))
+        mist_m = (
+            fg_arr
+            & (lum_bg >= 140)
+            & (lum_px >= lum_floor)
+            & (lum_px <= lum_bg + 12)
+            & (chroma_excess.astype(_NP.float64) <= max_mist_chroma_excess)
+            & (chroma_px <= chroma_cap)
+            & (d_field > min_mist_d)
+            & (d_field <= max_mist_d)
+        )
+        if not bool(mist_m.any()):
+            return fg_kept_01
+        mist_01 = _NP.where(mist_m, _NP.uint8(1), _NP.uint8(0)).tobytes()
+    else:
+        mist_buf = bytearray(n)
+        any_mist = False
+        p = fg_kept_01.find(1, 0)
+        while p != -1:
+            o = p * 3
+            rv, gv, bv = generated_rgb[o], generated_rgb[o + 1], generated_rgb[o + 2]
+            br_v, bg_v, bb_v = bg_field_rgb[o], bg_field_rgb[o + 1], bg_field_rgb[o + 2]
+            lum_bg = (77 * br_v + 150 * bg_v + 29 * bb_v) >> 8
+            if lum_bg >= 140:
+                lum_px = (77 * rv + 150 * gv + 29 * bv) >> 8
+                lum_floor = 185 if (lum_bg - 52) < 185 else (lum_bg - 52)
+                if lum_floor <= lum_px <= lum_bg + 12:
+                    c_hi = rv if rv >= gv else gv
+                    if bv > c_hi:
+                        c_hi = bv
+                    c_lo = rv if rv <= gv else gv
+                    if bv < c_lo:
+                        c_lo = bv
+                    b_hi = br_v if br_v >= bg_v else bg_v
+                    if bb_v > b_hi:
+                        b_hi = bb_v
+                    b_lo = br_v if br_v <= bg_v else bg_v
+                    if bb_v < b_lo:
+                        b_lo = bb_v
+                    chroma_px = c_hi - c_lo
+                    chroma_bg = b_hi - b_lo
+                    chroma_excess = chroma_px - chroma_bg
+                    chroma_cap = 46 if (chroma_bg + 38) < 46 else (chroma_bg + 38)
+                    if float(chroma_excess) <= max_mist_chroma_excess and chroma_px <= chroma_cap:
+                        d_field = _perceptual_distance(rv, gv, bv, br_v, bg_v, bb_v, chroma_bg)
+                        if min_mist_d < d_field <= max_mist_d:
+                            mist_buf[p] = 1
+                            any_mist = True
+            p = fg_kept_01.find(1, p + 1)
+        if not any_mist:
+            return fg_kept_01
+        mist_01 = bytes(mist_buf)
+
+    depth = bytearray(n)
+    queue: deque[int] = deque()
+    deep_seeds: deque[int] = deque()
+    gen_r = generated_rgb[0::3]
+    gen_g = generated_rgb[1::3]
+    gen_b = generated_rgb[2::3]
+
+    p = mist_01.find(1, 0)
+    while p != -1:
+        y = p // width
+        x = p - y * width
+        pr, pg, pb = gen_r[p], gen_g[p], gen_b[p]
+        adj_bg = False
+        if x > 0 and bg_reached_01[p - 1] and (not fg_kept_01[p - 1]):
+            nb = p - 1
+            if (
+                abs(pr - gen_r[nb]) <= max_entry_step
+                and abs(pg - gen_g[nb]) <= max_entry_step
+                and abs(pb - gen_b[nb]) <= max_entry_step
+            ):
+                adj_bg = True
+        if (not adj_bg) and x + 1 < width and bg_reached_01[p + 1] and (not fg_kept_01[p + 1]):
+            nb = p + 1
+            if (
+                abs(pr - gen_r[nb]) <= max_entry_step
+                and abs(pg - gen_g[nb]) <= max_entry_step
+                and abs(pb - gen_b[nb]) <= max_entry_step
+            ):
+                adj_bg = True
+        if (not adj_bg) and y > 0 and bg_reached_01[p - width] and (not fg_kept_01[p - width]):
+            nb = p - width
+            if (
+                abs(pr - gen_r[nb]) <= max_entry_step
+                and abs(pg - gen_g[nb]) <= max_entry_step
+                and abs(pb - gen_b[nb]) <= max_entry_step
+            ):
+                adj_bg = True
+        if (not adj_bg) and y + 1 < height and bg_reached_01[p + width] and (not fg_kept_01[p + width]):
+            nb = p + width
+            if (
+                abs(pr - gen_r[nb]) <= max_entry_step
+                and abs(pg - gen_g[nb]) <= max_entry_step
+                and abs(pb - gen_b[nb]) <= max_entry_step
+            ):
+                adj_bg = True
+        if adj_bg:
+            depth[p] = 1
+            queue.append(p)
+        p = mist_01.find(1, p + 1)
+
+    if not queue:
+        return fg_kept_01
+
+    while queue:
+        cur = queue.popleft()
+        d_cur = depth[cur]
+        if d_cur > max_depth:
+            continue
+        cy = cur // width
+        cx = cur - cy * width
+        cr, cg, cb = gen_r[cur], gen_g[cur], gen_b[cur]
+        nd = d_cur + 1
+        for nb in (
+            cur - 1 if cx > 0 else -1,
+            cur + 1 if cx + 1 < width else -1,
+            cur - width if cy > 0 else -1,
+            cur + width if cy + 1 < height else -1,
+        ):
+            if nb >= 0 and mist_01[nb] and depth[nb] == 0:
+                if (
+                    abs(gen_r[nb] - cr) <= max_inner_step
+                    and abs(gen_g[nb] - cg) <= max_inner_step
+                    and abs(gen_b[nb] - cb) <= max_inner_step
+                ):
+                    depth[nb] = nd
+                    if nd > max_depth:
+                        deep_seeds.append(nb)
+                    else:
+                        queue.append(nb)
+
+    protected_deep = bytearray(n)
+    for ds in deep_seeds:
+        protected_deep[ds] = 1
+    while deep_seeds:
+        cur = deep_seeds.popleft()
+        cy = cur // width
+        cx = cur - cy * width
+        for nb in (
+            cur - 1 if cx > 0 else -1,
+            cur + 1 if cx + 1 < width else -1,
+            cur - width if cy > 0 else -1,
+            cur + width if cy + 1 < height else -1,
+        ):
+            if nb >= 0 and depth[nb] > 0 and not protected_deep[nb]:
+                protected_deep[nb] = 1
+                deep_seeds.append(nb)
+
+    out_fg = bytearray(fg_kept_01)
+    for idx_p in range(n):
+        if 1 <= depth[idx_p] <= max_depth and not protected_deep[idx_p]:
+            out_fg[idx_p] = 0
+    return bytes(out_fg)
 
 
 _MIN_BOUNDARY_ALPHA = 18
@@ -3175,22 +3576,30 @@ def _carve_interior_openings(
                     touches_border = True
                 if cx > 0:
                     nb = cur - 1
-                    if cand_01[nb] and not visited[nb]:
+                    if not fg_kept_01[nb]:
+                        touches_border = True
+                    elif cand_01[nb] and not visited[nb]:
                         visited[nb] = 1
                         stack.append(nb)
                 if cx + 1 < width:
                     nb = cur + 1
-                    if cand_01[nb] and not visited[nb]:
+                    if not fg_kept_01[nb]:
+                        touches_border = True
+                    elif cand_01[nb] and not visited[nb]:
                         visited[nb] = 1
                         stack.append(nb)
                 if cy > 0:
                     nb = cur - width
-                    if cand_01[nb] and not visited[nb]:
+                    if not fg_kept_01[nb]:
+                        touches_border = True
+                    elif cand_01[nb] and not visited[nb]:
                         visited[nb] = 1
                         stack.append(nb)
                 if cy + 1 < height:
                     nb = cur + width
-                    if cand_01[nb] and not visited[nb]:
+                    if not fg_kept_01[nb]:
+                        touches_border = True
+                    elif cand_01[nb] and not visited[nb]:
                         visited[nb] = 1
                         stack.append(nb)
 
@@ -3402,7 +3811,18 @@ def extract_object_foreground_rgba(
     bg_field_rgb = _evaluate_bg_field_rgb(model, gw, gh)
 
     # 2. Classify background candidates and flood-fill cleanly from all 4 edges
-    bg_cand_01 = _compute_field_bg_candidates_01(generated_rgb, bg_field_rgb, gw, gh, model)
+    strict_01, relax_01, step_thresh_int = _compute_field_bg_strict_and_relax_01(
+        generated_rgb, bg_field_rgb, gw, gh, model
+    )
+    if _NP is not None:
+        bg_cand_01 = _NP.where(
+            (_NP.frombuffer(strict_01, dtype=_NP.uint8) | _NP.frombuffer(relax_01, dtype=_NP.uint8)) > 0,
+            _NP.uint8(1),
+            _NP.uint8(0),
+        ).tobytes()
+    else:
+        bg_cand_01 = (int.from_bytes(strict_01, "little") | int.from_bytes(relax_01, "little")).to_bytes(n, "little")
+
     bg_seeds: list[tuple[int, int]] = []
     top_row = bg_cand_01[:gw]
     x = top_row.find(1, 0)
@@ -3429,7 +3849,9 @@ def extract_object_foreground_rgba(
         if gw > 1 and bg_cand_01[ro + gw - 1]:
             bg_seeds.append((y, gw - 1))
 
-    bg_reached_01 = _scanline_flood_fill_01(bg_cand_01, gw, gh, bg_seeds, connectivity=4)
+    bg_reached_01 = _flood_fill_bg_with_relax_continuity_01(
+        strict_01, relax_01, generated_rgb, gw, gh, bg_seeds, step_thresh_int
+    )
 
     # 3. Keep 8-connected foreground components overlapping the rough object core (removes stray corner specks)
     seed_fg_ff = seed_alpha.translate(_NONZERO_TO_FF)
@@ -3516,6 +3938,16 @@ def extract_object_foreground_rgba(
         else:
             fg_kept_01 = b"\x00" * n
 
+    # 3b. Guard bright specular highlights sitting inside concave silhouette pockets, then peel
+    #     thin outer-boundary pale tinted mist halos connected to the outer background flood-fill.
+    fg_kept_01 = _recover_concave_specular_highlights_01(
+        fg_kept_01, strict_01, generated_rgb, bg_field_rgb, seed_alpha, gw, gh
+    )
+    fg_kept_before_peel_01 = fg_kept_01
+    fg_kept_01 = _peel_outer_pale_mist_01(
+        fg_kept_01, bg_reached_01, generated_rgb, bg_field_rgb, gw, gh, model
+    )
+
     # 4. Gate interior hole carving to loop/ring/handle/arch/frame/openwork objects so solid/glass
     #    vessels (e.g. potion bottles, crystals) never get their bright translucent centers carved.
     allow_holes = (
@@ -3545,15 +3977,12 @@ def extract_object_foreground_rgba(
     if _NP is not None:
         solid_arr = _NP.frombuffer(solid_fg_ff, dtype=_NP.uint8) > 0
         dil1_arr = _NP.frombuffer(fg_dil1_ff, dtype=_NP.uint8) > 0
-        if carved_holes > 0:
-            carved_arr = (_NP.frombuffer(fg_kept_01, dtype=_NP.uint8) > 0) & (
-                _NP.frombuffer(fg_final_01, dtype=_NP.uint8) == 0
-            )
-            edge_band_ff = _NP.where(
-                dil1_arr & (~solid_arr) & (~carved_arr), _NP.uint8(255), _NP.uint8(0)
-            ).tobytes()
-        else:
-            edge_band_ff = _NP.where(dil1_arr & (~solid_arr), _NP.uint8(255), _NP.uint8(0)).tobytes()
+        suppressed_arr = (_NP.frombuffer(fg_kept_before_peel_01, dtype=_NP.uint8) > 0) & (
+            _NP.frombuffer(fg_final_01, dtype=_NP.uint8) == 0
+        )
+        edge_band_ff = _NP.where(
+            dil1_arr & (~solid_arr) & (~suppressed_arr), _NP.uint8(255), _NP.uint8(0)
+        ).tobytes()
         gen_arr = _NP.frombuffer(generated_rgb, dtype=_NP.uint8).reshape(n, 3)
         ref_r = bytearray(_NP.where(solid_arr, gen_arr[:, 0], _NP.uint8(0)).tobytes())
         ref_g = bytearray(_NP.where(solid_arr, gen_arr[:, 1], _NP.uint8(0)).tobytes())
@@ -3562,12 +3991,10 @@ def extract_object_foreground_rgba(
     else:
         all_m = int.from_bytes(b"\xff" * n, "little")
         solid_i = int.from_bytes(solid_fg_ff, "little")
-        edge_i = int.from_bytes(fg_dil1_ff, "little") & (all_m ^ solid_i)
-        if carved_holes > 0:
-            carved_i = int.from_bytes(fg_kept_01.translate(_NONZERO_TO_FF), "little") & (
-                all_m ^ int.from_bytes(fg_final_ff, "little")
-            )
-            edge_i &= all_m ^ carved_i
+        suppressed_i = int.from_bytes(fg_kept_before_peel_01.translate(_NONZERO_TO_FF), "little") & (
+            all_m ^ int.from_bytes(fg_final_ff, "little")
+        )
+        edge_i = int.from_bytes(fg_dil1_ff, "little") & (all_m ^ solid_i) & (all_m ^ suppressed_i)
         edge_band_ff = edge_i.to_bytes(n, "little")
         ref_r = bytearray((int.from_bytes(generated_rgb[0::3], "little") & solid_i).to_bytes(n, "little"))
         ref_g = bytearray((int.from_bytes(generated_rgb[1::3], "little") & solid_i).to_bytes(n, "little"))
