@@ -327,7 +327,7 @@ test('Responsive media queries cover Sidecar (1069x744) and narrow windows (1024
     const railGap = parsePx(toolRail.get('gap'), 4);
     const estimatedTopbarTwoRows = 80;
     const availableWorkspaceH = vp.height - estimatedTopbarTwoRows;
-    const totalToolRailContentH = 16 + toolBtnH * 6 + railGap * 7 + 12 + clearBtnH * 2;
+    const totalToolRailContentH = 16 + toolBtnH * 6 + railGap * 6 + 12 + clearBtnH;
     assert.ok(
       totalToolRailContentH < availableWorkspaceH,
       `${vp.name}: tool-rail content (${totalToolRailContentH}px) must fit in workspace (${availableWorkspaceH}px)`
@@ -945,7 +945,8 @@ test('Programmatic DOM: iPad Sidecar (1069x744 @ 2x) inline studio sidebar, sync
       assert.ok(doc.getElementById('editor-btn-topbar-pause'), 'Topbar auto-pause button mounted');
       assert.ok(doc.getElementById('editor-btn-topbar-stop'), 'Topbar stop button mounted');
       assert.ok(doc.getElementById('tool-lasso'), 'Lasso tool mounted in #tool-rail-ext-slot');
-      assert.ok(doc.getElementById('btn-lasso-clear'), 'Clear Lasso button mounted in #tool-rail-ext-slot');
+      assert.ok(doc.getElementById('btn-lasso-delete'), 'Delete Selection button mounted in #tool-rail-ext-slot');
+      assert.equal(doc.getElementById('btn-lasso-clear'), null, 'Clear Selection button must not be mounted in #tool-rail-ext-slot');
 
       // 2. CanvasEngine ResizeObserver stays attached to #canvas-viewport
       assert.ok(

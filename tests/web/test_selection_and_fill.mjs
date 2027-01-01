@@ -927,7 +927,9 @@ test('Rectangular Marquee (M): normal drag, Shift square constraint, zoom/pan/DP
     const btnRect = doc.getElementById('tool-rect-select');
     const btnLasso = doc.getElementById('tool-lasso');
     const btnFill = doc.getElementById('tool-fill');
-    const btnClear = doc.getElementById('btn-lasso-clear');
+    const btnDelete = doc.getElementById('btn-lasso-delete');
+    assert.equal(doc.getElementById('btn-lasso-clear'), null, '#btn-lasso-clear must not be mounted (Issue #71)');
+    assert.ok(btnDelete, '#btn-lasso-delete must remain mounted');
 
     // Zoom & pan canvas at DPR=2 to verify coordinate invariance
     engine.setZoom(2.5);
@@ -951,7 +953,7 @@ test('Rectangular Marquee (M): normal drag, Shift square constraint, zoom/pan/DP
     const st1 = lassoTool.getState();
     assert.deepEqual(st1.maskBounds, { x: 10, y: 12, width: 32, height: 20 });
     assert.equal(st1.maskPixelCount, 32 * 20);
-    assert.equal(btnClear.disabled, false);
+    assert.equal(btnDelete.disabled, false);
 
     // Verify canonical binary mask pixels: inside=(255,255,255,255), outside=(0,0,0,0)
     const maskCanvas = lassoTool.getRegionMaskCanvas();
@@ -992,7 +994,7 @@ test('Rectangular Marquee (M): normal drag, Shift square constraint, zoom/pan/DP
     const evCmdD = win.dispatchKeyDown({ key: 'd', metaKey: true });
     assert.equal(evCmdD.defaultPrevented, true);
     assert.equal(lassoTool.hasSelection(), false);
-    assert.equal(btnClear.disabled, true);
+    assert.equal(btnDelete.disabled, true);
 
     // Re-select and deselect via Ctrl+D
     lassoTool.setRect({ x: 5, y: 5, width: 10, height: 10 });
@@ -1602,5 +1604,245 @@ test('Delete Selection (Delete/Backspace & #btn-lasso-delete): clears drawing + 
     // Clearing selection disables #btn-lasso-delete again
     lassoTool.clearSelection();
     assert.equal(btnDelete.disabled, true);
+  });
+});
+
+// =============================================================================
+// 10. Issue #71: No #btn-lasso-clear Button; Single Tap/Click & Shortcut Deselect
+// =============================================================================
+
+test('Issue #71: #btn-lasso-clear is removed while #btn-lasso-delete stays functional; single tap/click (Lasso & Rect) and Cmd+D/Ctrl+D/Esc clear selection with 0 pixel diff and untouched Undo', async () => {
+  await withPixelStudioApp({ dpr: 2, canvasW: 64, canvasH: 64 }, async ({ app, doc, win, displayCanvas }) => {
+    const { engine, lassoTool } = app;
+    const layer = engine.layerStore.getActiveLayer();
+
+    // 1. Toolbar DOM contract: #btn-lasso-clear removed, #btn-lasso-delete mounted & styled cleanly
+    assert.equal(doc.getElementById('btn-lasso-clear'), null, '#btn-lasso-clear must NOT be mounted in toolbar');
+    const btnDelete = doc.getElementById('btn-lasso-delete');
+    assert.ok(btnDelete, '#btn-lasso-delete must remain mounted in toolbar');
+    assert.equal(btnDelete.classList.contains('editor-lasso-clear-btn'), true, '#btn-lasso-delete keeps .editor-lasso-clear-btn styling');
+    assert.equal(btnDelete.getAttribute('data-tooltip-title'), 'Delete Selection');
+    assert.equal(btnDelete.disabled, true, '#btn-lasso-delete disabled when no selection exists');
+
+    // Populate drawingCanvas, committedCanvas, and semanticMask to prove deselection touches 0 pixels
+    const woodMat = engine.paletteStore.getMaterial('mat_wood');
+    const metalMat = engine.paletteStore.getMaterial('mat_metal');
+
+    const aiCanvas = doc.createElement('canvas');
+    aiCanvas.width = 64;
+    aiCanvas.height = 64;
+    const actx = aiCanvas.getContext('2d');
+    actx.fillStyle = '#0F5474';
+    actx.fillRect(6, 6, 52, 52);
+    engine.commitLayerGeneration(layer.id, aiCanvas);
+
+    layer.drawingCtx.fillStyle = '#DC2626';
+    layer.drawingCtx.fillRect(10, 10, 44, 44);
+    for (let y = 6; y < 58; y += 1) {
+      for (let x = 6; x < 58; x += 1) {
+        layer.semanticMask.set(x, y, x < 32 ? woodMat.maskIndex : metalMat.maskIndex);
+      }
+    }
+
+    const drawingBaseline = new Uint8ClampedArray(
+      layer.drawingCanvas.getContext('2d').getImageData(0, 0, 64, 64).data
+    );
+    const committedBaseline = new Uint8ClampedArray(
+      layer.committedCanvas.getContext('2d').getImageData(0, 0, 64, 64).data
+    );
+    const semanticBaseline = layer.semanticMask.cloneData();
+    const revBaseline = layer.editRevision;
+    const undoBaseline = engine.history.undoCount;
+    const redoBaseline = engine.history.redoCount;
+
+    function assertCanvasUnchanged(label) {
+      assert.deepEqual(
+        layer.drawingCanvas.getContext('2d').getImageData(0, 0, 64, 64).data,
+        drawingBaseline,
+        `${label}: drawingCanvas must have 0 changed pixels`
+      );
+      assert.deepEqual(
+        layer.committedCanvas.getContext('2d').getImageData(0, 0, 64, 64).data,
+        committedBaseline,
+        `${label}: committedCanvas must have 0 changed pixels`
+      );
+      assert.deepEqual(
+        layer.semanticMask.data,
+        semanticBaseline,
+        `${label}: semanticMask must be 100% unchanged`
+      );
+      assert.equal(layer.editRevision, revBaseline, `${label}: editRevision must stay untouched`);
+      assert.equal(engine.history.undoCount, undoBaseline, `${label}: Undo history must stay untouched`);
+      assert.equal(engine.history.redoCount, redoBaseline, `${label}: Redo history must stay untouched`);
+    }
+
+    // Zoom & pan at DPR=2 to verify screen-space tap detection works cleanly under zoom/pan
+    engine.setZoom(2.0);
+    engine.panBy(18, -12);
+
+    // 2. Freehand Lasso (L): exact single click clears selection without touching pixels or Undo
+    win.dispatchKeyDown({ key: 'l' });
+    assert.equal(lassoTool.isActive(), true);
+    assert.equal(lassoTool.getMode(), SELECTION_MODES.LASSO);
+
+    lassoTool.setPolygon([
+      { x: 16, y: 16 },
+      { x: 48, y: 16 },
+      { x: 48, y: 48 },
+      { x: 16, y: 48 },
+    ]);
+    assert.equal(lassoTool.hasSelection(), true);
+    assert.equal(btnDelete.disabled, false);
+
+    displayCanvas.dispatchEvent(makePointer('pointerdown', engine, 30, 30));
+    displayCanvas.dispatchEvent(makePointer('pointerup', engine, 30, 30));
+
+    assert.equal(lassoTool.hasSelection(), false, 'Single click with Lasso must clear selection');
+    assert.equal(lassoTool.getRegionMaskCanvas(), null);
+    assert.equal(lassoTool.getState().isTracing, false);
+    assert.equal(btnDelete.disabled, true);
+    assertCanvasUnchanged('Lasso exact single click');
+
+    // 3. Freehand Lasso (L): Apple Pencil tap with sub-threshold micro-jitter (< 3 CSS px) ALSO clears selection
+    lassoTool.setPolygon([
+      { x: 16, y: 16 },
+      { x: 48, y: 16 },
+      { x: 48, y: 48 },
+      { x: 16, y: 48 },
+    ]);
+    assert.equal(lassoTool.hasSelection(), true);
+    const tapDown = makePointer('pointerdown', engine, 24, 24, { pointerType: 'pen', pointerId: 7 });
+    displayCanvas.dispatchEvent(tapDown);
+    displayCanvas.dispatchEvent({
+      ...tapDown,
+      type: 'pointermove',
+      clientX: tapDown.clientX + 1.2,
+      clientY: tapDown.clientY + 0.8,
+    });
+    displayCanvas.dispatchEvent({
+      ...tapDown,
+      type: 'pointermove',
+      clientX: tapDown.clientX + 0.5,
+      clientY: tapDown.clientY + 1.5,
+    });
+    displayCanvas.dispatchEvent({
+      ...tapDown,
+      type: 'pointerup',
+      buttons: 0,
+      pressure: 0,
+      clientX: tapDown.clientX + 1.0,
+      clientY: tapDown.clientY + 1.0,
+    });
+    assert.equal(lassoTool.hasSelection(), false, 'Micro-jitter pen tap with Lasso must clear selection');
+    assert.equal(btnDelete.disabled, true);
+    assertCanvasUnchanged('Lasso micro-jitter pen tap');
+
+    // Single tap when NO selection exists is a clean no-op and resets isTracing
+    displayCanvas.dispatchEvent(makePointer('pointerdown', engine, 12, 12));
+    displayCanvas.dispatchEvent(makePointer('pointerup', engine, 12, 12));
+    assert.equal(lassoTool.hasSelection(), false);
+    assert.equal(lassoTool.getState().isTracing, false);
+    assertCanvasUnchanged('Lasso tap with no selection');
+
+    // Dragging a closed freehand Lasso loop (ending right back at start point!) creates a brand-new selection
+    const lassoPts = [
+      [12, 12],
+      [36, 12],
+      [36, 36],
+      [12, 36],
+      [12, 12],
+    ];
+    displayCanvas.dispatchEvent(makePointer('pointerdown', engine, lassoPts[0][0], lassoPts[0][1], { pointerId: 9 }));
+    for (let i = 1; i < lassoPts.length; i += 1) {
+      displayCanvas.dispatchEvent(makePointer('pointermove', engine, lassoPts[i][0], lassoPts[i][1], { pointerId: 9 }));
+    }
+    displayCanvas.dispatchEvent(makePointer('pointerup', engine, lassoPts[0][0], lassoPts[0][1], { pointerId: 9 }));
+    assert.equal(lassoTool.hasSelection(), true, 'Closed freehand Lasso drag creates a new selection');
+    assert.deepEqual(lassoTool.getState().maskBounds, { x: 12, y: 12, width: 24, height: 24 });
+    assert.equal(btnDelete.disabled, false);
+    assertCanvasUnchanged('Lasso drag selection');
+
+    // Cmd+D, Ctrl+D, and Esc all clear Freehand Lasso selection cleanly
+    const evLassoCmdD = win.dispatchKeyDown({ key: 'd', metaKey: true });
+    assert.equal(evLassoCmdD.defaultPrevented, true);
+    assert.equal(lassoTool.hasSelection(), false, 'Cmd+D clears Lasso selection');
+    assert.equal(btnDelete.disabled, true);
+
+    lassoTool.setPolygon([
+      { x: 14, y: 14 },
+      { x: 34, y: 14 },
+      { x: 34, y: 34 },
+      { x: 14, y: 34 },
+    ]);
+    const evLassoCtrlD = win.dispatchKeyDown({ key: 'd', ctrlKey: true });
+    assert.equal(evLassoCtrlD.defaultPrevented, true);
+    assert.equal(lassoTool.hasSelection(), false, 'Ctrl+D clears Lasso selection');
+
+    lassoTool.setPolygon([
+      { x: 14, y: 14 },
+      { x: 34, y: 14 },
+      { x: 34, y: 34 },
+      { x: 14, y: 34 },
+    ]);
+    win.dispatchKeyDown({ key: 'Escape' });
+    assert.equal(lassoTool.hasSelection(), false, 'Esc clears Lasso selection');
+    assertCanvasUnchanged('Lasso Cmd+D / Ctrl+D / Esc');
+
+    // 4. Rectangular Marquee (M): exact single click + fractional-boundary jitter tap clear selection
+    win.dispatchKeyDown({ key: 'm' });
+    assert.equal(lassoTool.isActive(), true);
+    assert.equal(lassoTool.getMode(), SELECTION_MODES.RECT);
+
+    lassoTool.setRect({ x: 14, y: 14, width: 24, height: 24 });
+    assert.equal(lassoTool.hasSelection(), true);
+    assert.equal(btnDelete.disabled, false);
+
+    displayCanvas.dispatchEvent(makePointer('pointerdown', engine, 20, 20));
+    displayCanvas.dispatchEvent(makePointer('pointerup', engine, 20, 20));
+    assert.equal(lassoTool.hasSelection(), false, 'Exact single click with Rect Marquee clears selection');
+    assert.equal(btnDelete.disabled, true);
+    assertCanvasUnchanged('Rect exact single click');
+
+    // Sub-pixel / fractional-boundary click jitter (20.4, 20.4) -> (20.6, 20.6) MUST clear selection (NOT create 1x1 rect!)
+    lassoTool.setRect({ x: 14, y: 14, width: 24, height: 24 });
+    displayCanvas.dispatchEvent(makePointer('pointerdown', engine, 20.4, 20.4));
+    displayCanvas.dispatchEvent(makePointer('pointermove', engine, 20.6, 20.6));
+    displayCanvas.dispatchEvent(makePointer('pointerup', engine, 20.6, 20.6));
+    assert.equal(lassoTool.hasSelection(), false, 'Fractional-boundary click jitter with Rect Marquee must clear selection');
+    assert.equal(btnDelete.disabled, true);
+    assertCanvasUnchanged('Rect fractional jitter click');
+
+    // Dragging with Rect Marquee creates a brand-new selection
+    displayCanvas.dispatchEvent(makePointer('pointerdown', engine, 16, 18));
+    displayCanvas.dispatchEvent(makePointer('pointermove', engine, 40, 38));
+    displayCanvas.dispatchEvent(makePointer('pointerup', engine, 40, 38));
+    assert.equal(lassoTool.hasSelection(), true, 'Dragging with Rect Marquee creates a new selection');
+    assert.deepEqual(lassoTool.getState().maskBounds, { x: 16, y: 18, width: 24, height: 20 });
+    assert.equal(btnDelete.disabled, false);
+    assertCanvasUnchanged('Rect drag selection');
+
+    // Cmd+D, Ctrl+D, and Esc all clear Rect Marquee selection cleanly
+    const evRectCmdD = win.dispatchKeyDown({ key: 'd', metaKey: true });
+    assert.equal(evRectCmdD.defaultPrevented, true);
+    assert.equal(lassoTool.hasSelection(), false, 'Cmd+D clears Rect selection');
+
+    lassoTool.setRect({ x: 16, y: 18, width: 24, height: 20 });
+    const evRectCtrlD = win.dispatchKeyDown({ key: 'd', ctrlKey: true });
+    assert.equal(evRectCtrlD.defaultPrevented, true);
+    assert.equal(lassoTool.hasSelection(), false, 'Ctrl+D clears Rect selection');
+
+    lassoTool.setRect({ x: 16, y: 18, width: 24, height: 20 });
+    win.dispatchKeyDown({ key: 'Escape' });
+    assert.equal(lassoTool.hasSelection(), false, 'Esc clears Rect selection');
+    assertCanvasUnchanged('Rect Cmd+D / Ctrl+D / Esc');
+
+    // 5. #btn-lasso-delete remains 100% functional for deleting pixels inside active selection
+    lassoTool.setRect({ x: 16, y: 18, width: 20, height: 18 });
+    assert.equal(btnDelete.disabled, false);
+    btnDelete.click();
+    assert.deepEqual(getPixel(layer.drawingCanvas, 24, 26), [0, 0, 0, 0], '#btn-lasso-delete erases drawingCanvas inside selection');
+    assert.deepEqual(getPixel(layer.committedCanvas, 24, 26), [0, 0, 0, 0], '#btn-lasso-delete erases committedCanvas inside selection');
+    assert.equal(layer.semanticMask.get(24, 26), 0, '#btn-lasso-delete clears semanticMask inside selection');
+    assert.deepEqual(getPixel(layer.drawingCanvas, 12, 26), [220, 38, 38, 255], 'Pixels outside selection remain untouched');
   });
 });
