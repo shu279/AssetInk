@@ -20,6 +20,7 @@ import { LayerStore, stripPngDataUrlPrefix } from '../canvas/layerStore.js';
 import { PaletteStore } from '../canvas/paletteStore.js';
 import { CONNECTION_STATES } from '../editor/connectionManager.js';
 import { SAVE_STATUSES, WORKSPACE_VIEWS } from '../editor/projectSessionCoordinator.js';
+import { MAX_PROJECT_NAME_LENGTH } from '../storage/projectLibraryStore.js';
 import { PROJECT_FORMAT, PROJECT_SCHEMA_VERSION } from '../storage/projectFormat.js';
 import { readFileAsText, triggerJsonDownload } from '../storage/projectStorage.js';
 import { setTooltipAttrs } from './tooltip.js';
@@ -50,6 +51,70 @@ function createEl(doc, tag, { className = '', id = '', text = '', attrs = null }
     }
   }
   return el;
+}
+
+// Use the same editing gestures, IME handling and cancellation in the editor and library.
+export function bindProjectNameEditor(button, { inputClass, onSave, onEditingChange }) {
+  let input = null;
+  let lastTap = null;
+
+  function finish(save, restoreFocus = false) {
+    if (!input) return;
+    const field = input;
+    input = null;
+    const next = field.value.trim();
+    field.remove();
+    button.hidden = false;
+    onEditingChange?.(false);
+    if (restoreFocus) button.focus();
+    if (save && next && next !== button.textContent) onSave(next);
+  }
+
+  function start() {
+    if (input) return;
+    lastTap = null;
+    input = createEl(button.ownerDocument, 'input', {
+      className: inputClass,
+      attrs: { type: 'text', maxlength: MAX_PROJECT_NAME_LENGTH, autocomplete: 'off', 'aria-label': 'Project name' },
+    });
+    input.value = button.textContent;
+    button.hidden = true;
+    button.before(input);
+    onEditingChange?.(true);
+    input.addEventListener('keydown', (event) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key !== 'Enter' && event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      finish(event.key === 'Enter', true);
+    });
+    input.addEventListener('focusout', () => finish(true));
+    input.focus();
+    input.select?.();
+  }
+
+  function click(event) {
+    // Touch and stylus taps may not produce a native dblclick. Keyboard clicks have detail 0.
+    const tap = event.pointerType !== 'mouse';
+    const doubleTap = tap && lastTap != null && event.timeStamp - lastTap < 400;
+    if (event.detail === 0 || doubleTap) {
+      start();
+    } else {
+      lastTap = tap ? event.timeStamp : null;
+    }
+  }
+
+  button.addEventListener('dblclick', start);
+  button.addEventListener('click', click);
+  return {
+    commit() { finish(true); },
+    cancel() { finish(false); },
+    destroy() {
+      finish(false);
+      button.removeEventListener('dblclick', start);
+      button.removeEventListener('click', click);
+    },
+  };
 }
 
 function createAspectRatioPicker(doc) {
@@ -756,8 +821,7 @@ export function mountProjectMenuView({
   let cachedProjects = [];
   let visitedEditor = false;
   let liveThumbnail;
-  let nameInput = null;
-  let lastNameTap = null;
+  let editingName = false;
   let pendingDeletePrompt = null;
   let gpuTickInterval = null;
   let refreshSeq = 0;
@@ -834,7 +898,7 @@ export function mountProjectMenuView({
 
   function renderProjectCards(stored, state = coordinator.getState()) {
     // Status updates must not replace an input while the user is typing.
-    if (state.view !== WORKSPACE_VIEWS.MENU || nameInput) return;
+    if (state.view !== WORKSPACE_VIEWS.MENU || editingName) return;
     const activeId = state.activeProjectId;
     const hasWork = state.hasActiveEditorSession && (visitedEditor || activeId || state.isDirty);
     const unsaved = !activeId || state.isDirty;
@@ -941,16 +1005,18 @@ export function mountProjectMenuView({
 
       // Storage actions must never target an older snapshot behind an unsaved thumbnail.
       if (isLive) continue;
-      name.addEventListener('dblclick', () => startRename(proj, name));
-      name.addEventListener('click', (event) => {
-        // Touch browsers may send two individual clicks without a dblclick.
-        // Keyboard and assistive button activation have a click count of zero.
-        const doubleTap = lastNameTap?.id === proj.id && event.timeStamp - lastNameTap.time < 400;
-        if (event.detail === 0 || doubleTap) {
-          startRename(proj, name);
-        } else {
-          lastNameTap = { id: proj.id, time: event.timeStamp };
-        }
+      bindProjectNameEditor(name, {
+        inputClass: 'project-card-name-input',
+        onEditingChange: editing => { editingName = editing; },
+        async onSave(nextName) {
+          if (destroyed) return;
+          try {
+            await coordinator.renameProject(proj.id, nextName);
+            await refreshProjects();
+          } catch (err) {
+            showFeedback(err?.message || 'Failed to rename project.', { isError: true });
+          }
+        },
       });
 
       const cardActions = createEl(doc, 'div', { className: 'project-card-actions' });
@@ -1083,46 +1149,6 @@ export function mountProjectMenuView({
       return res;
     }
     return res;
-  }
-
-  function startRename(proj, name) {
-    if (nameInput) return;
-    lastNameTap = null;
-    const input = createEl(doc, 'input', {
-      className: 'project-card-name-input',
-      attrs: { type: 'text', maxlength: '120', autocomplete: 'off', 'aria-label': 'Project name' },
-    });
-    nameInput = input;
-    input.value = proj.name;
-    name.hidden = true;
-    name.parentNode.prepend(input);
-
-    async function finish(save, restoreFocus) {
-      if (nameInput !== input) return;
-      nameInput = null;
-      const nextName = input.value.trim();
-      input.remove();
-      name.hidden = false;
-      if (restoreFocus) name.focus();
-      if (!save || !nextName || nextName === proj.name || destroyed) return;
-      try {
-        await coordinator.renameProject(proj.id, nextName);
-        await refreshProjects();
-      } catch (err) {
-        showFeedback(err?.message || 'Failed to rename project.', { isError: true });
-      }
-    }
-
-    input.addEventListener('keydown', (event) => {
-      if (event.isComposing || event.keyCode === 229) return;
-      if (event.key !== 'Enter' && event.key !== 'Escape') return;
-      event.preventDefault();
-      event.stopPropagation();
-      void finish(event.key === 'Enter', true);
-    });
-    input.addEventListener('focusout', () => void finish(true, false));
-    input.focus();
-    input.select?.();
   }
 
   async function openDeleteDialog(projectId) {
@@ -1352,7 +1378,6 @@ export function mountProjectMenuView({
     destroy() {
       if (destroyed) return;
       destroyed = true;
-      nameInput = null;
       if (gpuTickInterval !== null) {
         clearInterval(gpuTickInterval);
         gpuTickInterval = null;

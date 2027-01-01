@@ -22,7 +22,7 @@
         <button id="btn-project-menu" class="btn-brand-menu" type="button" aria-label="Return to Library" data-tooltip-title="Return to Library" data-tooltip-placement="bottom">
           <img class="brand-mark" src="./assets/assetink-gear.svg" width="32" height="32" alt="AssetInk" draggable="false">
         </button>
-        <button id="active-project-name" class="project-title" type="button" aria-description="Return to Library">Untitled Project</button>
+        <button id="active-project-name" class="project-title" type="button" aria-description="Double-click to rename">Untitled Project</button>
         <div id="topbar-save-status" class="save-status-group is-hidden" role="status" aria-live="polite">
           <span id="topbar-save-pill" class="save-status-pill" data-save-status="idle">
             <span class="save-status-dot" aria-hidden="true"></span>
@@ -141,7 +141,8 @@
         <div id="canvas-viewport" class="canvas-viewport">
           <canvas id="display-canvas" class="display-canvas"></canvas>
           <span id="zoom-indicator" class="zoom-indicator" hidden></span>
-          <span id="place-image-error" class="place-image-error" role="alert" hidden></span>
+          <span id="place-image-error" class="canvas-error" role="alert" hidden></span>
+          <span id="project-name-error" class="canvas-error" role="alert" hidden></span>
         </div>
       </section>
 

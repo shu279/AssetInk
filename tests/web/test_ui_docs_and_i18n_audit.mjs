@@ -739,7 +739,7 @@ test('web/help.html documents current main tools, Studio tabs, #153-#172 UI upda
     'Project Library',
     'Import Project',
     'Export Project',
-    'Double-tap a project name to rename',
+    'Double-click the project name in the editor or library to rename',
     // Current tools & selection workflows (#130, #147, #153, #161, #162, #165)
     'Brush',
     'Eraser',
@@ -907,7 +907,7 @@ test('web/help.html documents current main tools, Studio tabs, #153-#172 UI upda
   assert.equal(redoBtnTag.includes('data-tooltip-'), false, '#btn-redo must not show hover tooltip (#168)');
 
   // #172: Main Menu supports double-tap / double-click inline project rename
-  assert.match(projectMenuViewJs, /addEventListener\('dblclick',\s*\(\)\s*=>\s*startRename/, 'projectMenuView.js must support double-click project rename (#172)');
+  assert.match(projectMenuViewJs, /addEventListener\('dblclick',\s*start\)/, 'projectMenuView.js must support double-click project rename (#172)');
   assert.match(projectMenuViewJs, /const doubleTap\s*=/, 'projectMenuView.js must support touch double-tap project rename (#172)');
 
   // #158: Local Prompt Suggestions mount below Material & Global Prompt (never Negative Prompt) + Server capability chip

@@ -25,7 +25,7 @@ import { initStorage, serializeProject, triggerJsonDownload } from './storage/in
 import { ProjectLibraryStore } from './storage/projectLibraryStore.js';
 import { createTooltipController, setTooltipAttrs } from './ui/tooltip.js';
 import { createWorkspaceChrome, STUDIO_TABS } from './ui/workspaceChrome.js';
-import { mountProjectMenuView, describeSaveStatus } from './ui/projectMenuView.js';
+import { bindProjectNameEditor, mountProjectMenuView, describeSaveStatus } from './ui/projectMenuView.js';
 
 const NARROW_SIDEBAR_BREAKPOINT_PX = 960;
 
@@ -694,6 +694,9 @@ export function createAssetInkApp(root = document, options = {}) {
   let projectSession = null;
   let appDestroyed = false;
   let onBrandMenuClick = null;
+  let titleEditor = null;
+  let pendingRename = null;
+  let renameErrorTimer;
   let onTopbarRetryClick = null;
   let onTopbarBackupClick = null;
   let onCanvasActivity = null;
@@ -746,9 +749,8 @@ export function createAssetInkApp(root = document, options = {}) {
       if (btnProjectMenu && onBrandMenuClick) {
         btnProjectMenu.removeEventListener('click', onBrandMenuClick);
       }
-      if (activeProjectNameEl && onBrandMenuClick) {
-        activeProjectNameEl.removeEventListener('click', onBrandMenuClick);
-      }
+      titleEditor?.destroy();
+      clearTimeout(renameErrorTimer);
       if (btnTopbarSaveRetry && onTopbarRetryClick) {
         btnTopbarSaveRetry.removeEventListener('click', onTopbarRetryClick);
       }
@@ -903,7 +905,9 @@ export function createAssetInkApp(root = document, options = {}) {
     const state = resolveEffectiveSaveState(rawState);
     if (!state) return;
     const projName = state.activeProjectName || 'Untitled Project';
-    if (activeProjectNameEl) {
+    if (activeProjectNameEl && activeProjectNameEl.textContent !== projName) {
+      const exportName = app.storage?.panel?.inputProjectName;
+      if (exportName && exportName.value === activeProjectNameEl.textContent) exportName.value = projName;
       activeProjectNameEl.textContent = projName;
     }
     const desc = describeSaveStatus(state);
@@ -1060,8 +1064,29 @@ export function createAssetInkApp(root = document, options = {}) {
     return backup;
   }
 
+  async function renameTitle(nextName) {
+    const error = root.getElementById('project-name-error');
+    clearTimeout(renameErrorTimer);
+    error.hidden = true;
+    try {
+      if (!projectSession.activeProjectId) {
+        const result = await ensureScratchProjectPersisted({ isRetry: true });
+        if (!result.ok || appDestroyed) return;
+      }
+      await projectSession.renameProject(projectSession.activeProjectId, nextName);
+    } catch {
+      if (appDestroyed) return;
+      error.textContent = 'Could not rename project. Try again.';
+      error.hidden = false;
+      renameErrorTimer = setTimeout(() => { error.hidden = true; }, 4000);
+    }
+  }
+
   async function returnToProjectMenu() {
     if (appDestroyed || !projectSession) return { ok: false, reason: 'destroyed' };
+    titleEditor?.commit();
+    if (pendingRename) await pendingRename;
+    if (appDestroyed) return { ok: false, reason: 'destroyed' };
     if (scratchPersistPromise) {
       await scratchPersistPromise;
     } else if (!projectSession.activeProjectId && projectSession.isDirty && !scratchSaveError) {
@@ -1118,6 +1143,7 @@ export function createAssetInkApp(root = document, options = {}) {
   });
 
   unsubProjectSwitched = projectSession.on('project:switched', ({ projectName } = {}) => {
+    titleEditor?.cancel();
     scratchSaving = false;
     scratchSaveError = null;
     if (app.storage && app.storage.panel && app.storage.panel.inputProjectName && projectName) {
@@ -1140,6 +1166,8 @@ export function createAssetInkApp(root = document, options = {}) {
     }
   };
   onCanvasActivity = () => {
+    // Drawing prevents the browser's default focus change, so focusout need not fire.
+    titleEditor?.commit();
     if (projectSession && projectSession.view === WORKSPACE_VIEWS.EDITOR) {
       projectSession.recordUserActivity('draw');
     }
@@ -1149,7 +1177,16 @@ export function createAssetInkApp(root = document, options = {}) {
     btnProjectMenu.addEventListener('click', onBrandMenuClick);
   }
   if (activeProjectNameEl) {
-    activeProjectNameEl.addEventListener('click', onBrandMenuClick);
+    titleEditor = bindProjectNameEditor(activeProjectNameEl, {
+      inputClass: 'project-title',
+      onSave(nextName) {
+        const save = renameTitle(nextName);
+        pendingRename = save;
+        save.finally(() => {
+          if (pendingRename === save) pendingRename = null;
+        });
+      },
+    });
   }
   if (btnTopbarSaveRetry) {
     btnTopbarSaveRetry.addEventListener('click', onTopbarRetryClick);
