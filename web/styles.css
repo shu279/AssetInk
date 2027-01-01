@@ -1836,13 +1836,14 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   max-width: 100%;
 }
 
-.palette-overlay-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
+.object-count {
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
   color: var(--text-muted);
-  cursor: pointer;
+}
+
+.palette-overlay-toggle {
+  min-height: 24px;
 }
 
 .palette-field {
