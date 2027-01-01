@@ -32,7 +32,7 @@ timing, peak VRAM stats, and cold vs warm timing split.
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import gc
 import hashlib
@@ -1465,6 +1465,23 @@ def _resolve_backend(
     )
 
 
+def _resolve_effective_device(
+    config: PreviewDetailConfig,
+    active_backend: PreviewDetailBackend | None = None,
+) -> str:
+    """Resolve honest execution device for config and active backend.
+
+    Dry-run and CPU stub executions never touch CUDA and must record `"cpu"`
+    in `manifest["config"]["device"]`, whereas real Diffusers runs preserve
+    the requested device (defaulting to `"cuda"` for A100/H100).
+    """
+    if config.backend in ("dry-run", "stub") or isinstance(
+        active_backend, StubPreviewDetailBackend
+    ):
+        return "cpu"
+    return config.device or "cuda"
+
+
 def run_preview_detail_benchmark(
     config: PreviewDetailConfig,
     *,
@@ -1478,6 +1495,9 @@ def run_preview_detail_benchmark(
     try:
         selected_conditions = validate_preview_detail_config(config)
         active_backend = _resolve_backend(config, backend)
+        effective_device = _resolve_effective_device(config, active_backend)
+        if config.device != effective_device:
+            config = replace(config, device=effective_device)
         load_info = active_backend.load_models(config)
     except BaselineError as exc:
         err_manifest = {
@@ -1926,7 +1946,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--taesdxl-repo", type=str, default=DEFAULT_TAESDXL_REPO)
     p.add_argument("--taesdxl-revision", type=str, default=None)
     p.add_argument("--dtype", choices=VALID_DTYPES, default="bf16")
-    p.add_argument("--device", type=str, default="cuda")
+    p.add_argument(
+        "--device",
+        type=str,
+        default=None,
+        help="Execution device ('cpu' for --dry-run/--backend stub, 'cuda' for diffusers).",
+    )
     p.add_argument(
         "--backend",
         choices=("auto", "diffusers", "dry-run", "stub"),
@@ -1962,6 +1987,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
     backend_choice = "dry-run" if args.dry_run else args.backend
+    effective_device = (
+        "cpu"
+        if backend_choice in ("dry-run", "stub")
+        else (str(args.device) if args.device else "cuda")
+    )
     cond_tuple = (
         tuple(c.strip() for c in args.conditions.split(",") if c.strip())
         if args.conditions
@@ -1987,7 +2017,7 @@ def main(argv: list[str] | None = None) -> int:
         taesdxl_repo=str(args.taesdxl_repo),
         taesdxl_revision=args.taesdxl_revision,
         dtype=str(args.dtype),
-        device=str(args.device),
+        device=effective_device,
         backend=backend_choice,
         local_files_only=bool(args.local_files_only),
         repeats=int(args.repeats),

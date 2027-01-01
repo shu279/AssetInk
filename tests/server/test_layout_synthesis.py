@@ -41,6 +41,7 @@ from experiments.compare_layout_synthesis import (
     PINK_HEX,
     PINK_RGB,
     build_floral_reference_image,
+    build_protected_sibling_eval_mask,
     build_rect_region_mask,
     build_red_conflict_reference_image,
     build_vertical_stripes_reference_image,
@@ -1350,6 +1351,80 @@ class TestCompareLayoutSynthesisCli(unittest.TestCase):
             summary_md = summary_path.read_text(encoding="utf-8")
             self.assertIn("Issue #86", summary_md)
             self.assertIn("real_gpu_verified=False", summary_md)
+
+    def test_protected_sibling_eval_mask_clips_dirty_overlap_and_catches_real_drift(self) -> None:
+        w, h = 64, 64
+        img_l, mask_l = render_rough_circle_blob(w, h, w * 0.30, h * 0.62, 12.0, LIGHT_BLUE_RGB)
+        img_r, mask_r = render_rough_circle_blob(w, h, w * 0.70, h * 0.62, 12.0, LIGHT_BLUE_RGB)
+        canvas = merge_rgba_layers(w, h, (img_l, img_r))
+        mat_p = make_material_spec("mat_potion", "薬瓶", JP_POTION_PROMPT, LIGHT_BLUE_HEX, mask_l, w, h)
+        mat_c = make_material_spec("mat_crystal", "水晶", JP_CRYSTAL_PROMPT, LIGHT_BLUE_HEX, mask_r, w, h)
+        ref_f = build_floral_reference_image(64)
+
+        confirmed, plan, _ = run_layout_guided_synthesis(
+            canvas,
+            (mat_p, mat_c),
+            per_material_references={"mat_potion": ref_f},
+            mode="preview",
+            seed=42,
+            steps=8,
+        )
+        crystal_box = plan.items[1].layout.generation_box
+        # At size=64, crystal_box overlaps mat_potion's rough footprint
+        self.assertLess(crystal_box[0], plan.items[0].layout.bbox[2])
+
+        eval_mask = build_protected_sibling_eval_mask(
+            confirmed.image, mask_r, crystal_box, dirty_masks=(mask_l,)
+        )
+        # Covers 100% of mat_crystal's rough mask + protruding spire pixels, while excluding mat_potion's mask
+        for idx in range(w * h):
+            if mask_r[idx] > 0:
+                self.assertEqual(eval_mask[idx], 255)
+            elif mask_l[idx] > 0:
+                self.assertEqual(eval_mask[idx], 0)
+        self.assertGreater(eval_mask.count(255), mask_r.count(255))
+
+        # Mutating a single confirmed crystal pixel (including a protruding pixel) is caught immediately
+        protruding_idx = next(
+            idx for idx in range(w * h) if eval_mask[idx] > 0 and mask_r[idx] == 0
+        )
+        corrupted = bytearray(confirmed.image.pixels)
+        corrupted[protruding_idx * 4] ^= 0x3F
+        corrupted_img = RgbaImage(width=w, height=h, pixels=bytes(corrupted))
+        _, changed = compute_mean_l1_rgba(
+            confirmed.image, corrupted_img, region_box=crystal_box, mask=eval_mask
+        )
+        self.assertEqual(changed, 1)
+
+    def test_cli_dry_run_size_64_zero_protected_sibling_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rc = cli_mod.main(
+                [
+                    "--dry-run",
+                    "--size",
+                    "64",
+                    "--seeds",
+                    "42",
+                    "101",
+                    "--modes",
+                    "preview",
+                    "finish",
+                    "--no-images",
+                    "--output-dir",
+                    tmpdir,
+                ]
+            )
+            self.assertEqual(rc, 0)
+            manifest = json.loads((Path(tmpdir) / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["device"], "cpu")
+            self.assertFalse(manifest["real_gpu_verified"])
+            inv = manifest["invariants"]
+            self.assertEqual(inv["protected_sibling_max_changed_pixels"], 0)
+            self.assertEqual(inv["outside_lasso_max_changed_pixels"], 0)
+            self.assertEqual(inv["neighbor_crystal_max_changed_pixels"], 0)
+            self.assertEqual(inv["invalid_transparent_max_pixels"], 0)
+            self.assertGreater(inv["min_bottle_protruding_pixels"], 0)
+            self.assertGreater(inv["min_mug_carved_hole_pixels"], 0)
 
 
 if __name__ == "__main__":
