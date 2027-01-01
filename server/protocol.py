@@ -43,6 +43,8 @@ ALLOWED_GENERATE_TOP_KEYS = frozenset(
         "layer_id",
         "edit_revision",
         "mode",
+        "phase",
+        "stream_mode",
         "image_png_base64",
         "global_prompt",
         "negative_prompt",
@@ -52,6 +54,17 @@ ALLOWED_GENERATE_TOP_KEYS = frozenset(
         "settings",
         "mock",
     }
+)
+VALID_STREAM_PHASES: tuple[str, ...] = (
+    "stroke_stream",
+    "pen_up_final",
+    "poll_5s",
+    "settings_update",
+)
+VALID_STREAM_MODES: tuple[str, ...] = (
+    "stream_diffusion",
+    "low_latency_sdxl",
+    "high_detail_preview",
 )
 VALID_INTERIOR_ALPHA_MODES: tuple[str, ...] = (
     "preserve",
@@ -130,6 +143,27 @@ class ApiError(Exception):
         return payload
 
 
+def _capabilities_support_stream_preview(capabilities: dict[str, Any]) -> bool:
+    """Return True when `/capabilities` advertises Condition C stream preview support."""
+    if not isinstance(capabilities, dict):
+        return False
+    features = capabilities.get("features")
+    if isinstance(features, dict) and features.get("stream_diffusion") is True:
+        return True
+    stream_cap = capabilities.get("stream_preview")
+    if isinstance(stream_cap, dict) and stream_cap.get("supported") is True:
+        return True
+    sd_cap = capabilities.get("stream_diffusion")
+    if isinstance(sd_cap, dict) and sd_cap.get("supported") is True:
+        return True
+    modes = capabilities.get("modes")
+    if isinstance(modes, dict):
+        mode_sp = modes.get("stream_preview")
+        if isinstance(mode_sp, dict) and mode_sp.get("supported") is True:
+            return True
+    return False
+
+
 def default_mock_capabilities(
     *,
     max_width: int = 2048,
@@ -142,9 +176,69 @@ def default_mock_capabilities(
     interior_alpha_mode: str = "preserve",
     crop_detail_mode: str = "off",
     synthesis_mode: str = "standard",
+    enable_stream_preview: bool = False,
 ) -> dict[str, Any]:
     """Build a canonical GET /capabilities document."""
-    return {
+    preview_defaults = {
+        "steps": 4,
+        "strength": 0.55,
+        "guidance_scale": 1.5,
+        "seed": 42,
+    }
+    preview_limits = {
+        "steps": {"min": 1, "max": 20},
+        "strength": {"min": 0.05, "max": 1.0},
+        "guidance_scale": {"min": 0.0, "max": 15.0},
+    }
+    modes: dict[str, Any] = {
+        "preview": {
+            "supported": True,
+            "supports_negative_prompt": preview_supports_negative_prompt,
+            "supports_reference_image": True,
+            "supports_per_material_reference": True,
+            "supports_region_mask": True,
+            "supports_material_masks": True,
+            "defaults": copy.deepcopy(preview_defaults),
+            "limits": copy.deepcopy(preview_limits),
+        },
+        "finish": {
+            "supported": True,
+            "supports_negative_prompt": True,
+            "supports_reference_image": True,
+            "supports_per_material_reference": True,
+            "supports_region_mask": True,
+            "supports_material_masks": True,
+            "defaults": {
+                "steps": 24,
+                "strength": 0.65,
+                "guidance_scale": 7.0,
+                "seed": 42,
+            },
+            "limits": {
+                "steps": {"min": 1, "max": 60},
+                "strength": {"min": 0.05, "max": 1.0},
+                "guidance_scale": {"min": 0.0, "max": 20.0},
+            },
+        },
+    }
+    if enable_stream_preview:
+        modes["stream_preview"] = {
+            "supported": True,
+            "supports_negative_prompt": preview_supports_negative_prompt,
+            "supports_multi_material": False,
+            "supports_reference_image": False,
+            "supports_per_material_reference": False,
+            "supports_region_mask": False,
+            "supports_material_masks": False,
+            "supports_controlnet": False,
+            "accepts_stream_tags": True,
+            "similarity_skip_enabled": False,
+            "fallback_mode": "preview",
+            "defaults": copy.deepcopy(preview_defaults),
+            "limits": copy.deepcopy(preview_limits),
+        }
+
+    caps: dict[str, Any] = {
         "api_version": API_VERSION,
         "server_kind": server_kind,
         "interior_alpha_mode": interior_alpha_mode,
@@ -167,46 +261,7 @@ def default_mock_capabilities(
             "max_height": max_height,
             "recommended_multiple": 8,
         },
-        "modes": {
-            "preview": {
-                "supported": True,
-                "supports_negative_prompt": preview_supports_negative_prompt,
-                "supports_reference_image": True,
-                "supports_per_material_reference": True,
-                "supports_region_mask": True,
-                "supports_material_masks": True,
-                "defaults": {
-                    "steps": 4,
-                    "strength": 0.55,
-                    "guidance_scale": 1.5,
-                    "seed": 42,
-                },
-                "limits": {
-                    "steps": {"min": 1, "max": 20},
-                    "strength": {"min": 0.05, "max": 1.0},
-                    "guidance_scale": {"min": 0.0, "max": 15.0},
-                },
-            },
-            "finish": {
-                "supported": True,
-                "supports_negative_prompt": True,
-                "supports_reference_image": True,
-                "supports_per_material_reference": True,
-                "supports_region_mask": True,
-                "supports_material_masks": True,
-                "defaults": {
-                    "steps": 24,
-                    "strength": 0.65,
-                    "guidance_scale": 7.0,
-                    "seed": 42,
-                },
-                "limits": {
-                    "steps": {"min": 1, "max": 60},
-                    "strength": {"min": 0.05, "max": 1.0},
-                    "guidance_scale": {"min": 0.0, "max": 20.0},
-                },
-            },
-        },
+        "modes": modes,
         "reference_image": {
             "supported": True,
             "modes": ["style"],
@@ -235,8 +290,24 @@ def default_mock_capabilities(
             "interior_alpha_translucency": True,
             "crop_detail_refinement": True,
             "layout_guided_synthesis": True,
+            "stream_diffusion": bool(enable_stream_preview),
         },
     }
+    if enable_stream_preview:
+        caps["stream_preview"] = {
+            "supported": True,
+            "supports_reset": True,
+            "similarity_skip_enabled": False,
+            "supports_multi_material": False,
+            "supports_reference_image": False,
+            "supports_per_material_reference": False,
+            "supports_region_mask": False,
+            "supports_negative_prompt": preview_supports_negative_prompt,
+            "accepts_stream_tags": True,
+            "reset_endpoint": "/stream/reset",
+            "fallback_mode": "preview",
+        }
+    return caps
 
 
 @dataclass(frozen=True)
@@ -315,6 +386,22 @@ class GenerateRequest:
     settings: GenerationSettings
     mock: MockFaultSpec = field(default_factory=MockFaultSpec)
     warnings: tuple[str, ...] = ()
+    phase: str | None = None
+    stream_mode: str | None = None
+
+    @property
+    def wants_stream_preview(self) -> bool:
+        """True when request asks for Condition C StreamDiffusion batched denoising."""
+        if self.phase == "pen_up_final":
+            return False
+        return self.mode == "stream_preview" or (
+            self.mode == "preview" and self.stream_mode == "stream_diffusion"
+        )
+
+    @property
+    def is_pen_up_final(self) -> bool:
+        """True when request signals a Condition C pen-up high-detail handoff."""
+        return self.phase == "pen_up_final"
 
 
 @dataclass(frozen=True)
@@ -610,6 +697,76 @@ def parse_generate_request(
             request_id=request_id,
         )
     mode_cap = modes_cap[mode]
+    fallback_mode_name = mode_cap.get("fallback_mode")
+    fallback_cap = (
+        modes_cap.get(fallback_mode_name, {})
+        if isinstance(fallback_mode_name, str) and isinstance(modes_cap.get(fallback_mode_name), dict)
+        else {}
+    )
+
+    # Optional Issue #108 stream preview tags sent by StreamPreviewController (phase, stream_mode)
+    stream_supported = _capabilities_support_stream_preview(capabilities)
+    raw_phase = payload.get("phase")
+    phase: str | None = None
+    if raw_phase is not None:
+        if not stream_supported:
+            raise ApiError(
+                422,
+                "UNSUPPORTED_SETTING",
+                "Field 'phase' requires stream preview support (--enable-stream-preview)",
+                details={"field": "phase"},
+                request_id=request_id,
+            )
+        if not isinstance(raw_phase, str) or raw_phase not in VALID_STREAM_PHASES:
+            raise ApiError(
+                422,
+                "UNSUPPORTED_SETTING",
+                f"Field 'phase' must be one of {list(VALID_STREAM_PHASES)}",
+                details={
+                    "field": "phase",
+                    "value": raw_phase if isinstance(raw_phase, str) else type(raw_phase).__name__,
+                    "supported_phases": list(VALID_STREAM_PHASES),
+                },
+                request_id=request_id,
+            )
+        phase = raw_phase
+
+    raw_stream_mode = payload.get("stream_mode")
+    stream_mode: str | None = None
+    if raw_stream_mode is not None:
+        if not stream_supported:
+            raise ApiError(
+                422,
+                "UNSUPPORTED_SETTING",
+                "Field 'stream_mode' requires stream preview support (--enable-stream-preview)",
+                details={"field": "stream_mode"},
+                request_id=request_id,
+            )
+        if not isinstance(raw_stream_mode, str) or raw_stream_mode not in VALID_STREAM_MODES:
+            raise ApiError(
+                422,
+                "UNSUPPORTED_SETTING",
+                f"Field 'stream_mode' must be one of {list(VALID_STREAM_MODES)}",
+                details={
+                    "field": "stream_mode",
+                    "value": (
+                        raw_stream_mode
+                        if isinstance(raw_stream_mode, str)
+                        else type(raw_stream_mode).__name__
+                    ),
+                    "supported_stream_modes": list(VALID_STREAM_MODES),
+                },
+                request_id=request_id,
+            )
+        if mode == "finish" and raw_stream_mode == "stream_diffusion":
+            raise ApiError(
+                422,
+                "UNSUPPORTED_SETTING",
+                "stream_mode='stream_diffusion' is not supported in 'finish' mode",
+                details={"field": "stream_mode", "mode": mode, "value": raw_stream_mode},
+                request_id=request_id,
+            )
+        stream_mode = raw_stream_mode
 
     if "image_png_base64" not in payload or payload["image_png_base64"] is None:
         raise ApiError(
@@ -811,7 +968,10 @@ def parse_generate_request(
     region_mask_weights: bytes | None = None
     raw_region = payload.get("region_mask_png_base64")
     if raw_region is not None:
-        if not mode_cap.get("supports_region_mask", True):
+        region_supported = bool(mode_cap.get("supports_region_mask", True)) or bool(
+            fallback_cap.get("supports_region_mask", False)
+        )
+        if not region_supported:
             raise ApiError(
                 422,
                 "UNSUPPORTED_SETTING",
@@ -849,7 +1009,10 @@ def parse_generate_request(
     raw_ref = payload.get("reference_image")
     if raw_ref is not None:
         ref_cap = capabilities.get("reference_image", {})
-        if not ref_cap.get("supported", False) or not mode_cap.get("supports_reference_image", True):
+        ref_mode_supported = bool(mode_cap.get("supports_reference_image", True)) or bool(
+            fallback_cap.get("supports_reference_image", False)
+        )
+        if not ref_cap.get("supported", False) or not ref_mode_supported:
             raise ApiError(
                 422,
                 "UNSUPPORTED_SETTING",
@@ -1179,6 +1342,8 @@ def parse_generate_request(
         settings=settings,
         mock=mock_spec,
         warnings=tuple(warnings),
+        phase=phase,
+        stream_mode=stream_mode,
     )
 
 
@@ -1229,6 +1394,10 @@ def serialize_generate_request(req: GenerateRequest, *, include_mock: bool = Fal
         ),
         "settings": req.settings.to_dict(),
     }
+    if req.phase is not None:
+        payload["phase"] = req.phase
+    if req.stream_mode is not None:
+        payload["stream_mode"] = req.stream_mode
     if include_mock and req.mock.is_active():
         payload["mock"] = {
             "delay_ms": req.mock.delay_ms,

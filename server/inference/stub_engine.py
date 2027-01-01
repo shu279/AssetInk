@@ -50,8 +50,25 @@ from server.inference.regional import (
     build_regional_conditioning_plan,
     composite_regional_rgb,
 )
+from server.inference.stream_preview import (
+    SdxlStreamBatchConfig,
+    SdxlStreamBatchEngine,
+    StreamConditioningRequest,
+    StreamFrameInput,
+    check_stream_conditioning_support,
+)
 from server.png_codec import RgbaImage
 from server.protocol import GenerateRequest, MaterialSpec, ReferenceImageSpec
+
+
+def _compute_stream_settings_version(req: GenerateRequest) -> int:
+    """Compute a deterministic 32-bit version integer for stream deduplication."""
+    s = req.settings
+    raw = (
+        f"{s.steps}|{s.strength:.4f}|{s.guidance_scale:.4f}|{s.seed}|"
+        f"{s.interior_alpha_mode}|{s.crop_detail_mode}|{s.synthesis_mode}"
+    )
+    return int.from_bytes(hashlib.sha256(raw.encode("utf-8")).digest()[:4], "big")
 
 
 def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
@@ -303,10 +320,73 @@ class StubInferenceEngine:
         self._lora_load_count = 0
         self._active_mode: str | None = None
         self._metadata: ModelMetadata | None = None
+        self._stream_lock = threading.RLock()
+        self._stream_epoch = 0
+        self._stream_engine: SdxlStreamBatchEngine | None = None
+        if self._config.enable_stream_preview:
+            stream_guidance = float(self._presets.preview.default_guidance_scale)
+            stream_cfg_type = (
+                "none"
+                if (self._config.preview_no_cfg or stream_guidance <= 1.0)
+                else self._config.stream_cfg_type
+            )
+            stream_cfg = SdxlStreamBatchConfig(
+                backend="stub",
+                device="cpu",
+                dtype=self._config.dtype,
+                model_id=self._config.model_id,
+                t_index_list=self._config.stream_t_index_list,
+                strength=float(self._presets.preview.default_strength),
+                guidance_scale=stream_guidance,
+                cfg_type=stream_cfg_type,
+                seed=int(self._presets.preview.default_seed),
+                similarity_skip=False,
+            )
+            self._stream_engine = SdxlStreamBatchEngine(stream_cfg)
+            self._stream_engine.load()
 
     @property
     def presets(self) -> LoadedPresets:
         return self._presets
+
+    @property
+    def enable_stream_preview(self) -> bool:
+        return self._config.enable_stream_preview
+
+    @property
+    def stream_epoch(self) -> int:
+        with self._stream_lock:
+            if self._stream_engine is not None:
+                return self._stream_engine.stream_epoch
+            return self._stream_epoch
+
+    def reset_stream_state(
+        self,
+        reason: str = "manual_reset",
+        *,
+        clear_prompt_cache: bool = False,
+    ) -> dict[str, Any]:
+        """Clear resident stream preview queue/state cleanly (Issue #108)."""
+        with self._stream_lock:
+            if self._stream_engine is not None:
+                rec = self._stream_engine.reset_stream_state(
+                    reason=reason,
+                    clear_prompt_cache=clear_prompt_cache,
+                )
+                self._stream_epoch = rec.epoch
+                return {
+                    "stream_epoch": rec.epoch,
+                    "cleared_slots": rec.cleared_slots,
+                    "reason": rec.reason,
+                    "cleared_prompt_cache": rec.cleared_prompt_cache,
+                }
+            self._stream_epoch += 1
+            return {
+                "stream_epoch": self._stream_epoch,
+                "cleared_slots": 0,
+                "reason": str(reason),
+                "cleared_prompt_cache": bool(clear_prompt_cache),
+            }
 
     @property
     def silhouette_mode(self) -> str:
@@ -377,17 +457,11 @@ class StubInferenceEngine:
             raise RuntimeError("StubInferenceEngine.load() must be called before generate()")
 
         if cancel_event.is_set():
+            if req.wants_stream_preview or self._active_mode == "stream_preview":
+                self.reset_stream_state(reason="job_cancelled")
             raise JobCancelledError("Cancelled before stub inference start")
 
-        mode_preset = self._presets.preview if req.mode == "preview" else self._presets.finish
-
-        # Mode switch (zero weight reload)
-        t_sw = time.perf_counter()
-        prev_mode = self._active_mode
-        mode_switched = prev_mode is not None and prev_mode != req.mode
-        self._active_mode = req.mode
-        switch_ms = round((time.perf_counter() - t_sw) * 1000.0, 3)
-
+        mode_preset = self._presets.finish if req.mode == "finish" else self._presets.preview
         plan = build_regional_conditioning_plan(req)
         effective_steps = max(1, int(req.settings.steps * req.settings.strength))
 
@@ -404,6 +478,260 @@ class StubInferenceEngine:
                 "negative_prompt cannot be applied under current mode/CFG settings "
                 "(guidance_scale <= 1.0 or mode disables CFG)"
             )
+
+        effective_synthesis_mode = (
+            req.settings.synthesis_mode
+            if req.settings.synthesis_mode is not None
+            else self._config.synthesis_mode
+        )
+        effective_crop_detail_mode = (
+            req.settings.crop_detail_mode
+            if req.settings.crop_detail_mode is not None
+            else self._config.crop_detail_mode
+        )
+        effective_interior_alpha_mode = (
+            req.settings.interior_alpha_mode
+            if req.settings.interior_alpha_mode is not None
+            else self._config.interior_alpha_mode
+        )
+        material_interior_modes = _resolve_material_interior_modes(
+            req.materials, effective_interior_alpha_mode
+        )
+
+        # Issue #108: Condition C StreamDiffusion preview routing & C -> B fallback
+        stream_preview_applied = False
+        stream_fallback_reason: str | None = None
+        stream_fallback_reasons: list[str] = []
+        stream_phase: str | None = None
+
+        if req.is_pen_up_final:
+            self.reset_stream_state(reason="pen_up_final")
+            stream_phase = "pen_up_final"
+        elif req.wants_stream_preview:
+            has_multi_material_masks = (
+                plan.strategy == "regional_multidiffusion" or len(req.materials) > 1
+            )
+            stream_cfg_type = (
+                self._stream_engine.config.cfg_type
+                if self._stream_engine is not None
+                else self._config.stream_cfg_type
+            )
+            cond_req = StreamConditioningRequest(
+                material_count=len(req.materials),
+                has_material_masks=has_multi_material_masks,
+                has_global_reference_image=req.reference_image is not None,
+                has_per_material_reference_image=any(m.reference is not None for m in req.materials),
+                has_negative_prompt=bool(effective_neg),
+                guidance_scale=req.settings.guidance_scale,
+                cfg_type=stream_cfg_type,
+                has_region_mask=req.region_mask_weights is not None,
+                has_controlnet=False,
+                interior_alpha_mode=effective_interior_alpha_mode,
+                stream_engine_available=(
+                    self._config.enable_stream_preview and self._stream_engine is not None
+                ),
+            )
+            support = check_stream_conditioning_support(cond_req)
+            extra_unsupported: list[str] = []
+            if effective_synthesis_mode == "layout_guided" and req.materials:
+                extra_unsupported.append("UNSUPPORTED_LAYOUT_GUIDED_IN_STREAM_BATCH")
+
+            all_unsupported = list(support.unsupported_reasons) + extra_unsupported
+            for w in support.warnings:
+                if w not in warnings:
+                    warnings.append(w)
+
+            if support.supported_in_condition_c and not extra_unsupported and self._stream_engine is not None:
+                t_sw = time.perf_counter()
+                prev_mode = self._active_mode
+                mode_switched = prev_mode is not None and prev_mode != "stream_preview"
+                if mode_switched:
+                    self.reset_stream_state(reason=f"mode_switch:{prev_mode}->stream_preview")
+                self._active_mode = "stream_preview"
+                switch_ms = round((time.perf_counter() - t_sw) * 1000.0, 3)
+
+                t_gpu_start = time.perf_counter()
+                step_delay_s = self._config.stub_step_delay_ms / 1000.0
+                steps_executed = 0
+                stream_steps = max(1, len(self._config.stream_t_index_list))
+                for _ in range(stream_steps):
+                    if cancel_event.is_set():
+                        self.reset_stream_state(reason="job_cancelled")
+                        raise JobCancelledError(
+                            f"Cancelled during stub stream denoising at step {steps_executed}"
+                        )
+                    if step_delay_s > 0:
+                        if cancel_event.wait(timeout=step_delay_s):
+                            self.reset_stream_state(reason="job_cancelled")
+                            raise JobCancelledError(
+                                f"Cancelled during stub stream denoising wait at step {steps_executed}"
+                            )
+                    steps_executed += 1
+
+                rgb_in = composite_rgba_over_rgb(req.image, self._config.background_rgb)
+                single_neg = plan.single_pass_negative_prompt if neg_allowed else ""
+                frame = StreamFrameInput(
+                    rgb_bytes=rgb_in,
+                    width=req.image.width,
+                    height=req.image.height,
+                    prompt=plan.single_pass_prompt,
+                    negative_prompt=single_neg,
+                    layer_id=req.layer_id,
+                    edit_revision=req.edit_revision,
+                    settings_version=_compute_stream_settings_version(req),
+                    seed=req.settings.seed,
+                    strength=req.settings.strength,
+                    material_count=len(req.materials),
+                    has_material_masks=False,
+                    has_global_reference_image=False,
+                    has_per_material_reference_image=False,
+                    has_region_mask=False,
+                    has_controlnet=False,
+                )
+                with self._stream_lock:
+                    stream_out = self._stream_engine.process_frame(frame)
+
+                if cancel_event.is_set():
+                    self.reset_stream_state(reason="job_cancelled")
+                    raise JobCancelledError("Cancelled after stub stream step")
+
+                assert stream_out.rgb_bytes is not None
+                cropped_rgb = stream_out.rgb_bytes
+                interior_alpha_applied = False
+                if effective_interior_alpha_mode != "preserve" and req.materials:
+                    cropped_rgb = _prepare_stub_lace_backdrop_rgb(
+                        req.image,
+                        cropped_rgb,
+                        req.materials,
+                        material_interior_modes,
+                        self._config.background_rgb,
+                    )
+                output_image = compose_output_rgba(req.image, cropped_rgb, None)
+                if effective_interior_alpha_mode != "preserve" and req.materials:
+                    output_image = apply_interior_material_translucency(
+                        req.image,
+                        output_image,
+                        req.materials,
+                        backdrop_rgb=self._config.background_rgb,
+                        region_mask_weights=None,
+                        mode_overrides=effective_interior_alpha_mode,
+                        exterior_refined=(self.silhouette_mode == "refine"),
+                    )
+                    interior_alpha_applied = any(
+                        m != "preserve" for m in material_interior_modes.values()
+                    )
+
+                gpu_ms = (time.perf_counter() - t_gpu_start) * 1000.0
+                plan_applied = plan.to_applied_settings(negative_prompt_allowed=neg_allowed)
+                ref_resolution = resolve_regional_references(
+                    {m.id: m.reference for m in req.materials},
+                    req.reference_image,
+                    [r.material_id for r in plan.regions],
+                    server_supports_reference=(self._presets.reference_style.method != "disabled"),
+                )
+                ref_summary = ref_resolution.to_applied_settings_summary()
+                any_neg_applied = bool(
+                    single_neg and support.negative_prompt_effective_in_c
+                )
+                applied_stream: dict[str, Any] = {
+                    "mode": req.mode,
+                    "steps": req.settings.steps,
+                    "effective_steps": effective_steps,
+                    "strength": req.settings.strength,
+                    "guidance_scale": req.settings.guidance_scale,
+                    "seed": req.settings.seed,
+                    "scheduler": mode_preset.scheduler,
+                    "lcm_lora_active": mode_preset.lcm_lora_enabled,
+                    "switch_ms": switch_ms,
+                    "mode_switched": mode_switched,
+                    "weights_reloaded": False,
+                    "dtype": self._metadata.dtype,
+                    "model_id": self._metadata.model_id,
+                    "model_revision": self._metadata.model_revision,
+                    "preset_id": self._presets.preset_id,
+                    "backend": "stub",
+                    "timing_method": stream_out.timing_method,
+                    "model_load_count": self._load_count,
+                    "lora_load_count": self._lora_load_count,
+                    "silhouette_mode": "preserve",
+                    "interior_alpha_mode": effective_interior_alpha_mode,
+                    "interior_alpha_applied": interior_alpha_applied,
+                    "material_interior_alpha_modes": material_interior_modes,
+                    "crop_detail_mode": effective_crop_detail_mode,
+                    "crop_detail_applied": False,
+                    "crop_detail_rois_processed": 0,
+                    "synthesis_mode": effective_synthesis_mode,
+                    "layout_guided_applied": False,
+                    "layout_object_count": 0,
+                    "layout_fingerprints": {},
+                    "alpha_preserved": not interior_alpha_applied,
+                    "negative_prompt_applied": any_neg_applied,
+                    **ref_summary,
+                    "reference_image_applied": False,
+                    "reference_image_method": None,
+                    "region_mask_applied": False,
+                    "material_ids_applied": [m.id for m in req.materials],
+                    **plan_applied,
+                    "regional_pass_count": 1,
+                    "regional_feather_radius_px": self._config.regional_feather_radius_px,
+                    "stream_preview_applied": True,
+                    "stream_fallback_reason": None,
+                    "stream_fallback_reasons": [],
+                    "similarity_skip_enabled": False,
+                    "stream_epoch": stream_out.stream_epoch,
+                    "stream_phase": stream_out.phase,
+                    "stream_unet_calls": stream_out.unet_calls,
+                    "stream_unet_batch_size": stream_out.unet_batch_size,
+                    "stream_emitted_edit_revision": stream_out.emitted_edit_revision,
+                    "stream_t_index_list": list(self._config.stream_t_index_list),
+                    "stream_cfg_type": self._stream_engine.config.cfg_type,
+                    "stream_prompt_cache_hit": stream_out.prompt_cache_hit,
+                    "stream_skipped": stream_out.skipped,
+                    "stream_skipped_reason": stream_out.skipped_reason,
+                    "peak_vram_allocated_mb": None,
+                    "peak_vram_reserved_mb": None,
+                }
+                return InferenceOutput(
+                    image=output_image,
+                    gpu_ms=gpu_ms,
+                    timing_method=stream_out.timing_method,
+                    peak_vram_allocated_mb=None,
+                    peak_vram_reserved_mb=None,
+                    steps_executed=steps_executed,
+                    applied_settings=applied_stream,
+                    warnings=tuple(warnings),
+                    switch_ms=switch_ms,
+                    mode_switched=mode_switched,
+                    weights_reloaded=False,
+                )
+
+            # Condition C -> Condition B fallback
+            self.reset_stream_state(reason="fallback_to_condition_b")
+            stream_fallback_reasons = all_unsupported
+            stream_fallback_reason = (
+                stream_fallback_reasons[0] if stream_fallback_reasons else "STREAM_ENGINE_UNAVAILABLE"
+            )
+            stream_phase = "condition_b_fallback"
+            fb_warn = (
+                f"StreamDiffusion fallback to preview (Condition B): {stream_fallback_reason}"
+            )
+            if fb_warn not in warnings:
+                warnings.append(fb_warn)
+
+        # Mode switch (zero weight reload)
+        t_sw = time.perf_counter()
+        target_active_mode = "finish" if req.mode == "finish" else "preview"
+        prev_mode = self._active_mode
+        mode_switched = prev_mode is not None and prev_mode != target_active_mode
+        if (
+            prev_mode == "stream_preview"
+            and target_active_mode != "stream_preview"
+            and not req.is_pen_up_final
+            and stream_fallback_reason is None
+        ):
+            self.reset_stream_state(reason=f"mode_switch:stream_preview->{target_active_mode}")
+        self._active_mode = target_active_mode
+        switch_ms = round((time.perf_counter() - t_sw) * 1000.0, 3)
 
         t_gpu_start = time.perf_counter()
 
@@ -443,17 +771,6 @@ class StubInferenceEngine:
         ref_applied = ref_resolution.any_reference_applied
         ref_method = self._presets.reference_style.method if ref_applied else None
 
-        effective_synthesis_mode = (
-            req.settings.synthesis_mode
-            if req.settings.synthesis_mode is not None
-            else self._config.synthesis_mode
-        )
-        effective_crop_detail_mode = (
-            req.settings.crop_detail_mode
-            if req.settings.crop_detail_mode is not None
-            else self._config.crop_detail_mode
-        )
-
         crop_detail_applied = False
         crop_detail_rois_processed = 0
         layout_guided_applied = False
@@ -465,14 +782,6 @@ class StubInferenceEngine:
         mode_scale = 1.0 if req.mode == "finish" else 0.72
         eff_strength = max(0.05, min(1.0, strength * mode_scale))
 
-        effective_interior_alpha_mode = (
-            req.settings.interior_alpha_mode
-            if req.settings.interior_alpha_mode is not None
-            else self._config.interior_alpha_mode
-        )
-        material_interior_modes = _resolve_material_interior_modes(
-            req.materials, effective_interior_alpha_mode
-        )
         interior_alpha_applied = False
 
         # Issue #86: opt-in coarse layout-guided per-object synthesis
@@ -850,6 +1159,12 @@ class StubInferenceEngine:
             **plan_applied,
             "regional_pass_count": pass_count,
             "regional_feather_radius_px": self._config.regional_feather_radius_px,
+            "stream_preview_applied": stream_preview_applied,
+            "stream_fallback_reason": stream_fallback_reason,
+            "stream_fallback_reasons": stream_fallback_reasons,
+            "similarity_skip_enabled": False,
+            "stream_epoch": self.stream_epoch,
+            "stream_phase": stream_phase,
             "peak_vram_allocated_mb": None,
             "peak_vram_reserved_mb": None,
         }

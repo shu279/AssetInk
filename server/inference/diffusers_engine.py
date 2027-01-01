@@ -22,6 +22,7 @@ Key guarantees:
 from __future__ import annotations
 
 import gc
+import hashlib
 import inspect
 import threading
 import time
@@ -99,8 +100,25 @@ from server.inference.silhouette import (
     prepare_shape_guide_rgb,
     select_studio_backdrop_rgb,
 )
+from server.inference.stream_preview import (
+    SdxlStreamBatchConfig,
+    SdxlStreamBatchEngine,
+    StreamConditioningRequest,
+    StreamFrameInput,
+    check_stream_conditioning_support,
+)
 from server.png_codec import RgbaImage
 from server.protocol import ApiError, GenerateRequest, ReferenceImageSpec
+
+
+def _compute_stream_settings_version(req: GenerateRequest) -> int:
+    """Compute a deterministic 32-bit version integer for stream deduplication."""
+    s = req.settings
+    raw = (
+        f"{s.steps}|{s.strength:.4f}|{s.guidance_scale:.4f}|{s.seed}|"
+        f"{s.interior_alpha_mode}|{s.crop_detail_mode}|{s.synthesis_mode}"
+    )
+    return int.from_bytes(hashlib.sha256(raw.encode("utf-8")).digest()[:4], "big")
 
 
 def _bytes_to_mb(num_bytes: int) -> float:
@@ -266,10 +284,52 @@ class DiffusersInferenceEngine:
         self._tiny_vae_mgr: TinyVaePreviewManager | None = None
         self._tiny_vae_loaded = False
         self._active_vae: str = "full"
+        self._stream_lock = threading.RLock()
+        self._stream_engine: SdxlStreamBatchEngine | None = None
+        self._stream_epoch = 0
 
     @property
     def presets(self) -> LoadedPresets:
         return self._presets
+
+    @property
+    def enable_stream_preview(self) -> bool:
+        return self._config.enable_stream_preview
+
+    @property
+    def stream_epoch(self) -> int:
+        with self._stream_lock:
+            if self._stream_engine is not None:
+                return self._stream_engine.stream_epoch
+            return self._stream_epoch
+
+    def reset_stream_state(
+        self,
+        reason: str = "manual_reset",
+        *,
+        clear_prompt_cache: bool = False,
+    ) -> dict[str, Any]:
+        """Clear resident SDXL StreamDiffusion pipeline state cleanly (Issue #108)."""
+        with self._stream_lock:
+            if self._stream_engine is not None:
+                rec = self._stream_engine.reset_stream_state(
+                    reason=reason,
+                    clear_prompt_cache=clear_prompt_cache,
+                )
+                self._stream_epoch = rec.epoch
+                return {
+                    "stream_epoch": rec.epoch,
+                    "cleared_slots": rec.cleared_slots,
+                    "reason": rec.reason,
+                    "cleared_prompt_cache": rec.cleared_prompt_cache,
+                }
+            self._stream_epoch += 1
+            return {
+                "stream_epoch": self._stream_epoch,
+                "cleared_slots": 0,
+                "reason": str(reason),
+                "cleared_prompt_cache": bool(clear_prompt_cache),
+            }
 
     @property
     def silhouette_mode(self) -> str:
@@ -502,6 +562,54 @@ class DiffusersInferenceEngine:
                 else None
             )
 
+            # Optional Issue #108 SDXL Stream Batch adapter sharing the single resident pipe
+            self._stream_engine = None
+            if self._config.enable_stream_preview:
+                preview_sched = self._schedulers.get("preview")
+                has_stream_components = (
+                    hasattr(pipe, "unet")
+                    and hasattr(pipe, "vae")
+                    and callable(getattr(pipe, "encode_prompt", None))
+                    and preview_sched is not None
+                    and hasattr(preview_sched, "set_timesteps")
+                    and hasattr(preview_sched, "alphas_cumprod")
+                )
+                if has_stream_components:
+                    stream_guidance = float(self._presets.preview.default_guidance_scale)
+                    stream_cfg_type = (
+                        "none"
+                        if (self._config.preview_no_cfg or stream_guidance <= 1.0)
+                        else self._config.stream_cfg_type
+                    )
+                    stream_cfg = SdxlStreamBatchConfig(
+                        backend="diffusers",
+                        device="cuda",
+                        dtype=self._config.dtype,
+                        model_id=self._config.model_id,
+                        model_revision=self._config.model_revision,
+                        variant=self._config.variant,
+                        use_taesdxl=False,  # Tiny VAE swap is managed centrally by self._tiny_vae_mgr
+                        local_files_only=self._config.local_files_only,
+                        t_index_list=self._config.stream_t_index_list,
+                        strength=float(self._presets.preview.default_strength),
+                        guidance_scale=stream_guidance,
+                        cfg_type=stream_cfg_type,
+                        seed=int(self._presets.preview.default_seed),
+                        similarity_skip=False,
+                    )
+                    saved_scheduler = pipe.scheduler
+                    try:
+                        pipe.scheduler = preview_sched
+                        self._stream_engine = SdxlStreamBatchEngine(
+                            stream_cfg,
+                            pipe=pipe,
+                            torch_module=torch_mod,
+                            diffusers_module=diffusers_mod,
+                            pil_image_module=pil_mod,
+                        )
+                    finally:
+                        pipe.scheduler = saved_scheduler
+
             torch_mod.cuda.synchronize(0)
         except BaseException as exc:
             if self._is_oom(torch_mod, exc):
@@ -559,15 +667,28 @@ class DiffusersInferenceEngine:
         except Exception:
             return None
 
-    def _switch_mode(self, mode: str) -> tuple[bool, float, str, bool]:
-        """Switch resident pipeline between preview and finish with zero weight reload."""
+    def _switch_mode(
+        self,
+        mode: str,
+        *,
+        use_full_vae: bool = False,
+        reset_stream_on_switch: bool = True,
+    ) -> tuple[bool, float, str, bool]:
+        """Switch resident pipeline between stream_preview, preview, and finish with zero weight reload."""
         assert self._pipe is not None
         pipe = self._pipe
         t_sw = time.perf_counter()
         prev_mode = self._active_mode
         mode_switched = prev_mode is not None and prev_mode != mode
 
-        if mode == "preview":
+        if (
+            reset_stream_on_switch
+            and mode_switched
+            and (prev_mode == "stream_preview" or mode == "stream_preview")
+        ):
+            self.reset_stream_state(reason=f"mode_switch:{prev_mode}->{mode}")
+
+        if mode in ("preview", "stream_preview"):
             pipe.scheduler = self._schedulers["preview"]
             sched_name = self._presets.preview.scheduler
             lora_active = False
@@ -581,8 +702,14 @@ class DiffusersInferenceEngine:
                     )
                 lora_active = True
             if self._tiny_vae_loaded and self._tiny_vae_mgr is not None:
-                self._tiny_vae_mgr.use_preview_vae(pipe, device="cuda", torch_dtype=self._torch_dtype)
-                self._active_vae = "tiny"
+                if use_full_vae:
+                    self._tiny_vae_mgr.use_finish_vae(pipe)
+                    self._active_vae = "full"
+                else:
+                    self._tiny_vae_mgr.use_preview_vae(
+                        pipe, device="cuda", torch_dtype=self._torch_dtype
+                    )
+                    self._active_vae = "tiny"
         else:
             if self._lcm_lora_loaded and hasattr(pipe, "disable_lora"):
                 pipe.disable_lora()
@@ -633,12 +760,14 @@ class DiffusersInferenceEngine:
             )
 
         if cancel_event.is_set():
+            if req.wants_stream_preview or self._active_mode == "stream_preview":
+                self.reset_stream_state(reason="job_cancelled")
             raise JobCancelledError("Cancelled before Diffusers inference started")
 
         torch_mod = self._torch
         pil_mod = self._pil_image
         pipe = self._pipe
-        mode_preset = self._presets.preview if req.mode == "preview" else self._presets.finish
+        mode_preset = self._presets.finish if req.mode == "finish" else self._presets.preview
         is_refine = self._config.silhouette_mode == "refine"
 
         if is_refine:
@@ -683,8 +812,6 @@ class DiffusersInferenceEngine:
             plan = build_regional_conditioning_plan(req, silhouette_mode="preserve")
             rgb_in = composite_rgba_over_rgb(req.image, backdrop_rgb)
 
-        mode_switched, switch_ms, active_scheduler, lora_active = self._switch_mode(req.mode)
-
         warnings: list[str] = []
         neg_allowed = mode_preset.supports_negative_prompt and req.settings.guidance_scale > 1.0
         effective_neg = (plan.negative_prompt or None) if neg_allowed else None
@@ -698,6 +825,300 @@ class DiffusersInferenceEngine:
                 "negative_prompt cannot be applied under current mode/CFG settings "
                 "(guidance_scale <= 1.0 or mode disables CFG)"
             )
+
+        effective_synthesis_mode = (
+            req.settings.synthesis_mode
+            if req.settings.synthesis_mode is not None
+            else self._config.synthesis_mode
+        )
+        effective_crop_detail_mode = (
+            req.settings.crop_detail_mode
+            if req.settings.crop_detail_mode is not None
+            else self._config.crop_detail_mode
+        )
+        effective_interior_alpha_mode = (
+            req.settings.interior_alpha_mode
+            if req.settings.interior_alpha_mode is not None
+            else self._config.interior_alpha_mode
+        )
+        if effective_interior_alpha_mode == "preserve":
+            material_interior_modes = {m.id: "preserve" for m in req.materials}
+        elif effective_interior_alpha_mode == "auto":
+            material_interior_modes = {
+                m.id: infer_material_translucency_mode(
+                    prompt=m.prompt, name=m.name, opacity=m.opacity
+                )
+                for m in req.materials
+            }
+        else:
+            material_interior_modes = {m.id: effective_interior_alpha_mode for m in req.materials}
+
+        # Issue #108: Condition C SDXL Stream Batch execution & automatic Condition B fallback
+        stream_preview_applied = False
+        stream_fallback_reason: str | None = None
+        stream_fallback_reasons: list[str] = []
+        stream_phase: str | None = None
+        use_full_vae_for_preview = False
+
+        if req.is_pen_up_final:
+            self.reset_stream_state(reason="pen_up_final")
+            stream_phase = "pen_up_final"
+            use_full_vae_for_preview = True
+        elif req.wants_stream_preview:
+            has_multi_material_masks = (
+                plan.strategy == "regional_multidiffusion" or len(req.materials) > 1
+            )
+            stream_cfg_type = (
+                self._stream_engine.config.cfg_type
+                if self._stream_engine is not None
+                else self._config.stream_cfg_type
+            )
+            cond_req = StreamConditioningRequest(
+                material_count=len(req.materials),
+                has_material_masks=has_multi_material_masks,
+                has_global_reference_image=req.reference_image is not None,
+                has_per_material_reference_image=any(m.reference is not None for m in req.materials),
+                has_negative_prompt=bool(effective_neg),
+                guidance_scale=req.settings.guidance_scale,
+                cfg_type=stream_cfg_type,
+                has_region_mask=req.region_mask_weights is not None,
+                has_controlnet=False,
+                interior_alpha_mode=effective_interior_alpha_mode,
+                stream_engine_available=(
+                    self._config.enable_stream_preview and self._stream_engine is not None
+                ),
+            )
+            support = check_stream_conditioning_support(cond_req)
+            extra_unsupported: list[str] = []
+            if effective_synthesis_mode == "layout_guided" and req.materials:
+                extra_unsupported.append("UNSUPPORTED_LAYOUT_GUIDED_IN_STREAM_BATCH")
+
+            all_unsupported = list(support.unsupported_reasons) + extra_unsupported
+            for w in support.warnings:
+                if w not in warnings:
+                    warnings.append(w)
+
+            if (
+                support.supported_in_condition_c
+                and not extra_unsupported
+                and self._stream_engine is not None
+            ):
+                mode_switched, switch_ms, active_scheduler, lora_active = self._switch_mode(
+                    "stream_preview"
+                )
+                if cancel_event.is_set():
+                    self.reset_stream_state(reason="job_cancelled")
+                    raise JobCancelledError("Cancelled before Diffusers stream preview step")
+
+                single_neg = plan.single_pass_negative_prompt if neg_allowed else ""
+                frame = StreamFrameInput(
+                    rgb_bytes=rgb_in,
+                    width=req.image.width,
+                    height=req.image.height,
+                    prompt=plan.single_pass_prompt,
+                    negative_prompt=single_neg,
+                    layer_id=req.layer_id,
+                    edit_revision=req.edit_revision,
+                    settings_version=_compute_stream_settings_version(req),
+                    seed=req.settings.seed,
+                    strength=req.settings.strength,
+                    material_count=len(req.materials),
+                    has_material_masks=False,
+                    has_global_reference_image=False,
+                    has_per_material_reference_image=False,
+                    has_region_mask=False,
+                    has_controlnet=False,
+                )
+
+                try:
+                    with self._stream_lock:
+                        stream_out = self._stream_engine.process_frame(frame)
+                    peak_alloc_mb = (
+                        _bytes_to_mb(stream_out.peak_vram_bytes)
+                        if stream_out.peak_vram_bytes > 0
+                        else _bytes_to_mb(int(torch_mod.cuda.max_memory_allocated(0)))
+                    )
+                    peak_reserved_mb = _bytes_to_mb(int(torch_mod.cuda.max_memory_reserved(0)))
+                except JobCancelledError:
+                    self.reset_stream_state(reason="job_cancelled")
+                    try:
+                        torch_mod.cuda.synchronize(0)
+                    except Exception:
+                        pass
+                    self._cleanup_cuda(torch_mod)
+                    raise
+                except GpuOutOfMemoryError as exc:
+                    self.reset_stream_state(reason="cuda_oom", clear_prompt_cache=True)
+                    details = exc.details or self._snapshot_cuda_mb(torch_mod)
+                    self._cleanup_cuda(torch_mod)
+                    raise GpuOutOfMemoryError(str(exc), details=details) from exc
+                except BaseException as exc:
+                    if isinstance(exc.__cause__, JobCancelledError) or cancel_event.is_set():
+                        self.reset_stream_state(reason="job_cancelled")
+                        try:
+                            torch_mod.cuda.synchronize(0)
+                        except Exception:
+                            pass
+                        self._cleanup_cuda(torch_mod)
+                        raise JobCancelledError(
+                            "Cancelled during Diffusers stream preview"
+                        ) from exc
+                    if self._is_oom(torch_mod, exc):
+                        self.reset_stream_state(reason="cuda_oom", clear_prompt_cache=True)
+                        details = self._snapshot_cuda_mb(torch_mod)
+                        self._cleanup_cuda(torch_mod)
+                        raise GpuOutOfMemoryError(
+                            f"CUDA out of memory during stream preview ({req.image.width}x{req.image.height}): {exc}",
+                            details=details,
+                        ) from exc
+                    raise EngineRuntimeError(f"SDXL stream preview failed: {exc}") from exc
+
+                if cancel_event.is_set():
+                    self.reset_stream_state(reason="job_cancelled")
+                    self._cleanup_cuda(torch_mod)
+                    raise JobCancelledError("Cancelled immediately after Diffusers stream preview")
+
+                assert stream_out.rgb_bytes is not None
+                if is_refine:
+                    output_image = extract_refined_foreground_alpha(
+                        req.image,
+                        stream_out.rgb_bytes,
+                        backdrop_rgb,
+                        region_mask_weights=None,
+                        margin_px=refinement_margin_px,
+                    )
+                else:
+                    output_image = compose_output_rgba(req.image, stream_out.rgb_bytes, None)
+
+                interior_materials = plan.regions if is_refine else req.materials
+                interior_alpha_applied = False
+                if effective_interior_alpha_mode != "preserve" and interior_materials:
+                    output_image = apply_interior_material_translucency(
+                        req.image,
+                        output_image,
+                        interior_materials,
+                        backdrop_rgb=backdrop_rgb,
+                        region_mask_weights=None,
+                        mode_overrides=effective_interior_alpha_mode,
+                        exterior_refined=is_refine,
+                    )
+                    interior_alpha_applied = any(
+                        m != "preserve" for m in material_interior_modes.values()
+                    )
+
+                plan_applied = plan.to_applied_settings(
+                    negative_prompt_allowed=neg_allowed,
+                    regional_strategy_override="stream_batch",
+                )
+                ref_resolution = resolve_regional_references(
+                    {m.id: m.reference for m in req.materials},
+                    req.reference_image,
+                    [r.material_id for r in plan.regions],
+                    server_supports_reference=(self._presets.reference_style.method != "disabled"),
+                )
+                ref_summary = ref_resolution.to_applied_settings_summary()
+                any_neg_applied = bool(
+                    single_neg and support.negative_prompt_effective_in_c
+                )
+                applied_stream: dict[str, Any] = {
+                    "mode": req.mode,
+                    "steps": req.settings.steps,
+                    "effective_steps": effective_steps,
+                    "strength": req.settings.strength,
+                    "guidance_scale": req.settings.guidance_scale,
+                    "seed": req.settings.seed,
+                    "scheduler": active_scheduler,
+                    "lcm_lora_active": lora_active,
+                    "switch_ms": switch_ms,
+                    "mode_switched": mode_switched,
+                    "weights_reloaded": False,
+                    "dtype": self._metadata.dtype,
+                    "model_id": self._metadata.model_id,
+                    "model_revision": self._metadata.model_revision,
+                    "preset_id": self._presets.preset_id,
+                    "backend": "diffusers",
+                    "timing_method": stream_out.timing_method,
+                    "model_load_count": self._load_count,
+                    "lora_load_count": self._lora_load_count,
+                    "silhouette_mode": self._config.silhouette_mode,
+                    "interior_alpha_mode": effective_interior_alpha_mode,
+                    "interior_alpha_applied": interior_alpha_applied,
+                    "material_interior_alpha_modes": material_interior_modes,
+                    "crop_detail_mode": effective_crop_detail_mode,
+                    "crop_detail_applied": False,
+                    "crop_detail_rois_processed": 0,
+                    "synthesis_mode": effective_synthesis_mode,
+                    "layout_guided_applied": False,
+                    "layout_object_count": 0,
+                    "layout_fingerprints": {},
+                    "studio_backdrop_rgb": list(backdrop_rgb),
+                    "silhouette_margin_px": refinement_margin_px,
+                    "alpha_preserved": (not is_refine) and (not interior_alpha_applied),
+                    "negative_prompt_applied": any_neg_applied,
+                    **ref_summary,
+                    "reference_image_applied": False,
+                    "reference_image_method": None,
+                    "region_mask_applied": False,
+                    "material_ids_applied": [m.id for m in req.materials],
+                    **plan_applied,
+                    "regional_pass_count": 1,
+                    "regional_feather_radius_px": self._config.regional_feather_radius_px,
+                    "active_vae": self._active_vae,
+                    "preview_tiny_vae_active": self._active_vae == "tiny",
+                    "prompt_cache_enabled": self._prompt_cache is not None,
+                    "prompt_cache_stats": (
+                        self._prompt_cache.stats() if self._prompt_cache is not None else None
+                    ),
+                    "stream_preview_applied": True,
+                    "stream_fallback_reason": None,
+                    "stream_fallback_reasons": [],
+                    "similarity_skip_enabled": False,
+                    "stream_epoch": stream_out.stream_epoch,
+                    "stream_phase": stream_out.phase,
+                    "stream_unet_calls": stream_out.unet_calls,
+                    "stream_unet_batch_size": stream_out.unet_batch_size,
+                    "stream_emitted_edit_revision": stream_out.emitted_edit_revision,
+                    "stream_t_index_list": list(self._config.stream_t_index_list),
+                    "stream_cfg_type": self._stream_engine.config.cfg_type,
+                    "stream_prompt_cache_hit": stream_out.prompt_cache_hit,
+                    "stream_skipped": stream_out.skipped,
+                    "stream_skipped_reason": stream_out.skipped_reason,
+                    "peak_vram_allocated_mb": peak_alloc_mb,
+                    "peak_vram_reserved_mb": peak_reserved_mb,
+                }
+                return InferenceOutput(
+                    image=output_image,
+                    gpu_ms=stream_out.gpu_ms,
+                    timing_method=stream_out.timing_method,
+                    peak_vram_allocated_mb=peak_alloc_mb,
+                    peak_vram_reserved_mb=peak_reserved_mb,
+                    steps_executed=max(1, stream_out.unet_calls),
+                    applied_settings=applied_stream,
+                    warnings=tuple(warnings),
+                    switch_ms=switch_ms,
+                    mode_switched=mode_switched,
+                    weights_reloaded=False,
+                )
+
+            # Condition C -> Condition B fallback
+            self.reset_stream_state(reason="fallback_to_condition_b")
+            stream_fallback_reasons = all_unsupported
+            stream_fallback_reason = (
+                stream_fallback_reasons[0] if stream_fallback_reasons else "STREAM_ENGINE_UNAVAILABLE"
+            )
+            stream_phase = "condition_b_fallback"
+            fb_warn = (
+                f"StreamDiffusion fallback to preview (Condition B): {stream_fallback_reason}"
+            )
+            if fb_warn not in warnings:
+                warnings.append(fb_warn)
+
+        target_std_mode = "finish" if req.mode == "finish" else "preview"
+        mode_switched, switch_ms, active_scheduler, lora_active = self._switch_mode(
+            target_std_mode,
+            use_full_vae=use_full_vae_for_preview,
+            reset_stream_on_switch=(not req.is_pen_up_final and stream_fallback_reason is None),
+        )
 
         padded_rgb, pad_w, pad_h = pad_rgb_to_multiple(rgb_in, req.image.width, req.image.height, 8)
         pil_input = pil_mod.frombytes("RGB", (pad_w, pad_h), padded_rgb)
@@ -910,17 +1331,6 @@ class DiffusersInferenceEngine:
                     elif ref_method is None:
                         ref_method = "color_tone_baseline"
                 return pass_rgb, pass_ms, pass_steps
-
-        effective_synthesis_mode = (
-            req.settings.synthesis_mode
-            if req.settings.synthesis_mode is not None
-            else self._config.synthesis_mode
-        )
-        effective_crop_detail_mode = (
-            req.settings.crop_detail_mode
-            if req.settings.crop_detail_mode is not None
-            else self._config.crop_detail_mode
-        )
 
         crop_detail_applied = False
         crop_detail_rois_processed = 0
@@ -1324,6 +1734,8 @@ class DiffusersInferenceEngine:
         except JobCancelledError:
             if hasattr(pipe, "_interrupt"):
                 pipe._interrupt = False
+            if self._stream_engine is not None:
+                self.reset_stream_state(reason="job_cancelled")
             try:
                 torch_mod.cuda.synchronize(0)
             except Exception:
@@ -1334,6 +1746,8 @@ class DiffusersInferenceEngine:
             if hasattr(pipe, "_interrupt"):
                 pipe._interrupt = False
             if self._is_oom(torch_mod, exc):
+                if self._stream_engine is not None:
+                    self.reset_stream_state(reason="cuda_oom", clear_prompt_cache=True)
                 details = self._snapshot_cuda_mb(torch_mod)
                 self._cleanup_cuda(torch_mod)
                 raise GpuOutOfMemoryError(
@@ -1369,23 +1783,6 @@ class DiffusersInferenceEngine:
             )
         else:
             output_image = compose_output_rgba(req.image, cropped_rgb, req.region_mask_weights)
-
-        effective_interior_alpha_mode = (
-            req.settings.interior_alpha_mode
-            if req.settings.interior_alpha_mode is not None
-            else self._config.interior_alpha_mode
-        )
-        if effective_interior_alpha_mode == "preserve":
-            material_interior_modes = {m.id: "preserve" for m in req.materials}
-        elif effective_interior_alpha_mode == "auto":
-            material_interior_modes = {
-                m.id: infer_material_translucency_mode(
-                    prompt=m.prompt, name=m.name, opacity=m.opacity
-                )
-                for m in req.materials
-            }
-        else:
-            material_interior_modes = {m.id: effective_interior_alpha_mode for m in req.materials}
 
         interior_materials = (
             req.materials if layout_guided_applied else (plan.regions if is_refine else req.materials)
@@ -1571,6 +1968,12 @@ class DiffusersInferenceEngine:
             "preview_tiny_vae_active": self._active_vae == "tiny",
             "prompt_cache_enabled": self._prompt_cache is not None,
             "prompt_cache_stats": self._prompt_cache.stats() if self._prompt_cache is not None else None,
+            "stream_preview_applied": stream_preview_applied,
+            "stream_fallback_reason": stream_fallback_reason,
+            "stream_fallback_reasons": stream_fallback_reasons,
+            "similarity_skip_enabled": False,
+            "stream_epoch": self.stream_epoch,
+            "stream_phase": stream_phase,
             "peak_vram_allocated_mb": peak_alloc_mb,
             "peak_vram_reserved_mb": peak_reserved_mb,
         }
