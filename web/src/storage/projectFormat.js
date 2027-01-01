@@ -37,12 +37,14 @@ import {
 
 export const PROJECT_FORMAT = 'assetink-project';
 export const PROJECT_SCHEMA_VERSION = 1;
+export const SUPPORTED_PROJECT_SCHEMA_VERSIONS = Object.freeze(new Set([1, 2]));
 export const PROJECT_FILE_EXTENSION = '.assetink.json';
 export const MAX_PROJECT_BYTES = 128 * 1024 * 1024;
 export const MAX_REFERENCE_IMAGE_SIZE = 4096;
 
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
+const BASE64_BODY_PATTERN = /^[A-Za-z0-9+/]+$/;
 const HEX_COLOR_PATTERN = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
 const VALID_PNG_BIT_DEPTHS = new Set([1, 2, 4, 8, 16]);
 const VALID_PNG_COLOR_TYPES = new Set([0, 2, 3, 4, 6]);
@@ -108,8 +110,20 @@ const CRC32_TABLE = (() => {
 
 function computeCrc32(bytes, start, length) {
   let crc = 0xffffffff;
+  let i = start;
   const end = start + length;
-  for (let i = start; i < end; i += 1) {
+  const unrolledEnd = start + (length & ~7);
+  for (; i < unrolledEnd; i += 8) {
+    crc = CRC32_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+    crc = CRC32_TABLE[(crc ^ bytes[i + 1]) & 0xff] ^ (crc >>> 8);
+    crc = CRC32_TABLE[(crc ^ bytes[i + 2]) & 0xff] ^ (crc >>> 8);
+    crc = CRC32_TABLE[(crc ^ bytes[i + 3]) & 0xff] ^ (crc >>> 8);
+    crc = CRC32_TABLE[(crc ^ bytes[i + 4]) & 0xff] ^ (crc >>> 8);
+    crc = CRC32_TABLE[(crc ^ bytes[i + 5]) & 0xff] ^ (crc >>> 8);
+    crc = CRC32_TABLE[(crc ^ bytes[i + 6]) & 0xff] ^ (crc >>> 8);
+    crc = CRC32_TABLE[(crc ^ bytes[i + 7]) & 0xff] ^ (crc >>> 8);
+  }
+  for (; i < end; i += 1) {
     crc = CRC32_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
   }
   return (crc ^ 0xffffffff) >>> 0;
@@ -130,6 +144,22 @@ function isPlainObject(value) {
 }
 
 /**
+ * Strictly verify raw standard Base64 characters without O(N) regex backtracking on large payloads.
+ */
+function isStrictBase64String(b64) {
+  const len = b64.length;
+  if (len === 0 || (len & 3) !== 0) return false;
+  if (len <= 4096) return BASE64_PATTERN.test(b64);
+  const chunk = 65536;
+  const mainEnd = len - 4;
+  for (let i = 0; i < mainEnd; i += chunk) {
+    const end = Math.min(i + chunk, mainEnd);
+    if (!BASE64_BODY_PATTERN.test(b64.slice(i, end))) return false;
+  }
+  return /^[A-Za-z0-9+/]+={0,2}$/.test(b64.slice(mainEnd));
+}
+
+/**
  * Strictly decode a raw standard Base64 string (no data: URI prefix, no whitespace) into bytes.
  */
 export function decodeStrictBase64ToBytes(b64, fieldLabel = 'Base64') {
@@ -145,11 +175,24 @@ export function decodeStrictBase64ToBytes(b64, fieldLabel = 'Base64') {
       `${fieldLabel} must be raw Base64, not a data: URI.`
     );
   }
-  if (b64.length % 4 !== 0 || !BASE64_PATTERN.test(b64)) {
+  if (!isStrictBase64String(b64)) {
     throw new ProjectValidationError(
       'INVALID_BASE64',
       `${fieldLabel} Base64 data is corrupted.`
     );
+  }
+
+  // Fast path: use Node.js Buffer when available to avoid per-byte JS string allocation loops.
+  if (typeof Buffer !== 'undefined') {
+    try {
+      const buf = Buffer.from(b64, 'base64');
+      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    } catch {
+      throw new ProjectValidationError(
+        'INVALID_BASE64',
+        `Failed to decode Base64 for ${fieldLabel}.`
+      );
+    }
   }
 
   let bin;
@@ -165,6 +208,117 @@ export function decodeStrictBase64ToBytes(b64, fieldLabel = 'Base64') {
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i += 1) {
     out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+/**
+ * High-performance encoding of a Uint16Array semantic mask buffer to standard Base64 string.
+ * Avoids O(N^2) string concatenation and unnecessary intermediate object allocation.
+ */
+export function encodeSemanticMaskBufferToBase64(semanticMask) {
+  if (!semanticMask || !(semanticMask.data instanceof Uint16Array)) {
+    return '';
+  }
+  const u16 = semanticMask.data;
+  const byteLen = u16.byteLength;
+  const u8 = new Uint8Array(u16.buffer, u16.byteOffset, byteLen);
+
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(u8.buffer, u8.byteOffset, byteLen).toString('base64');
+  }
+
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < byteLen; i += chunkSize) {
+    const chunk = u8.subarray(i, Math.min(i + chunkSize, byteLen));
+    binary += String.fromCharCode.apply(null, chunk);
+  }
+  return btoa(binary);
+}
+
+/**
+ * Lossless Run-Length Encoding (RLE) for Uint16 semantic mask buffers.
+ * Format: 4-byte magic ('ARLE') + 2-byte version (1) + sequence of [value: uint16 LE, count: uint32 LE].
+ */
+export function encodeSemanticMaskRle(data) {
+  if (!(data instanceof Uint16Array) || data.length === 0) {
+    throw new RangeError('encodeSemanticMaskRle requires a non-empty Uint16Array.');
+  }
+  let runCount = 1;
+  for (let i = 1; i < data.length; i += 1) {
+    if (data[i] !== data[i - 1]) runCount += 1;
+  }
+
+  const bytes = new Uint8Array(6 + runCount * 6);
+  bytes[0] = 0x41; // 'A'
+  bytes[1] = 0x52; // 'R'
+  bytes[2] = 0x4c; // 'L'
+  bytes[3] = 0x45; // 'E'
+  bytes[4] = 1;
+  bytes[5] = 0;
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let off = 6;
+  let curVal = data[0];
+  let curCount = 1;
+
+  for (let i = 1; i < data.length; i += 1) {
+    if (data[i] === curVal) {
+      curCount += 1;
+    } else {
+      view.setUint16(off, curVal, true);
+      view.setUint32(off + 2, curCount, true);
+      off += 6;
+      curVal = data[i];
+      curCount = 1;
+    }
+  }
+  view.setUint16(off, curVal, true);
+  view.setUint32(off + 2, curCount, true);
+  return bytes;
+}
+
+/**
+ * Decode RLE bytes into a Uint16Array of exact width * height elements.
+ * Returns null if the byte buffer is not in valid ARLE format.
+ */
+export function decodeSemanticMaskRle(bytes, width, height) {
+  if (
+    !bytes ||
+    bytes.length < 6 ||
+    bytes[0] !== 0x41 ||
+    bytes[1] !== 0x52 ||
+    bytes[2] !== 0x4c ||
+    bytes[3] !== 0x45
+  ) {
+    return null;
+  }
+  const expected = width * height;
+  const out = new Uint16Array(expected);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let pixelIdx = 0;
+  let off = 6;
+  while (off + 6 <= bytes.length) {
+    const val = view.getUint16(off, true);
+    const count = view.getUint32(off + 2, true);
+    off += 6;
+    if (pixelIdx + count > expected) {
+      throw new ProjectValidationError(
+        'CORRUPT_SEMANTIC_MASK',
+        'Semantic mask RLE stream exceeds canvas pixel count.'
+      );
+    }
+    if (val !== 0) {
+      out.fill(val, pixelIdx, pixelIdx + count);
+    }
+    pixelIdx += count;
+  }
+  if (pixelIdx !== expected) {
+    throw new ProjectValidationError(
+      'CORRUPT_SEMANTIC_MASK',
+      `Semantic mask RLE stream length (${pixelIdx} pixels) does not match canvas size (${expected} pixels).`
+    );
   }
   return out;
 }
@@ -396,7 +550,9 @@ export function serializeProject(app, { savedAt = null } = {}) {
     drawing_png_base64: encodeCanvasPngBase64(layer.drawingCanvas),
     committed_png_base64: encodeCanvasPngBase64(layer.committedCanvas),
     semantic_mask_u16_base64:
-      maskByLayerId.get(layer.id) || layer.semanticMask.toBase64(),
+      maskByLayerId.get(layer.id) ||
+      encodeSemanticMaskBufferToBase64(layer.semanticMask) ||
+      layer.semanticMask.toBase64(),
   }));
 
   let maxLayerSeq = Number.isInteger(layerStore._layerSeq) ? layerStore._layerSeq : layers.length;
@@ -1032,7 +1188,7 @@ export function validateAndParseProject(input) {
       );
     }
 
-    if (raw.schema_version !== PROJECT_SCHEMA_VERSION) {
+    if (!SUPPORTED_PROJECT_SCHEMA_VERSIONS.has(raw.schema_version)) {
       throw new ProjectValidationError(
         'UNSUPPORTED_VERSION',
         `Unsupported project schema version (schema_version: ${String(raw.schema_version)}, supported: ${PROJECT_SCHEMA_VERSION}).`
@@ -1141,24 +1297,58 @@ export function validateAndParseProject(input) {
         fieldLabel: `Layer "${layerId}" committed PNG (committed_png_base64)`,
       });
 
-      const maskBytes = decodeStrictBase64ToBytes(
-        l.semantic_mask_u16_base64,
-        `Layer "${layerId}" semantic mask (semantic_mask_u16_base64)`
-      );
-      if (maskBytes.length !== expectedMaskBytes) {
+      const rawMaskStr =
+        typeof l.semantic_mask_u16_base64 === 'string' && l.semantic_mask_u16_base64.length > 0
+          ? l.semantic_mask_u16_base64
+          : typeof l.semantic_mask_rle_base64 === 'string'
+            ? l.semantic_mask_rle_base64
+            : null;
+
+      if (!rawMaskStr) {
         throw new ProjectValidationError(
           'CORRUPT_SEMANTIC_MASK',
-          `Layer "${layerId}" semantic mask size (${maskBytes.length} bytes) does not match canvas size (expected ${expectedMaskBytes} bytes).`,
-          { expectedBytes: expectedMaskBytes, actualBytes: maskBytes.length }
+          `Layer "${layerId}" semantic mask data is missing.`
         );
       }
 
-      // Construct SemanticMaskBuffer now to verify clean Uint16 decoding before any mutation.
-      const semanticMask = SemanticMaskBuffer.fromBase64(
-        l.semantic_mask_u16_base64,
-        dims.width,
-        dims.height
+      const maskBytes = decodeStrictBase64ToBytes(
+        rawMaskStr,
+        `Layer "${layerId}" semantic mask (semantic_mask_u16_base64)`
       );
+
+      let semanticMask;
+      // Check for ARLE (AssetInk Run-Length Encoded) semantic mask payload
+      if (
+        maskBytes.length >= 6 &&
+        maskBytes[0] === 0x41 &&
+        maskBytes[1] === 0x52 &&
+        maskBytes[2] === 0x4c &&
+        maskBytes[3] === 0x45
+      ) {
+        const decodedRleData = decodeSemanticMaskRle(maskBytes, dims.width, dims.height);
+        semanticMask = new SemanticMaskBuffer(dims.width, dims.height);
+        semanticMask.data.set(decodedRleData);
+      } else {
+        if (maskBytes.length !== expectedMaskBytes) {
+          throw new ProjectValidationError(
+            'CORRUPT_SEMANTIC_MASK',
+            `Layer "${layerId}" semantic mask size (${maskBytes.length} bytes) does not match canvas size (expected ${expectedMaskBytes} bytes).`,
+            { expectedBytes: expectedMaskBytes, actualBytes: maskBytes.length }
+          );
+        }
+
+        // Fast zero-copy / single-pass Uint16 construction from decoded bytes
+        semanticMask = new SemanticMaskBuffer(dims.width, dims.height);
+        if (maskBytes.byteOffset % 2 === 0) {
+          semanticMask.data.set(
+            new Uint16Array(maskBytes.buffer, maskBytes.byteOffset, dims.width * dims.height)
+          );
+        } else {
+          for (let p = 0; p < semanticMask.data.length; p += 1) {
+            semanticMask.data[p] = maskBytes[p * 2] | (maskBytes[p * 2 + 1] << 8);
+          }
+        }
+      }
 
       validatedLayers.push({
         layerId,
@@ -1169,7 +1359,7 @@ export function validateAndParseProject(input) {
         editRevision,
         drawingPngBase64: l.drawing_png_base64,
         committedPngBase64: l.committed_png_base64,
-        semanticMaskBase64: l.semantic_mask_u16_base64,
+        semanticMaskBase64: rawMaskStr,
         semanticMask,
       });
     }
