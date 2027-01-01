@@ -811,14 +811,16 @@ test('Object Palette owns brush and fill colors and uses a trailing + swatch but
     assert.ok(byId('input-fill-tolerance'));
 
     const picker = byId('input-material-color');
-    const infoRow = doc.querySelector('.hsv-info-row');
     const matSwatches = byId('material-swatches');
     const add = byId('btn-add-material-color');
     const swatches = () => matSwatches.querySelectorAll('.material-swatch-btn');
     const colors = () => swatches().map((btn) => btn.style.backgroundColor);
 
-    // 1. Old '+ Add Color' button next to hex readout is gone; single trailing '+' button lives inside #material-swatches
-    assert.equal(infoRow.querySelector('#btn-add-material-color'), null);
+    // 1. Only the trailing '+' opens the native picker. No separate chip or hex readout.
+    assert.equal(doc.querySelector('.hsv-info-row'), null);
+    assert.equal(byId('hsv-hex-readout'), null);
+    assert.equal(picker.hidden, true);
+    assert.equal(doc.querySelectorAll('#btn-add-material-color').length, 1);
     assert.equal(matSwatches.querySelectorAll('#btn-add-material-color').length, 1);
     assert.equal(matSwatches.querySelectorAll('.material-swatch-add-btn').length, 1);
     assert.equal(matSwatches.children[matSwatches.children.length - 1], add);
