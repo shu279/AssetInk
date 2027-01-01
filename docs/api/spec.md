@@ -19,7 +19,7 @@ AssetInk のブラウザ描画画面（`web/`）と画像生成サーバー（�
 - バージョン: 正常応答とエラー応答に `"api_version": "0.1.0"` を含める。
 - CORS ポリシー: Mac の Chrome と Safari でブラウザの保護機能を無効にせず別オリジン（例: `http://127.0.0.1:4173` から `http://127.0.0.1:18000`）へ接続できるよう、`OPTIONS` プリフライトおよび全応答（`4xx`・`5xx` を含む）に CORS ヘッダーを返す。
 - 許可オリジン: 既定でループバックオリジン（`http://127.0.0.1:*`、`http://localhost:*`、`http://[::1]:*`）を許可し、必要に応じて起動引数 `--allow-origin` で追加する。許可外の `Origin` は反射せず、`OPTIONS` プリフライトに対して `403 ORIGIN_NOT_ALLOWED` を返す。
-- プリフライト応答ヘッダー: `Access-Control-Allow-Origin`（一致したオリジン）、`Access-Control-Allow-Methods: GET, POST, OPTIONS`、`Access-Control-Allow-Headers: Content-Type, X-AssetInk-Client, X-AssetInk-Mock-Delay-Ms, X-AssetInk-Mock-Queue-Delay-Ms, X-AssetInk-Mock-Fault`、`Access-Control-Max-Age: 600`、`Access-Control-Allow-Private-Network: true`、`Vary: Origin`。
+- プリフライト応答ヘッダー: `Access-Control-Allow-Origin`（一致したオリジン）、`Access-Control-Allow-Methods: GET, POST, OPTIONS`、`Access-Control-Allow-Headers: Content-Type, X-AssetInk-Client, X-Request-Id, X-AssetInk-Mock-Delay-Ms, X-AssetInk-Mock-Queue-Delay-Ms, X-AssetInk-Mock-Fault`、`Access-Control-Max-Age: 600`、`Access-Control-Allow-Private-Network: true`、`Vary: Origin`。
 
 ## エンドポイント一覧
 
@@ -28,6 +28,7 @@ AssetInk のブラウザ描画画面（`web/`）と画像生成サーバー（�
 | `GET` | `/health` | サーバー起動状態・処理状態・GPU 情報の取得 | 共通（`#4`・`#9`） |
 | `GET` | `/capabilities` | 対応モード・設定上限・解像度制限・機能フラグの照会 | 共通（`#4`・`#9`） |
 | `POST` | `/generate` | プレビューまたは仕上げの画像を生成する | 共通（`#4`・`#9`・`#11`） |
+| `POST` | `/suggest-prompts` | 素材欄・全体欄のプロンプト候補 3 件をローカル推論で提案する | GPU サーバー（`#158`） |
 | `POST` | `/jobs/{request_id}/cancel` | 待機中または実行中の生成を `request_id` 指定で停止する | 共通（`#4`・`#9`） |
 | `POST` | `/stream/reset` | StreamDiffusion 連続プレビューの内部状態（潜在キュー・履歴）を初期化する | GPU サーバー（`#108`） |
 | `GET` | `/_mock/state` | テスト用サーバーの現在設定と直近ジョブ一覧を取得する | テスト用のみ（`#4`） |
@@ -82,9 +83,13 @@ AssetInk のブラウザ描画画面（`web/`）と画像生成サーバー（�
 }
 ```
 
+`--dual-gpu` を有効にして起動した場合、`GET /health` は基本スキーマに加えて `dual_gpu` オブジェクトを返す。`dual_gpu` には `healthy_gpu_count`、`total_gpu_count`、`degraded_single_gpu_mode`、`failover_events`、および各 GPU（`gpu0`・`gpu1`）の稼働状態・待機数・実行中 `request_id`・VRAM 使用量を含む。片系 GPU が障害で停止しても残る GPU で継続稼働している間は HTTP `200` を返し、全 GPU が利用不能になった場合は HTTP `503`（`error.code: "ALL_GPUS_UNHEALTHY"`）を返す。また、`--backend flux3` で専用ランタイムが不足している場合は HTTP `503`（`error.code: "FLUX3_DEPENDENCY_MISSING"`）で環境構築手順を返す。`--enable-prompt-suggestions` 有効時は `prompt_suggestions` オブジェクトでローカル提案器の読み込み状態と調停統計も通知する。
+
 ## `GET /capabilities`
 
 サーバーが対応する生成モード（`preview`・`finish`、および `--enable-stream-preview` 有効時の `stream_preview`）とパラメータの既定値・許容範囲を返す。あわせて、解像度制限やネガティブプロンプト・全体参考画像・素材別参考画像（`features.supports_per_material_reference`・`materials.supports_per_material_reference`）・マスク・シルエット整形（`silhouette_mode` / `features.silhouette_refinement`）・内部透過モード（`interior_alpha_mode` / `interior_alpha_modes`）・小領域クロップ精細化（`crop_detail_mode` / `crop_detail_modes` / `features.crop_detail_refinement`）・レイアウト誘導オブジェクト合成（`synthesis_mode` / `synthesis_modes` / `features.layout_guided_synthesis`）・StreamDiffusion 連続プレビュー（`features.stream_diffusion`・`stream_preview`・`modes.stream_preview`）の対応状況も通知する。既定（`--enable-stream-preview` 無効）では `features.stream_diffusion: false` を返し、`stream_preview` を省略する。クライアントはその値を見て条件 B（低遅延 SDXL プレビュー）へフォールバックする。`--enable-stream-preview` 有効時は `features.stream_diffusion: true`、`stream_preview: { "supported": true, "supports_reset": true, "similarity_skip_enabled": false, ... }`、および `modes.stream_preview` を返す。`preview` で高速化モデル（LCM や SD-Turbo など）を使いネガティブプロンプトを反映できない場合、サーバーは `modes.preview.supports_negative_prompt` を `false` に設定する。クライアント画面はその値を見て利用者へ通知できる。
+
+さらに、Issue `#158` のローカルプロンプト提案は `features.prompt_suggestions`、Issue `#159` の FLUX 3 バックエンドと 2 基並列構成は `features.flux3`・`features.dual_gpu` で通知する。いずれも既定は `false` である。有効化すると対応する詳細ブロック（`prompt_suggestions`・`flux3`・`dual_gpu`）が応答へ加わる。`--backend flux3` 時は全体参考画像のみに対応し、`features.supports_per_material_reference` は `false` となる。
 
 ### 応答例（`200 OK`）
 
@@ -180,7 +185,10 @@ AssetInk のブラウザ描画画面（`web/`）と画像生成サーバー（�
     "interior_alpha_translucency": true,
     "crop_detail_refinement": true,
     "layout_guided_synthesis": true,
-    "stream_diffusion": false
+    "stream_diffusion": false,
+    "prompt_suggestions": false,
+    "flux3": false,
+    "dual_gpu": false
   }
 }
 ```
@@ -310,6 +318,46 @@ AssetInk のブラウザ描画画面（`web/`）と画像生成サーバー（�
 }
 ```
 
+## `POST /suggest-prompts`
+
+素材プロンプト欄（`"material"`）または全体プロンプト欄（`"global"`）の現在入力に対し、そのまま追記できる短い候補を 3 件返す（Issue `#158`）。外部 LLM API は一切呼ばず、ローカルの決定論的バックエンドまたは常駐ローカル LLM で推論する。`--enable-prompt-suggestions` が無効なサーバーへ送った場合は HTTP `422`（`error_code: "UNSUPPORTED_FEATURE"`）を返す。
+
+1 基 GPU 構成では `GpuShareArbitrator`（`input_priority`）で画像生成と調停する。実行中の手動 `finish` は中断せず、待機中の自動プレビューより最新の提案要求を優先して実行する。待機中に新しい提案要求が届くと古い提案要求は `409 REQUEST_SUPERSEDED` で置き換える。
+
+### リクエストフィールド
+
+| フィールド | 型 | 必須 | 説明 |
+| --- | --- | --- | --- |
+| `field_kind` | string | 必須 | 対象欄の種類（`"material"` または `"global"`。ネガティブプロンプト欄は対象外） |
+| `current_text` | string | 任意 | 現在の入力本文（既定 `""`） |
+| `material_name` | string | 任意 | 素材欄のオブジェクト名（既定 `""`） |
+| `global_style` | string | 任意 | 素材欄で参照する全体の画風文（既定 `""`） |
+| `previous_suggestions` | array | 任意 | 直前までに提示した候補の配列。重複や言い換えの抑制に使う（最大 64 件） |
+| `user_language` | string | 任意 | 利用者の言語タグ（例: `"ja"`・`"en"`。既定 `"ja"`） |
+| `request_id` | string | 任意 | リクエスト識別子。指定時は応答へそのまま返す |
+| `detected_language` | string | 任意 | クライアント側で推定した言語ヒント（最終判定はサーバーが行う） |
+| `max_phrase_length` | integer | 任意 | 1 候補あたりの最大文字数（`8..120`、既定 `36`） |
+
+### 応答例（`200 OK`）
+
+```json
+{
+  "api_version": "0.1.0",
+  "request_id": "suggest-jp-mat-1",
+  "suggestions": ["厚手のガラス", "コルクの栓", "手書きのラベル"],
+  "language": "ja",
+  "backend": "heuristic",
+  "model_id": "heuristic-local-v1",
+  "model_revision": null,
+  "latency_ms": 0.42,
+  "queue_wait_ms": 0.08,
+  "total_ms": 0.55,
+  "vram_mb": null,
+  "fallback_used": false,
+  "fallback_reason": null
+}
+```
+
 ## `POST /jobs/{request_id}/cancel`
 
 指定した `request_id` のジョブが待機中（`queued`）または実行中（`running`）であれば直ちに停止し、元の `POST /generate` 呼び出し側へ HTTP `409`（`error_code: "JOB_CANCELLED"`）を返す。停止後もサーバーは正常な状態を維持し、後続の生成を受け付ける。
@@ -330,7 +378,7 @@ AssetInk のブラウザ描画画面（`web/`）と画像生成サーバー（�
 
 ## `POST /stream/reset`
 
-GPU サーバー上の StreamDiffusion 連続プレビュー（Issue `#108`）の内部状態（潜在キュー・フレーム履歴）を初期化する。プロジェクト切替・レイヤー切替・停止・切断時に呼び出し、直前のストローク状態が次の生成へ混入するのを防ぐ。本文は空、`{}`、または任意の `{ "reason": "project_switch", "clear_prompt_cache": false }` を受け付ける。なお、モード切替・ジョブキャンセル・CUDA OOM 発生時にもサーバー側で自動的に初期化される。
+GPU サーバー上の StreamDiffusion 連続プレビュー（Issue `#108`）の内部状態（潜在キュー・フレーム履歴）を初期化する。プロジェクト切替・レイヤー切替・停止・切断時に呼び出し、直前のストローク状態が次の生成へ混入するのを防ぐ。本文は空、`{}`、または任意の `{ "reason": "project_switch", "clear_prompt_cache": false, "clear_reference_cache": true }` を受け付ける。`--dual-gpu` 構成では 2 基すべてのエンジンを初期化して `per_gpu_resets` を返し、任意の `project_id`（および `session_id`）を指定するとスケジューラのプロジェクト世代も切り替えて旧プロジェクトのジョブを遮断する。なお、モード切替・ジョブキャンセル・CUDA OOM 発生時にもサーバー側で自動的に初期化される。
 
 ### 応答例（`200 OK`）
 
@@ -371,10 +419,12 @@ GPU サーバー上の StreamDiffusion 連続プレビュー（Issue `#108`）�
 | `403` | `ORIGIN_NOT_ALLOWED` | `false` | 許可外オリジンからの CORS プリフライト |
 | `404` | `NOT_FOUND` / `JOB_NOT_FOUND` | `false` | 未定義パス、または未知の `request_id` へのキャンセル要求 |
 | `409` | `DUPLICATE_REQUEST_ID` | `false` | 待機中または実行中のジョブと同じ `request_id` を再送した |
-| `409` | `JOB_CANCELLED` | `false` | キャンセルにより中断された `POST /generate` の応答 |
+| `409` | `JOB_CANCELLED` | `false` | キャンセルまたは新しい版への置き換えにより中断された `POST /generate` の応答 |
 | `409` | `JOB_ALREADY_FINISHED` | `false` | 完了・失敗済みジョブへのキャンセル要求 |
+| `409` | `REQUEST_SUPERSEDED` | `false` | 待機中に新しい提案要求へ置き換わった `POST /suggest-prompts` の応答 |
 | `413` | `PAYLOAD_TOO_LARGE` | `false` | リクエスト本体が `max_request_bytes` を超えた |
 | `422` | `UNSUPPORTED_MODE` | `false` | 未対応の `mode` |
+| `422` | `UNSUPPORTED_FEATURE` | `false` | 無効化されている任意機能（例: `--enable-prompt-suggestions` 未指定時の `POST /suggest-prompts`） |
 | `422` | `UNSUPPORTED_SETTING` | `false` | 未定義の設定キー、範囲外の `steps`/`strength`/`guidance_scale`/`seed`、不正な色や不透明度 |
 | `422` | `UNSUPPORTED_RESOLUTION` | `false` | 画像寸法が `/capabilities` の `min`/`max` の範囲外 |
 | `422` | `MASK_DIMENSION_MISMATCH` | `false` | 素材マスクまたは範囲マスクの寸法が入力画像と一致しない |
