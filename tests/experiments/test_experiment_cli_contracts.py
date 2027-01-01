@@ -1,7 +1,7 @@
 """CPU `--dry-run` contract & schema regression tests for ALL tracked AssetInk experiment CLIs.
 
-Covers all 13 Issue #73–#159 benchmark/compare CLIs individually plus all 5 Phase-1
-SDXL baseline/comparison CLIs (18/18 tracked benchmark/compare CLIs under `experiments/`):
+Covers all 14 Issue #73–#199 benchmark/compare CLIs individually plus all 5 Phase-1
+SDXL baseline/comparison CLIs (19/19 tracked benchmark/compare CLIs under `experiments/`):
   - Issue #73:  `experiments/verify_jp_materials.py`
   - Issue #74:  `experiments/compare_material_fidelity.py`
   - Issue #75:  `experiments/compare_preview_detail.py`
@@ -15,6 +15,7 @@ SDXL baseline/comparison CLIs (18/18 tracked benchmark/compare CLIs under `exper
   - Issue #156: `experiments/compare_scene_lighting_cohesion.py`
   - Issue #158: `experiments/benchmark_prompt_suggestions.py`
   - Issue #159: `experiments/compare_flux3_dual_gpu.py`
+  - Issue #199: `experiments/compare_liquify_regeneration.py`
   - Phase-1 baselines: `sdxl_baseline.py` (#2), `compare_preview_finish.py` (#8),
     `compare_reference_style.py` (#7/#22), `benchmark_preview_speedup.py` (#47),
     `benchmark_quality_multidiffusion.py` (#48/#49)
@@ -95,6 +96,9 @@ EXPERIMENT_CLIS: dict[str, Path] = {
     ),
     "issue158_benchmark_prompt_suggestions": EXPERIMENTS_DIR / "benchmark_prompt_suggestions.py",
     "issue159_compare_flux3_dual_gpu": EXPERIMENTS_DIR / "compare_flux3_dual_gpu.py",
+    "issue199_compare_liquify_regeneration": (
+        EXPERIMENTS_DIR / "compare_liquify_regeneration.py"
+    ),
 }
 
 PHASE1_EXPERIMENT_CLIS: dict[str, Path] = {
@@ -432,8 +436,8 @@ class TestAllExperimentClisHelpContract(unittest.TestCase):
             registered,
             "Every benchmark/compare CLI under experiments/*.py must be covered by contract tests",
         )
-        self.assertEqual(len(EXPERIMENT_CLIS), 13)
-        self.assertEqual(len(ALL_TRACKED_EXPERIMENT_CLIS), 18)
+        self.assertEqual(len(EXPERIMENT_CLIS), 14)
+        self.assertEqual(len(ALL_TRACKED_EXPERIMENT_CLIS), 19)
 
     def test_all_tracked_clis_help_exit_zero_with_clean_usage(self) -> None:
         items = list(ALL_TRACKED_EXPERIMENT_CLIS.items())
@@ -1960,6 +1964,119 @@ class TestIssue159CompareFlux3DualGpuContract(_CliContractAssertionsMixin, unitt
         self.assertNoSecretsOrCredentialsLeaked(self.out_dir, self.proc)
 
 
+class TestIssue199CompareLiquifyRegenerationContract(_CliContractAssertionsMixin, unittest.TestCase):
+    """Contract suite for `experiments/compare_liquify_regeneration.py` (Issue #199)."""
+
+    _tmp: tempfile.TemporaryDirectory[str]
+    out_dir: Path
+    proc: subprocess.CompletedProcess[str]
+    manifest: dict[str, Any]
+    summary_text: str
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._runs_before = _snapshot_experiments_runs()
+        cls._tmp = tempfile.TemporaryDirectory(prefix="assetink_i199_contract_")
+        cls.addClassCleanup(cls._tmp.cleanup)
+        cls.out_dir = Path(cls._tmp.name) / "run"
+        cls.proc = _run_cli(
+            EXPERIMENT_CLIS["issue199_compare_liquify_regeneration"],
+            [
+                "--dry-run",
+                "--size",
+                "64",
+                "--seed",
+                "42",
+                "--mode",
+                "preview",
+                "--output-dir",
+                str(cls.out_dir),
+            ],
+        )
+        if cls.proc.returncode != 0:
+            raise AssertionError(
+                f"compare_liquify_regeneration.py --dry-run failed (rc={cls.proc.returncode})\n"
+                f"STDOUT:\n{cls.proc.stdout}\nSTDERR:\n{cls.proc.stderr}"
+            )
+        cls.manifest = json.loads((cls.out_dir / "manifest.json").read_text(encoding="utf-8"))
+        cls.summary_text = (cls.out_dir / "summary.md").read_text(encoding="utf-8")
+
+    def test_exit_code_and_required_files(self) -> None:
+        self.assertEqual(self.proc.returncode, 0, self.proc.stderr)
+        self.assertEqual(_snapshot_experiments_runs(), self._runs_before)
+        cli_json = json.loads(self.proc.stdout)
+        self.assertEqual(cli_json["issue"], "#199")
+        self.assertEqual(cli_json["execution_mode"], "dry_run")
+        self.assertIs(cli_json["real_gpu_verified"], False)
+        for rel in (
+            "manifest.json",
+            "summary.md",
+            "initial_sketch.png",
+            "before_mask_overlay.png",
+            "reference_style.png",
+            "before_warp_gen.png",
+            "after_warp_input.png",
+            "after_warp_mask_overlay.png",
+            "after_warp_regen.png",
+            "contact_sheet_liquify_regen.png",
+        ):
+            self.assertTrue((self.out_dir / rel).is_file(), f"Missing expected artifact: {rel}")
+
+    def test_honesty_and_non_gpu_markers(self) -> None:
+        m = self.manifest
+        self.assertEqual(m["issue"], "#199")
+        self.assertEqual(m["execution_mode"], "dry_run")
+        self.assertIs(m["real_gpu_verified"], False)
+        self.assertEqual(m["backend"], "stub")
+        self.assertEqual(m["device"], "cpu")
+        self.assertIsNone(m["model_revision"])
+        self.assertAuxiliaryRevisionsUnloadedOrNone(
+            m.get("auxiliary_model_revisions"), "issue199.auxiliary_model_revisions"
+        )
+        self.assertNonGpuDeviceDescriptor(m["gpu_device_name"], "issue199.gpu_device_name")
+        self.assertIsNone(m["gpu_policy_matched"])
+        self.assertValidGitSha(m["git_sha"], "issue199.git_sha")
+        self.assertIn("real_gpu_verified=False", self.summary_text)
+        self.assertIn("Execution Mode**: `dry_run`", self.summary_text)
+
+    def test_reproducibility_and_metrics_schema(self) -> None:
+        m = self.manifest
+        self.assertEqual(m["schema_version"], "1.0")
+        self.assertTrue(m["timestamp_utc"])
+        self.assertIn("compare_liquify_regeneration.py", m["command_line"])
+        self.assertIn("--dry-run", m["command_line"])
+        self.assertEqual(m["canvas_size"], {"width": 64, "height": 64})
+
+        gen_params = m["generation_params"]
+        self.assertEqual(gen_params["seed"], 42)
+        self.assertEqual(gen_params["mode"], "preview")
+        self.assertTrue(gen_params["identical_params_before_and_after"])
+        self.assertTrue(gen_params["with_reference"])
+
+        metrics = m["metrics"]
+        self.assertGreater(metrics["neck_elongation_input_px"], 0)
+        self.assertGreater(metrics["neck_elongation_regen_px"], 0)
+        self.assertGreater(metrics["waist_narrowing_input_px"], 0)
+        self.assertGreater(metrics["waist_narrowing_regen_px"], 0)
+        self.assertGreater(metrics["mask_neck_elongation_px"], 0)
+        self.assertGreater(metrics["mask_waist_narrowing_px"], 0)
+        self.assertTrue(metrics["semantic_mask_valid_ids_only"])
+        self.assertTrue(set(metrics["warped_mask_unique_ids"]) <= {0, 1, 2, 3})
+        self.assertEqual(metrics["warped_alpha_zero_mask_nonzero"], 0)
+        self.assertEqual(metrics["non_canonical_transparent_pixels"], 0)
+
+    def test_png_crc_and_sha256(self) -> None:
+        by_path = self.manifest["artifacts"]["by_path"]
+        expected_sha = {rel: entry["sha256"] for rel, entry in by_path.items()}
+        expected_dims = {rel: (entry["width"], entry["height"]) for rel, entry in by_path.items()}
+        self.assertAllDiskPngsValidAndShaMatched(
+            self.out_dir, expected_sha, expected_dims_by_rel_path=expected_dims
+        )
+
+    def test_zero_leaked_secrets(self) -> None:
+        self.assertNoSecretsOrCredentialsLeaked(self.out_dir, self.proc)
+
+
 class TestPhase1BaselineExperimentClisContract(_CliContractAssertionsMixin, unittest.TestCase):
     """Contract suite for the 5 Phase-1 baseline/comparison CLIs (#2, #8, #7/#22, #47, #48/#49)."""
 
@@ -2533,6 +2650,18 @@ class TestCrossCliDeterminismAndNonGpuSafety(unittest.TestCase):
                         "no_ref",
                         "--tracks",
                         "sdxl_1gpu_baseline",
+                    ],
+                ),
+                (
+                    "issue199_compare_liquify_regeneration",
+                    EXPERIMENT_CLIS["issue199_compare_liquify_regeneration"],
+                    [
+                        "--backend",
+                        "diffusers",
+                        "--device",
+                        "cuda",
+                        "--size",
+                        "64",
                     ],
                 ),
             )
