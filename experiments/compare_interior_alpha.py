@@ -63,6 +63,7 @@ from server.inference.base import (
     EngineLoadError,
     GpuPolicyError,
     InferenceEngineConfig,
+    VALID_CROP_DETAIL_MODES,
     VALID_DTYPES,
     VALID_INTERIOR_ALPHA_MODES,
     VALID_SILHOUETTE_MODES,
@@ -160,9 +161,15 @@ def _parse_interior_alpha_modes(values: Sequence[str] | str) -> tuple[str, ...]:
     return tuple(deduped)
 
 
-def _mask_stats_rgba(img: RgbaImage, mask: bytes) -> dict[str, Any]:
+def _mask_stats_rgba(
+    img: RgbaImage,
+    mask: bytes,
+    *,
+    backdrop_rgb: tuple[int, int, int] = BG_WHITE,
+) -> dict[str, Any]:
     src = img.pixels
     n = img.width * img.height
+    br, bg, bb = backdrop_rgb
     total = 0
     trans = 0
     semi = 0
@@ -172,11 +179,18 @@ def _mask_stats_rgba(img: RgbaImage, mask: bytes) -> dict[str, Any]:
     g_sum = 0
     b_sum = 0
     vis_count = 0
+    vis_luma_sum = 0.0
+    vis_luma_sq_sum = 0.0
+    comp_luma_sum = 0.0
+    comp_luma_sq_sum = 0.0
     for idx in range(n):
         if mask[idx] == 0:
             continue
         total += 1
         p4 = idx * 4
+        r = src[p4]
+        g = src[p4 + 1]
+        b = src[p4 + 2]
         a = src[p4 + 3]
         a_sum += a
         if a == 0:
@@ -186,10 +200,36 @@ def _mask_stats_rgba(img: RgbaImage, mask: bytes) -> dict[str, Any]:
         else:
             semi += 1
         if a > 0:
-            r_sum += src[p4]
-            g_sum += src[p4 + 1]
-            b_sum += src[p4 + 2]
+            r_sum += r
+            g_sum += g
+            b_sum += b
             vis_count += 1
+            vl = 0.299 * r + 0.587 * g + 0.114 * b
+            vis_luma_sum += vl
+            vis_luma_sq_sum += vl * vl
+        inv = 255 - a
+        cr = (r * a + br * inv + 127) // 255
+        cg = (g * a + bg * inv + 127) // 255
+        cb = (b * a + bb * inv + 127) // 255
+        cl = 0.299 * cr + 0.587 * cg + 0.114 * cb
+        comp_luma_sum += cl
+        comp_luma_sq_sum += cl * cl
+
+    if vis_count > 0:
+        vis_luma_mean = vis_luma_sum / vis_count
+        vis_luma_var = max(0.0, (vis_luma_sq_sum / vis_count) - (vis_luma_mean * vis_luma_mean))
+        vis_luma_std = math.sqrt(vis_luma_var)
+    else:
+        vis_luma_mean = 0.0
+        vis_luma_std = 0.0
+
+    if total > 0:
+        comp_luma_mean = comp_luma_sum / total
+        comp_luma_var = max(0.0, (comp_luma_sq_sum / total) - (comp_luma_mean * comp_luma_mean))
+        comp_luma_std = math.sqrt(comp_luma_var)
+    else:
+        comp_luma_std = 0.0
+
     return {
         "mask_pixels": total,
         "transparent_pixels": trans,
@@ -203,6 +243,9 @@ def _mask_stats_rgba(img: RgbaImage, mask: bytes) -> dict[str, Any]:
             round(g_sum / max(1, vis_count), 2),
             round(b_sum / max(1, vis_count), 2),
         ],
+        "visible_luma_mean": round(vis_luma_mean, 3),
+        "visible_luma_std": round(vis_luma_std, 3),
+        "luma_std": round(comp_luma_std, 3),
     }
 
 
@@ -483,6 +526,8 @@ def run_interior_alpha_comparison(
     model_revision: str | None = None,
     local_files_only: bool = False,
     silhouette_mode: str = "preserve",
+    crop_detail_mode: str = "off",
+    include_crop_detail_comparison: bool = False,
     size: int = 512,
     seed: int = 42,
     strength: float = 0.65,
@@ -506,6 +551,10 @@ def run_interior_alpha_comparison(
         raise ValueError(
             f"Unsupported silhouette_mode {silhouette_mode!r}; expected one of {VALID_SILHOUETTE_MODES}."
         )
+    if crop_detail_mode not in VALID_CROP_DETAIL_MODES:
+        raise ValueError(
+            f"Unsupported crop_detail_mode {crop_detail_mode!r}; expected one of {VALID_CROP_DETAIL_MODES}."
+        )
     if size < 48 or size > 4096 or (size % 8 != 0):
         raise ValueError(f"size must be a multiple of 8 in [48, 4096], got {size}.")
     if not math.isfinite(strength) or strength <= 0.0 or strength > 1.0:
@@ -516,6 +565,18 @@ def run_interior_alpha_comparison(
     resolved_modes = _parse_modes(modes)
     resolved_ia_modes = _parse_interior_alpha_modes(interior_alpha_modes)
     effective_device = "cpu" if backend == "stub" else (device or "cuda")
+
+    conditions: list[tuple[str, str, str, str]] = [
+        (
+            ia_mode,
+            ia_mode,
+            crop_detail_mode,
+            ia_mode.upper() if crop_detail_mode == "off" else f"{ia_mode.upper()} CROP={crop_detail_mode.upper()}",
+        )
+        for ia_mode in resolved_ia_modes
+    ]
+    if include_crop_detail_comparison:
+        conditions.append(("auto_crop_force", "auto", "force", "AUTO_CROP_FORCE"))
 
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_dir = Path(output_dir) if output_dir else Path("experiments/runs") / f"issue77-interior-alpha-{ts}"
@@ -532,6 +593,7 @@ def run_interior_alpha_comparison(
         local_files_only=local_files_only,
         silhouette_mode=silhouette_mode,
         interior_alpha_mode="preserve",
+        crop_detail_mode=crop_detail_mode,
         use_preview_tiny_vae=True,
         use_prompt_cache=True,
         regional_strategy="latent_multidiffusion",
@@ -543,12 +605,18 @@ def run_interior_alpha_comparison(
     alpha_img, alpha_mats, alpha_masks = build_four_material_alpha_fixture(size=size)
     input_artifact = recorder.save_rgba("input_4mat", out_dir / "input_4mat.png", alpha_img)
 
-    def _run_case(req: GenerateRequest, *, ia_mode: str) -> tuple[Any, float]:
+    def _run_case(
+        req: GenerateRequest,
+        *,
+        ia_mode: str,
+        cond_crop_mode: str,
+    ) -> tuple[Any, float]:
         if hasattr(engine, "_config"):
             engine._config = replace(
                 engine._config,
                 silhouette_mode=silhouette_mode,
                 interior_alpha_mode=ia_mode,
+                crop_detail_mode=cond_crop_mode,
             )
         t0 = time.perf_counter()
         res = engine.generate(req, cancel_event=cancel_ev)
@@ -579,9 +647,10 @@ def run_interior_alpha_comparison(
                     guidance_scale=w_cfg,
                     seed=seed,
                     interior_alpha_mode="preserve",
+                    crop_detail_mode="off",
                 ),
             )
-            w_res, w_wall = _run_case(w_req, ia_mode="preserve")
+            w_res, w_wall = _run_case(w_req, ia_mode="preserve", cond_crop_mode="off")
             warmup_info["modes"][mode] = {
                 "gpu_ms": round(float(w_res.gpu_ms), 2),
                 "wall_ms": w_wall,
@@ -600,9 +669,9 @@ def run_interior_alpha_comparison(
     for mode in resolved_modes:
         steps = preview_steps if mode == "preview" else finish_steps
         cfg = preview_cfg if mode == "preview" else finish_cfg
-        for ia_mode in resolved_ia_modes:
+        for cond_id, ia_mode, cond_crop_mode, panel_prefix in conditions:
             req = GenerateRequest(
-                request_id=f"i77-{mode}-{ia_mode}",
+                request_id=f"i77-{mode}-{cond_id}",
                 layer_id="layer_bench",
                 edit_revision=1,
                 mode=mode,
@@ -619,15 +688,19 @@ def run_interior_alpha_comparison(
                     guidance_scale=cfg,
                     seed=seed,
                     interior_alpha_mode=ia_mode,
+                    crop_detail_mode=cond_crop_mode,
                 ),
             )
-            res, wall_ms = _run_case(req, ia_mode=ia_mode)
-            fname = f"alpha_{mode}_{ia_mode}.png"
-            out_art = recorder.save_rgba(f"output_{mode}_{ia_mode}", out_dir / fname, res.image)
+            res, wall_ms = _run_case(req, ia_mode=ia_mode, cond_crop_mode=cond_crop_mode)
+            fname = f"alpha_{mode}_{cond_id}.png"
+            out_art = recorder.save_rgba(f"output_{mode}_{cond_id}", out_dir / fname, res.image)
 
             raw_backdrop = res.applied_settings.get("studio_backdrop_rgb", [255, 255, 255])
             backdrop = (int(raw_backdrop[0]), int(raw_backdrop[1]), int(raw_backdrop[2]))
-            per_mat_stats = {mid: _mask_stats_rgba(res.image, mb) for mid, mb in alpha_masks.items()}
+            per_mat_stats = {
+                mid: _mask_stats_rgba(res.image, mb, backdrop_rgb=backdrop)
+                for mid, mb in alpha_masks.items()
+            }
             per_mat_fringe = {
                 mid: check_multi_background_fringe(
                     res.image,
@@ -661,16 +734,16 @@ def run_interior_alpha_comparison(
                 bg_row: list[tuple[str, bytes | None, int, int]] = []
                 for bg_name, bg_rgb in (("white", BG_WHITE), ("black", BG_BLACK), ("green", BG_GREEN)):
                     comp = composite_rgba_over_rgb(res.image, bg_rgb)
-                    bfname = f"alpha_{mode}_{ia_mode}_on_{bg_name}.png"
+                    bfname = f"alpha_{mode}_{cond_id}_on_{bg_name}.png"
                     bg_art = recorder.save_rgb(
-                        f"bg_{mode}_{ia_mode}_{bg_name}",
+                        f"bg_{mode}_{cond_id}_{bg_name}",
                         out_dir / bfname,
                         size,
                         size,
                         comp,
                     )
                     bg_previews[bg_name] = {"path": bg_art["path"], "sha256": bg_art["sha256"]}
-                    bg_row.append((f"{ia_mode.upper()} {bg_name.upper()}", comp, size, size))
+                    bg_row.append((f"{panel_prefix} {bg_name.upper()}", comp, size, size))
                 sheet_rows.append(bg_row)
 
             opaque_zero_holes = (
@@ -679,8 +752,14 @@ def run_interior_alpha_comparison(
             )
             records.append(
                 {
+                    "condition": cond_id,
                     "mode": mode,
                     "interior_alpha_mode": ia_mode,
+                    "crop_detail_mode": cond_crop_mode,
+                    "crop_detail_applied": bool(res.applied_settings.get("crop_detail_applied", False)),
+                    "crop_detail_rois_processed": int(
+                        res.applied_settings.get("crop_detail_rois_processed", 0)
+                    ),
                     "gpu_ms": round(float(res.gpu_ms), 2),
                     "wall_ms": wall_ms,
                     "timing_method": res.timing_method,
@@ -690,6 +769,9 @@ def run_interior_alpha_comparison(
                         "material_interior_alpha_modes"
                     ),
                     "interior_alpha_applied": res.applied_settings.get("interior_alpha_applied"),
+                    "lace_transparent_ratio": per_mat_stats["mat_lace"]["transparent_ratio"],
+                    "lace_luma_std": per_mat_stats["mat_lace"]["luma_std"],
+                    "lace_visible_luma_std": per_mat_stats["mat_lace"]["visible_luma_std"],
                     "per_material_alpha_stats": per_mat_stats,
                     "opaque_materials_zero_holes": opaque_zero_holes,
                     "transparent_bg_changed_pixels": trans_inv["transparent_bg_changed_pixels"],
@@ -730,7 +812,7 @@ def run_interior_alpha_comparison(
     )
 
     preserve_records = [r for r in records if r["interior_alpha_mode"] == "preserve"]
-    invariants = {
+    invariants: dict[str, Any] = {
         "all_opaque_materials_zero_holes": all(r["opaque_materials_zero_holes"] for r in records),
         "all_preserve_mode_zero_alpha_drift": all(
             r["preserve_alpha_mismatched_pixels"] == 0 for r in preserve_records
@@ -744,6 +826,64 @@ def run_interior_alpha_comparison(
         ),
     }
 
+    crop_detail_comparison: dict[str, Any] | None = None
+    if include_crop_detail_comparison:
+        crop_force_recs = [r for r in records if r["condition"] == "auto_crop_force"]
+        invariants["auto_crop_force_applied"] = bool(crop_force_recs) and all(
+            r["crop_detail_applied"] for r in crop_force_recs
+        )
+        crop_detail_comparison = {}
+        for mode in resolved_modes:
+            mode_by_cond = {
+                r["condition"]: r for r in records if r["mode"] == mode
+            }
+            per_cond: dict[str, Any] = {}
+            for cid, _, _, _ in conditions:
+                rec = mode_by_cond.get(cid)
+                if rec is None:
+                    continue
+                lace_st = rec["per_material_alpha_stats"]["mat_lace"]
+                glass_st = rec["per_material_alpha_stats"]["mat_glass"]
+                per_cond[cid] = {
+                    "interior_alpha_mode": rec["interior_alpha_mode"],
+                    "crop_detail_mode": rec["crop_detail_mode"],
+                    "crop_detail_applied": rec["crop_detail_applied"],
+                    "crop_detail_rois_processed": rec["crop_detail_rois_processed"],
+                    "lace_transparent_ratio": lace_st["transparent_ratio"],
+                    "lace_transparent_pixels": lace_st["transparent_pixels"],
+                    "lace_luma_std": lace_st["luma_std"],
+                    "lace_visible_luma_std": lace_st["visible_luma_std"],
+                    "glass_semi_ratio": glass_st["semi_ratio"],
+                    "opaque_materials_zero_holes": rec["opaque_materials_zero_holes"],
+                    "overall_fringe_passed": bool(rec["overall_fringe"]["passed"]),
+                    "lace_fringe_passed": bool(rec["per_material_fringe"]["mat_lace"]["passed"]),
+                    "gpu_ms": rec["gpu_ms"],
+                    "wall_ms": rec["wall_ms"],
+                    "output_png": rec["output_png"],
+                    "output_sha256": rec["output_sha256"],
+                }
+            deltas: dict[str, Any] | None = None
+            if "auto" in per_cond and "auto_crop_force" in per_cond:
+                a_rec = per_cond["auto"]
+                c_rec = per_cond["auto_crop_force"]
+                deltas = {
+                    "lace_transparent_ratio_delta": round(
+                        c_rec["lace_transparent_ratio"] - a_rec["lace_transparent_ratio"], 5
+                    ),
+                    "lace_luma_std_delta": round(
+                        c_rec["lace_luma_std"] - a_rec["lace_luma_std"], 3
+                    ),
+                    "lace_visible_luma_std_delta": round(
+                        c_rec["lace_visible_luma_std"] - a_rec["lace_visible_luma_std"], 3
+                    ),
+                    "gpu_ms_delta": round(c_rec["gpu_ms"] - a_rec["gpu_ms"], 2),
+                    "wall_ms_delta": round(c_rec["wall_ms"] - a_rec["wall_ms"], 2),
+                }
+            crop_detail_comparison[mode] = {
+                "conditions": per_cond,
+                "delta_auto_crop_force_vs_auto": deltas,
+            }
+
     manifest: dict[str, Any] = {
         "schema_version": "1.0",
         "issue": "#77 (parent #72)",
@@ -755,6 +895,8 @@ def run_interior_alpha_comparison(
         "device": effective_device,
         "dtype": dtype,
         "silhouette_mode": silhouette_mode,
+        "crop_detail_mode": crop_detail_mode,
+        "include_crop_detail_comparison": bool(include_crop_detail_comparison),
         "model_id": meta.model_id,
         "model_revision": resolved_model_rev,
         "auxiliary_model_revisions": aux_revs,
@@ -768,9 +910,11 @@ def run_interior_alpha_comparison(
         "strength": strength,
         "modes": list(resolved_modes),
         "interior_alpha_modes": list(resolved_ia_modes),
+        "conditions": [cond_id for cond_id, _, _, _ in conditions],
         "composite_preview_mode": composite_mode,
         "warmup": warmup_info,
         "invariants": invariants,
+        "crop_detail_comparison": crop_detail_comparison,
         "input_png": input_artifact["path"],
         "contact_sheet": sheet_art["path"],
         "records": records,
@@ -788,7 +932,7 @@ def run_interior_alpha_comparison(
         f"- **Execution Mode**: `{manifest['execution_mode']}` (`real_gpu_verified={manifest['real_gpu_verified']}`)",
         f"- **Backend / Device**: `{backend}` on `{manifest['gpu_device_name']}` (`device={effective_device}`, `dtype={dtype}`)",
         f"- **Model**: `{manifest['model_id']}` (`revision={manifest['model_revision']}`)",
-        f"- **Silhouette Mode**: `{silhouette_mode}` | **Canvas**: `{size}x{size}` | **Seed**: `{seed}` | **Strength**: `{strength}`",
+        f"- **Silhouette Mode**: `{silhouette_mode}` | **Crop Detail Mode**: `{crop_detail_mode}` (`include_comparison={bool(include_crop_detail_comparison)}`) | **Canvas**: `{size}x{size}` | **Seed**: `{seed}` | **Strength**: `{strength}`",
         f"- **Peak VRAM (MiB)**: allocated `{manifest['peak_vram_allocated_mb']}`, reserved `{manifest['peak_vram_reserved_mb']}`",
         f"- **Git SHA**: `{manifest['git_sha']}` (`dirty={manifest['git_dirty']}`)",
         "",
@@ -803,18 +947,46 @@ def run_interior_alpha_comparison(
     summary_lines += [
         "## Interior Alpha Results (White / Black / Green Backgrounds)",
         "",
-        "| Mode | IA Mode | GPU ms | Wall ms | Peak VRAM (MiB) | Opaque 0-Holes | Lace Trans % | Glass Semi % | Overall Fringe Pass |",
-        "| --- | --- | ---: | ---: | ---: | --- | ---: | ---: | --- |",
+        "| Mode | Condition | IA Mode | Crop Detail | ROIs | GPU ms | Wall ms | Peak VRAM (MiB) | Opaque 0-Holes | Lace Trans % | Lace Luma Std | Glass Semi % | Overall Fringe Pass |",
+        "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | --- |",
     ]
     for r in records:
         vram_str = f"{r['peak_vram_allocated_mb']:.1f}" if r["peak_vram_allocated_mb"] is not None else "-"
         lace_t = r["per_material_alpha_stats"]["mat_lace"]["transparent_ratio"] * 100.0
+        lace_lstd = r["per_material_alpha_stats"]["mat_lace"]["luma_std"]
         glass_s = r["per_material_alpha_stats"]["mat_glass"]["semi_ratio"] * 100.0
         summary_lines.append(
-            f"| `{r['mode']}` | `{r['interior_alpha_mode']}` | {r['gpu_ms']:.2f} | {r['wall_ms']:.2f} | "
-            f"{vram_str} | `{r['opaque_materials_zero_holes']}` | {lace_t:.2f}% | {glass_s:.2f}% | "
-            f"`{r['overall_fringe']['passed']}` |"
+            f"| `{r['mode']}` | `{r['condition']}` | `{r['interior_alpha_mode']}` | `{r['crop_detail_mode']}` | "
+            f"{r['crop_detail_rois_processed']} | {r['gpu_ms']:.2f} | {r['wall_ms']:.2f} | "
+            f"{vram_str} | `{r['opaque_materials_zero_holes']}` | {lace_t:.2f}% | {lace_lstd:.2f} | "
+            f"{glass_s:.2f}% | `{r['overall_fringe']['passed']}` |"
         )
+
+    if crop_detail_comparison:
+        summary_lines += [
+            "",
+            "## Side-by-Side Crop-Detail Comparison (`preserve` vs `auto` vs `auto_crop_force`)",
+            "",
+            "| Mode | Condition | Lace Trans % | Lace Luma Std | Visible Luma Std | Lace Fringe Pass | Opaque 0-Holes | GPU ms | Wall ms |",
+            "| --- | --- | ---: | ---: | ---: | --- | --- | ---: | ---: |",
+        ]
+        for mode, mcomp in crop_detail_comparison.items():
+            for cid, cinfo in mcomp["conditions"].items():
+                summary_lines.append(
+                    f"| `{mode}` | `{cid}` | {cinfo['lace_transparent_ratio'] * 100.0:.2f}% | "
+                    f"{cinfo['lace_luma_std']:.2f} | {cinfo['lace_visible_luma_std']:.2f} | "
+                    f"`{cinfo['lace_fringe_passed']}` | `{cinfo['opaque_materials_zero_holes']}` | "
+                    f"{cinfo['gpu_ms']:.2f} | {cinfo['wall_ms']:.2f} |"
+                )
+            delta = mcomp.get("delta_auto_crop_force_vs_auto")
+            if delta is not None:
+                summary_lines.append(
+                    f"- **`{mode}` delta (`auto_crop_force` - `auto`)**: "
+                    f"lace_transparent_ratio `{delta['lace_transparent_ratio_delta'] * 100.0:+.2f}%`, "
+                    f"lace_luma_std `{delta['lace_luma_std_delta']:+.2f}`, "
+                    f"gpu_ms `{delta['gpu_ms_delta']:+.2f} ms`, "
+                    f"wall_ms `{delta['wall_ms_delta']:+.2f} ms`"
+                )
 
     summary_lines += [
         "",
@@ -882,6 +1054,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="preserve",
         help="Silhouette alpha policy (default: preserve).",
     )
+    parser.add_argument(
+        "--crop-detail-mode",
+        choices=VALID_CROP_DETAIL_MODES,
+        default="off",
+        help="Issue #76 crop-detail refinement mode for standard conditions (default: off).",
+    )
+    parser.add_argument(
+        "--include-crop-detail-comparison",
+        action="store_true",
+        help="Append an `auto_crop_force` condition (interior_alpha_mode=auto + crop_detail_mode=force) for side-by-side lace openwork comparison.",
+    )
     parser.add_argument("--size", type=int, default=512, help="Square canvas size in px (multiple of 8, default: 512).")
     parser.add_argument("--seed", type=int, default=42, help="Fixed RNG seed (default: 42).")
     parser.add_argument("--strength", type=float, default=0.65, help="Denoising strength (default: 0.65).")
@@ -929,6 +1112,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             model_revision=args.model_revision,
             local_files_only=args.local_files_only,
             silhouette_mode=args.silhouette_mode,
+            crop_detail_mode=args.crop_detail_mode,
+            include_crop_detail_comparison=args.include_crop_detail_comparison,
             size=args.size,
             seed=args.seed,
             strength=args.strength,

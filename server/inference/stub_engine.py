@@ -1454,21 +1454,10 @@ class StubInferenceEngine:
 
             output_image = compose_output_rgba(req.image, cropped_rgb, req.region_mask_weights)
 
-            if effective_interior_alpha_mode != "preserve" and req.materials:
-                output_image = apply_interior_material_translucency(
-                    req.image,
-                    output_image,
-                    req.materials,
-                    backdrop_rgb=self._config.background_rgb,
-                    region_mask_weights=req.region_mask_weights,
-                    mode_overrides=effective_interior_alpha_mode,
-                    exterior_refined=(self.silhouette_mode == "refine"),
-                )
-                interior_alpha_applied = any(
-                    m != "preserve" for m in material_interior_modes.values()
-                )
-
-            # Issue #76: opt-in small-region crop-upscale detail refinement (standard mode only)
+            # Issue #76: opt-in small-region crop-upscale detail refinement (standard mode only).
+            # Runs BEFORE Issue #77 interior material translucency on the opaque/base straight-alpha
+            # output_image so zoomed lace threads & openwork pores are present when interior alpha
+            # is carved.
             if (
                 effective_synthesis_mode == "standard"
                 and effective_crop_detail_mode in ("auto", "force")
@@ -1569,6 +1558,21 @@ class StubInferenceEngine:
                 crop_detail_rois_processed = crop_res.rois_processed
                 crop_detail_applied = crop_res.rois_processed > 0
                 pass_count += crop_res.rois_processed
+
+            # Issue #77: interior material translucency (runs AFTER Issue #76 crop-detail refinement)
+            if effective_interior_alpha_mode != "preserve" and req.materials:
+                output_image = apply_interior_material_translucency(
+                    req.image,
+                    output_image,
+                    req.materials,
+                    backdrop_rgb=self._config.background_rgb,
+                    region_mask_weights=req.region_mask_weights,
+                    mode_overrides=effective_interior_alpha_mode,
+                    exterior_refined=(self.silhouette_mode == "refine"),
+                )
+                interior_alpha_applied = any(
+                    m != "preserve" for m in material_interior_modes.values()
+                )
 
         gpu_ms = (time.perf_counter() - t_gpu_start) * 1000.0
 
