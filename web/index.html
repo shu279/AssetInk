@@ -4,6 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
   <title>AssetInk — Studio Canvas</title>
+  <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-32.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png">
+  <link rel="manifest" href="./manifest.webmanifest">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Google+Sans+Code:wght@400..600&family=Google+Sans+Flex:opsz,wght@6..144,400..700&display=swap" rel="stylesheet">
@@ -16,15 +19,7 @@
     <!-- Photoshop-inspired Top Action & Options Bar -->
     <header class="topbar" aria-label="Toolbar">
       <div class="topbar-group topbar-brand">
-        <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 19l7-7 3 3-7 7-3-3z" />
-            <path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z" />
-            <path d="M2 2l7.586 7.586" />
-            <circle cx="11" cy="11" r="2" />
-          </svg>
-        </span>
-        <span class="brand-name">AssetInk</span>
+        <img class="brand-mark" src="./assets/assetink-gear.svg" width="32" height="32" alt="AssetInk" draggable="false">
         <span id="doc-badge" class="badge badge-interactive" data-tooltip-title="Canvas Size" data-tooltip-desc="Click to create a new transparent canvas with custom dimensions" data-tooltip-placement="bottom">512 × 512 px</span>
         <span id="layer-badge" class="badge badge-muted" data-tooltip-title="Active Layer" data-tooltip-desc="Currently selected layer name, ID, and edit revision" data-tooltip-placement="bottom">layer_01 · rev 0</span>
       </div>
