@@ -158,6 +158,7 @@ class MockElement {
     this.value = this._attrs.get('value') || '';
     this.checked = this._attrs.has('checked');
     this.disabled = this._attrs.has('disabled');
+    this.hidden = this._attrs.has('hidden');
     this.open = this._attrs.has('open');
     this.title = this._attrs.get('title') || '';
     this.isContentEditable = this._attrs.get('contenteditable') === 'true';
@@ -584,7 +585,6 @@ test('Topbar, tool-rail, studio-dock, and extension buttons with hints carry SVG
     const iconButtonIds = [
       'btn-transform-cancel',
       'btn-transform-apply',
-      'btn-zoom-fit',
       'btn-help',
       'tool-brush',
       'tool-eraser',
@@ -631,13 +631,9 @@ test('Topbar, tool-rail, studio-dock, and extension buttons with hints carry SVG
       'Clear Selection button (#btn-lasso-clear) must not be mounted in the tool rail (Issue #71)'
     );
 
-    // Also verify status pill and zoom-reset have rich tooltip metadata
-    for (const id of ['btn-zoom-reset', 'editor-topbar-status']) {
-      const el = doc.getElementById(id);
-      assert.ok(el, `Missing control #${id}`);
-      assert.ok((el.getAttribute('data-tooltip-title') || '').trim().length > 0, `#${id} needs data-tooltip-title`);
-      assert.ok((el.getAttribute('data-tooltip-desc') || '').trim().length > 0, `#${id} needs data-tooltip-desc`);
-    }
+    const status = doc.getElementById('editor-topbar-status');
+    assert.ok(status.getAttribute('data-tooltip-title')?.trim());
+    assert.ok(status.getAttribute('data-tooltip-desc')?.trim());
   });
 });
 
@@ -660,25 +656,45 @@ test('Palette ends with a text-only Diagnostics button that toggles the pen pane
   });
 });
 
-test('The toolbar keeps the zoom percentage and Fit to Screen without magnifier buttons', async () => {
-  await withMockStudioApp({ width: 1069, height: 744 }, async ({ doc, win }) => {
-    assert.ok(!doc.getElementById('btn-zoom-out'));
-    assert.ok(!doc.getElementById('btn-zoom-in'));
-
-    const zoom = doc.getElementById('btn-zoom-reset');
-    zoom.click();
+test('Zoom feedback appears over the canvas only while zooming, never for a pan', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await withMockStudioApp({ width: 1069, height: 744 }, async ({ app, doc, win }) => {
+    for (const id of ['btn-zoom-out', 'btn-zoom-in', 'btn-zoom-reset', 'btn-zoom-fit']) {
+      assert.equal(doc.getElementById(id), null);
+    }
+    const zoom = doc.getElementById('zoom-indicator');
+    assert.equal(zoom.parentNode, doc.getElementById('canvas-viewport'));
+    assert.equal(zoom.hidden, true);
+    const fitted = `${Math.round(app.engine.viewport.zoom * 100)}%`;
+    win.dispatchKeyDown({ key: '1' });
+    assert.equal(zoom.hidden, false);
     assert.equal(zoom.textContent, '100%');
     win.dispatchKeyDown({ key: '+' });
     assert.equal(zoom.textContent, '125%');
     win.dispatchKeyDown({ key: '-' });
     assert.equal(zoom.textContent, '100%');
-
-    doc.getElementById('btn-zoom-fit').click();
-    const fitted = zoom.textContent;
-    win.dispatchKeyDown({ key: '1' });
-    assert.equal(zoom.textContent, '100%');
     win.dispatchKeyDown({ key: '0' });
     assert.equal(zoom.textContent, fitted);
+
+    t.mock.timers.tick(600);
+    assert.equal(zoom.hidden, true);
+    app.engine.panBy(10, 20);
+    assert.equal(zoom.hidden, true);
+
+    const wheel = () => doc.getElementById('display-canvas').dispatchEvent({
+      type: 'wheel', clientX: 150, clientY: 100, deltaY: -100,
+    });
+    wheel();
+    assert.equal(zoom.hidden, false);
+    assert.notEqual(zoom.textContent, fitted);
+    assert.equal(zoom.textContent, `${Math.round(app.engine.viewport.zoom * 100)}%`);
+    t.mock.timers.tick(400);
+    wheel();
+    t.mock.timers.tick(400);
+    assert.equal(zoom.hidden, false, 'Zooming restarts the idle timer');
+    app.engine.panBy(20, 10);
+    t.mock.timers.tick(200);
+    assert.equal(zoom.hidden, true, 'Panning does not extend the idle timer');
   });
 });
 
@@ -1024,14 +1040,14 @@ test('Hovering and focusing icons displays #ui-tooltip with title, desc, shortcu
     assert.equal(tipShortcut.classList.contains('is-hidden'), false);
     assert.match(tipDesc.textContent, /layer|strokes/i);
 
-    // 2. Focus Fit-to-View icon near top-right -> verify clamping inside 768x600
-    const fitBtn = doc.getElementById('btn-zoom-fit');
-    fitBtn._rect = { left: 730, top: 560, width: 28, height: 28, right: 758, bottom: 588 };
+    // 2. Focus Eraser near bottom-right -> verify clamping inside 768x600
+    const eraserBtn = doc.getElementById('tool-eraser');
+    eraserBtn._rect = { left: 730, top: 560, width: 28, height: 28, right: 758, bottom: 588 };
     tipEl._rect = { left: 0, top: 0, width: 220, height: 56, right: 220, bottom: 56 };
-    fitBtn.focus();
+    eraserBtn.focus();
 
-    assert.equal(tipTitle.textContent, 'Fit to Screen');
-    assert.equal(tipShortcut.textContent, '0');
+    assert.equal(tipTitle.textContent, 'Eraser');
+    assert.equal(tipShortcut.textContent, 'E');
     const clampedLeft = parseInt(tipEl.style.left, 10);
     const clampedTop = parseInt(tipEl.style.top, 10);
     assert.ok(clampedLeft >= 8 && clampedLeft + 220 <= 768 - 8, `Tooltip left (${clampedLeft}) clamped inside 768px viewport`);

@@ -84,8 +84,7 @@ export function createAssetInkApp(root = document, options = {}) {
   const btnTransformApply = root.getElementById('btn-transform-apply');
   const btnTransformCancel = root.getElementById('btn-transform-cancel');
 
-  const btnZoomReset = root.getElementById('btn-zoom-reset');
-  const btnZoomFit = root.getElementById('btn-zoom-fit');
+  const zoomIndicator = root.getElementById('zoom-indicator');
   const btnToggleDiag = root.getElementById('btn-toggle-diagnostics');
 
   const workspaceEl = typeof root.querySelector === 'function' ? root.querySelector('.workspace') : null;
@@ -134,8 +133,6 @@ export function createAssetInkApp(root = document, options = {}) {
 
     btnUndo.disabled = !state.history.canUndo;
     btnRedo.disabled = !state.history.canRedo;
-
-    btnZoomReset.textContent = `${Math.round(state.viewport.zoom * 100)}%`;
 
     for (const btn of toolButtons) {
       btn.classList.toggle('is-active', !activeSelectionMode && btn.dataset.tool === state.tool);
@@ -292,8 +289,27 @@ export function createAssetInkApp(root = document, options = {}) {
     btnTransformCancel.addEventListener('click', () => engine.cancelTransform());
   }
 
-  btnZoomReset.addEventListener('click', () => engine.resetZoom100());
-  btnZoomFit.addEventListener('click', () => engine.fitToViewport());
+  // Only zoom changes show the percentage. Panning and resizing also emit viewport events.
+  let lastZoom = engine.viewport.zoom;
+  let zoomTimer = null;
+  function hideZoomIndicator() {
+    clearTimeout(zoomTimer);
+    zoomTimer = null;
+    zoomIndicator.hidden = true;
+  }
+
+  engine.on('document', () => {
+    lastZoom = engine.viewport.zoom;
+    hideZoomIndicator();
+  });
+  engine.on('viewport', ({ zoom }) => {
+    if (zoom === lastZoom) return;
+    lastZoom = zoom;
+    zoomIndicator.textContent = `${Math.round(zoom * 100)}%`;
+    zoomIndicator.hidden = false;
+    clearTimeout(zoomTimer);
+    zoomTimer = setTimeout(hideZoomIndicator, 600);
+  });
 
   inputSize.addEventListener('input', () => engine.setBrushSize(Number(inputSize.value)));
   inputSizeNum.addEventListener('change', () => engine.setBrushSize(Number(inputSizeNum.value)));
@@ -656,6 +672,7 @@ export function createAssetInkApp(root = document, options = {}) {
     },
     destroy() {
       appDestroyed = true;
+      hideZoomIndicator();
       if (sidebarSyncRafId !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(sidebarSyncRafId);
         sidebarSyncRafId = null;
@@ -990,6 +1007,7 @@ export function createAssetInkApp(root = document, options = {}) {
     } else if (!projectSession.activeProjectId && projectSession.isDirty && !scratchSaveError) {
       await ensureScratchProjectPersisted();
     }
+    hideZoomIndicator();
     const res = await projectSession.returnToMenu({ flushPendingAutoSave: true });
     syncAllSaveStatusUi();
     if (res && res.ok && projectMenu && projectMenu.element && typeof projectMenu.element.focus === 'function') {

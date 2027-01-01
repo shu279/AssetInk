@@ -382,14 +382,6 @@ body {
   color: var(--accent-hover);
 }
 
-.btn-zoom-label {
-  min-width: 52px;
-  padding: 4px 6px;
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 11.5px;
-}
-
 .btn-xs {
   min-height: 24px;
   padding: 2px 7px;
@@ -513,6 +505,24 @@ body {
   height: 100%;
   touch-action: none;
   cursor: crosshair;
+}
+
+.zoom-indicator {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  pointer-events: none;
+  min-width: 62px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  background: rgba(17, 24, 39, 0.88);
+  color: #fff;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.12);
+  text-align: center;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 
 .display-canvas.cursor-pan {
@@ -1266,12 +1276,6 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
     padding: 0;
   }
 
-  .topbar .btn-zoom-label {
-    min-width: 46px;
-    padding: 3px 5px;
-    font-size: 11px;
-  }
-
   .topbar .btn-divider {
     height: 16px;
     margin: 0 1px;
@@ -1393,11 +1397,6 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
     min-width: 26px;
     min-height: 26px;
     padding: 0;
-  }
-
-  .topbar .btn-zoom-label {
-    min-width: 42px;
-    font-size: 10.5px;
   }
 
   #layer-badge {
