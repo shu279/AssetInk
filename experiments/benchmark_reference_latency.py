@@ -2207,24 +2207,53 @@ def run_reference_latency_benchmark(
     overall_peak_resv = round(max(all_vram_resv), 2) if all_vram_resv else None
     overall_ip_load_count = max(int(tracks[t]["ip_adapter_load_count"]) for t in TRACK_ORDER)
 
+    reference_effect_passed = bool(
+        float(global_summary["effect_vs_no_ref_l1_rgb"]) > 0.0
+        and float(mat1_summary["effect_vs_no_ref_l1_rgb"]) > 0.0
+        and float(bleed_check["mat_a_ref_effect_l1_rgb"]) > 0.0
+        and float(bleed_check["mat_b_ref_effect_l1_rgb"]) > 0.0
+        and float(leak_check["material_add_a_vs_baseline_l1_rgb"]) > 0.0
+        and float(leak_check["material_replace_b_vs_a_l1_rgb"]) > 0.0
+        and float(leak_check["global_add_a_vs_baseline_l1_rgb"]) > 0.0
+        and float(leak_check["global_replace_b_vs_a_l1_rgb"]) > 0.0
+    )
+
     all_leak_checks_passed = bool(
         bleed_check["zero_bleed_passed"]
         and leak_check["zero_residual_leak_passed"]
+        and reference_effect_passed
         and max_transparent_bg_changed == 0
         and (max_alpha_mismatched == 0 if silhouette_mode == "preserve" else True)
+    )
+    all_invariants_passed = bool(
+        fixed_conditions_verified and reference_effect_passed and all_leak_checks_passed
     )
 
     invariants: dict[str, Any] = {
         "fixed_conditions_verified": fixed_conditions_verified,
+        "global_1ref_effect_vs_no_ref_l1_rgb": global_summary["effect_vs_no_ref_l1_rgb"],
+        "material_1ref_effect_vs_no_ref_l1_rgb": mat1_summary["effect_vs_no_ref_l1_rgb"],
         "multi_material_control_bleed_l1_rgb": bleed_check["control_region_bleed_l1_rgb"],
         "multi_material_control_bleed_changed_pixels": bleed_check[
             "control_region_bleed_changed_pixels"
         ],
         "multi_material_mat_a_ref_effect_l1_rgb": bleed_check["mat_a_ref_effect_l1_rgb"],
         "multi_material_mat_b_ref_effect_l1_rgb": bleed_check["mat_b_ref_effect_l1_rgb"],
+        "replace_clear_material_add_a_effect_l1_rgb": leak_check[
+            "material_add_a_vs_baseline_l1_rgb"
+        ],
+        "replace_clear_material_replace_b_vs_a_l1_rgb": leak_check[
+            "material_replace_b_vs_a_l1_rgb"
+        ],
         "replace_clear_material_residual_l1_rgb": leak_check["material_clear_vs_baseline_l1_rgb"],
         "replace_clear_material_residual_changed_pixels": leak_check[
             "material_clear_vs_baseline_changed_pixels"
+        ],
+        "replace_clear_global_add_a_effect_l1_rgb": leak_check[
+            "global_add_a_vs_baseline_l1_rgb"
+        ],
+        "replace_clear_global_replace_b_vs_a_l1_rgb": leak_check[
+            "global_replace_b_vs_a_l1_rgb"
         ],
         "replace_clear_global_residual_l1_rgb": leak_check["global_clear_vs_baseline_l1_rgb"],
         "replace_clear_global_residual_changed_pixels": leak_check[
@@ -2236,7 +2265,9 @@ def run_reference_latency_benchmark(
         ],
         "transparent_bg_max_changed_pixels": max_transparent_bg_changed,
         "alpha_max_mismatched_pixels": max_alpha_mismatched,
+        "reference_effect_passed": reference_effect_passed,
         "all_leak_checks_passed": all_leak_checks_passed,
+        "all_invariants_passed": all_invariants_passed,
     }
 
     summary_tracks: dict[str, dict[str, Any]] = {}
@@ -2464,16 +2495,24 @@ def render_summary_markdown(manifest: Mapping[str, Any]) -> str:
             "| Invariant | Measured | Target |",
             "| --- | ---: | ---: |",
             f"| Fixed conditions verified across all calls | `{inv['fixed_conditions_verified']}` | `True` |",
+            f"| `global_1ref` effect vs `no_ref` L1 RGB | {inv['global_1ref_effect_vs_no_ref_l1_rgb']:.4f} | `> 0` |",
+            f"| `material_1ref` effect vs `no_ref` L1 RGB | {inv['material_1ref_effect_vs_no_ref_l1_rgb']:.4f} | `> 0` |",
             f"| `multi_material_2ref` 3rd control region bleed L1 RGB | {inv['multi_material_control_bleed_l1_rgb']:.6f} | `0.0` |",
             f"| `multi_material_2ref` 3rd control region bleed changed px | {inv['multi_material_control_bleed_changed_pixels']} | `0` |",
             f"| `multi_material_2ref` mat A ref A vs B effect L1 RGB | {inv['multi_material_mat_a_ref_effect_l1_rgb']:.4f} | `> 0` |",
             f"| `multi_material_2ref` mat B ref B vs A effect L1 RGB | {inv['multi_material_mat_b_ref_effect_l1_rgb']:.4f} | `> 0` |",
+            f"| `replace_and_clear_cycle` material add A vs baseline L1 RGB | {inv['replace_clear_material_add_a_effect_l1_rgb']:.4f} | `> 0` |",
+            f"| `replace_and_clear_cycle` material replace B vs A L1 RGB | {inv['replace_clear_material_replace_b_vs_a_l1_rgb']:.4f} | `> 0` |",
             f"| `replace_and_clear_cycle` material clear vs baseline L1 RGB | {inv['replace_clear_material_residual_l1_rgb']:.6f} | `0.0` |",
+            f"| `replace_and_clear_cycle` global add A vs baseline L1 RGB | {inv['replace_clear_global_add_a_effect_l1_rgb']:.4f} | `> 0` |",
+            f"| `replace_and_clear_cycle` global replace B vs A L1 RGB | {inv['replace_clear_global_replace_b_vs_a_l1_rgb']:.4f} | `> 0` |",
             f"| `replace_and_clear_cycle` global clear vs baseline L1 RGB | {inv['replace_clear_global_residual_l1_rgb']:.6f} | `0.0` |",
             f"| `replace_and_clear_cycle` replace B vs clean B L1 RGB | {inv['replace_b_vs_clean_b_residual_l1_rgb']:.6f} | `0.0` |",
             f"| Transparent background (`A == 0`) max changed px | {inv['transparent_bg_max_changed_pixels']} | `0` |",
             f"| Alpha max mismatched px | {inv['alpha_max_mismatched_pixels']} | `0` |",
+            f"| Reference effect non-zero across all tracks | `{inv['reference_effect_passed']}` | `True` |",
             f"| All leak checks passed | `{inv['all_leak_checks_passed']}` | `True` |",
+            f"| All invariants passed | `{inv['all_invariants_passed']}` | `True` |",
             "",
         ]
     )

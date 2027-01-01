@@ -1020,6 +1020,232 @@ class TestResidentIpAdapterAndEmbedCache(unittest.TestCase):
             self.assertIs(pipe_pre.attn_processors[k], bp)
         self.assertIsNone(pipe_pre.encoder_hid_proj)
 
+    def test_diffusers_frozendict_instance_attr_survives_attach_detach_cycles(self) -> None:
+        """Regression test for Diffusers 0.33.1 FrozenDict instance-attribute bug (Issue #149).
+
+        Real Diffusers `pipe.load_ip_adapter()` sets `unet.config.encoder_hid_dim_type = "ip_image_proj"`
+        as an instance attribute on `FrozenDict` WITHOUT mutating the underlying dict mapping
+        (so `unet.config.get("encoder_hid_dim_type")` stays `None`), while `register_to_config(...)`
+        replaces `unet._internal_dict` / `unet.config` with a fresh `FrozenDict`.
+        """
+
+        class _DiffusersFrozenDict(dict):
+            def __setitem__(self, key: Any, value: Any) -> None:
+                raise TypeError("FrozenDict does not support item assignment")
+
+            def __getattr__(self, name: str) -> Any:
+                if name in self:
+                    return self[name]
+                raise AttributeError(f"FrozenDict has no attribute {name!r}")
+
+        class _DiffusersFrozenUNet:
+            def __init__(self) -> None:
+                self.base_procs = {
+                    "down.0.attn2.processor": types.SimpleNamespace(kind="base", idx=0),
+                    "up.0.attn2.processor": types.SimpleNamespace(kind="base", idx=1),
+                }
+                self._procs = dict(self.base_procs)
+                self.encoder_hid_proj: Any = None
+                self._internal_dict = _DiffusersFrozenDict(encoder_hid_dim_type=None)
+                self.register_calls: list[dict[str, Any]] = []
+
+            @property
+            def config(self) -> _DiffusersFrozenDict:
+                return self._internal_dict
+
+            @property
+            def attn_processors(self) -> dict[str, Any]:
+                return dict(self._procs)
+
+            def register_to_config(self, **kwargs: Any) -> None:
+                self.register_calls.append(dict(kwargs))
+                # Matches Diffusers ConfigMixin.register_to_config: builds a fresh FrozenDict from dict items!
+                merged = dict(self._internal_dict)
+                merged.update(kwargs)
+                self._internal_dict = _DiffusersFrozenDict(merged)
+
+            def set_attn_processor(self, processor: dict[str, Any]) -> None:
+                new_procs = {}
+                for k in list(self._procs.keys()):
+                    new_procs[k] = processor.pop(k)
+                self._procs = new_procs
+
+        class _DiffusersFrozenPipe:
+            def __init__(self) -> None:
+                self.unet = _DiffusersFrozenUNet()
+                self.image_encoder: Any = None
+                self.load_count = 0
+                self.unload_count = 0
+                self.encode_count = 0
+                self.current_scale: Any = None
+                self.observed_dim_types_on_call: list[Any] = []
+
+            def load_ip_adapter(
+                self,
+                repo: str,
+                *,
+                subfolder: str = "",
+                weight_name: str = "",
+                local_files_only: bool = False,
+                low_cpu_mem_usage: bool = False,
+            ) -> None:
+                self.load_count += 1
+                self.image_encoder = types.SimpleNamespace(kind="clip", device="cuda:0", dtype="bf16")
+                self.unet.encoder_hid_proj = types.SimpleNamespace(
+                    kind="ip_proj", device="cuda:0", dtype="bf16"
+                )
+                # Exact Diffusers 0.33.1 behavior: setattr on FrozenDict WITHOUT mutating dict!
+                setattr(self.unet.config, "encoder_hid_dim_type", "ip_image_proj")
+                assert self.unet.config.get("encoder_hid_dim_type") is None
+                assert self.unet.config.encoder_hid_dim_type == "ip_image_proj"
+                self.unet.set_attn_processor(
+                    {
+                        "down.0.attn2.processor": types.SimpleNamespace(kind="ip", idx=0),
+                        "up.0.attn2.processor": types.SimpleNamespace(kind="ip", idx=1),
+                    }
+                )
+
+            def set_ip_adapter_scale(self, scale: Any) -> None:
+                self.current_scale = scale
+
+            def prepare_ip_adapter_image_embeds(
+                self,
+                ip_adapter_image: Any,
+                ip_adapter_image_embeds: Any,
+                device: Any,
+                num_images_per_prompt: int,
+                do_classifier_free_guidance: bool,
+            ) -> list[_FakeResidentTensor]:
+                self.encode_count += 1
+                return [_FakeResidentTensor(f"frozen-emb-{self.encode_count}", size_bytes=1024)]
+
+            def __call__(self, *, ip_adapter_image_embeds: Any = None) -> None:
+                self.observed_dim_types_on_call.append(self.unet.config.encoder_hid_dim_type)
+
+        # 1) Direct lifecycle: ensure_loaded -> attach #1 -> detach #1 -> attach #2 -> detach #2 -> attach #3
+        pipe = _DiffusersFrozenPipe()
+        mgr = ResidentIpAdapterManager()
+        mgr.bind_pipeline(pipe)
+
+        self.assertIsNone(pipe.unet.config.encoder_hid_dim_type)
+        self.assertIsNone(pipe.unet.config.get("encoder_hid_dim_type"))
+
+        supported, _ = mgr.ensure_loaded(pipe, device="cuda:0", torch_dtype="bf16")
+        self.assertTrue(supported)
+        self.assertEqual(pipe.load_count, 1)
+        self.assertEqual(pipe.unet.config.encoder_hid_dim_type, "ip_image_proj")
+        self.assertEqual(pipe.unet.config.get("encoder_hid_dim_type"), "ip_image_proj")
+
+        # attach #1
+        mgr.attach(pipe, 0.6)
+        self.assertEqual(pipe.unet.config.encoder_hid_dim_type, "ip_image_proj")
+        self.assertEqual(pipe.unet.config.get("encoder_hid_dim_type"), "ip_image_proj")
+        self.assertIsNotNone(pipe.unet.encoder_hid_proj)
+        cfg_after_attach_1 = pipe.unet.config
+
+        # detach #1 (replaces unet.config with a fresh FrozenDict where value is None)
+        mgr.detach(pipe)
+        self.assertIsNot(pipe.unet.config, cfg_after_attach_1)
+        self.assertIsNone(pipe.unet.config.encoder_hid_dim_type)
+        self.assertIsNone(pipe.unet.config.get("encoder_hid_dim_type"))
+        self.assertIsNone(pipe.unet.encoder_hid_proj)
+        cfg_after_detach_1 = pipe.unet.config
+
+        # attach #2 (previously regressed to None on real A100!)
+        mgr.attach(pipe, 0.7)
+        self.assertIsNot(pipe.unet.config, cfg_after_detach_1)
+        self.assertEqual(pipe.unet.config.encoder_hid_dim_type, "ip_image_proj")
+        self.assertEqual(pipe.unet.config.get("encoder_hid_dim_type"), "ip_image_proj")
+        self.assertIsNotNone(pipe.unet.encoder_hid_proj)
+
+        # detach #2
+        mgr.detach(pipe)
+        self.assertIsNone(pipe.unet.config.encoder_hid_dim_type)
+        self.assertIsNone(pipe.unet.config.get("encoder_hid_dim_type"))
+        self.assertIsNone(pipe.unet.encoder_hid_proj)
+
+        # attach #3
+        mgr.attach(pipe, 0.8)
+        self.assertEqual(pipe.unet.config.encoder_hid_dim_type, "ip_image_proj")
+        self.assertEqual(pipe.unet.config.get("encoder_hid_dim_type"), "ip_image_proj")
+        self.assertIsNotNone(pipe.unet.encoder_hid_proj)
+        mgr.detach(pipe)
+        self.assertIsNone(pipe.unet.config.encoder_hid_dim_type)
+        self.assertEqual(pipe.load_count, 1)
+
+        # 2) Full isolation-guard passes across repeated strokes & interleaved no-ref pass
+        ref_a = MaterialReferenceSpec(
+            image=_make_rgba_image(8, 8, (210, 48, 52, 255)),
+            mode="texture",
+            weight=0.6,
+        )
+        ref_b = MaterialReferenceSpec(
+            image=_make_rgba_image(8, 8, (36, 128, 224, 255)),
+            mode="pattern",
+            weight=0.75,
+        )
+        res_a = ResolvedRegionReference(region_id="mat_a", source="material", reference=ref_a)
+        res_none = ResolvedRegionReference(region_id="mat_ctrl", source="none", reference=None)
+        res_b = ResolvedRegionReference(region_id="mat_b", source="material", reference=ref_b)
+
+        guard_pipe = _DiffusersFrozenPipe()
+        guard_mgr = ResidentIpAdapterManager()
+        guard_mgr.bind_pipeline(guard_pipe)
+        guard = prepare_material_reference_isolation_guard(
+            guard_pipe,
+            method="instantstyle",
+            resident_manager=guard_mgr,
+            device="cuda:0",
+            torch_dtype="bf16",
+            dtype_key="bf16",
+        )
+        for resolved_step in (res_a, res_a, res_none, res_b, res_a):
+            with guard.isolate(resolved_step) as ctx:
+                if resolved_step.source == "none":
+                    self.assertIsNone(guard_pipe.unet.config.encoder_hid_dim_type)
+                    self.assertIsNone(guard_pipe.unet.encoder_hid_proj)
+                else:
+                    self.assertEqual(guard_pipe.unet.config.encoder_hid_dim_type, "ip_image_proj")
+                    self.assertEqual(guard_pipe.unet.config.get("encoder_hid_dim_type"), "ip_image_proj")
+                    self.assertIsNotNone(guard_pipe.unet.encoder_hid_proj)
+                    guard_pipe(**ctx.call_kwargs())
+            self.assertIsNone(guard_pipe.unet.config.encoder_hid_dim_type)
+            self.assertIsNone(guard_pipe.unet.config.get("encoder_hid_dim_type"))
+            self.assertIsNone(guard_pipe.unet.encoder_hid_proj)
+
+        self.assertEqual(
+            guard_pipe.observed_dim_types_on_call,
+            ["ip_image_proj", "ip_image_proj", "ip_image_proj", "ip_image_proj"],
+        )
+        self.assertEqual(guard_pipe.load_count, 1)
+        self.assertEqual(guard_pipe.encode_count, 2)
+
+        # 3) Defensive ensure_loaded() check: if load_ip_adapter sets encoder_hid_proj without
+        # setting encoder_hid_dim_type anywhere, ensure_loaded() falls back to "ip_image_proj"
+        # rather than silently snapshotting None.
+        class _SilentDimTypePipe(_DiffusersFrozenPipe):
+            def load_ip_adapter(self, repo: str, **kwargs: Any) -> None:
+                self.load_count += 1
+                self.image_encoder = types.SimpleNamespace(kind="clip", device="cuda:0", dtype="bf16")
+                self.unet.encoder_hid_proj = types.SimpleNamespace(
+                    kind="ip_proj", device="cuda:0", dtype="bf16"
+                )
+                self.unet.set_attn_processor(
+                    {
+                        "down.0.attn2.processor": types.SimpleNamespace(kind="ip", idx=0),
+                        "up.0.attn2.processor": types.SimpleNamespace(kind="ip", idx=1),
+                    }
+                )
+
+        silent_pipe = _SilentDimTypePipe()
+        silent_mgr = ResidentIpAdapterManager()
+        silent_mgr.ensure_loaded(silent_pipe, device="cuda:0", torch_dtype="bf16")
+        self.assertEqual(silent_pipe.unet.config.encoder_hid_dim_type, "ip_image_proj")
+        silent_mgr.detach(silent_pipe)
+        self.assertIsNone(silent_pipe.unet.config.encoder_hid_dim_type)
+        silent_mgr.attach(silent_pipe, 0.6)
+        self.assertEqual(silent_pipe.unet.config.encoder_hid_dim_type, "ip_image_proj")
+
 
 if __name__ == "__main__":
     unittest.main()
