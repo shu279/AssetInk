@@ -36,20 +36,18 @@
       </div>
 
       <div class="topbar-group topbar-actions" role="toolbar" aria-label="Primary actions">
-        <button id="btn-undo" class="btn btn-icon btn-icon-counted" type="button" disabled aria-label="Undo (⌘Z)" data-tooltip-title="Undo" data-tooltip-desc="Revert the last stroke or committed generation" data-tooltip-disabled-desc="No undo history available" data-tooltip-shortcut="⌘Z" data-tooltip-placement="bottom">
+        <button id="btn-undo" class="btn btn-icon" type="button" disabled aria-label="Undo (⌘Z)" data-tooltip-title="Undo" data-tooltip-desc="Revert the last stroke or committed generation" data-tooltip-disabled-desc="No undo history available" data-tooltip-shortcut="⌘Z" data-tooltip-placement="bottom">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polyline points="9 14 4 9 9 4" />
             <path d="M20 20v-7a4 4 0 0 0-4-4H4" />
           </svg>
-          <span id="undo-count" class="icon-count-badge is-hidden" aria-hidden="true">0</span>
         </button>
 
-        <button id="btn-redo" class="btn btn-icon btn-icon-counted" type="button" disabled aria-label="Redo (⇧⌘Z)" data-tooltip-title="Redo" data-tooltip-desc="Re-apply the last undone action" data-tooltip-disabled-desc="No redo history available" data-tooltip-shortcut="⇧⌘Z" data-tooltip-placement="bottom">
+        <button id="btn-redo" class="btn btn-icon" type="button" disabled aria-label="Redo (⇧⌘Z)" data-tooltip-title="Redo" data-tooltip-desc="Re-apply the last undone action" data-tooltip-disabled-desc="No redo history available" data-tooltip-shortcut="⇧⌘Z" data-tooltip-placement="bottom">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polyline points="15 14 20 9 15 4" />
             <path d="M4 20v-7a4 4 0 0 1 4-4h12" />
           </svg>
-          <span id="redo-count" class="icon-count-badge is-hidden" aria-hidden="true">0</span>
         </button>
 
         <button id="btn-clear" class="btn btn-icon btn-subtle" type="button" aria-label="Clear Layer" data-tooltip-title="Clear Layer" data-tooltip-desc="Erase all pixels on the active layer to transparent" data-tooltip-placement="bottom">
