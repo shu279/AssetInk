@@ -425,7 +425,7 @@ export function createPalettePanel(
   const nameField = doc.createElement('label');
   nameField.className = 'palette-field';
   const nameLabel = doc.createElement('span');
-  nameLabel.textContent = 'Material Name';
+  nameLabel.textContent = 'Name';
   const nameInput = doc.createElement('input');
   nameInput.type = 'text';
   nameInput.id = 'input-material-name';
@@ -436,7 +436,7 @@ export function createPalettePanel(
   const promptField = doc.createElement('label');
   promptField.className = 'palette-field';
   const promptLabel = doc.createElement('span');
-  promptLabel.textContent = 'Material Prompt';
+  promptLabel.textContent = 'Description';
   const promptInput = doc.createElement('textarea');
   promptInput.id = 'input-material-prompt';
   promptInput.className = 'palette-textarea';
@@ -1180,16 +1180,9 @@ export function createPalettePanel(
       dot.style.backgroundColor = mat.color;
       dot.style.opacity = String(mat.opacity);
 
-      const info = doc.createElement('div');
-      info.className = 'material-info';
       const mName = doc.createElement('span');
       mName.className = 'material-name';
       mName.textContent = mat.name;
-      const mMeta = doc.createElement('span');
-      mMeta.className = 'material-meta';
-      mMeta.textContent = `${mat.id} · ${mat.color} · ${Math.round(mat.opacity * 100)}%`;
-      info.appendChild(mName);
-      info.appendChild(mMeta);
 
       const delBtn = doc.createElement('button');
       delBtn.type = 'button';
@@ -1207,7 +1200,7 @@ export function createPalettePanel(
       });
 
       li.appendChild(dot);
-      li.appendChild(info);
+      li.appendChild(mName);
       li.appendChild(delBtn);
       li.addEventListener('click', () => {
         engine.selectMaterial(mat.id);

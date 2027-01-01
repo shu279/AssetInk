@@ -842,6 +842,28 @@ test('Palette and Layers keep a labelled plus button directly below each scrolla
   });
 });
 
+test('Object rows omit metadata and the editor labels its fields Name and Description', async () => {
+  await withMockStudioApp({}, async ({ app, doc }) => {
+    const rows = doc.getElementById('material-list').children;
+    const { materials } = app.paletteStore.getState();
+    assert.equal(rows.length, materials.length);
+    for (const [index, material] of materials.entries()) {
+      const row = rows[index];
+      const swatch = row.querySelector('.material-color-dot');
+      assert.equal(swatch.style.backgroundColor, material.color);
+      assert.equal(swatch.style.opacity, String(material.opacity));
+      assert.equal(row.querySelector('.material-name').textContent, material.name);
+      assert.equal(row.querySelector('button').textContent, '×');
+      assert.equal(row.textContent, `${material.name}×`, 'Hide the ID, hex code and opacity');
+    }
+    for (const [id, caption] of [['input-material-name', 'Name'], ['input-material-prompt', 'Description']]) {
+      const label = doc.getElementById(id).parentNode;
+      assert.equal(label.tagName, 'LABEL');
+      assert.equal(label.querySelector('span').textContent, caption);
+    }
+  });
+});
+
 test('Show Object Areas follows material opacity and toggles the active layer overlay', async () => {
   await withMockStudioApp({}, async ({ app, doc }) => {
     const panel = doc.getElementById('object-palette-panel');
