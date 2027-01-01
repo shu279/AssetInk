@@ -54,7 +54,7 @@ from experiments.compare_layout_synthesis import (
     render_rough_circle_blob,
 )
 from server.inference import layout_synthesis as ls_mod
-from server.inference.base import GpuPolicyError, compose_output_rgba, composite_rgba_over_rgb
+from server.inference.base import GpuPolicyError, JobCancelledError, compose_output_rgba, composite_rgba_over_rgb
 from server.inference.layout_synthesis import (
     CoarseColorGuidanceConfig,
     ConflictResolutionPolicy,
@@ -729,8 +729,11 @@ class TestStep4SelectiveFingerprintsAndGpuPolicy(unittest.TestCase):
         with self.assertRaises(GpuPolicyError):
             synth_bad.load()
 
-        # Verify A100 passes policy check and loads pipeline cleanly
-        fake_pipe = types.SimpleNamespace(to=lambda dev: fake_pipe)
+        # Verify A100 passes policy check and loads pipeline cleanly with device+dtype cast
+        load_to_calls: list[tuple[Any, Any]] = []
+        fake_pipe = types.SimpleNamespace(
+            to=lambda device=None, dtype=None: (load_to_calls.append((device, dtype)), fake_pipe)[1]
+        )
         fake_torch_ok = types.SimpleNamespace(
             bfloat16="bf16",
             float16="fp16",
@@ -754,6 +757,7 @@ class TestStep4SelectiveFingerprintsAndGpuPolicy(unittest.TestCase):
         info = synth_ok.load()
         self.assertEqual(info["gpu_policy_matched"], "A100")
         self.assertTrue(info["real_gpu_verified"])
+        self.assertEqual(load_to_calls, [("cuda", "bf16")])
 
     def test_diffusers_synthesizer_callback_guidance_and_ip_adapter_cleanup(self) -> None:
         # Exercise full mocked-CUDA synthesize_object: early-vs-late step guidance,
@@ -806,10 +810,12 @@ class TestStep4SelectiveFingerprintsAndGpuPolicy(unittest.TestCase):
             def tobytes(self) -> bytes:
                 return self._data
 
-        trace: dict[str, Any] = {"add_noise_ts": [], "ip_events": []}
+        trace: dict[str, Any] = {"add_noise_ts": [], "ip_events": [], "to_calls": [], "ip_scales": []}
 
         class _FakePipe:
-            def __init__(self) -> None:
+            def __init__(self, timesteps: list[int], *, return_empty_on_interrupt: bool = False) -> None:
+                self._interrupt = False
+                self._return_empty_on_interrupt = return_empty_on_interrupt
                 self.vae = types.SimpleNamespace(
                     dtype="fp32",
                     config=types.SimpleNamespace(scaling_factor=0.13025),
@@ -819,21 +825,24 @@ class TestStep4SelectiveFingerprintsAndGpuPolicy(unittest.TestCase):
                 )
                 self.unet = types.SimpleNamespace(dtype="bf16")
                 self.scheduler = types.SimpleNamespace(
-                    timesteps=[900, 700, 500, 300, 100],
+                    timesteps=timesteps,
                     add_noise=lambda lat, eps, ts: (
                         trace["add_noise_ts"].append(ts),
                         _FakeTensor(lat.val + 1.0, lat.shape, lat.dtype),
                     )[1],
                 )
 
-            def to(self, dev: str) -> "_FakePipe":
+            def to(self, device: Any = None, dtype: Any = None) -> "_FakePipe":
+                trace["to_calls"].append((device, dtype))
+                trace["ip_events"].append(f"to:{device}:{dtype}")
                 return self
 
             def load_ip_adapter(self, *a: Any, **kw: Any) -> None:
                 trace["ip_events"].append("load")
 
-            def set_ip_adapter_scale(self, scale: float) -> None:
-                trace["ip_events"].append(f"scale:{round(scale, 2)}")
+            def set_ip_adapter_scale(self, scale: Any) -> None:
+                trace["ip_scales"].append(scale)
+                trace["ip_events"].append("scale")
 
             def unload_ip_adapter(self) -> None:
                 trace["ip_events"].append("unload")
@@ -844,6 +853,8 @@ class TestStep4SelectiveFingerprintsAndGpuPolicy(unittest.TestCase):
                 for idx, ts in enumerate(self.scheduler.timesteps):
                     out_kw = cb(self, idx, ts, {"latents": lat})
                     lat = out_kw["latents"]
+                    if self._interrupt and self._return_empty_on_interrupt:
+                        return types.SimpleNamespace(images=[])
                 trace["final_latent_val"] = lat.val
                 w_p, h_p = kw["width"], kw["height"]
                 return types.SimpleNamespace(
@@ -878,7 +889,7 @@ class TestStep4SelectiveFingerprintsAndGpuPolicy(unittest.TestCase):
                 max_memory_reserved=lambda idx: 14 * 1024 * 1024 * 1024,
             ),
         )
-        fake_pipe = _FakePipe()
+        fake_pipe = _FakePipe([900, 700, 500, 300, 100])
         fake_diffusers = types.SimpleNamespace(
             StableDiffusionXLPipeline=types.SimpleNamespace(from_pretrained=lambda *a, **kw: fake_pipe)
         )
@@ -907,11 +918,63 @@ class TestStep4SelectiveFingerprintsAndGpuPolicy(unittest.TestCase):
         # step_idx 3 (0.6) and 4 (0.8) are late -> add_noise receives next timesteps [700, 500, 300]!
         self.assertEqual(trace["add_noise_ts"], [700, 500, 300])
         self.assertGreater(trace["final_latent_val"], 0.0)
-        self.assertEqual(trace["ip_events"][0], "load")
-        self.assertEqual(trace["ip_events"][-1], "unload")
+        # Verify post-load_ip_adapter .to(device="cuda", dtype="bf16") cast + InstantStyle block scale + unload
+        self.assertEqual(
+            trace["ip_events"],
+            ["to:cuda:bf16", "load", "to:cuda:bf16", "scale", "unload"],
+        )
+        self.assertEqual(
+            trace["ip_scales"][0],
+            {"up": {"block_0": [0.0, plan.items[0].effective_reference_weight, 0.0]}},
+        )
         self.assertEqual(res.gpu_ms, 42.5)
         self.assertEqual(res.metadata["peak_vram_allocated_mb"], 12288.0)
         self.assertTrue(res.metadata["real_gpu_verified"])
+
+        # Terminal-step guard: 1-step schedule (even with guidance_end_ratio=1.0) MUST NOT inject noise into clean x_0!
+        trace["add_noise_ts"].clear()
+        trace["ip_events"].clear()
+        trace["ip_scales"].clear()
+        fake_pipe_1 = _FakePipe([900])
+        synth_1 = DiffusersLayoutObjectSynthesizer(
+            device="cuda",
+            torch_module=fake_torch,
+            diffusers_module=types.SimpleNamespace(
+                StableDiffusionXLPipeline=types.SimpleNamespace(from_pretrained=lambda *a, **kw: fake_pipe_1)
+            ),
+            pil_image_module=fake_pil,
+        )
+        synth_1.load()
+        ref_bal = ReferenceImageSpec(image=ref_f.image, mode="balanced", weight=0.6)
+        plan_1 = build_object_synthesis_plan(
+            img,
+            (mat,),
+            per_material_references={"mat_p": ref_bal},
+            guidance_config=CoarseColorGuidanceConfig(guidance_end_ratio=1.0, early_blend_strength=0.4),
+            mode="preview",
+        )
+        synth_1.synthesize_object(plan_1.items[0], plan=plan_1, seed=42, steps=1)
+        self.assertEqual(trace["add_noise_ts"], [], "Terminal step must not call add_noise on clean x_0")
+        self.assertEqual(trace["final_latent_val"], 0.0, "Clean x_0 must remain uncorrupted on 1-step schedule")
+        self.assertIsInstance(trace["ip_scales"][0], float)
+
+        # Mid-run cancel returning empty images[] raises JobCancelledError (never IndexError) & still unloads IP-Adapter
+        trace["ip_events"].clear()
+        fake_pipe_c = _FakePipe([900, 500], return_empty_on_interrupt=True)
+        synth_c = DiffusersLayoutObjectSynthesizer(
+            device="cuda",
+            torch_module=fake_torch,
+            diffusers_module=types.SimpleNamespace(
+                StableDiffusionXLPipeline=types.SimpleNamespace(from_pretrained=lambda *a, **kw: fake_pipe_c)
+            ),
+            pil_image_module=fake_pil,
+        )
+        synth_c.load()
+        cancel_ev = threading.Event()
+        cancel_ev.set()
+        with self.assertRaises(JobCancelledError):
+            synth_c.synthesize_object(plan.items[0], plan=plan, seed=42, steps=2, cancel_event=cancel_ev)
+        self.assertEqual(trace["ip_events"][-1], "unload")
 
     def test_edge_cases_nan_step_ratio_and_empty_or_tiny_inputs(self) -> None:
         self.assertEqual(compute_coarse_guidance_weight(float("nan")), 0.0)

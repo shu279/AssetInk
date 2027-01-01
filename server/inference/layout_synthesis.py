@@ -3048,6 +3048,7 @@ class DiffusersLayoutObjectSynthesizer:
         self._diffusers = diffusers_module
         self._pil_image = pil_image_module
         self._pipe: Any | None = None
+        self._torch_dtype: Any | None = None
         self._gpu_name: str = ""
         self._gpu_policy_matched: str = ""
 
@@ -3077,12 +3078,13 @@ class DiffusersLayoutObjectSynthesizer:
             "fp32": self._torch.float32,
         }
         torch_dtype = dtype_map[self._dtype]
+        self._torch_dtype = torch_dtype
         self._pipe = self._diffusers.StableDiffusionXLPipeline.from_pretrained(
             self._model_id,
             torch_dtype=torch_dtype,
             use_safetensors=True,
             local_files_only=self._local_files_only,
-        ).to(self._device)
+        ).to(device=self._device, dtype=torch_dtype)
         return {
             "gpu_device_name": self._gpu_name,
             "gpu_policy_matched": self._gpu_policy_matched,
@@ -3145,15 +3147,17 @@ class DiffusersLayoutObjectSynthesizer:
             if cancel_event is not None and cancel_event.is_set():
                 pipe._interrupt = True
                 return callback_kwargs
+            # `callback_on_step_end` runs AFTER `scheduler.step`, so on the terminal step
+            # `latents` is already clean `x_0` — never re-inject noise into `x_0`.
+            sched_ts = getattr(getattr(pipe, "scheduler", None), "timesteps", None)
+            if (step_idx + 1) >= num_steps:
+                return callback_kwargs
+            if sched_ts is not None and (step_idx + 1) >= len(sched_ts):
+                return callback_kwargs
             step_ratio = step_idx / float(max(1, num_steps))
             latents = callback_kwargs.get("latents")
             if latents is not None and compute_coarse_guidance_weight(step_ratio, plan.guidance_config) > 0.0:
-                # `callback_on_step_end` runs AFTER `scheduler.step`, so `latents` sits at next timestep
-                sched_ts = getattr(getattr(pipe, "scheduler", None), "timesteps", None)
-                if sched_ts is not None and (step_idx + 1) < len(sched_ts):
-                    target_t = sched_ts[step_idx + 1]
-                else:
-                    target_t = timestep
+                target_t = sched_ts[step_idx + 1] if sched_ts is not None else timestep
                 if hasattr(target_t, "ndim") and target_t.ndim == 0 and hasattr(target_t, "reshape"):
                     target_t = target_t.reshape(1)
                 eps = torch.randn(
@@ -3192,6 +3196,7 @@ class DiffusersLayoutObjectSynthesizer:
         ev_end = torch.cuda.Event(enable_timing=True)
         ev_start.record()
 
+        pipe_out: Any = None
         try:
             if item.reference_image is not None and item.effective_reference_weight > 0.0:
                 if hasattr(self._pipe, "load_ip_adapter") and hasattr(self._pipe, "set_ip_adapter_scale"):
@@ -3208,9 +3213,17 @@ class DiffusersLayoutObjectSynthesizer:
                         local_files_only=self._local_files_only,
                     )
                     ip_loaded = True
-                    self._pipe.set_ip_adapter_scale(item.effective_reference_weight)
+                    # Move & cast newly loaded IP-Adapter encoder/projection modules to active device/dtype (A100 bf16)
+                    self._pipe = self._pipe.to(device=self._device, dtype=self._torch_dtype)
+                    if item.reference_image.mode == "style":
+                        ip_scale: Any = {
+                            "up": {"block_0": [0.0, float(item.effective_reference_weight), 0.0]}
+                        }
+                    else:
+                        ip_scale = float(item.effective_reference_weight)
+                    self._pipe.set_ip_adapter_scale(ip_scale)
                     pipe_kwargs["ip_adapter_image"] = ref_pil
-            out_pil = self._pipe(**pipe_kwargs).images[0]
+            pipe_out = self._pipe(**pipe_kwargs)
         finally:
             if ip_loaded and hasattr(self._pipe, "unload_ip_adapter"):
                 self._pipe.unload_ip_adapter()
@@ -3223,6 +3236,11 @@ class DiffusersLayoutObjectSynthesizer:
 
         if cancel_event is not None and cancel_event.is_set():
             raise JobCancelledError(f"Cancelled during Diffusers synthesis of '{item.material_id}'")
+
+        out_images = getattr(pipe_out, "images", None)
+        if not out_images:
+            raise RuntimeError(f"Diffusers pipeline returned no images for '{item.material_id}'")
+        out_pil = out_images[0]
 
         resized_rgb = out_pil.convert("RGB").resize((gw, gh), self._pil_image.LANCZOS).tobytes()
         return ObjectSynthesisResult(
