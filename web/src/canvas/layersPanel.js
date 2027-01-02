@@ -406,7 +406,7 @@ export function createLayersPanel(engine) {
         pvBadge.textContent = 'PV';
         setTooltipAttrs(pvBadge, {
           title: 'Preview Active',
-          desc: 'Showing an uncommitted auto-preview overlay',
+          desc: 'Showing an uncommitted generated preview overlay',
           placement: 'top',
         });
         nameRow.appendChild(pvBadge);
@@ -420,7 +420,7 @@ export function createLayersPanel(engine) {
       const autoLabel = document.createElement('label');
       autoLabel.className = 'layer-auto-toggle';
       setTooltipAttrs(autoLabel, {
-        title: 'Generate Preview',
+        title: 'Generate',
         desc: 'Enable automatic AI preview generation for this layer when connected to the server',
         placement: 'left',
       });
