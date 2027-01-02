@@ -13,6 +13,7 @@ Covers:
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -20,20 +21,29 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import types
 from typing import Any
 import unittest
 from unittest import mock
 import urllib.error
 
 from experiments.compare_flux3_dual_gpu import (
+    _resolve_hf_token,
     build_asset_eval_panel,
     classify_asset_verdict,
     format_hardware_label,
     main as cli_main,
+    probe_flux3_access_bundle,
     probe_hf_model_access,
     render_summary_markdown,
+    resolve_provenance_revisions,
     run_flux3_dual_gpu_comparison,
     summarize_verdict_ledger,
+)
+from experiments.hf_revision import resolve_hf_commit_hash
+from server.inference.flux3_engine import (
+    DEFAULT_FLUX3_MODEL_ID,
+    DEFAULT_FLUX3_PUP_MODEL_ID,
 )
 from server.png_codec import RgbaImage
 
@@ -316,6 +326,599 @@ class TestIssue159EvalPanelsAndVerdictLedger(unittest.TestCase):
         self.assertAlmostEqual(ledger["usable_pass_rate"], round(1 / 3, 4))
         self.assertEqual(len(ledger["by_subject"]["wood_metal_prop"]["failures"]), 1)
         self.assertEqual(len(ledger["by_subject"]["floral_lace_parasol"]["failures"]), 1)
+
+
+def _make_http_error(
+    url: str,
+    code: int,
+    *,
+    x_error_code: str | None = None,
+    body: bytes = b"",
+) -> urllib.error.HTTPError:
+    hdrs: dict[str, str] = {}
+    if x_error_code is not None:
+        hdrs["X-Error-Code"] = x_error_code
+    return urllib.error.HTTPError(
+        url=url,
+        code=code,
+        msg=f"HTTP {code}",
+        hdrs=hdrs,  # type: ignore[arg-type]
+        fp=io.BytesIO(body),
+    )
+
+
+def _make_ok_response(status: int = 200) -> mock.MagicMock:
+    resp = mock.MagicMock()
+    resp.status = status
+    resp.__enter__.return_value = resp
+    resp.__exit__.return_value = False
+    return resp
+
+
+def _clean_hf_token_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in (
+            "HF_TOKEN",
+            "HUGGING_FACE_HUB_TOKEN",
+            "HF_TOKEN_PATH",
+            "HF_HOME",
+            "XDG_CACHE_HOME",
+            "HF_HUB_OFFLINE",
+            "TRANSFORMERS_OFFLINE",
+        )
+    }
+    env["HF_HUB_OFFLINE"] = "0"
+    if extra:
+        env.update(extra)
+    return env
+
+
+class TestIssue159HfTokenResolutionAndModularProbe(unittest.TestCase):
+    def test_resolve_hf_token_from_env_vars(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            _clean_hf_token_env({"HF_TOKEN": "hf_env_primary_159"}),
+            clear=True,
+        ):
+            tok, src = _resolve_hf_token()
+            self.assertEqual(tok, "hf_env_primary_159")
+            self.assertEqual(src, "env:HF_TOKEN")
+
+        with mock.patch.dict(
+            os.environ,
+            _clean_hf_token_env({"HUGGING_FACE_HUB_TOKEN": "hf_env_legacy_159"}),
+            clear=True,
+        ):
+            tok, src = _resolve_hf_token()
+            self.assertEqual(tok, "hf_env_legacy_159")
+            self.assertEqual(src, "env:HUGGING_FACE_HUB_TOKEN")
+
+    def test_resolve_hf_token_from_mocked_huggingface_hub_get_token(self) -> None:
+        fake_hub = types.SimpleNamespace(get_token=lambda: "  hf_hub_api_token_159  ")
+        with mock.patch.dict(os.environ, _clean_hf_token_env(), clear=True):
+            with mock.patch.dict(sys.modules, {"huggingface_hub": fake_hub}):
+                tok, src = _resolve_hf_token()
+        self.assertEqual(tok, "hf_hub_api_token_159")
+        self.assertEqual(src, "huggingface_hub")
+
+    def test_resolve_hf_token_from_hf_auth_login_token_files(self) -> None:
+        no_hub = types.SimpleNamespace(get_token=lambda: None)
+        with tempfile.TemporaryDirectory(prefix="assetink_i159_tokfiles_") as td:
+            root = Path(td)
+            fake_home = root / "home"
+            fake_home.mkdir()
+
+            # 1. HF_TOKEN_PATH
+            explicit_tok = root / "explicit_token"
+            explicit_tok.write_text("\n  hf_from_token_path_159  \n", encoding="utf-8")
+            with mock.patch.dict(
+                os.environ,
+                _clean_hf_token_env({"HF_TOKEN_PATH": str(explicit_tok)}),
+                clear=True,
+            ), mock.patch.dict(sys.modules, {"huggingface_hub": no_hub}), mock.patch(
+                "pathlib.Path.home", return_value=fake_home
+            ):
+                tok, src = _resolve_hf_token()
+                self.assertEqual(tok, "hf_from_token_path_159")
+                self.assertEqual(src, "token_file")
+
+            # 2. HF_HOME/token
+            hf_home = root / "hf_home"
+            hf_home.mkdir()
+            (hf_home / "token").write_text("hf_from_hf_home_159\n", encoding="utf-8")
+            with mock.patch.dict(
+                os.environ,
+                _clean_hf_token_env({"HF_HOME": str(hf_home)}),
+                clear=True,
+            ), mock.patch.dict(sys.modules, {"huggingface_hub": no_hub}), mock.patch(
+                "pathlib.Path.home", return_value=fake_home
+            ):
+                tok, src = _resolve_hf_token()
+                self.assertEqual(tok, "hf_from_hf_home_159")
+                self.assertEqual(src, "token_file")
+
+            # 3. XDG_CACHE_HOME/huggingface/token
+            xdg_cache = root / "xdg_cache"
+            (xdg_cache / "huggingface").mkdir(parents=True)
+            (xdg_cache / "huggingface" / "token").write_text(
+                "hf_from_xdg_cache_159\n", encoding="utf-8"
+            )
+            with mock.patch.dict(
+                os.environ,
+                _clean_hf_token_env({"XDG_CACHE_HOME": str(xdg_cache)}),
+                clear=True,
+            ), mock.patch.dict(sys.modules, {"huggingface_hub": no_hub}), mock.patch(
+                "pathlib.Path.home", return_value=fake_home
+            ):
+                tok, src = _resolve_hf_token()
+                self.assertEqual(tok, "hf_from_xdg_cache_159")
+                self.assertEqual(src, "token_file")
+
+            # 4. ~/.cache/huggingface/token
+            (fake_home / ".cache" / "huggingface").mkdir(parents=True)
+            (fake_home / ".cache" / "huggingface" / "token").write_text(
+                "hf_from_home_cache_159\n", encoding="utf-8"
+            )
+            seen_auth_headers: list[str | None] = []
+
+            def _fake_urlopen(req: Any, timeout: float = 10.0) -> Any:
+                _ = timeout
+                seen_auth_headers.append(req.get_header("Authorization"))
+                return _make_ok_response(200)
+
+            with mock.patch.dict(
+                os.environ, _clean_hf_token_env(), clear=True
+            ), mock.patch.dict(sys.modules, {"huggingface_hub": no_hub}), mock.patch(
+                "pathlib.Path.home", return_value=fake_home
+            ), mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+                tok, src = _resolve_hf_token()
+                self.assertEqual(tok, "hf_from_home_cache_159")
+                self.assertEqual(src, "token_file")
+                res = probe_hf_model_access(DEFAULT_FLUX3_MODEL_ID)
+                self.assertTrue(res["accessible"])
+                self.assertTrue(res["token_present"])
+                self.assertEqual(res["token_source"], "token_file")
+                self.assertEqual(seen_auth_headers, ["Bearer hf_from_home_cache_159"])
+
+    def test_probe_prefers_modular_model_index_and_falls_back_to_model_index(self) -> None:
+        # Case A: modular_model_index.json is HTTP 200 while model_index.json is 404 EntryNotFound
+        seen_urls_a: list[str] = []
+
+        def _urlopen_modular(req: Any, timeout: float = 10.0) -> Any:
+            _ = timeout
+            seen_urls_a.append(req.full_url)
+            if req.full_url.endswith("/modular_model_index.json"):
+                return _make_ok_response(200)
+            raise _make_http_error(req.full_url, 404, x_error_code="EntryNotFound")
+
+        with mock.patch.dict(os.environ, _clean_hf_token_env(), clear=True):
+            with mock.patch("urllib.request.urlopen", side_effect=_urlopen_modular):
+                res_mod = probe_hf_model_access(DEFAULT_FLUX3_MODEL_ID)
+
+        self.assertTrue(res_mod["accessible"])
+        self.assertTrue(res_mod["auth_ok"])
+        self.assertTrue(res_mod["file_found"])
+        self.assertEqual(res_mod["index_file"], "modular_model_index.json")
+        self.assertEqual(res_mod["pipeline_architecture"], "modular")
+        self.assertEqual(len(seen_urls_a), 1)
+
+        # Case B: modular_model_index.json returns 404 EntryNotFound, fallback model_index.json returns 200
+        seen_urls_b: list[str] = []
+
+        def _urlopen_legacy(req: Any, timeout: float = 10.0) -> Any:
+            _ = timeout
+            seen_urls_b.append(req.full_url)
+            if req.full_url.endswith("/modular_model_index.json"):
+                raise _make_http_error(req.full_url, 404, x_error_code="EntryNotFound")
+            if req.full_url.endswith("/model_index.json"):
+                return _make_ok_response(200)
+            raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+        with mock.patch.dict(os.environ, _clean_hf_token_env(), clear=True):
+            with mock.patch("urllib.request.urlopen", side_effect=_urlopen_legacy):
+                res_leg = probe_hf_model_access("stabilityai/stable-diffusion-xl-base-1.0")
+
+        self.assertTrue(res_leg["accessible"])
+        self.assertTrue(res_leg["auth_ok"])
+        self.assertTrue(res_leg["file_found"])
+        self.assertEqual(res_leg["index_file"], "model_index.json")
+        self.assertEqual(res_leg["pipeline_architecture"], "diffusers")
+        self.assertEqual(res_leg["missing_files"], ["modular_model_index.json"])
+        self.assertEqual(len(seen_urls_b), 2)
+
+    def test_probe_distinguishes_auth_errors_repo_not_found_and_index_file_missing(self) -> None:
+        no_hub = types.SimpleNamespace(get_token=lambda: None)
+        with tempfile.TemporaryDirectory(prefix="assetink_i159_emptyhome_") as td:
+            empty_home = Path(td)
+
+            # 1. HTTP 401 without token -> AuthRequired (auth_ok=False)
+            with mock.patch.dict(os.environ, _clean_hf_token_env(), clear=True), mock.patch.dict(
+                sys.modules, {"huggingface_hub": no_hub}
+            ), mock.patch("pathlib.Path.home", return_value=empty_home), mock.patch(
+                "urllib.request.urlopen",
+                side_effect=lambda req, timeout=10.0: (_ for _ in ()).throw(
+                    _make_http_error(req.full_url, 401)
+                ),
+            ):
+                res_auth_req = probe_hf_model_access(DEFAULT_FLUX3_MODEL_ID)
+            self.assertFalse(res_auth_req["accessible"])
+            self.assertFalse(res_auth_req["auth_ok"])
+            self.assertEqual(res_auth_req["error_code"], "AuthRequired")
+            self.assertEqual(res_auth_req["http_status"], 401)
+
+            # 2. HTTP 401 WITH token (no gated header) -> AuthError (auth_ok=False)
+            with mock.patch.dict(
+                os.environ,
+                _clean_hf_token_env({"HF_TOKEN": "hf_invalid_tok_159"}),
+                clear=True,
+            ), mock.patch(
+                "urllib.request.urlopen",
+                side_effect=lambda req, timeout=10.0: (_ for _ in ()).throw(
+                    _make_http_error(req.full_url, 401)
+                ),
+            ):
+                res_auth_err = probe_hf_model_access(DEFAULT_FLUX3_MODEL_ID)
+            self.assertFalse(res_auth_err["accessible"])
+            self.assertFalse(res_auth_err["auth_ok"])
+            self.assertEqual(res_auth_err["error_code"], "AuthError")
+
+            # 3. HTTP 403 -> GatedRepo (auth_ok=False, gated=True)
+            with mock.patch.dict(
+                os.environ,
+                _clean_hf_token_env({"HF_TOKEN": "hf_valid_not_accepted_159"}),
+                clear=True,
+            ), mock.patch(
+                "urllib.request.urlopen",
+                side_effect=lambda req, timeout=10.0: (_ for _ in ()).throw(
+                    _make_http_error(req.full_url, 403, x_error_code="GatedRepo")
+                ),
+            ):
+                res_gated = probe_hf_model_access(DEFAULT_FLUX3_MODEL_ID)
+            self.assertFalse(res_gated["accessible"])
+            self.assertFalse(res_gated["auth_ok"])
+            self.assertTrue(res_gated["gated"])
+            self.assertEqual(res_gated["error_code"], "GatedRepo")
+
+            # 4. HTTP 404 RepoNotFound -> auth_ok=False, error_code="RepoNotFound"
+            with mock.patch.dict(os.environ, _clean_hf_token_env(), clear=True), mock.patch.dict(
+                sys.modules, {"huggingface_hub": no_hub}
+            ), mock.patch("pathlib.Path.home", return_value=empty_home), mock.patch(
+                "urllib.request.urlopen",
+                side_effect=lambda req, timeout=10.0: (_ for _ in ()).throw(
+                    _make_http_error(req.full_url, 404, x_error_code="RepoNotFound")
+                ),
+            ):
+                res_no_repo = probe_hf_model_access("black-forest-labs/does-not-exist-159")
+            self.assertFalse(res_no_repo["accessible"])
+            self.assertFalse(res_no_repo["auth_ok"])
+            self.assertFalse(res_no_repo["file_found"])
+            self.assertEqual(res_no_repo["error_code"], "RepoNotFound")
+
+            # 5a. Accessible repo (config.json 200) missing BOTH modular_model_index.json and model_index.json
+            def _urlopen_cfg_200(req: Any, timeout: float = 10.0) -> Any:
+                _ = timeout
+                if req.full_url.endswith("/config.json"):
+                    return _make_ok_response(200)
+                raise _make_http_error(req.full_url, 404, x_error_code="EntryNotFound")
+
+            with mock.patch.dict(os.environ, _clean_hf_token_env(), clear=True), mock.patch(
+                "urllib.request.urlopen", side_effect=_urlopen_cfg_200
+            ):
+                res_idx_cfg = probe_hf_model_access(DEFAULT_FLUX3_MODEL_ID)
+            self.assertFalse(res_idx_cfg["accessible"])
+            self.assertTrue(res_idx_cfg["auth_ok"])
+            self.assertFalse(res_idx_cfg["file_found"])
+            self.assertEqual(res_idx_cfg["error_code"], "IndexFileMissing")
+            self.assertEqual(
+                res_idx_cfg["missing_files"],
+                ["modular_model_index.json", "model_index.json"],
+            )
+
+            # 5b. Accessible repo (config.json 404, /api/models/ 200) missing BOTH index files
+            def _urlopen_api_200(req: Any, timeout: float = 10.0) -> Any:
+                _ = timeout
+                if "/api/models/" in req.full_url:
+                    return _make_ok_response(200)
+                raise _make_http_error(req.full_url, 404, x_error_code="EntryNotFound")
+
+            with mock.patch.dict(os.environ, _clean_hf_token_env(), clear=True), mock.patch(
+                "urllib.request.urlopen", side_effect=_urlopen_api_200
+            ):
+                res_idx_api = probe_hf_model_access(DEFAULT_FLUX3_MODEL_ID)
+            self.assertFalse(res_idx_api["accessible"])
+            self.assertTrue(res_idx_api["auth_ok"])
+            self.assertFalse(res_idx_api["file_found"])
+            self.assertEqual(res_idx_api["error_code"], "IndexFileMissing")
+
+    def test_probe_flux3_access_bundle_and_cli_check_access_main_and_pup(self) -> None:
+        # 1. Both main (modular_model_index.json) and PUP (config.json) succeed
+        probed_urls: list[str] = []
+
+        def _urlopen_both_ok(req: Any, timeout: float = 10.0) -> Any:
+            _ = timeout
+            probed_urls.append(req.full_url)
+            if f"/{DEFAULT_FLUX3_MODEL_ID}/resolve/main/modular_model_index.json" in req.full_url:
+                return _make_ok_response(200)
+            if f"/{DEFAULT_FLUX3_PUP_MODEL_ID}/resolve/main/config.json" in req.full_url:
+                return _make_ok_response(200)
+            raise _make_http_error(req.full_url, 404, x_error_code="EntryNotFound")
+
+        with mock.patch.dict(os.environ, _clean_hf_token_env(), clear=True), mock.patch(
+            "urllib.request.urlopen", side_effect=_urlopen_both_ok
+        ):
+            bundle_ok = probe_flux3_access_bundle(DEFAULT_FLUX3_MODEL_ID)
+            stdout_buf = io.StringIO()
+            with contextlib.redirect_stdout(stdout_buf):
+                rc_ok = cli_main(["--check-access"])
+
+        self.assertTrue(bundle_ok["accessible"])
+        self.assertEqual(bundle_ok["index_file"], "modular_model_index.json")
+        self.assertEqual(bundle_ok["pipeline_architecture"], "modular")
+        self.assertIn("prompt_upsampler", bundle_ok["companion_models"])
+        self.assertTrue(bundle_ok["companion_models"]["prompt_upsampler"]["accessible"])
+        self.assertEqual(rc_ok, 0)
+        cli_payload = json.loads(stdout_buf.getvalue())
+        self.assertTrue(cli_payload["accessible"])
+        self.assertEqual(
+            cli_payload["companion_models"]["prompt_upsampler"]["model_id"],
+            DEFAULT_FLUX3_PUP_MODEL_ID,
+        )
+
+        # 2. Main succeeds, PUP fails with 403 GatedRepo -> bundle & CLI fail
+        def _urlopen_pup_gated(req: Any, timeout: float = 10.0) -> Any:
+            _ = timeout
+            if f"/{DEFAULT_FLUX3_MODEL_ID}/resolve/main/modular_model_index.json" in req.full_url:
+                return _make_ok_response(200)
+            if f"/{DEFAULT_FLUX3_PUP_MODEL_ID}/" in req.full_url:
+                raise _make_http_error(req.full_url, 403, x_error_code="GatedRepo")
+            raise _make_http_error(req.full_url, 404, x_error_code="EntryNotFound")
+
+        with mock.patch.dict(os.environ, _clean_hf_token_env(), clear=True), mock.patch(
+            "urllib.request.urlopen", side_effect=_urlopen_pup_gated
+        ):
+            bundle_fail = probe_flux3_access_bundle(DEFAULT_FLUX3_MODEL_ID)
+            stdout_fail = io.StringIO()
+            with contextlib.redirect_stdout(stdout_fail):
+                rc_fail = cli_main(["--check-access"])
+
+        self.assertFalse(bundle_fail["accessible"])
+        self.assertFalse(bundle_fail["auth_ok"])
+        self.assertTrue(bundle_fail["gated"])
+        self.assertEqual(bundle_fail["error_code"], "GatedRepo")
+        self.assertFalse(bundle_fail["companion_models"]["prompt_upsampler"]["accessible"])
+        self.assertEqual(rc_fail, 2)
+        self.assertFalse(json.loads(stdout_fail.getvalue())["accessible"])
+
+        # 3. --flux3-disable-prompt-upsampler skips PUP completely even when PUP would 403!
+        seen_skip_urls: list[str] = []
+
+        def _urlopen_skip_pup(req: Any, timeout: float = 10.0) -> Any:
+            _ = timeout
+            seen_skip_urls.append(req.full_url)
+            if f"/{DEFAULT_FLUX3_MODEL_ID}/resolve/main/modular_model_index.json" in req.full_url:
+                return _make_ok_response(200)
+            raise AssertionError(f"PUP should not be probed when disabled: {req.full_url}")
+
+        with mock.patch.dict(os.environ, _clean_hf_token_env(), clear=True), mock.patch(
+            "urllib.request.urlopen", side_effect=_urlopen_skip_pup
+        ):
+            stdout_skip = io.StringIO()
+            with contextlib.redirect_stdout(stdout_skip):
+                rc_skip = cli_main(["--check-access", "--flux3-disable-prompt-upsampler"])
+
+        self.assertEqual(rc_skip, 0)
+        skip_payload = json.loads(stdout_skip.getvalue())
+        self.assertTrue(skip_payload["accessible"])
+        self.assertNotIn("companion_models", skip_payload)
+        self.assertTrue(all(DEFAULT_FLUX3_PUP_MODEL_ID not in u for u in seen_skip_urls))
+
+    def test_strict_zero_secret_leakage_via_env_and_token_file(self) -> None:
+        env_sentinel = "hf_SENTINEL_ENV_TOKEN_NEVER_LEAK_15999"
+        file_sentinel = "hf_SENTINEL_FILE_TOKEN_NEVER_LEAK_15988"
+        no_hub = types.SimpleNamespace(get_token=lambda: None)
+
+        def _assert_no_secret(sentinel: str, *blobs: str) -> None:
+            for blob in blobs:
+                self.assertNotIn(sentinel, blob)
+
+        # Scenario A: sentinel via HF_TOKEN across 200, 401/403, NetworkError echoing token, CLI & RuntimeError
+        with mock.patch.dict(
+            os.environ,
+            _clean_hf_token_env({"HF_TOKEN": env_sentinel}),
+            clear=True,
+        ):
+            # A1. 200 OK
+            with mock.patch("urllib.request.urlopen", return_value=_make_ok_response(200)):
+                res_ok = probe_flux3_access_bundle(DEFAULT_FLUX3_MODEL_ID)
+                out_ok, err_ok = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out_ok), contextlib.redirect_stderr(err_ok):
+                    cli_main(["--check-access"])
+            _assert_no_secret(env_sentinel, json.dumps(res_ok), out_ok.getvalue(), err_ok.getvalue())
+
+            # A2. 401 GatedRepo + CLI + run_flux3_dual_gpu_comparison RuntimeError
+            err_401 = lambda req, timeout=10.0: (_ for _ in ()).throw(
+                _make_http_error(req.full_url, 401, x_error_code=f"GatedRepo:{env_sentinel}")
+            )
+            with mock.patch("urllib.request.urlopen", side_effect=err_401):
+                res_401 = probe_flux3_access_bundle(DEFAULT_FLUX3_MODEL_ID)
+                out_401, err_buf_401 = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out_401), contextlib.redirect_stderr(err_buf_401):
+                    rc = cli_main(["--check-access"])
+                self.assertEqual(rc, 2)
+
+                fake_avail = mock.MagicMock(ready=True, cuda_device_count=1)
+                with tempfile.TemporaryDirectory(prefix="assetink_i159_noleak_") as td:
+                    with mock.patch(
+                        "experiments.compare_flux3_dual_gpu.probe_flux3_runtime",
+                        return_value=fake_avail,
+                    ):
+                        with self.assertRaises(RuntimeError) as ctx:
+                            run_flux3_dual_gpu_comparison(
+                                backend="flux3",
+                                device="cuda",
+                                size=32,
+                                seeds=(42,),
+                                fixtures=("wood_metal_prop",),
+                                ref_conditions=("no_ref",),
+                                tracks=("flux3_1gpu",),
+                                local_files_only=False,
+                                output_dir=Path(td) / "run",
+                            )
+            _assert_no_secret(
+                env_sentinel,
+                json.dumps(res_401),
+                out_401.getvalue(),
+                err_buf_401.getvalue(),
+                str(ctx.exception),
+            )
+
+            # A3. NetworkError whose underlying exception tries to include the token
+            with mock.patch(
+                "urllib.request.urlopen",
+                side_effect=urllib.error.URLError(f"proxy rejected Bearer {env_sentinel}"),
+            ):
+                res_net = probe_hf_model_access(DEFAULT_FLUX3_MODEL_ID)
+            self.assertEqual(res_net["error_code"], "NetworkError")
+            _assert_no_secret(env_sentinel, json.dumps(res_net))
+
+        # Scenario B: sentinel via HF_TOKEN_PATH token file
+        with tempfile.TemporaryDirectory(prefix="assetink_i159_tokleak_") as td:
+            tok_file = Path(td) / "hf_token"
+            tok_file.write_text(f"{file_sentinel}\n", encoding="utf-8")
+            with mock.patch.dict(
+                os.environ,
+                _clean_hf_token_env({"HF_TOKEN_PATH": str(tok_file)}),
+                clear=True,
+            ), mock.patch.dict(sys.modules, {"huggingface_hub": no_hub}), mock.patch(
+                "urllib.request.urlopen",
+                side_effect=lambda req, timeout=10.0: (_ for _ in ()).throw(
+                    _make_http_error(req.full_url, 403, x_error_code="GatedRepo")
+                ),
+            ):
+                res_file = probe_flux3_access_bundle(DEFAULT_FLUX3_MODEL_ID)
+                out_f, err_f = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out_f), contextlib.redirect_stderr(err_f):
+                    rc_f = cli_main(["--check-access"])
+            self.assertEqual(rc_f, 2)
+            self.assertEqual(res_file["token_source"], "token_file")
+            _assert_no_secret(
+                file_sentinel,
+                json.dumps(res_file),
+                out_f.getvalue(),
+                err_f.getvalue(),
+            )
+
+    def test_by_material_count_latency_breakdown_emitted_in_manifest(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="assetink_i159_matcount_") as td:
+            out_dir = Path(td) / "run"
+            manifest = run_flux3_dual_gpu_comparison(
+                backend="dry-run",
+                device="cpu",
+                size=32,
+                seeds=(42,),
+                fixtures=("wood_metal_prop", "apothecary_bottles_shelf"),
+                ref_conditions=("no_ref",),
+                tracks=("sdxl_1gpu_baseline", "flux3_1gpu"),
+                output_dir=out_dir,
+            )
+            disk_manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+            for tid in ("sdxl_1gpu_baseline", "flux3_1gpu"):
+                by_mc = disk_manifest["h100_tracks"][tid]["latencies"]["by_material_count"]
+                self.assertEqual(list(by_mc.keys()), ["2", "3"])
+                for bucket in ("2", "3"):
+                    self.assertGreaterEqual(by_mc[bucket]["preview"]["count"], 1)
+                    self.assertIsNotNone(by_mc[bucket]["preview"]["median_ms"])
+                    self.assertGreaterEqual(by_mc[bucket]["finish"]["count"], 1)
+                    self.assertIsNotNone(by_mc[bucket]["finish"]["median_ms"])
+            self.assertIn("flux3_pup", manifest["auxiliary_model_revisions"])
+            self.assertIsNone(manifest["auxiliary_model_revisions"]["flux3_pup"]["model_revision"])
+
+    def test_hf_revision_resolves_offline_from_modular_model_index_and_flux3_backend(self) -> None:
+        sha_main = "a" * 40
+        sha_empty = "0" * 40
+        sha_pup = "b" * 40
+        with tempfile.TemporaryDirectory(prefix="assetink_i159_hfrev_") as td:
+            hub_dir = Path(td)
+            # Create an empty markerless snapshot + a modular_model_index.json-only snapshot
+            empty_snap = hub_dir / "models--black-forest-labs--flux-3-image-klein" / "snapshots" / sha_empty
+            empty_snap.mkdir(parents=True, exist_ok=True)
+            mod_snap = hub_dir / "models--black-forest-labs--flux-3-image-klein" / "snapshots" / sha_main
+            mod_snap.mkdir(parents=True, exist_ok=True)
+            (mod_snap / "modular_model_index.json").write_text("{}", encoding="utf-8")
+
+            pup_snap = hub_dir / "models--black-forest-labs--flux-3-image-klein-pup" / "snapshots" / sha_pup
+            pup_snap.mkdir(parents=True, exist_ok=True)
+            (pup_snap / "config.json").write_text("{}", encoding="utf-8")
+
+            # Direct cache inspection resolves modular_model_index.json snapshot offline (no model_index.json)
+            resolved = resolve_hf_commit_hash(DEFAULT_FLUX3_MODEL_ID, cache_dir=hub_dir)
+            self.assertEqual(resolved, sha_main)
+
+            # huggingface_hub.try_to_load_from_cache probes modular_model_index.json first
+            probed_filenames: list[str] = []
+
+            def _fake_try_load(*, repo_id: str, filename: str, **kwargs: Any) -> str | None:
+                _ = (repo_id, kwargs)
+                probed_filenames.append(filename)
+                if filename == "modular_model_index.json":
+                    return str(mod_snap / "modular_model_index.json")
+                return None
+
+            fake_hub = types.SimpleNamespace(try_to_load_from_cache=_fake_try_load)
+            with mock.patch.dict(sys.modules, {"huggingface_hub": fake_hub}):
+                resolved_hub = resolve_hf_commit_hash(DEFAULT_FLUX3_MODEL_ID, cache_dir=hub_dir)
+            self.assertEqual(resolved_hub, sha_main)
+            self.assertEqual(probed_filenames, ["modular_model_index.json"])
+
+            # Regression test (#724 #1): backend="flux3" MUST resolve model_revision & flux3_pup!
+            with mock.patch.dict(os.environ, {"HF_HUB_CACHE": str(hub_dir)}, clear=False):
+                rev_flux3, aux_flux3 = resolve_provenance_revisions(
+                    backend="flux3",
+                    flux3_model_id=DEFAULT_FLUX3_MODEL_ID,
+                    sdxl_model_id="stabilityai/stable-diffusion-xl-base-1.0",
+                )
+                self.assertEqual(rev_flux3, sha_main)
+                self.assertEqual(aux_flux3["flux3_klein"]["model_revision"], sha_main)
+                self.assertEqual(aux_flux3["flux3_pup"]["model_revision"], sha_pup)
+
+                rev_dry, aux_dry = resolve_provenance_revisions(
+                    backend="dry-run",
+                    flux3_model_id=DEFAULT_FLUX3_MODEL_ID,
+                    sdxl_model_id="stabilityai/stable-diffusion-xl-base-1.0",
+                )
+                self.assertIsNone(rev_dry)
+                self.assertIsNone(aux_dry["flux3_pup"]["model_revision"])
+
+    def test_sdxl_only_track_skips_flux3_runtime_and_access_probes(self) -> None:
+        # Regression test (#724 #4): --backend diffusers --tracks sdxl_1gpu_baseline must work in .venv-gpu
+        with tempfile.TemporaryDirectory(prefix="assetink_i159_sdxlonly_") as td:
+            with mock.patch(
+                "experiments.compare_flux3_dual_gpu.probe_flux3_runtime",
+                side_effect=AssertionError("probe_flux3_runtime must not run for SDXL-only track"),
+            ) as mocked_rt, mock.patch(
+                "experiments.compare_flux3_dual_gpu.probe_flux3_access_bundle",
+                side_effect=AssertionError("probe_flux3_access_bundle must not run for SDXL-only track"),
+            ) as mocked_acc, mock.patch(
+                "experiments.compare_flux3_dual_gpu._build_track_scheduler",
+                side_effect=RuntimeError("expected_sdxl_load_checkpoint"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "expected_sdxl_load_checkpoint"):
+                    run_flux3_dual_gpu_comparison(
+                        backend="diffusers",
+                        device="cuda",
+                        size=32,
+                        seeds=(42,),
+                        fixtures=("wood_metal_prop",),
+                        ref_conditions=("no_ref",),
+                        tracks=("sdxl_1gpu_baseline",),
+                        local_files_only=False,
+                        output_dir=Path(td) / "run",
+                    )
+                mocked_rt.assert_not_called()
+                mocked_acc.assert_not_called()
 
 
 if __name__ == "__main__":

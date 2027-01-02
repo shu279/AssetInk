@@ -1172,6 +1172,13 @@ def _resolve_hf_token() -> tuple[str | None, str | None]:
     return None, None
 
 
+def _redact_token(text: str, token: str | None) -> str:
+    """Replace any occurrence of the resolved HF token with `[REDACTED]`."""
+    if not token:
+        return text
+    return text.replace(token, "[REDACTED]")
+
+
 def _classify_hf_http_auth_error(
     *,
     model_id: str,
@@ -1181,8 +1188,10 @@ def _classify_hf_http_auth_error(
     token_source: str | None,
     checked_files: Sequence[str],
     missing_files: Sequence[str],
+    token_value: str | None = None,
 ) -> dict[str, Any]:
-    lower_err = x_err.lower()
+    safe_x_err = _redact_token(x_err, token_value)
+    lower_err = safe_x_err.lower()
     is_gated = ("gated" in lower_err) or (code == 403)
     if is_gated:
         error_code = "GatedRepo"
@@ -1210,7 +1219,7 @@ def _classify_hf_http_auth_error(
         "checked_files": list(checked_files),
         "missing_files": list(missing_files),
         "message": (
-            f"Access denied (HTTP {code} {x_err or error_code}) for '{model_id}'. {hint}"
+            f"Access denied (HTTP {code} {safe_x_err or error_code}) for '{model_id}'. {hint}"
         ),
     }
 
@@ -1294,7 +1303,9 @@ def probe_hf_model_access(
                 "token_source": token_source,
                 "checked_files": checked_files,
                 "missing_files": missing_files,
-                "message": f"Network error while probing '{model_id}' ({filename}): {exc}",
+                "message": _redact_token(
+                    f"Network error while probing '{model_id}' ({filename}): {exc}", token
+                ),
             }
         if 200 <= status < 300:
             arch = (
@@ -1326,6 +1337,7 @@ def probe_hf_model_access(
                 token_source=token_source,
                 checked_files=checked_files,
                 missing_files=missing_files,
+                token_value=token,
             )
         if status == 404:
             if "reponotfound" in x_err.lower():
@@ -1394,6 +1406,7 @@ def probe_hf_model_access(
                 token_source=token_source,
                 checked_files=checked_files,
                 missing_files=missing_files,
+                token_value=token,
             )
         if p_status == 404 and "reponotfound" in p_x_err.lower():
             return {
@@ -1425,7 +1438,9 @@ def probe_hf_model_access(
                 "token_source": token_source,
                 "checked_files": checked_files,
                 "missing_files": missing_files,
-                "message": f"Network error while verifying repository '{model_id}': {p_exc}",
+                "message": _redact_token(
+                    f"Network error while verifying repository '{model_id}': {p_exc}", token
+                ),
             }
 
     # Final disambiguation via Hub metadata API
@@ -1469,6 +1484,7 @@ def probe_hf_model_access(
                 token_source=token_source,
                 checked_files=checked_files,
                 missing_files=missing_files,
+                token_value=token,
             )
     except (urllib.error.URLError, TimeoutError, OSError):
         pass
@@ -1512,6 +1528,8 @@ def probe_flux3_access_bundle(
         companions["prompt_upsampler"] = {"model_id": cleaned_pup, **pup_res}
         if not pup_res.get("accessible"):
             result["accessible"] = False
+            result["auth_ok"] = bool(main_res.get("auth_ok") and pup_res.get("auth_ok"))
+            result["file_found"] = bool(main_res.get("file_found") and pup_res.get("file_found"))
             result["error_code"] = pup_res.get("error_code") or "CompanionModelInaccessible"
             result["http_status"] = pup_res.get("http_status")
             result["gated"] = bool(pup_res.get("gated"))
@@ -1635,12 +1653,14 @@ def resolve_provenance_revisions(
     backend: str,
     flux3_model_id: str,
     sdxl_model_id: str,
+    flux3_pup_model_id: str | None = DEFAULT_FLUX3_PUP_MODEL_ID,
     loaded_revisions: dict[str, str | None] | None = None,
 ) -> tuple[str | None, dict[str, dict[str, Any]]]:
     """Return `(model_revision, auxiliary_model_revisions)` — strictly `None` on CPU dry-run!"""
-    if backend != "diffusers":
+    if backend not in ("diffusers", "flux3"):
         return None, {
             "flux3_klein": {"repo_id": flux3_model_id, "model_revision": None},
+            "flux3_pup": {"repo_id": flux3_pup_model_id, "model_revision": None},
             "sdxl_base": {"repo_id": sdxl_model_id, "model_revision": None},
             "sdxl_lcm_lora": {"repo_id": DEFAULT_SDXL_LCM_LORA_REPO, "model_revision": None},
             "sdxl_taesdxl": {"repo_id": DEFAULT_SDXL_TINY_VAE_REPO, "model_revision": None},
@@ -1649,9 +1669,14 @@ def resolve_provenance_revisions(
 
     loaded = loaded_revisions or {}
     flux3_rev = loaded.get("flux3_klein") or resolve_hf_commit_hash(flux3_model_id)
+    flux3_pup_rev = (
+        loaded.get("flux3_pup")
+        or (resolve_hf_commit_hash(flux3_pup_model_id) if flux3_pup_model_id else None)
+    )
     sdxl_rev = loaded.get("sdxl_base") or resolve_hf_commit_hash(sdxl_model_id)
     return flux3_rev, {
         "flux3_klein": {"repo_id": flux3_model_id, "model_revision": flux3_rev},
+        "flux3_pup": {"repo_id": flux3_pup_model_id, "model_revision": flux3_pup_rev},
         "sdxl_base": {"repo_id": sdxl_model_id, "model_revision": sdxl_rev},
         "sdxl_lcm_lora": {
             "repo_id": DEFAULT_SDXL_LCM_LORA_REPO,
@@ -1988,37 +2013,39 @@ def run_flux3_dual_gpu_comparison(
         raise ValueError(f"Unsupported flux3_cpu_offload '{flux3_cpu_offload}'")
 
     is_real_gpu = backend in ("diffusers", "flux3")
+    has_flux3_tracks = any("flux3" in t for t in tracks)
     if is_real_gpu:
         # Honest runtime & GPU check before writing anything
         if device.strip().lower() == "cpu":
             raise RuntimeError(
                 "Real FLUX 3 / SDXL diffusers comparison requires CUDA on NVIDIA A100/H100 (got --device cpu)."
             )
-        avail = probe_flux3_runtime(device="cuda:0")
-        if not avail.ready:
-            raise RuntimeError(
-                f"Cannot execute real CUDA FLUX 3 comparison: {avail.missing_reason} {avail.remediation or ''}".strip()
-            )
-        if any(t in ("flux3_2gpu_concurrent", "flux3_2gpu_object_shard") for t in tracks):
-            if avail.cuda_device_count < 2:
+        if backend == "flux3" or has_flux3_tracks:
+            avail = probe_flux3_runtime(device="cuda:0")
+            if not avail.ready:
                 raise RuntimeError(
-                    f"2-GPU tracks require >= 2 CUDA GPUs, detected {avail.cuda_device_count}."
+                    f"Cannot execute real CUDA FLUX 3 comparison: {avail.missing_reason} {avail.remediation or ''}".strip()
                 )
-            avail1 = probe_flux3_runtime(device="cuda:1")
-            if not avail1.ready:
-                raise RuntimeError(
-                    f"Second GPU cuda:1 unavailable: {avail1.missing_reason}"
+            if any(t in ("flux3_2gpu_concurrent", "flux3_2gpu_object_shard") for t in tracks):
+                if avail.cuda_device_count < 2:
+                    raise RuntimeError(
+                        f"2-GPU tracks require >= 2 CUDA GPUs, detected {avail.cuda_device_count}."
+                    )
+                avail1 = probe_flux3_runtime(device="cuda:1")
+                if not avail1.ready:
+                    raise RuntimeError(
+                        f"Second GPU cuda:1 unavailable: {avail1.missing_reason}"
+                    )
+            if not local_files_only:
+                access = probe_flux3_access_bundle(
+                    flux3_model_id,
+                    pup_model_id=flux3_pup_model_id if flux3_enable_pup else None,
                 )
-        if not local_files_only and (backend == "flux3" or any("flux3" in t for t in tracks)):
-            access = probe_flux3_access_bundle(
-                flux3_model_id,
-                pup_model_id=flux3_pup_model_id if flux3_enable_pup else None,
-            )
-            if not access["accessible"]:
-                raise RuntimeError(
-                    f"Pre-flight Hugging Face access check failed for '{flux3_model_id}': "
-                    f"{access['error_code']} (HTTP {access['http_status']}): {access['message']}"
-                )
+                if not access["accessible"]:
+                    raise RuntimeError(
+                        f"Pre-flight Hugging Face access check failed for '{flux3_model_id}': "
+                        f"{access['error_code']} (HTTP {access['http_status']}): {access['message']}"
+                    )
 
     game_bg_rgba: RgbaImage | None = None
     if game_bg_image is not None:
@@ -2466,6 +2493,7 @@ def run_flux3_dual_gpu_comparison(
         backend=backend,
         flux3_model_id=flux3_model_id,
         sdxl_model_id=sdxl_model_id,
+        flux3_pup_model_id=flux3_pup_model_id if flux3_enable_pup else None,
         loaded_revisions=loaded_revisions,
     )
 
