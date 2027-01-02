@@ -269,6 +269,8 @@ export function createAssetInkApp(root = document, options = {}) {
   const inputFillContiguous = root.getElementById('input-fill-contiguous');
 
   const shapeToolOptions = root.getElementById('shape-tool-options');
+  const btnToolShape = root.getElementById('tool-shape');
+  const shapeFlyoutEl = root.getElementById('shape-type-flyout');
   const shapeTypeButtons = Array.from(root.querySelectorAll('[data-shape-type]'));
   const shapePaintModeButtons = Array.from(root.querySelectorAll('[data-shape-mode]'));
   const shapeStrokeOptions = root.getElementById('shape-stroke-options');
@@ -300,6 +302,75 @@ export function createAssetInkApp(root = document, options = {}) {
   const btnDiagCopyJson = root.getElementById('btn-diag-copy-json');
   const btnDiagReset = root.getElementById('btn-diag-reset');
   const btnDiagClose = root.getElementById('btn-diag-close');
+
+  let shapeFlyoutOpen = false;
+
+  function syncShapeFlyoutPosition() {
+    if (
+      !shapeFlyoutEl ||
+      !btnToolShape ||
+      !workspaceEl ||
+      !appEl ||
+      !appEl.style ||
+      typeof appEl.style.setProperty !== 'function'
+    ) {
+      return;
+    }
+    const shapeRect =
+      typeof btnToolShape.getBoundingClientRect === 'function'
+        ? btnToolShape.getBoundingClientRect()
+        : null;
+    const railRect =
+      toolRailEl && typeof toolRailEl.getBoundingClientRect === 'function'
+        ? toolRailEl.getBoundingClientRect()
+        : null;
+    const wsRect =
+      typeof workspaceEl.getBoundingClientRect === 'function'
+        ? workspaceEl.getBoundingClientRect()
+        : null;
+    if (!shapeRect || !wsRect || shapeRect.height <= 0 || wsRect.height <= 0) {
+      return;
+    }
+    const flyoutRect =
+      typeof shapeFlyoutEl.getBoundingClientRect === 'function'
+        ? shapeFlyoutEl.getBoundingClientRect()
+        : null;
+    const flyoutH =
+      flyoutRect && Number.isFinite(flyoutRect.height) && flyoutRect.height > 0
+        ? flyoutRect.height
+        : shapeRect.height + 12;
+    const anchorRight =
+      railRect && Number.isFinite(railRect.right) && railRect.width > 0
+        ? railRect.right
+        : shapeRect.right;
+    const rawLeft = anchorRight - wsRect.left + 8;
+    const centeredTop = shapeRect.top - wsRect.top + (shapeRect.height - flyoutH) / 2;
+    const minTop = 8;
+    const maxTop = Math.max(minTop, wsRect.height - flyoutH - 8);
+    const clampedTop = clamp(centeredTop, minTop, maxTop);
+    if (Number.isFinite(rawLeft) && rawLeft > 0) {
+      appEl.style.setProperty('--shape-flyout-left', `${Math.round(rawLeft * 100) / 100}px`);
+    }
+    if (Number.isFinite(clampedTop)) {
+      appEl.style.setProperty('--shape-flyout-top', `${Math.round(clampedTop * 100) / 100}px`);
+    }
+  }
+
+  function setShapeFlyoutOpen(open) {
+    const next = Boolean(open);
+    shapeFlyoutOpen = next;
+    if (shapeFlyoutEl) {
+      shapeFlyoutEl.classList.toggle('is-hidden', !next);
+    }
+    if (btnToolShape) {
+      btnToolShape.setAttribute('aria-expanded', String(next));
+    }
+    if (next) {
+      tooltip.hide();
+      syncShapeFlyoutPosition();
+    }
+    return shapeFlyoutOpen;
+  }
 
   function updateUI(state) {
     btnUndo.disabled = !state.history.canUndo;
@@ -343,6 +414,9 @@ export function createAssetInkApp(root = document, options = {}) {
 
     if (shapeToolOptions) {
       shapeToolOptions.classList.toggle('is-hidden', state.tool !== TOOLS.SHAPE);
+    }
+    if (shapeFlyoutOpen && (activeSelectionMode || state.tool !== TOOLS.SHAPE)) {
+      setShapeFlyoutOpen(false);
     }
     for (const btn of shapeTypeButtons) {
       const active = btn.dataset.shapeType === state.shapeType;
@@ -472,6 +546,14 @@ export function createAssetInkApp(root = document, options = {}) {
         if (!selection.isTracing) engine.deleteSelectionPixels();
         return;
       }
+      if (tool === TOOLS.SHAPE) {
+        const wasShape = !activeSelectionMode && engine.tool === TOOLS.SHAPE;
+        selection?.deactivate();
+        engine.setTool(TOOLS.SHAPE);
+        setShapeFlyoutOpen(wasShape ? !shapeFlyoutOpen : true);
+        return;
+      }
+      setShapeFlyoutOpen(false);
       selection?.deactivate();
       engine.setTool(tool);
     });
@@ -498,6 +580,7 @@ export function createAssetInkApp(root = document, options = {}) {
 
   engine.on('document', () => {
     lastZoom = engine.viewport.zoom;
+    setShapeFlyoutOpen(false);
     hideZoomIndicator();
   });
   engine.on('viewport', ({ zoom }) => {
@@ -521,8 +604,34 @@ export function createAssetInkApp(root = document, options = {}) {
 
   for (const btn of shapeTypeButtons) {
     btn.addEventListener('click', () => {
+      app.lassoTool?.deactivate();
+      engine.setTool(TOOLS.SHAPE);
       engine.setShapeType(btn.dataset.shapeType);
+      setShapeFlyoutOpen(false);
     });
+  }
+
+  const flyoutEventRoot = (doc && doc.body) || doc;
+  const handleShapeFlyoutOutsidePointerDown = (e) => {
+    if (!shapeFlyoutOpen) return;
+    const target = e && e.target;
+    if (target && typeof target.closest === 'function') {
+      if (target.closest('#shape-type-flyout') || target.closest('#tool-shape')) {
+        return;
+      }
+    }
+    setShapeFlyoutOpen(false);
+  };
+  if (flyoutEventRoot && typeof flyoutEventRoot.addEventListener === 'function') {
+    flyoutEventRoot.addEventListener('pointerdown', handleShapeFlyoutOutsidePointerDown);
+  }
+  const handleToolRailScroll = () => {
+    if (shapeFlyoutOpen) {
+      syncShapeFlyoutPosition();
+    }
+  };
+  if (toolRailEl && typeof toolRailEl.addEventListener === 'function') {
+    toolRailEl.addEventListener('scroll', handleToolRailScroll);
   }
   for (const btn of shapePaintModeButtons) {
     btn.addEventListener('click', () => {
@@ -682,6 +791,9 @@ export function createAssetInkApp(root = document, options = {}) {
   function syncChromeLayoutVars() {
     syncTopbarHeightVar();
     syncToolRailTopVar();
+    if (shapeFlyoutOpen) {
+      syncShapeFlyoutPosition();
+    }
   }
 
   syncChromeLayoutVars();
@@ -867,6 +979,12 @@ export function createAssetInkApp(root = document, options = {}) {
       }
     }
 
+    if (!mod && !e.altKey && shapeFlyoutOpen && e.key === 'Escape') {
+      e.preventDefault();
+      setShapeFlyoutOpen(false);
+      return;
+    }
+
     if (mod || e.altKey) return;
 
     switch (e.key.toLowerCase()) {
@@ -996,7 +1114,8 @@ export function createAssetInkApp(root = document, options = {}) {
       appDestroyed = true;
       unmountPlaceImage();
       unmountFinalRender();
-      hideZoomIndicator();
+      setShapeFlyoutOpen(false);
+    hideZoomIndicator();
       if (sidebarSyncRafId !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(sidebarSyncRafId);
         sidebarSyncRafId = null;
@@ -1007,6 +1126,12 @@ export function createAssetInkApp(root = document, options = {}) {
       }
       if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
         window.removeEventListener('resize', handleChromeWindowResize);
+      }
+      if (flyoutEventRoot && typeof flyoutEventRoot.removeEventListener === 'function') {
+        flyoutEventRoot.removeEventListener('pointerdown', handleShapeFlyoutOutsidePointerDown);
+      }
+      if (toolRailEl && typeof toolRailEl.removeEventListener === 'function') {
+        toolRailEl.removeEventListener('scroll', handleToolRailScroll);
       }
       if (narrowMediaQuery) {
         if (typeof narrowMediaQuery.removeEventListener === 'function') {
@@ -1360,6 +1485,7 @@ export function createAssetInkApp(root = document, options = {}) {
     } else if (!projectSession.activeProjectId && projectSession.isDirty && !scratchSaveError) {
       await ensureScratchProjectPersisted();
     }
+    setShapeFlyoutOpen(false);
     hideZoomIndicator();
     const res = await projectSession.returnToMenu({ flushPendingAutoSave: true });
     syncAllSaveStatusUi();

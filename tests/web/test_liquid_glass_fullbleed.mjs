@@ -238,6 +238,7 @@ test('CSS full-bleed stage sits at z-index 0 behind all floating Liquid Glass ch
     '.topbar-pill',
     '.topbar-transform-actions',
     '.tool-rail',
+    '.tool-flyout',
     '.sidebar',
     '.studio-dock-rail',
   ]) {
