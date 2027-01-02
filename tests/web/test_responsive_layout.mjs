@@ -188,14 +188,13 @@ test('Floating studio controls keep their icons opaque and respect reduced trans
   assert.equal(style('.app-shell').get('background'), 'var(--bg-stage)');
   assert.equal(style('.sidebar .panel').get('border'), '0');
   assert.equal(style('.sidebar .panel').get('background'), 'transparent');
-  for (const selector of ['.tool-rail', '.studio-inspector']) {
+  for (const selector of ['.tool-rail', '.sidebar', '.studio-dock-rail']) {
     const group = style(selector);
     assert.equal(group.get('align-self'), selector === '.tool-rail' ? 'center' : 'flex-start', selector);
     assert.equal(group.get('background'), 'var(--studio-glass)', selector);
     assert.equal(group.get('backdrop-filter'), 'var(--studio-blur)', selector);
     assert.equal(group.has('opacity'), false, selector);
-    const scroller = selector === '.studio-inspector' ? style('.sidebar') : group;
-    assert.equal(scroller.get('overflow-y'), 'auto', selector);
+    assert.equal(group.get('overflow-y'), 'auto', selector);
   }
   const reduced = rules.filter(r => r.media === '(prefers-reduced-transparency: reduce)');
   const fallback = getEffectiveDeclarations(reduced.map(r => ({ ...r, media: null })), '.app-shell');
@@ -321,7 +320,8 @@ test('Responsive media queries cover Sidecar (1069x744) and narrow windows (1024
     const projectTitle = getEffectiveDeclarations(combinedRules, '.project-title', vp);
     const toolRail = getEffectiveDeclarations(combinedRules, '.tool-rail', vp);
     const toolBtn = getEffectiveDeclarations(combinedRules, '.tool-btn', vp);
-    const inspector = getEffectiveDeclarations(combinedRules, '.studio-inspector', vp);
+    const sidebar = getEffectiveDeclarations(combinedRules, '.sidebar', vp);
+    const dockRail = getEffectiveDeclarations(combinedRules, '.studio-dock-rail', vp);
     const diag = getEffectiveDeclarations(combinedRules, '.diagnostics-panel', vp);
 
     // Compact topbar & bounded badges/pills activate at all 4 viewports
@@ -338,15 +338,24 @@ test('Responsive media queries cover Sidecar (1069x744) and narrow windows (1024
     const sidebarWidthVar = parsePx(rootVars.get('--sidebar-width'));
     assert.ok(sidebarWidthVar <= 256, `${vp.name}: compact --sidebar-width should be <= 256px, got ${sidebarWidthVar}px`);
 
+    const dockWidthVar = parsePx(rootVars.get('--studio-dock-width'));
+    assert.ok(dockWidthVar >= 36 && dockWidthVar <= 44, `${vp.name}: compact --studio-dock-width should be 36-44px, got ${dockWidthVar}px`);
+    assert.equal(dockRail.get('flex-direction'), 'column', `${vp.name}: .studio-dock-rail stays vertical`);
+
     if (vp.expectDrawer) {
-      assert.equal(inspector.get('position'), 'absolute', `${vp.name}: .studio-inspector should switch to overlay drawer`);
+      assert.equal(sidebar.get('position'), 'absolute', `${vp.name}: .sidebar should switch to overlay drawer`);
+      assert.equal(
+        sidebar.get('right'),
+        'calc(var(--studio-dock-width) + 2 * var(--studio-inset))',
+        `${vp.name}: overlay .sidebar opens left of the right-edge dock rail`
+      );
       const backdrop = getEffectiveDeclarations(combinedRules, '.sidebar-backdrop', vp);
       assert.equal(backdrop.get('display'), 'none', `${vp.name}: drawer must leave the canvas interactive`);
     } else {
-      assert.notEqual(inspector.get('position'), 'absolute', `${vp.name}: .studio-inspector stays inline beside canvas`);
+      assert.notEqual(sidebar.get('position'), 'absolute', `${vp.name}: .sidebar stays inline beside canvas`);
       const railW = parsePx(rootVars.get('--tool-rail-width'), 68);
-      const stageW = vp.width - railW - sidebarWidthVar;
-      assert.ok(stageW >= 700, `${vp.name}: canvas stage width (${stageW}px) should stay spacious (>= 700px)`);
+      const stageW = vp.width - railW - sidebarWidthVar - dockWidthVar;
+      assert.ok(stageW >= 680, `${vp.name}: canvas stage width (${stageW}px) should stay spacious (>= 680px)`);
     }
 
     // Short tool groups fit below the toolbar without vertical scrolling.
@@ -534,7 +543,14 @@ class MockElement {
     }
     this.children = [];
     this.parentNode = null;
-    this.style = {};
+    this.style = {
+      setProperty(name, value) {
+        this[name] = String(value);
+      },
+      getPropertyValue(name) {
+        return this[name] ?? '';
+      },
+    };
     this.dataset = {};
     this._listeners = new Map();
     this.classList = createMockClassList(this);
@@ -975,11 +991,33 @@ test('Programmatic DOM: iPad Sidecar (1069x744 @ 2x) inline studio sidebar, sync
       assert.equal(doc.getElementById('btn-lasso-delete'), null, 'No separate delete button on the tool rail');
       assert.equal(doc.getElementById('btn-lasso-clear'), null, 'Clear Selection button must not be mounted in #tool-rail-ext-slot');
 
-      // 2. CanvasEngine ResizeObserver stays attached to #canvas-viewport
+      // 2. ResizeObservers stay attached to #canvas-viewport, .workspace, and .tool-rail for live alignment
       assert.ok(
         observedElements.some((o) => o.el === doc.getElementById('canvas-viewport')),
         'CanvasEngine must keep ResizeObserver on #canvas-viewport'
       );
+      const toolRailEl = doc.querySelector('.tool-rail');
+      const appEl = doc.getElementById('app');
+      assert.ok(
+        observedElements.some((o) => o.el === toolRailEl),
+        'app.js must observe .tool-rail to keep --tool-rail-top aligned with the right dock'
+      );
+      assert.ok(
+        observedElements.some((o) => o.el === workspace),
+        'app.js must observe .workspace to update --tool-rail-top on viewport height changes'
+      );
+
+      // Verify --tool-rail-top updates dynamically to match toolRail.top - workspace.top
+      workspace._rectProvider = () => ({ left: 0, top: 0, width: 1069, height: 744, right: 1069, bottom: 744 });
+      toolRailEl._rectProvider = () => ({ left: 9, top: 177, width: 46, height: 390, right: 55, bottom: 567 });
+      const railObs = observedElements.find((o) => o.el === toolRailEl);
+      railObs.cb();
+      assert.equal(appEl.style.getPropertyValue('--tool-rail-top'), '177px');
+
+      toolRailEl._rectProvider = () => ({ left: 9, top: 245, width: 48, height: 410, right: 57, bottom: 655 });
+      const wsObs = observedElements.find((o) => o.el === workspace);
+      wsObs.cb();
+      assert.equal(appEl.style.getPropertyValue('--tool-rail-top'), '245px');
 
       // 3. On Sidecar (1069px > 960px), sidebar starts open inline
       assert.equal(doc.getElementById('btn-toggle-sidebar'), null);

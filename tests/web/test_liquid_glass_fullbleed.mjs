@@ -4,7 +4,7 @@
  *
  * Verifies:
  * 1. Full-bleed `.stage` (`position: fixed; inset: 0; z-index: 0`) sits behind every floating
- *    topbar capsule, left tool rail, right inspector and its horizontal tab row.
+ *    topbar capsule, left tool rail, right sidebar inspector, and far-right vertical tab dock.
  * 2. Pointer passthrough (`pointer-events: none` on `.topbar` and `.workspace`, `pointer-events: auto`
  *    on `.stage`, floating chrome capsules/panels, and narrow `.sidebar-backdrop`) so open margins
  *    stay directly drawable/pannable/zoomable.
@@ -220,23 +220,26 @@ test('CSS full-bleed stage sits at z-index 0 behind all floating Liquid Glass ch
   assert.equal(base('.workspace').get('pointer-events'), 'none');
   assert.equal(base('.workspace').get('overflow'), 'visible');
 
-  // .tool-rail stays left and pushes right chrome (.studio-inspector) flush right
+  // .tool-rail stays left and pushes right chrome (.sidebar + .studio-dock-rail) flush right
   const toolRail = base('.tool-rail');
   assert.equal(toolRail.get('margin-right'), 'auto');
 
   // All interactive floating chrome paints above .stage (z-index > 0) and accepts pointer events
   const zTopbar = Number(base('.topbar').get('z-index'));
   const zRail = Number(toolRail.get('z-index'));
-  const zSidebar = Number(base('.studio-inspector').get('z-index'));
+  const zSidebar = Number(base('.sidebar').get('z-index'));
+  const zDock = Number(base('.studio-dock-rail').get('z-index'));
   assert.ok(zTopbar > 0, `Expected .topbar z-index > 0, got ${zTopbar}`);
   assert.ok(zRail > 0, `Expected .tool-rail z-index > 0, got ${zRail}`);
   assert.ok(zSidebar > 0, `Expected .sidebar z-index > 0, got ${zSidebar}`);
+  assert.ok(zDock > zSidebar, `Expected .studio-dock-rail z-index (${zDock}) > .sidebar (${zSidebar})`);
 
   for (const sel of [
     '.topbar-pill',
     '.topbar-transform-actions',
     '.tool-rail',
-    '.studio-inspector',
+    '.sidebar',
+    '.studio-dock-rail',
   ]) {
     const decls = base(sel);
     assert.equal(decls.get('pointer-events'), 'auto', `${sel} must accept pointer events`);
@@ -268,7 +271,7 @@ test('CSS full-bleed stage sits at z-index 0 behind all floating Liquid Glass ch
   assert.ok(Number(zoomIndicator.get('z-index')) > 0);
 });
 
-test('Top and left toolbars center on their axes while clearing the inspector (#325)', () => {
+test('Top and left toolbars center on their axes while right vertical tab dock aligns to tool-rail top (#325, #331)', () => {
   const html = readText(INDEX_HTML_PATH);
   const rules = parseCssRules(readText(STYLES_CSS_PATH));
   const base = (sel) => getEffectiveDeclarations(rules, sel, null);
@@ -299,12 +302,27 @@ test('Top and left toolbars center on their axes while clearing the inspector (#
   assert.equal(topbar.get('left'), '0');
   assert.equal(topbar.get('right'), '0');
   assert.equal(topbar.get('--left-clearance'), 'calc(var(--tool-rail-width) + var(--studio-inset))');
-  assert.equal(topbar.get('--right-clearance'), 'calc(var(--sidebar-width) + var(--studio-inset))');
+  assert.equal(
+    topbar.get('--right-clearance'),
+    'calc(var(--sidebar-width) + var(--studio-dock-width) + 2 * var(--studio-inset))'
+  );
+  assert.equal(
+    base('.app-shell.is-sidebar-collapsed .topbar').get('--right-clearance'),
+    'calc(var(--studio-dock-width) + var(--studio-inset))'
+  );
   assert.equal(topbar.get('grid-template-columns'),
     'minmax(var(--left-clearance), 1fr) minmax(0, max-content) minmax(var(--right-clearance), 1fr)');
   assert.equal(topbar.get('padding'), 'var(--studio-inset) var(--studio-inset) 0');
   assert.equal(getEffectiveDeclarations(rules, '.topbar', '(max-width: 960px)').has('--right-clearance'), false);
+  assert.equal(
+    getEffectiveDeclarations(rules, '.topbar', '(max-width: 820px)').get('--right-clearance'),
+    'calc(var(--studio-dock-width) + var(--studio-inset))'
+  );
   assert.equal(getEffectiveDeclarations(rules, '.topbar', '(max-width: 719px)').get('--right-clearance'), '0px');
+  assert.equal(
+    getEffectiveDeclarations(rules, '.app-shell.is-sidebar-collapsed .topbar', '(max-width: 719px)').get('--right-clearance'),
+    '0px'
+  );
 
   const topbarStack = base('.topbar-stack');
   assert.equal(topbarStack.get('grid-column'), '2');
@@ -319,22 +337,35 @@ test('Top and left toolbars center on their axes while clearing the inspector (#
     assert.equal(inner.get('margin-left'), '0', `${innerSel} must not push away from its sibling group`);
   }
 
-  // The tabs share the inspector's glass and stay above the independently scrolling content.
-  const inspector = base('.studio-inspector');
-  assert.equal(inspector.get('margin-block'), 'var(--studio-inset)');
-  assert.equal(inspector.get('max-height'), 'calc(100% - 2 * var(--studio-inset))');
-  assert.equal(inspector.get('flex-direction'), 'column');
-  assert.equal(base('.studio-dock-rail').get('flex-direction'), 'row');
-  assert.equal(base('.studio-dock-rail').get('flex-shrink'), '0');
-  assert.equal(base('.sidebar').get('overflow-y'), 'auto');
-  assert.equal(inspector.get('width'), 'var(--sidebar-width)');
-  assert.equal(base('.is-sidebar-collapsed .studio-inspector').has('width'), false);
-  assert.match(html, /<div class="studio-inspector">\s*<nav id="studio-dock-rail"[\s\S]*?<\/nav>\s*<aside id="inspector-sidebar"/);
+  // Right sidebar sits beside the standalone vertical far-right studio dock rail.
+  const sidebar = base('.sidebar');
+  assert.equal(sidebar.get('align-self'), 'flex-start');
+  assert.equal(sidebar.get('margin-block'), 'var(--studio-inset)');
+  assert.equal(sidebar.get('max-height'), 'calc(100% - 2 * var(--studio-inset))');
+  assert.equal(sidebar.get('overflow-y'), 'auto');
+  assert.equal(sidebar.get('width'), 'var(--sidebar-width)');
+
+  const dockRail = base('.studio-dock-rail');
+  assert.equal(dockRail.get('flex-direction'), 'column');
+  assert.equal(dockRail.get('align-self'), 'flex-start');
+  assert.equal(dockRail.get('flex-shrink'), '0');
+  assert.equal(dockRail.get('width'), 'var(--studio-dock-width)');
+  assert.equal(dockRail.get('margin-top'), 'var(--tool-rail-top, var(--studio-inset))');
+  assert.equal(dockRail.get('margin-right'), 'var(--studio-inset)');
+  assert.equal(dockRail.get('border-radius'), '22px');
+  assert.equal(dockRail.get('overflow-y'), 'auto');
+
+  // HTML places #inspector-sidebar directly before far-right #studio-dock-rail with left-facing tooltips
+  assert.equal(html.includes('class="studio-inspector"'), false, '.studio-inspector wrapper must be removed');
+  assert.match(html, /<\/aside>\s*<nav id="studio-dock-rail" class="studio-dock-rail"/);
+  const dockBlock = html.match(/<nav id="studio-dock-rail"[\s\S]*?<\/nav>/)?.[0] || '';
+  const placements = [...dockBlock.matchAll(/data-tooltip-placement="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(placements, ['left', 'left', 'left', 'left', 'left']);
 
   const toolRail = base('.tool-rail');
   assert.equal(toolRail.get('align-self'), 'center');
-  assert.equal(toolRail.get('margin-block'), inspector.get('margin-block'));
-  assert.equal(toolRail.get('max-height'), inspector.get('max-height'));
+  assert.equal(toolRail.get('margin-block'), sidebar.get('margin-block'));
+  assert.equal(toolRail.get('max-height'), sidebar.get('max-height'));
 });
 
 test('Liquid Glass tokens define vivid blur, specular rim highlights, and solid reduced-transparency fallback', () => {
@@ -518,26 +549,38 @@ test('CanvasEngine full-bleed viewport frames inside safe insets and extends sea
   }
 });
 
-test('Fit accounts for an absolute inspector until it closes at 768px (#323, #325)', () => {
+test('Fit clears topbar only for top inset and accounts for sidebar or far-right vertical dock on right (#323, #325, #331)', () => {
   const original = globalThis.window;
-  const rect = (left, width) => ({ left, width, height: 600, top: 0, right: left + width });
+  const rect = (left, top, width, height) => ({
+    left,
+    top,
+    width,
+    height,
+    right: left + width,
+    bottom: top + height,
+  });
   const elements = {
-    '.tool-rail': { getBoundingClientRect: () => rect(7, 44) },
-    '.studio-inspector': { position: 'absolute', getBoundingClientRect: () => rect(509, 252) },
-    '.sidebar': { getBoundingClientRect: () => rect(510, 250) },
-    '.studio-dock-rail': { getBoundingClientRect: () => ({ ...rect(510, 250), bottom: 45 }) },
+    '.topbar': { getBoundingClientRect: () => rect(0, 0, 768, 45) },
+    '.tool-rail': { getBoundingClientRect: () => rect(7, 105, 44, 390) },
+    '.sidebar': { getBoundingClientRect: () => rect(464, 52, 252, 540) },
+    '.studio-dock-rail': { getBoundingClientRect: () => rect(723, 105, 38, 168) },
   };
   const viewportElement = {
-    getBoundingClientRect: () => rect(0, 768),
+    getBoundingClientRect: () => rect(0, 0, 768, 600),
     ownerDocument: { querySelector: (selector) => elements[selector] },
   };
   try {
     globalThis.window = { getComputedStyle: (element) => element };
-    for (const [display, boundary] of [['flex', 509], ['none', 768]]) {
+    for (const [display, boundary] of [['flex', 464], ['none', 723]]) {
       elements['.sidebar'].display = display;
       const safeInsets = CanvasEngine.prototype._measureChromeSafeInsets.call({ viewportElement });
       assert.equal(safeInsets.right, 768 - boundary);
-      assert.equal(safeInsets.top, 45);
+      assert.equal(
+        safeInsets.top,
+        45,
+        'Vertical right-edge .studio-dock-rail bottom (273px) must never inflate top safe inset'
+      );
+      assert.equal(safeInsets.left, 51);
       const view = createViewportState({
         canvasWidth: 1024, canvasHeight: 1024, viewportWidth: 768, viewportHeight: 600, dpr: 2, safeInsets,
       });
