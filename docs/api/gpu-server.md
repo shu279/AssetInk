@@ -16,6 +16,23 @@ python3 -m venv .venv-gpu
 .venv-gpu/bin/pip install -r experiments/requirements-gpu.txt
 ```
 
+FLUX 3 Image Klein（`--backend flux3`）を使う場合は、SDXL 用の `.venv-gpu` を変更せず、専用の仮想環境 `.venv-flux3` を `experiments/requirements-flux3.txt` で別に用意する。Diffusers の `ModularPipeline` と `load_components()` に依存するパッケージ構成が SDXL 環境と異なるためである。
+
+```sh
+python3 -m venv .venv-flux3
+.venv-flux3/bin/python -m pip install --upgrade pip
+.venv-flux3/bin/python -m pip install --index-url https://download.pytorch.org/whl/cu124 \
+  "torch>=2.6.0,<2.8.0" "torchvision>=0.21.0,<0.23.0"
+.venv-flux3/bin/python -m pip install -r experiments/requirements-flux3.txt
+```
+
+`black-forest-labs/flux-3-image-klein` と付属の Prompt Upsampler（`black-forest-labs/flux-3-image-klein-pup`）はアクセス申請が必要なリポジトリである。GPU VM を起動する前に `hf auth login` または読み取り専用の `HF_TOKEN` で認証し、`--check-access` で `modular_model_index.json` を取得できるか確認する。
+
+```sh
+hf auth login
+python3 -B experiments/compare_flux3_dual_gpu.py --check-access
+```
+
 ## 2. 起動方法
 
 ### 2-1. A100 / H100 VM で推論サーバーを起動する
@@ -49,20 +66,34 @@ Issue #158 のローカルプロンプト提案（`POST /suggest-prompts`）を�
 - `--prompt-suggester-model Qwen/Qwen2.5-1.5B-Instruct`: `local_llm` 利用時に読み込む Hugging Face モデル ID を指定する。外部 LLM API へは一切送信しない。
 - `--prompt-suggester-quantization {none,4bit,8bit}`: `local_llm` の量子化方式を選ぶ（既定 `none`）。
 
-Issue #159 の FLUX 3 バックエンドおよび 2 基 GPU 並列実行を有効にする場合は、次の起動オプションを指定する。既定は 1 基 GPU の SDXL 構成をそのまま維持する。
+Issue #159 の FLUX 3 バックエンドおよび 2 基 GPU 並列実行を有効にする場合は、次の起動オプションを指定する。既定は 1 基 GPU の SDXL 構成を維持する。
 
-- `--backend {diffusers,flux3,stub}`: `flux3` を選ぶと FLUX 3 Image Klein（既定モデル `black-forest-labs/flux-3-image-klein`）を使う。専用の仮想環境（例: `.venv-flux3`）や CUDA が不足している環境ではクラッシュせず、`GET /health` が HTTP `503`（`error.code: "FLUX3_DEPENDENCY_MISSING"`）で対処手順を返す。
+- `--backend {diffusers,flux3,stub}`: `flux3` を選ぶと FLUX 3 Image Klein（既定モデル `black-forest-labs/flux-3-image-klein`）を Diffusers の `ModularPipeline` と `load_components()` で読み込む。専用の仮想環境 `.venv-flux3` や CUDA が不足している環境ではクラッシュせず、`GET /health` が HTTP `503`（`error.code: "FLUX3_DEPENDENCY_MISSING"`）で対処手順を返す。
+- `--flux3-cpu-offload {auto,always,never}`: `ComponentsManager` による CPU オフロード方針を指定する。既定の `auto` は VRAM 48 GiB 未満の A100 40 GB で自動 CPU オフロードを有効にし、H100 80 GB では GPU 常駐を保つ。
+- `--flux3-pup-model-id black-forest-labs/flux-3-image-klein-pup`: 付属の Prompt Upsampler の Hugging Face モデル ID を指定する。
+- `--flux3-disable-prompt-upsampler`: Prompt Upsampler の読み込みと実行を無効にする。
 - `--dual-gpu`: 2 基の常駐エンジンを `DualGpuInferenceScheduler` で並列運用する。GPU 0 が連続プレビュー（`preview`・`stream_preview`）、GPU 1 がペン上げ後の高精細プレビューと手動 `finish` を担当する。片系 GPU が停止しても残る 1 基へ自動フェイルオーバーし、その状態を `GET /health` の `dual_gpu` ブロックで公開する。
 - `--dual-gpu-devices cuda:0,cuda:1`: `--dual-gpu` で割り当てる 2 基の CUDA デバイスをカンマ区切りで指定する。
 - `--dual-gpu-object-sharding`: 2 基とも正常稼働しているときに、重ならない複数素材の領域を GPU 0 と GPU 1 へ分割並列実行する（既定無効）。
 
-2x H100 環境で FLUX 3 と 2 基並列、ローカルプロンプト提案を組み合わせて起動する例を次に示す。
+`--backend flux3` は Material Texture Prior（`--enable-texture-prior`）に依存しない。`--enable-texture-prior` を併用しても無効として扱い、`GET /health` の `texture_prior_enabled` と `GET /capabilities` の `flux3.depends_on_texture_prior` は常に `false` を返す。`GET /capabilities` の `flux3` ブロックには、読み込み後の `pipeline_architecture`、`prompt_upsampler_enabled`、`prompt_upsampler_model_id`、`prompt_upsampler_mode`、`cpu_offload_policy`、`cpu_offload_enabled`、`execution_strategy` も反映される。
+
+A100 40 GB で自動 CPU オフロードを使う 1 基起動と、2x H100 で 2 基並列とローカルプロンプト提案を組み合わせる起動例を次に示す。
 
 ```sh
+# A100 40 GB（1 基、自動 CPU オフロード有効）
 .venv-flux3/bin/python -m server.gpu_server \
   --host 127.0.0.1 \
   --port 8000 \
   --backend flux3 \
+  --flux3-cpu-offload auto
+
+# 2x H100 80 GB（2 基並列・GPU 常駐 + ローカルプロンプト提案）
+.venv-flux3/bin/python -m server.gpu_server \
+  --host 127.0.0.1 \
+  --port 8000 \
+  --backend flux3 \
+  --flux3-cpu-offload auto \
   --dual-gpu \
   --dual-gpu-devices cuda:0,cuda:1 \
   --enable-prompt-suggestions \
