@@ -83,6 +83,70 @@ export function createLayersPanel(engine) {
 
   // Keep the captured handle mounted while previews refresh. Only the drop changes history.
   let drag = null;
+  // Keep an active inline layer name editor mounted across state/preview re-renders.
+  let nameEdit = null;
+  let lastTap = null;
+
+  function startRename(layer, nameSpan, nameRow, li, refs) {
+    if (nameEdit?.layerId === layer.id) return;
+    nameEdit?.commit();
+    lastTap = null;
+
+    const doc = nameSpan.ownerDocument || document;
+    const input = doc.createElement('input');
+    input.type = 'text';
+    input.className = 'layer-name-input';
+    input.setAttribute('aria-label', 'Layer name');
+    input.setAttribute('autocomplete', 'off');
+    input.value = layer.name;
+    let composing = false;
+
+    function finish(save) {
+      if (nameEdit?.input !== input) return;
+      nameEdit = null;
+      const trimmed = input.value.trim();
+      if (input.parentNode) input.parentNode.removeChild(input);
+      nameSpan.hidden = false;
+      if (!save || !trimmed || trimmed === layer.name) return;
+      engine.renameLayer(layer.id, trimmed);
+    }
+
+    nameEdit = {
+      layerId: layer.id,
+      input,
+      li,
+      nameRow,
+      nameSpan,
+      ...refs,
+      commit: () => finish(true),
+      cancel: () => finish(false),
+    };
+
+    input.addEventListener('click', (e) => e.stopPropagation());
+    input.addEventListener('dblclick', (e) => e.stopPropagation());
+    input.addEventListener('pointerdown', (e) => e.stopPropagation());
+    input.addEventListener('compositionstart', () => { composing = true; });
+    input.addEventListener('compositionend', () => { composing = false; });
+    input.addEventListener('keydown', (e) => {
+      if (composing || e.isComposing || e.keyCode === 229) return;
+      if (e.key !== 'Enter' && e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      finish(e.key === 'Enter');
+    });
+    input.addEventListener('change', () => { if (!composing) finish(true); });
+    input.addEventListener('blur', () => finish(!composing));
+    input.addEventListener('focusout', () => finish(!composing));
+
+    nameSpan.hidden = true;
+    if (refs.pvBadge && typeof nameRow.insertBefore === 'function') {
+      nameRow.insertBefore(input, refs.pvBadge);
+    } else {
+      nameRow.appendChild(input);
+    }
+    input.focus();
+    input.select?.();
+  }
 
   function positionRows(y) {
     const d = drag;
@@ -237,11 +301,52 @@ export function createLayersPanel(engine) {
     const count = state.layerCount;
     addBtn.disabled = count >= state.maxLayers;
 
-    listEl.innerHTML = '';
+    if (nameEdit && !state.layers.some((l) => l.id === nameEdit.layerId)) {
+      nameEdit.cancel();
+    }
+
+    const editingLi = nameEdit ? nameEdit.li : null;
+    if (editingLi) {
+      for (const child of Array.from(listEl.children)) {
+        if (child !== editingLi) {
+          listEl.removeChild(child);
+        }
+      }
+    } else {
+      listEl.innerHTML = '';
+    }
 
     // Display top-most layer first (highest z-order at top of UI list)
     const topDown = state.layers.slice().reverse();
+    let seenEditing = false;
     for (const layer of topDown) {
+      if (nameEdit && layer.id === nameEdit.layerId) {
+        seenEditing = true;
+        editingLi.classList.toggle('is-active', Boolean(layer.isActive));
+        editingLi.classList.toggle('is-hidden-layer', !layer.visible);
+        nameEdit.visBtn.setAttribute('aria-pressed', String(layer.visible));
+        nameEdit.autoCb.checked = layer.autoPreviewEnabled;
+        nameEdit.delBtn.disabled = count <= 1;
+        if (layer.hasPreview && !nameEdit.pvBadge) {
+          const pvBadge = document.createElement('span');
+          pvBadge.className = 'layer-pv-badge';
+          pvBadge.textContent = 'PV';
+          setTooltipAttrs(pvBadge, {
+            title: 'Preview Active',
+            desc: 'Showing an uncommitted auto-preview overlay',
+            placement: 'top',
+          });
+          nameEdit.nameRow.appendChild(pvBadge);
+          nameEdit.pvBadge = pvBadge;
+        } else if (!layer.hasPreview && nameEdit.pvBadge) {
+          if (nameEdit.pvBadge.parentNode) {
+            nameEdit.pvBadge.parentNode.removeChild(nameEdit.pvBadge);
+          }
+          nameEdit.pvBadge = null;
+        }
+        continue;
+      }
+
       const li = document.createElement('li');
       li.className = 'layer-item';
       li.dataset.layerId = layer.id;
@@ -292,19 +397,11 @@ export function createLayersPanel(engine) {
         desc: 'Double-click to rename this layer',
         placement: 'top',
       });
-      nameSpan.addEventListener('dblclick', (e) => {
-        e.stopPropagation();
-        if (typeof window !== 'undefined' && typeof window.prompt === 'function') {
-          const next = window.prompt('Enter layer name', layer.name);
-          if (next && next.trim()) {
-            engine.renameLayer(layer.id, next.trim());
-          }
-        }
-      });
 
       nameRow.appendChild(nameSpan);
+      let pvBadge = null;
       if (layer.hasPreview) {
-        const pvBadge = document.createElement('span');
+        pvBadge = document.createElement('span');
         pvBadge.className = 'layer-pv-badge';
         pvBadge.textContent = 'PV';
         setTooltipAttrs(pvBadge, {
@@ -358,6 +455,24 @@ export function createLayersPanel(engine) {
         }
       });
 
+      const refs = { visBtn, autoCb, delBtn, pvBadge };
+      nameSpan.addEventListener('dblclick', (e) => {
+        e.stopPropagation();
+        startRename(layer, nameSpan, nameRow, li, refs);
+      });
+      nameSpan.addEventListener('click', (e) => {
+        // Stylus and touch taps may not produce a native dblclick.
+        if (e.pointerType !== 'pen' && e.pointerType !== 'touch') return;
+        const now = Number.isFinite(e.timeStamp) ? e.timeStamp : Date.now();
+        if (lastTap && lastTap.layerId === layer.id && now - lastTap.time < 400) {
+          e.stopPropagation();
+          lastTap = null;
+          startRename(layer, nameSpan, nameRow, li, refs);
+        } else {
+          lastTap = { layerId: layer.id, time: now };
+        }
+      });
+
       controls.appendChild(autoLabel);
       controls.appendChild(delBtn);
 
@@ -370,7 +485,11 @@ export function createLayersPanel(engine) {
         engine.setActiveLayer(layer.id);
       });
 
-      listEl.appendChild(li);
+      if (!seenEditing && editingLi && typeof listEl.insertBefore === 'function') {
+        listEl.insertBefore(li, editingLi);
+      } else {
+        listEl.appendChild(li);
+      }
     }
   }
 
@@ -381,6 +500,7 @@ export function createLayersPanel(engine) {
     element: section,
     destroy() {
       if (drag) clearDrag();
+      if (nameEdit) nameEdit.cancel();
       if (feedbackTimer) clearTimeout(feedbackTimer);
       unsub();
     },
