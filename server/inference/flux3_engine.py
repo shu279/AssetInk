@@ -243,6 +243,7 @@ class _CacheEntry:
     estimated_bytes: int
     lighting_signature: str | None = None
     reference_digest: str | None = None
+    reference_bound: bool = False
 
 
 def parse_cuda_device_index(device: str) -> int:
@@ -663,6 +664,7 @@ class Flux3ConditioningCache:
         compute_fn: Any,
         *,
         lighting_signature: str,
+        reference_bound: bool = False,
     ) -> tuple[Any, bool]:
         """Return `(conditioning, cache_hit)` for prompt conditioning."""
         with self._lock:
@@ -684,6 +686,7 @@ class Flux3ConditioningCache:
                     value=value,
                     estimated_bytes=est,
                     lighting_signature=lighting_signature,
+                    reference_bound=reference_bound,
                 )
                 self._total_bytes += est
                 self._enforce_bounds_locked()
@@ -763,6 +766,12 @@ class Flux3ConditioningCache:
         for entry in self._ref_entries.values():
             self._total_bytes = max(0, self._total_bytes - entry.estimated_bytes)
         self._ref_entries.clear()
+        stale_prompt_keys = [
+            k for k, entry in self._prompt_entries.items() if entry.reference_bound
+        ]
+        for k in stale_prompt_keys:
+            evicted = self._prompt_entries.pop(k)
+            self._total_bytes = max(0, self._total_bytes - evicted.estimated_bytes)
 
     def _enforce_bounds_locked(self) -> None:
         while len(self._prompt_entries) > self._max_prompt_entries:
@@ -866,12 +875,25 @@ def _inject_modular_step_callback(blocks: Any, diffusers_mod: Any) -> bool:
                         input_param_cls("latents", required=True),
                     ]
 
-                def __call__(self, components: Any, block_state: Any, i: int, t: Any) -> tuple[Any, Any]:
+                def __call__(
+                    self, components: Any, block_state: Any, i: int = 0, t: Any = None
+                ) -> tuple[Any, Any]:
                     cb = getattr(block_state, "callback_on_step_end", None)
+                    if cb is None and isinstance(block_state, Mapping):
+                        cb = block_state.get("callback_on_step_end")
                     if callable(cb):
-                        outputs = cb(components, i, t, {"latents": getattr(block_state, "latents", None)})
+                        step_t = t if t is not None else getattr(block_state, "t", getattr(block_state, "timestep", None))
+                        latents = (
+                            block_state.get("latents")
+                            if isinstance(block_state, Mapping)
+                            else getattr(block_state, "latents", None)
+                        )
+                        outputs = cb(components, i, step_t, {"latents": latents})
                         if isinstance(outputs, Mapping) and "latents" in outputs:
-                            block_state.latents = outputs["latents"]
+                            if isinstance(block_state, Mapping) and hasattr(block_state, "__setitem__"):
+                                block_state["latents"] = outputs["latents"]
+                            else:
+                                block_state.latents = outputs["latents"]
                     return components, block_state
 
             cb_block = _AssetInkModularStepCallback()
@@ -880,12 +902,25 @@ def _inject_modular_step_callback(blocks: Any, diffusers_mod: Any) -> bool:
 
     if cb_block is None:
         class _LightweightStepCallbackBlock:
-            def __call__(self, components: Any, block_state: Any, i: int, t: Any) -> tuple[Any, Any]:
+            def __call__(
+                self, components: Any, block_state: Any, i: int = 0, t: Any = None
+            ) -> tuple[Any, Any]:
                 cb = getattr(block_state, "callback_on_step_end", None)
+                if cb is None and isinstance(block_state, Mapping):
+                    cb = block_state.get("callback_on_step_end")
                 if callable(cb):
-                    outputs = cb(components, i, t, {"latents": getattr(block_state, "latents", None)})
+                    step_t = t if t is not None else getattr(block_state, "t", getattr(block_state, "timestep", None))
+                    latents = (
+                        block_state.get("latents")
+                        if isinstance(block_state, Mapping)
+                        else getattr(block_state, "latents", None)
+                    )
+                    outputs = cb(components, i, step_t, {"latents": latents})
                     if isinstance(outputs, Mapping) and "latents" in outputs:
-                        block_state.latents = outputs["latents"]
+                        if isinstance(block_state, Mapping) and hasattr(block_state, "__setitem__"):
+                            block_state["latents"] = outputs["latents"]
+                        else:
+                            block_state.latents = outputs["latents"]
                 return components, block_state
 
         cb_block = _LightweightStepCallbackBlock()
@@ -1479,28 +1514,24 @@ class Flux3InferenceEngine:
                                 sub_blocks.pop("prompt_upsampler", None)
                                 blocks_modified = True
                             pup_mode = "disabled"
-                        elif (
-                            self._config.reuse_upsampled_prompt_in_preview
-                            and hasattr(sub_blocks, "pop")
-                            and callable(init_pipe_fn)
-                        ):
-                            pup_block = sub_blocks.pop("prompt_upsampler")
-                            blocks_modified = True
-                            pup_init_fn = getattr(pup_block, "init_pipeline", None)
-                            if callable(pup_init_fn):
+                        else:
+                            pup_candidate = sub_blocks.get("prompt_upsampler")
+                            pup_init_fn = getattr(pup_candidate, "init_pipeline", None)
+                            if (
+                                self._config.reuse_upsampled_prompt_in_preview
+                                and hasattr(sub_blocks, "pop")
+                                and callable(init_pipe_fn)
+                                and callable(pup_init_fn)
+                            ):
+                                sub_blocks.pop("prompt_upsampler")
+                                blocks_modified = True
                                 pup_init_kwargs = _filter_callable_kwargs(
                                     pup_init_fn, fp_candidates
                                 )
                                 pup_pipe = pup_init_fn(self._config.model_id, **pup_init_kwargs)
                                 pup_mode = "separated_cached"
                             else:
-                                # Re-attach if block does not expose init_pipeline
-                                if hasattr(sub_blocks, "__setitem__"):
-                                    sub_blocks["prompt_upsampler"] = pup_block
-                                blocks_modified = False
                                 pup_mode = "integrated"
-                        else:
-                            pup_mode = "integrated"
                     elif self._config.enable_prompt_upsampler:
                         pup_mode = "integrated"
                     else:
@@ -2211,8 +2242,8 @@ class Flux3InferenceEngine:
             native_prompt = compose_flux3_native_prompt(
                 lighting=lighting,
                 object_layouts=object_layouts,
-                canvas_width=req.image.width,
-                canvas_height=req.image.height,
+                canvas_width=pad_w,
+                canvas_height=pad_h,
                 material_interior_modes=material_interior_modes,
                 global_ref=global_ref,
                 fallback_prompt=plan.single_pass_prompt or plan.global_prompt,
@@ -2263,6 +2294,7 @@ class Flux3InferenceEngine:
                         pup_key,
                         _run_pup,
                         lighting_signature=lighting.signature,
+                        reference_bound=True,
                     )
                 else:
                     effective_prompt = _run_pup()
