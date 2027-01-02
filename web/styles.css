@@ -848,6 +848,10 @@ button.project-title:hover {
   padding: 3px 6px 6px;
 }
 
+.sidebar .palette-global-panel {
+  padding-top: 0;
+}
+
 .studio-sidebar-header {
   display: flex;
   align-items: center;
