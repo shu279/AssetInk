@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { ConnectionManager } from '../../web/src/editor/connectionManager.js';
+import { createStudioSessionBridge, ProjectSessionCoordinator } from '../../web/src/editor/index.js';
 import { confirmation, duration, mountStudio } from '../../web/src/editor/studioSession.js';
 
 const off = {
@@ -90,6 +91,26 @@ test('Studio is hidden when cloud control is off', async t => {
   await flush();
   assert.equal(e.box.hidden, true);
   assert.equal(e.requests.length, 1);
+});
+
+test('Project library receives the Studio stop reason independently of the status wording', async t => {
+  const library = new ProjectSessionCoordinator({ libraryStore: {} });
+  t.after(() => library.destroy());
+  const e = editor(t, { initial: { ...off, cached: true, seconds: 2249, reason: 'idle' } });
+  await flush();
+  e.box.querySelector('[data-note]').textContent = 'Changed display text';
+  const bridge = createStudioSessionBridge({ panelEl: { querySelector: () => e.box } });
+  t.after(() => bridge.destroy());
+  bridge.subscribe(snapshot => library.syncStudioSnapshot(snapshot));
+  assert.equal(library.getMenuViewState().gpu.stopReason, 'idle');
+  assert.equal(library.getEditorViewState().gpu.stopReason, 'idle');
+  assert.equal(bridge.getState().seconds, 2249);
+  for (const reason of ['limit', 'manual', '']) {
+    e.box.dataset.stopReason = reason;
+    library.syncStudioSnapshot(bridge.getState());
+    assert.equal(library.getMenuViewState().gpu.stopReason, reason || null);
+  }
+  assert.deepEqual(e.requests.map(r => r.url), ['/studio/status']);
 });
 
 test('Cancelling the price dialog makes no paid request', async t => {

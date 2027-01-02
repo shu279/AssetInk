@@ -1570,8 +1570,9 @@ class TestSecretAndLogHygiene(_StudioTestCase):
                 persisted = json.loads((state_dir / f"{PROJECT}.json").read_text(encoding="utf-8"))
                 self.assertEqual(
                     set(persisted.keys()),
-                    {"owner", "id", "active", "elapsed", "since", "limit"},
+                    {"owner", "id", "active", "elapsed", "since", "limit", "stop_reason"},
                 )
+                self.assertEqual(persisted["stop_reason"], "manual")
                 persisted_raw = json.dumps(persisted)
                 self.assertNotIn(session.nonce, persisted_raw)
                 self._assert_no_secrets(persisted_raw)

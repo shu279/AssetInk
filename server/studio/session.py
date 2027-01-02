@@ -13,6 +13,7 @@ IDLE_SECONDS = 1800
 # Tokyo on-demand estimates in USD. Display storage independently of GPU uptime.
 HOURLY_USD = 4.05
 DISK_MONTHLY_USD = 13.00
+STOP_REASONS = ("manual", "idle", "limit")
 
 
 class Stopped(Exception):
@@ -49,7 +50,9 @@ class Session:
         self._closing = False
         self.state = "off"
         self.error = ""
-        self.reason = ""
+        # Older records have usage counters but no known stop reason.
+        last_reason = self.record.pop("stop_reason", "")
+        self.reason = last_reason if not self.record["active"] and last_reason in STOP_REASONS else ""
         self.session = None
         self.last_input = 0
         # A web server restart must not silently resume billing or leave a VM unattended.
@@ -107,6 +110,8 @@ class Session:
             elif not self.session or session != self.session:
                 return False
             elif action == "stop" and self.state not in ("off", "error"):
+                if not self.reason:
+                    self.reason = "manual"
                 self.state = "stopping"
                 self.cancel.set()
             elif action == "activity" and self.state == "ready":
@@ -136,6 +141,7 @@ class Session:
                 if self.cancel.is_set():
                     raise Stopped
                 self.state = "starting" if vm else "creating"
+                self.record.pop("stop_reason", None)
                 self.record.update(active=True, since=self.clock(), limit=self.minutes * 60)
                 self._save()
             self._wait(0)
@@ -224,6 +230,8 @@ class Session:
                 if active:
                     self.error = previous
                     self.record.update(elapsed=self._seconds(), active=False, id=vm_id)
+                    if not self.error and self.reason in STOP_REASONS:
+                        self.record["stop_reason"] = self.reason
                     self._save()
             finally:
                 self.session = None

@@ -247,6 +247,34 @@ class Lifecycle(unittest.TestCase):
         self.cloud.renew.assert_called_once()
         self.cloud.power_off.assert_called_once_with("1234")
 
+    def test_stop_reason_survives_restart_and_resets_on_next_start(self):
+        self.assertEqual(self.session.snapshot()["reason"], "")
+        self.session.action("start", None)
+        self.wait("ready")
+        self.now += 1800
+        self.assertEqual(self.wait("off")["reason"], "idle")
+        self.session.close()
+        self.session = Session(PROJECT, 120, directory=Path(self.tmp.name),
+                               factory=lambda *_: self.cloud, clock=lambda: self.now)
+        self.addCleanup(self.session.close)
+        self.assertEqual(self.session.snapshot()["reason"], "idle")
+        self.assertEqual(self.cloud.power_on.call_count, 1)
+        self.session.action("start", None)
+        ready = self.wait("ready")
+        self.assertEqual(ready["reason"], "")
+        self.session.action("stop", ready["session"])
+        self.assertEqual(self.wait("off")["reason"], "manual")
+
+    def test_unrecognized_stop_reason_is_not_returned(self):
+        self.session.record.update(stop_reason="untrusted value")
+        self.session._save()
+        self.session.close()
+        self.session = Session(PROJECT, 120, directory=Path(self.tmp.name),
+                               factory=lambda *_: self.cloud, clock=lambda: self.now)
+        self.addCleanup(self.session.close)
+        self.assertEqual(self.session.snapshot()["reason"], "")
+        self.cloud.power_on.assert_not_called()
+
     def test_hard_limit_during_active_use(self):
         self.session.action("start", None)
         token = self.wait("ready")["session"]
