@@ -969,6 +969,9 @@ test('Suggestion containers mount directly below Material Prompt and Global Prom
     const negPromptInput = doc.getElementById('input-negative-prompt');
     const globalSuggestContainer = doc.getElementById('global-prompt-suggestions');
     assert.ok(globalSuggestContainer, '#global-prompt-suggestions exists');
+    assert.equal(globalPanel.textContent.includes('Global Style Prompts'), false);
+    assert.equal(globalPanel.textContent.includes('Global Prompt'), false);
+    assert.equal(globalPromptInput.getAttribute('aria-label'), 'Global Prompt');
     const globalFieldIdx = globalPanel.children.indexOf(globalPromptInput.parentNode);
     const globalSuggestIdx = globalPanel.children.indexOf(globalSuggestContainer);
     const negFieldIdx = globalPanel.children.indexOf(negPromptInput.parentNode);
