@@ -9,7 +9,7 @@
 - Mac の `~/.local/state/assetink/<project>.json` に VM の ID と所有者の識別子、稼働状況を記録します。Web サーバーの再起動で稼働中の記録を検出すると、対象を照合して停止します。状態ファイルを消してもクラウドの課金は止まりません。
 - 停止を確認したら、手動停止（`manual`）、無操作（`idle`）、時間上限（`limit`）のどれに当たるかを `stop_reason` に記録します。プロジェクト一覧と編集画面は同じ停止理由を使います。古い記録に理由がなければ、手動停止とは表示しません。
 - 初回は Ubuntu 24.04 にカーネルと一致する署名済みの NVIDIA 580 系モジュールを導入し、再起動します。依存パッケージとモデルは 100 GiB の `pd-balanced` 起動ディスクに保存します。起動時に推論コードを転送し、モデルが読み込まれるまで待ちます。
-- [推論サーバー](gpu-server.md) は `127.0.0.1:8000` で動作します。Mac は SSH で `127.0.0.1:18008` に転送し、実機の応答を確認してからキャンバスを接続します。手動接続とモック用のポート `18000` は占有しません。準備スクリプト（`server/studio/prepare.sh`）は Wave 6 の起動オプション（`--preload-ip-adapter background`、`--preview-preset nonlcm_karras_fast`、`--enable-texture-prior`）を指定して起動します。バックグラウンドでの IP-Adapter 重みプリロード（ウォームアップ）中も `/health` はブロックされず（HTTP 200 `status: "ready"`、`ip_adapter_preload_state: "loading"`）、起動遅延なしに即座に通常推論へ接続できます。準備中に描いた内容も含め、プレビューに必要な画像と設定を送信します。
+- [推論サーバー](gpu-server.md) は `127.0.0.1:8000` で動作します。Mac は SSH で `127.0.0.1:18008` に転送し、実機の応答を確認してからキャンバスを接続します。手動接続とモック用のポート `18000` は占有しません。準備スクリプト（`server/studio/prepare.sh`）は Wave 6 の起動オプション（`--preload-ip-adapter background`、`--preview-preset nonlcm_karras_fast`）を指定して起動します。バックグラウンドでの IP-Adapter 重みプリロード（ウォームアップ）中も `/health` はブロックされず（HTTP 200 `status: "ready"`、`ip_adapter_preload_state: "loading"`）、起動遅延なしに即座に通常推論へ接続できます。準備中に描いた内容も含め、プレビューに必要な画像と設定を送信します。
 - 「Connect AI」の確認画面には起動からの時間上限と概算額を表示します。料金の目安は [session.py](../../server/studio/session.py) の定数を使い、請求データは取得しません。停止中に表示する時間と金額は前回分です。ディスク料金は別にかかります。
 
 ## 停止の確認
