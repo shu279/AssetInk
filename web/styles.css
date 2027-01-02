@@ -453,22 +453,6 @@ button.project-title:hover {
   color: var(--text);
 }
 
-#btn-regenerate[aria-busy="true"] {
-  color: var(--accent);
-  opacity: 1;
-  cursor: progress;
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  #btn-regenerate[aria-busy="true"] svg {
-    animation: regenerate-spin 1s linear infinite;
-  }
-}
-
-@keyframes regenerate-spin {
-  to { transform: rotate(360deg); }
-}
-
 .btn-help-circle {
   width: 30px;
   height: 30px;

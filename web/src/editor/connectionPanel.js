@@ -285,7 +285,7 @@ function describeConnectionBadge(state) {
   const kind = state.health && state.health.server_kind ? state.health.server_kind : '';
   return {
     cls: 'is-ready',
-    text: kind ? `Connected (${kind})` : 'Connected · Ready',
+    text: kind === 'gpu' ? 'Connected' : (kind ? `Connected (${kind})` : 'Connected · Ready'),
   };
 }
 
