@@ -294,9 +294,11 @@ export class StreamPreviewController {
 
     // Strict isolation epochs
     this.settingsVersion = 0;
+    this._pauseEpoch = 0;
     this._stopEpoch = 0;
     this._generationEpoch = 0;
     this._layerSwitchEpoch = 0;
+    this._supersedingInFlightCount = 0;
     this._localProjectSwitchEpoch = this._projectCoordinator
       ? this._projectCoordinator.projectSwitchEpoch
       : 0;
@@ -979,10 +981,18 @@ export class StreamPreviewController {
         this._conn.on('autoPreview:change', ({ paused }) => {
           if (this._destroyed) return;
           if (paused) {
+            this._pauseEpoch += 1;
+            this._generationEpoch += 1;
             this._clearThrottleTimer();
             for (const tracker of this._layerTrackers.values()) {
+              tracker.guardEpoch += 1;
+              tracker.streamEpoch += 1;
+              tracker.inFlight = null;
               tracker.pendingDispatch = null;
               tracker.needsLatestDispatch = false;
+              tracker.unsentRevision = null;
+              tracker.expectedFinalRevision = null;
+              tracker.pendingPenUpAtMs = null;
             }
           }
           this._emitState();
@@ -1837,32 +1847,38 @@ export class StreamPreviewController {
       };
     }
 
-    // Supersede any obsolete in-flight during-stroke request (or older pen-up final) immediately
-    if (tracker.inFlight && this._cancelInFlightOnPenUp) {
-      this._cancelTrackerInFlight(tracker, { internal: true });
-    }
-    if (this._serializeSingleGpu) {
-      for (const other of this._layerTrackers.values()) {
-        if (other !== tracker && other.inFlight && other.inFlight.phase === STREAM_PHASES.STROKE_STREAM) {
-          this._cancelTrackerInFlight(other, { internal: true });
+    this._supersedingInFlightCount += 1;
+    let dispatch;
+    try {
+      // Supersede any obsolete in-flight during-stroke request (or older pen-up final) immediately
+      if (tracker.inFlight && this._cancelInFlightOnPenUp) {
+        this._cancelTrackerInFlight(tracker, { internal: true });
+      }
+      if (this._serializeSingleGpu) {
+        for (const other of this._layerTrackers.values()) {
+          if (other !== tracker && other.inFlight && other.inFlight.phase === STREAM_PHASES.STROKE_STREAM) {
+            this._cancelTrackerInFlight(other, { internal: true });
+          }
         }
       }
+
+      tracker.pendingDispatch = null;
+      this._clearThrottleTimer();
+
+      dispatch = this._dispatchLayer(layer, tracker, {
+        settingsFingerprint: fp,
+        currentKey,
+        phase: STREAM_PHASES.PEN_UP_FINAL,
+        tool,
+        penUpAtMs,
+        cosineSimilarity,
+        changedPixelRatio,
+        reason,
+        finalRetryCount: 0,
+      });
+    } finally {
+      this._supersedingInFlightCount -= 1;
     }
-
-    tracker.pendingDispatch = null;
-    this._clearThrottleTimer();
-
-    const dispatch = this._dispatchLayer(layer, tracker, {
-      settingsFingerprint: fp,
-      currentKey,
-      phase: STREAM_PHASES.PEN_UP_FINAL,
-      tool,
-      penUpAtMs,
-      cosineSimilarity,
-      changedPixelRatio,
-      reason,
-      finalRetryCount: 0,
-    });
 
     this._emitState();
     return {
@@ -2205,6 +2221,7 @@ export class StreamPreviewController {
       projectSwitchEpoch: projCtx.projectSwitchEpoch,
       connEpoch,
       docEpoch,
+      pauseEpoch: this._pauseEpoch,
       stopEpoch,
       generationEpoch,
       layerSwitchEpoch,
@@ -2246,6 +2263,9 @@ export class StreamPreviewController {
 
   _checkFreshness(tracker, entry) {
     if (this._destroyed) return { ok: false, reason: 'destroyed', isCrossLeak: false };
+    if (this._conn.isAutoPreviewPaused() || this._pauseEpoch !== entry.pauseEpoch) {
+      return { ok: false, reason: 'auto_preview_paused', isCrossLeak: false };
+    }
     if (this._manualFinishActive) {
       return { ok: false, reason: 'manual_finish_active', isCrossLeak: false };
     }
@@ -2964,9 +2984,9 @@ export class StreamPreviewController {
 
   getState() {
     const compat = this.getCompatibility();
-    const inFlightCount = Array.from(this._layerTrackers.values()).filter((t) =>
-      Boolean(t.inFlight)
-    ).length;
+    const inFlightCount =
+      Array.from(this._layerTrackers.values()).filter((t) => Boolean(t.inFlight)).length +
+      this._supersedingInFlightCount;
     const finalMissing = this._computeFinalFrameMissingCount();
     return {
       running: this._running,

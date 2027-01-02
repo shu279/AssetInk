@@ -1568,7 +1568,7 @@ test('4. Live stream telemetry display (edit->send, edit->display, pen-up->final
     const resetBtn = doc.getElementById('editor-btn-metrics-reset');
 
     // Mode A baseline status text preserved
-    assert.ok(statusEl.textContent.startsWith('Auto-preview:'));
+    assert.ok(statusEl.textContent.startsWith('Generate:'));
     assert.ok(summaryEl.textContent.includes('Send→Display median:'));
 
     await manager.connect();
@@ -1661,7 +1661,7 @@ test('4. Live stream telemetry display (edit->send, edit->display, pen-up->final
 
     // Switch back to Mode A -> telemetry reverts cleanly to AutoPreviewScheduler view
     generationSettings.setPreviewMode('poll_5s');
-    assert.ok(statusEl.textContent.startsWith('Auto-preview:'));
+    assert.ok(statusEl.textContent.startsWith('Generate:'));
     assert.ok(summaryEl.textContent.includes('Send→Display median:'));
   } finally {
     harness.cleanup();
