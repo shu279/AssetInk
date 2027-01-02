@@ -190,7 +190,7 @@ test('Floating studio controls keep their icons opaque and respect reduced trans
   assert.equal(style('.sidebar .panel').get('background'), 'transparent');
   for (const selector of ['.tool-rail', '.studio-inspector']) {
     const group = style(selector);
-    assert.equal(group.get('align-self'), 'flex-start', selector);
+    assert.equal(group.get('align-self'), selector === '.tool-rail' ? 'center' : 'flex-start', selector);
     assert.equal(group.get('background'), 'var(--studio-glass)', selector);
     assert.equal(group.get('backdrop-filter'), 'var(--studio-blur)', selector);
     assert.equal(group.has('opacity'), false, selector);
@@ -217,9 +217,9 @@ test('Core layout CSS invariants (.app-shell, .topbar, .workspace, .tool-rail, .
   assert.equal(appShell.get('height'), '100dvh');
   assert.equal(appShell.get('overflow'), 'hidden');
 
-  // .topbar: left-aligned controls, auto height, wrapping fallback on very small screens
+  // .topbar: centered controls, auto height, wrapping fallback on very small screens
   const topbar = getEffectiveDeclarations(combinedRules, '.topbar');
-  assert.equal(topbar.get('display'), 'flex');
+  assert.equal(topbar.get('display'), 'grid');
   const small = { width: 480, height: 600 };
   assert.equal(getEffectiveDeclarations(combinedRules, '.topbar-pill', small).get('flex-wrap'), 'wrap');
   assert.equal(getEffectiveDeclarations(combinedRules, '.sidebar-backdrop', small).get('display'), 'block');
