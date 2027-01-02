@@ -794,20 +794,35 @@ test('Shape, Blur, and Liquify Palette options sync bidirectionally with CanvasE
     strokeColor.dispatchEvent({ type: 'input' });
     assert.equal(engine.getState().shapeStrokeColor, '#22c55e');
 
-    // 2. Blur options (5..100% <-> 0.05..1.0)
+    // 2. Blur options (shares Brush Size #input-size / [ ] shortcuts, plus Blur Strength 5..100% <-> 0.05..1.0)
     win.dispatchKeyDown({ key: 'r' });
-    const blurSizeRange = doc.getElementById('input-blur-size');
-    const blurSizeNum = doc.getElementById('input-blur-size-num');
+    const sizeRange = doc.getElementById('input-size');
+    const sizeNum = doc.getElementById('input-size-num');
     const blurStrRange = doc.getElementById('input-blur-strength');
     const blurStrNum = doc.getElementById('input-blur-strength-num');
+    assert.equal(doc.getElementById('input-blur-size'), null);
+    assert.equal(doc.getElementById('input-liquify-size'), null);
 
-    setRangeValue(blurSizeRange, 72);
+    setRangeValue(sizeRange, 72);
+    assert.equal(engine.getState().brushSize, 72);
     assert.equal(engine.getState().blurSize, 72);
-    assert.equal(blurSizeNum.value, '72');
+    assert.equal(engine.getState().liquifySize, 72);
+    assert.equal(sizeNum.value, '72');
 
-    setNumValue(blurSizeNum, 96);
+    setNumValue(sizeNum, 96);
+    assert.equal(engine.getState().brushSize, 96);
     assert.equal(engine.getState().blurSize, 96);
-    assert.equal(blurSizeRange.value, '96');
+    assert.equal(engine.getState().liquifySize, 96);
+    assert.equal(sizeRange.value, '96');
+
+    win.dispatchKeyDown({ key: ']' });
+    assert.equal(engine.getState().brushSize, 98);
+    assert.equal(engine.getState().blurSize, 98);
+    assert.equal(engine.getState().liquifySize, 98);
+    win.dispatchKeyDown({ key: '[' });
+    assert.equal(engine.getState().brushSize, 96);
+    assert.equal(engine.getState().blurSize, 96);
+    assert.equal(engine.getState().liquifySize, 96);
 
     setRangeValue(blurStrRange, 80);
     assert.ok(Math.abs(engine.getState().blurStrength - 0.8) < 1e-6);
@@ -817,20 +832,22 @@ test('Shape, Blur, and Liquify Palette options sync bidirectionally with CanvasE
     assert.ok(Math.abs(engine.getState().blurStrength - 0.45) < 1e-6);
     assert.equal(blurStrRange.value, '45');
 
-    // 3. Liquify options (5..100% <-> 0.05..1.0)
+    // 3. Liquify options (shares Brush Size #input-size, plus Liquify Strength 5..100% <-> 0.05..1.0)
     win.dispatchKeyDown({ key: 'w' });
-    const liqSizeRange = doc.getElementById('input-liquify-size');
-    const liqSizeNum = doc.getElementById('input-liquify-size-num');
     const liqStrRange = doc.getElementById('input-liquify-strength');
     const liqStrNum = doc.getElementById('input-liquify-strength-num');
 
-    setRangeValue(liqSizeRange, 88);
+    setRangeValue(sizeRange, 88);
+    assert.equal(engine.getState().brushSize, 88);
+    assert.equal(engine.getState().blurSize, 88);
     assert.equal(engine.getState().liquifySize, 88);
-    assert.equal(liqSizeNum.value, '88');
+    assert.equal(sizeNum.value, '88');
 
-    setNumValue(liqSizeNum, 120);
+    setNumValue(sizeNum, 120);
+    assert.equal(engine.getState().brushSize, 120);
+    assert.equal(engine.getState().blurSize, 120);
     assert.equal(engine.getState().liquifySize, 120);
-    assert.equal(liqSizeRange.value, '120');
+    assert.equal(sizeRange.value, '120');
 
     setRangeValue(liqStrRange, 75);
     assert.ok(Math.abs(engine.getState().liquifyStrength - 0.75) < 1e-6);
@@ -840,9 +857,10 @@ test('Shape, Blur, and Liquify Palette options sync bidirectionally with CanvasE
     assert.ok(Math.abs(engine.getState().liquifyStrength - 0.3) < 1e-6);
     assert.equal(liqStrRange.value, '30');
 
-    // 4. Switch away to Brush, Eraser, Lasso and return -> settings remembered
+    // 4. Switch away to Brush, Eraser, Lasso and return -> shared size & tool strengths remembered
     win.dispatchKeyDown({ key: 'b' });
     assert.equal(engine.getState().tool, TOOLS.BRUSH);
+    assert.equal(engine.getState().brushSize, 120);
     win.dispatchKeyDown({ key: 'e' });
     assert.equal(engine.getState().tool, TOOLS.ERASER);
     win.dispatchKeyDown({ key: 'l' });
@@ -859,15 +877,15 @@ test('Shape, Blur, and Liquify Palette options sync bidirectionally with CanvasE
     assert.equal(strokeWidthRange.value, '22');
 
     win.dispatchKeyDown({ key: 'r' });
-    assert.equal(engine.getState().blurSize, 96);
+    assert.equal(engine.getState().blurSize, 120);
     assert.ok(Math.abs(engine.getState().blurStrength - 0.45) < 1e-6);
-    assert.equal(blurSizeRange.value, '96');
+    assert.equal(sizeRange.value, '120');
     assert.equal(blurStrRange.value, '45');
 
     win.dispatchKeyDown({ key: 'w' });
     assert.equal(engine.getState().liquifySize, 120);
     assert.ok(Math.abs(engine.getState().liquifyStrength - 0.3) < 1e-6);
-    assert.equal(liqSizeRange.value, '120');
+    assert.equal(sizeRange.value, '120');
     assert.equal(liqStrRange.value, '30');
   });
 });

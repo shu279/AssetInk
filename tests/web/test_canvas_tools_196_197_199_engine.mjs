@@ -774,9 +774,10 @@ test('TOOLS exports SHAPE/BLUR/LIQUIFY and CanvasEngine enforces defaults, clamp
     assert.equal(init.shapeStrokeWidth, 4);
     assert.equal(init.shapeStrokeColor, '#1f2937');
     assert.equal(init.hasActiveShapeDraft, false);
-    assert.equal(init.blurSize, 32);
+    assert.equal(init.brushSize, 12);
+    assert.equal(init.blurSize, 12);
     assert.equal(init.blurStrength, 0.35);
-    assert.equal(init.liquifySize, 48);
+    assert.equal(init.liquifySize, 12);
     assert.equal(init.liquifyStrength, 0.6);
 
     // Shape setters + clamping + invalid fallback
@@ -801,14 +802,28 @@ test('TOOLS exports SHAPE/BLUR/LIQUIFY and CanvasEngine enforces defaults, clamp
     engine.setShapeStrokeColor('invalid');
     assert.equal(engine.getState().shapeStrokeColor, '#ef4444');
 
-    // Blur setters + clamping (4..256 and 0.05..1.0)
+    // Shared brushSize links Blur and Liquify sizes (4..128 effective diameter, clamping brushSize 1..3 to 4)
+    engine.setBrushSize(2);
+    assert.equal(engine.getState().brushSize, 2);
+    assert.equal(engine.getState().blurSize, 4);
+    assert.equal(engine.getState().liquifySize, 4);
+    engine.setBrushSize(56);
+    assert.equal(engine.getState().brushSize, 56);
+    assert.equal(engine.getState().blurSize, 56);
+    assert.equal(engine.getState().liquifySize, 56);
+
+    // Blur setters + clamping (4..128 linked to brushSize, and 0.05..1.0)
     engine.setBlurSize(1);
     assert.equal(engine.getState().blurSize, 4);
+    assert.equal(engine.getState().brushSize, 4);
+    assert.equal(engine.getState().liquifySize, 4);
     engine.setBlurSize(500);
-    assert.equal(engine.getState().blurSize, 256);
+    assert.equal(engine.getState().blurSize, 128);
+    assert.equal(engine.getState().brushSize, 128);
     engine.setBlurSize(64);
     engine.setBlurSize(null);
     assert.equal(engine.getState().blurSize, 64);
+    assert.equal(engine.getState().brushSize, 64);
 
     engine.setBlurStrength(0.001);
     assert.equal(engine.getState().blurStrength, 0.05);
@@ -820,14 +835,19 @@ test('TOOLS exports SHAPE/BLUR/LIQUIFY and CanvasEngine enforces defaults, clamp
     engine.setBlurStrength(NaN);
     assert.equal(engine.getState().blurStrength, 0.7);
 
-    // Liquify setters + clamping (4..256 and 0.05..1.0)
+    // Liquify setters + clamping (4..128 linked to brushSize, and 0.05..1.0)
     engine.setLiquifySize(1);
     assert.equal(engine.getState().liquifySize, 4);
+    assert.equal(engine.getState().brushSize, 4);
+    assert.equal(engine.getState().blurSize, 4);
     engine.setLiquifySize(400);
-    assert.equal(engine.getState().liquifySize, 256);
+    assert.equal(engine.getState().liquifySize, 128);
+    assert.equal(engine.getState().brushSize, 128);
     engine.setLiquifySize(72);
     engine.setLiquifySize(undefined);
     assert.equal(engine.getState().liquifySize, 72);
+    assert.equal(engine.getState().brushSize, 72);
+    assert.equal(engine.getState().blurSize, 72);
 
     engine.setLiquifyStrength(0);
     assert.equal(engine.getState().liquifyStrength, 0.05);
@@ -848,7 +868,8 @@ test('TOOLS exports SHAPE/BLUR/LIQUIFY and CanvasEngine enforces defaults, clamp
     assert.equal(afterSwitch.shapePaintMode, 'fill_stroke');
     assert.equal(afterSwitch.shapeStrokeWidth, 10);
     assert.equal(afterSwitch.shapeStrokeColor, '#ef4444');
-    assert.equal(afterSwitch.blurSize, 64);
+    assert.equal(afterSwitch.brushSize, 72);
+    assert.equal(afterSwitch.blurSize, 72);
     assert.equal(afterSwitch.blurStrength, 0.7);
     assert.equal(afterSwitch.liquifySize, 72);
     assert.equal(afterSwitch.liquifyStrength, 0.8);

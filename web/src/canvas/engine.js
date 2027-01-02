@@ -86,8 +86,6 @@ import {
 } from './blurBrush.js';
 import {
   MIN_LIQUIFY_SIZE,
-  MAX_LIQUIFY_SIZE,
-  DEFAULT_LIQUIFY_SIZE,
   MIN_LIQUIFY_STRENGTH,
   MAX_LIQUIFY_STRENGTH,
   DEFAULT_LIQUIFY_STRENGTH,
@@ -97,8 +95,6 @@ import {
 
 const ENGINE_DEFAULT_SHAPE_STROKE_COLOR = '#1f2937';
 const MIN_ENGINE_BLUR_SIZE = 4;
-const MAX_ENGINE_BLUR_SIZE = 256;
-const DEFAULT_ENGINE_BLUR_SIZE = 32;
 const MIN_POLYGON_CLOSE_RADIUS_CANVAS = 6;
 const SELECTION_ALPHA_THRESHOLD = 128;
 const EMBEDDED_IMAGE_MATERIAL_NAME = 'Embedded Image';
@@ -291,9 +287,9 @@ export class CanvasEngine {
     this.shapePaintMode = DEFAULT_SHAPE_PAINT_MODE;
     this.shapeStrokeWidth = DEFAULT_SHAPE_STROKE_WIDTH;
     this.shapeStrokeColor = ENGINE_DEFAULT_SHAPE_STROKE_COLOR;
-    this.blurSize = DEFAULT_ENGINE_BLUR_SIZE;
+    this.blurSize = clamp(this.brushSize, MIN_ENGINE_BLUR_SIZE, MAX_BRUSH_SIZE);
     this.blurStrength = DEFAULT_BLUR_STRENGTH;
-    this.liquifySize = DEFAULT_LIQUIFY_SIZE;
+    this.liquifySize = clamp(this.brushSize, MIN_LIQUIFY_SIZE, MAX_BRUSH_SIZE);
     this.liquifyStrength = DEFAULT_LIQUIFY_STRENGTH;
     this.showCursorPreview = true;
     this.showPreviews = true;
@@ -1356,9 +1352,24 @@ export class CanvasEngine {
   }
 
   setBrushSize(size) {
-    this.brushSize = clamp(Number(size) || this.brushSize, MIN_BRUSH_SIZE, MAX_BRUSH_SIZE);
+    const num = toFiniteNumeric(size);
+    if (!Number.isFinite(num)) return this.brushSize;
+    const next = clamp(num, MIN_BRUSH_SIZE, MAX_BRUSH_SIZE);
+    const nextBlur = clamp(next, MIN_ENGINE_BLUR_SIZE, MAX_BRUSH_SIZE);
+    const nextLiquify = clamp(next, MIN_LIQUIFY_SIZE, MAX_BRUSH_SIZE);
+    if (
+      this.brushSize === next &&
+      this.blurSize === nextBlur &&
+      this.liquifySize === nextLiquify
+    ) {
+      return this.brushSize;
+    }
+    this.brushSize = next;
+    this.blurSize = nextBlur;
+    this.liquifySize = nextLiquify;
     this._emit('state', this.getState());
     this.scheduleRender();
+    return this.brushSize;
   }
 
   setBrushOpacity(opacity) {
@@ -1528,11 +1539,8 @@ export class CanvasEngine {
   setBlurSize(px) {
     const num = toFiniteNumeric(px);
     if (!Number.isFinite(num)) return this.blurSize;
-    const next = clamp(num, MIN_ENGINE_BLUR_SIZE, MAX_ENGINE_BLUR_SIZE);
-    if (this.blurSize === next) return this.blurSize;
-    this.blurSize = next;
-    this._emit('state', this.getState());
-    this.scheduleRender();
+    const next = clamp(num, MIN_ENGINE_BLUR_SIZE, MAX_BRUSH_SIZE);
+    this.setBrushSize(next);
     return this.blurSize;
   }
 
@@ -1577,11 +1585,8 @@ export class CanvasEngine {
   setLiquifySize(px) {
     const num = toFiniteNumeric(px);
     if (!Number.isFinite(num)) return this.liquifySize;
-    const next = clamp(num, MIN_LIQUIFY_SIZE, MAX_LIQUIFY_SIZE);
-    if (this.liquifySize === next) return this.liquifySize;
-    this.liquifySize = next;
-    this._emit('state', this.getState());
-    this.scheduleRender();
+    const next = clamp(num, MIN_LIQUIFY_SIZE, MAX_BRUSH_SIZE);
+    this.setBrushSize(next);
     return this.liquifySize;
   }
 
