@@ -630,14 +630,14 @@ function setNumValue(el, val) {
   el.dispatchEvent({ type: 'change' });
 }
 
-function tapCanvas(displayCanvas, engine, cx, cy, pointerId = 1) {
+function tapCanvas(displayCanvas, engine, cx, cy, pointerId = 1, pointerType = 'mouse') {
   const vp = engine.viewport;
   const rect = displayCanvas.getBoundingClientRect();
   const clientX = rect.left + vp.panX + cx * vp.zoom;
   const clientY = rect.top + vp.panY + cy * vp.zoom;
   const base = {
     pointerId,
-    pointerType: 'mouse',
+    pointerType,
     isPrimary: true,
     button: 0,
     clientX,
@@ -869,6 +869,53 @@ test('Shape, Blur, and Liquify Palette options sync bidirectionally with CanvasE
     assert.ok(Math.abs(engine.getState().liquifyStrength - 0.3) < 1e-6);
     assert.equal(liqSizeRange.value, '120');
     assert.equal(liqStrRange.value, '30');
+  });
+});
+
+test('Polygon replaces the preview buttons with cancel and finish only while placing vertices', async () => {
+  await withMockApp(async ({ app, doc, displayCanvas }) => {
+    const { engine, history } = app;
+    const byId = id => doc.getElementById(id);
+    const finish = byId('btn-polygon-apply');
+    const cancel = byId('btn-polygon-cancel');
+    const checkActions = (active, ready) => {
+      assert.equal(byId('polygon-actions').hidden, !active);
+      assert.equal(byId('btn-rasterize').hidden, active);
+      assert.equal(byId('btn-regenerate').hidden, active);
+      assert.equal(finish.disabled, !ready);
+    };
+    const tap = (x, y) => tapCanvas(displayCanvas, engine, x, y, 77, 'pen');
+    byId('tool-shape').click();
+    byId('shape-type-polygon').click();
+    const layer = app.layerStore.getActiveLayer();
+    engine.applyLayerPreview(layer.id, layer.editRevision, layer.drawingCanvas, { requestId: 'draft' });
+    checkActions(false, false);
+    assert.equal(byId('btn-rasterize').disabled, false);
+    tap(12, 12);
+    checkActions(true, false);
+    tap(60, 12);
+    finish.click();
+    assert.equal(engine.polygonVertexCount, 2);
+    assert.equal(byId('btn-rasterize').disabled, true);
+    cancel.click();
+    checkActions(false, false);
+    assert.equal(history.undoCount, 0);
+    assert.equal(byId('btn-rasterize').disabled, false);
+
+    tap(12, 12);
+    tap(60, 12);
+    tap(36, 60);
+    checkActions(true, true);
+    finish.click();
+    checkActions(false, false);
+    assert.equal(engine.hasActiveShapeDraft(), false);
+    assert.equal(history.undoCount, 1);
+    assert.equal(layer.editRevision, 1);
+    byId('btn-undo').click();
+    assert.equal(history.undoCount, 0);
+    tap(12, 12);
+    byId('tool-brush').click();
+    checkActions(false, false);
   });
 });
 

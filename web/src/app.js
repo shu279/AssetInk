@@ -56,6 +56,9 @@ function isNarrowViewport() {
 function bindPreviewActions(app, root) {
   const { engine, generationSettings, manualFinish, lassoTool, connectionManager: manager } = app;
   const { rasterizeButton: button, regenerateButton: retry } = app.editor.panels;
+  const polygonActions = root.getElementById('polygon-actions');
+  const finishPolygon = root.getElementById('btn-polygon-apply');
+  const cancelPolygon = root.getElementById('btn-polygon-cancel');
   const error = root.getElementById('regenerate-error');
   let pending = null;
   let errorTimer;
@@ -92,7 +95,14 @@ function bindPreviewActions(app, root) {
         pending.meta !== pending.layer.previewMeta || pending.mask !== mask)) {
       pending.obsolete = true;
     }
-    const disabled = !!pending || !getTarget();
+    const vertices = engine.polygonVertexCount;
+    const drafting = vertices > 0;
+    if (button.hidden !== drafting || polygonActions.hidden === drafting) {
+      polygonActions.hidden = !drafting;
+      button.hidden = retry.hidden = drafting;
+    }
+    if (finishPolygon.disabled !== (vertices < 3)) finishPolygon.disabled = vertices < 3;
+    const disabled = drafting || !!pending || !getTarget();
     if (button.disabled !== disabled) button.disabled = disabled;
     const unavailable = disabled || !canRegenerate(mask);
     if (retry.disabled !== unavailable) retry.disabled = unavailable;
@@ -111,6 +121,7 @@ function bindPreviewActions(app, root) {
   }
 
   async function regenerate() {
+    if (engine.polygonVertexCount) return;
     checkedPreview = null;
     const layer = getTarget();
     const mask = lassoTool.getRegionMaskCanvas();
@@ -158,11 +169,20 @@ function bindPreviewActions(app, root) {
   }
 
   function rasterize() {
+    if (engine.polygonVertexCount) return;
     // Revalidate at click time, then use the unscaled layer image, never the viewport composite.
     checkedPreview = null;
     const layer = getTarget();
     if (!pending && layer) engine.commitLayerGeneration(layer.id, layer.previewCanvas, { label: 'Rasterize' });
     sync();
+  }
+
+  function finishDraft() {
+    if (engine.polygonVertexCount >= 3) engine.commitActivePolygon();
+  }
+
+  function cancelDraft() {
+    if (engine.polygonVertexCount) engine.cancelActiveShape();
   }
 
   const unsubscribers = [
@@ -179,6 +199,8 @@ function bindPreviewActions(app, root) {
     manager.subscribe(sync),
   ];
   button.addEventListener('click', rasterize);
+  finishPolygon.addEventListener('click', finishDraft);
+  cancelPolygon.addEventListener('click', cancelDraft);
   retry.addEventListener('click', regenerate);
   sync();
   return () => {
@@ -186,6 +208,8 @@ function bindPreviewActions(app, root) {
     clearTimeout(errorTimer);
     retry.removeEventListener('click', regenerate);
     button.removeEventListener('click', rasterize);
+    finishPolygon.removeEventListener('click', finishDraft);
+    cancelPolygon.removeEventListener('click', cancelDraft);
     for (const unsubscribe of unsubscribers) unsubscribe();
   };
 }

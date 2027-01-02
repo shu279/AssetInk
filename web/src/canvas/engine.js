@@ -1460,6 +1460,11 @@ export class CanvasEngine {
     return Boolean(this._shapeDraft && this._shapeDraft.isActive);
   }
 
+  get polygonVertexCount() {
+    return this.hasActiveShapeDraft() && this._shapeDraft.shapeType === SHAPE_TYPES.POLYGON
+      ? this._shapeDraft.vertices.length : 0;
+  }
+
   getShapePreviewGeometry() {
     if (!this.hasActiveShapeDraft()) return null;
     return this._shapeDraft.getPreviewGeometry({

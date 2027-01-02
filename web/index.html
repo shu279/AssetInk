@@ -46,7 +46,20 @@
 
           <div class="topbar-group topbar-utilities">
             <!-- Preview actions, pause and stop -->
-            <div id="topbar-ext-slot" class="ext-slot-inline"></div>
+            <div id="topbar-ext-slot" class="ext-slot-inline">
+              <div id="polygon-actions" class="topbar-group" role="group" aria-label="Polygon" hidden>
+                <button id="btn-polygon-cancel" class="btn btn-icon" type="button" aria-label="Cancel Polygon" data-tooltip-title="Cancel Polygon" data-tooltip-shortcut="Esc" data-tooltip-placement="bottom">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                    <path d="M6 6l12 12M18 6L6 18" />
+                  </svg>
+                </button>
+                <button id="btn-polygon-apply" class="btn btn-icon" type="button" disabled aria-label="Finish Polygon" data-tooltip-title="Finish Polygon" data-tooltip-desc="Connect the last point to the first. Requires at least three points." data-tooltip-shortcut="Enter" data-tooltip-placement="bottom">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M20 6L9 17l-5-5" />
+                  </svg>
+                </button>
+              </div>
+            </div>
             <div id="topbar-status-slot" class="ext-slot-inline"></div>
 
             <div class="btn-divider" aria-hidden="true"></div>
