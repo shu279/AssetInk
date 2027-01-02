@@ -25,6 +25,7 @@ _FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _SNAPSHOT_SHA_PATH_RE = re.compile(r"(?:^|[\\/])snapshots[\\/]([0-9a-fA-F]{40})(?:[\\/]|$)")
 _CORE_PIPE_COMPONENTS = ("unet", "transformer", "text_encoder", "text_encoder_2")
 _CACHE_PROBE_FILENAMES = (
+    "modular_model_index.json",
     "model_index.json",
     "config.json",
     "pytorch_lora_weights.safetensors",

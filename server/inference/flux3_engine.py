@@ -1,14 +1,33 @@
 """Resident FLUX 3 Image Klein inference engine adapter for AssetInk (Issue #159).
 
 Implements the `InferenceEngine` protocol targeting `black-forest-labs/flux-3-image-klein`
-(distilled) with clean dependency/runtime gating so importing this module NEVER crashes
-on CPU-only or SDXL-only servers.
+(distilled) and its companion Prompt Upsampler (`black-forest-labs/flux-3-image-klein-pup`)
+via Diffusers `ModularPipeline` (`from_pretrained()` -> `load_components()`) with clean
+dependency/runtime gating so importing this module NEVER crashes on CPU-only or SDXL-only
+servers.
 
-Key Issue #159 / #155 / #156 / #149 guarantees:
-- **Actionable runtime gating**: verifies dedicated FLUX 3 Diffusers pipeline class,
-  PyTorch/Pillow presence, CUDA availability, and NVIDIA A100/H100 policy (`AGENTS.md`)
-  at `load()` time, raising `Flux3DependencyError` (a `RuntimeError` / `EngineLoadError`)
-  with setup guidance for a dedicated `.venv-flux3` environment when absent.
+Key Issue #159 / #155 / #156 / #149 / #346 guarantees:
+- **Official Diffusers `ModularPipeline` support**:
+  - Lazy structural init via `ModularPipeline.from_pretrained(...)` followed by explicit
+    `pipe.load_components(dtype={"vae": torch.float32, "default": torch.bfloat16})`.
+  - Companion Prompt Upsampler (`flux-3-image-klein-pup`) support: separates and caches
+    upsampled scene captions across live preview strokes (0 ms VLM overhead on repeated
+    strokes when prompt/materials/reference are unchanged) while refreshing full VLM
+    upsampling for `high_detail_preview` and `finish`.
+  - Automatic GPU memory management via `ComponentsManager.enable_auto_cpu_offload(...)`
+    when GPU VRAM is below 48 GiB (e.g., A100 40 GB), staying fully resident on 80 GB
+    GPUs (e.g., H100 80 GB) to avoid unnecessary host transfers.
+  - Native FLUX 3 single-pass multi-object conditioning using `<ref_image_0>` (sketch),
+    optional `<ref_image_1>` (global Style Reference), and `0-1000` normalized
+    `[y_min, x_min, y_max, x_max]` spatial bounding boxes so latency stays flat across
+    material counts (`O(1)` passes instead of SDXL's `O(N)` regional passes).
+  - Step-level cancellation via injected `CallbackOnStepEnd` modular block + inter-stage
+    `cancel_event` guards and CUDA OOM cleanup.
+  - Zero dependency on `material_texture_prior.py` (scheduled for removal in Issue #346).
+- **Actionable runtime gating**: verifies `ModularPipeline` (or legacy FLUX 3 pipeline
+  classes), PyTorch/Pillow presence, CUDA availability, and NVIDIA A100/H100 policy
+  (`AGENTS.md`) at `load()` time, raising `Flux3DependencyError` with setup guidance for
+  an isolated `.venv-flux3` environment (leaving the SDXL `.venv-gpu` untouched).
 - **Unified conditioning contract (#155 / #156)**:
   - Hand-drawn layout, size, and base colors from `req.image` + `materials[].mask_weights`.
   - Object Palette shape & material prompts (`materials[].name`, `materials[].prompt`,
@@ -16,27 +35,19 @@ Key Issue #159 / #155 / #156 / #149 guarantees:
   - Shared scene style & lighting extracted from `req.global_prompt` (`#156`).
   - Optional **global** Style Reference ONLY (`req.reference_image`, `#155`).
   - Explicitly does **NOT** add or apply per-material reference image inputs; legacy
-    saved `material.reference` payloads are safely ignored with a non-fatal warning
-    (never promoted to global reference and never mutating caller input).
+    saved `material.reference` payloads are safely ignored with a non-fatal warning.
 - **Pixel-exact safety invariants**:
   - `0 px` uncommitted base image mutation (`req.image` is never modified).
   - `0 px` outside-lasso modification (`region_mask_weights == 0` stays byte-identical).
   - Straight-alpha RGBA compositing preserving canonical `(0, 0, 0, 0)` transparent
     pixels, fine transparent contours, lace openwork holes (`lace_mesh`), and glass
     translucency (`tinted_glass`) via `apply_interior_material_translucency`.
-- **Bounded conditioning reuse (#149)**:
-  - Thread-safe LRU `Flux3ConditioningCache` bounded by both entry count and memory
-    budget (`max_memory_mb`), reusing prompt and global style reference conditioning
-    across incremental strokes and cleanly invalidating whenever global lighting or
-    global Style Reference changes (added, replaced, or cleared).
-- **Multi-GPU device isolation**:
-  - Honors explicit CUDA device indices (`cuda:0`, `cuda:1`, ...) for model placement,
-    `torch.cuda.Event` timing, per-GPU peak VRAM queries, and `torch.Generator` seeding.
 """
 
 from __future__ import annotations
 
 from collections import OrderedDict
+import contextlib
 from dataclasses import dataclass, field
 import gc
 import hashlib
@@ -81,8 +92,17 @@ from server.png_codec import RgbaImage
 from server.protocol import GenerateRequest, MaterialSpec, ReferenceImageSpec
 
 DEFAULT_FLUX3_MODEL_ID = "black-forest-labs/flux-3-image-klein"
+DEFAULT_FLUX3_PUP_MODEL_ID = "black-forest-labs/flux-3-image-klein-pup"
 VALID_FLUX3_BACKENDS: tuple[str, ...] = ("flux3_diffusers", "flux3_stub")
+VALID_FLUX3_CPU_OFFLOAD_MODES: tuple[str, ...] = ("auto", "always", "never")
+VALID_FLUX3_EXECUTION_STRATEGIES: tuple[str, ...] = (
+    "auto",
+    "single_pass_native",
+    "regional_multidiffusion",
+)
+AUTO_CPU_OFFLOAD_VRAM_THRESHOLD_MB: float = 48.0 * 1024.0
 FLUX3_PIPELINE_CANDIDATES: tuple[str, ...] = (
+    "ModularPipeline",
     "Flux3Img2ImgPipeline",
     "Flux3KleinImg2ImgPipeline",
     "Flux3KleinPipeline",
@@ -110,6 +130,8 @@ class Flux3RuntimeAvailability:
     gpu_policy_matched: str | None
     missing_reason: str | None
     remediation: str | None
+    modular_pipeline_available: bool = False
+    components_manager_available: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -118,6 +140,8 @@ class Flux3RuntimeAvailability:
             "diffusers_available": self.diffusers_available,
             "pillow_available": self.pillow_available,
             "flux3_pipeline_class": self.flux3_pipeline_class,
+            "modular_pipeline_available": self.modular_pipeline_available,
+            "components_manager_available": self.components_manager_available,
             "cuda_available": self.cuda_available,
             "cuda_device_count": self.cuda_device_count,
             "gpu_device_name": self.gpu_device_name,
@@ -153,6 +177,14 @@ class Flux3EngineConfig:
     dedicated_venv_hint: str = ".venv-flux3"
     pipeline_class_override: str | None = None
     gpu_slot_id: str = "gpu0"
+    prompt_upsampler_model_id: str | None = DEFAULT_FLUX3_PUP_MODEL_ID
+    enable_prompt_upsampler: bool = True
+    reuse_upsampled_prompt_in_preview: bool = True
+    force_pup_on_finish: bool = True
+    vae_fp32: bool = True
+    cpu_offload: str = "auto"  # "auto" | "always" | "never"
+    trust_remote_code: bool = True
+    execution_strategy: str = "auto"  # "auto" | "single_pass_native" | "regional_multidiffusion"
 
 
 @dataclass(frozen=True)
@@ -425,6 +457,93 @@ def extract_flux3_object_layouts(
     return tuple(hints)
 
 
+def to_flux3_bbox_1000(
+    bbox: tuple[int, int, int, int],
+    width: int,
+    height: int,
+) -> tuple[int, int, int, int]:
+    """Convert pixel `(x0, y0, x1, y1)` bbox to FLUX 3's normalized `0-1000` `[y_min, x_min, y_max, x_max]`."""
+    x0, y0, x1, y1 = bbox
+    inv_w = 1000.0 / float(max(1, width))
+    inv_h = 1000.0 / float(max(1, height))
+    y_min = max(0, min(1000, int(round(y0 * inv_h))))
+    x_min = max(0, min(1000, int(round(x0 * inv_w))))
+    y_max = max(y_min, min(1000, int(round(y1 * inv_h))))
+    x_max = max(x_min, min(1000, int(round(x1 * inv_w))))
+    return (y_min, x_min, y_max, x_max)
+
+
+def compose_flux3_native_prompt(
+    *,
+    lighting: SceneLightingDirective,
+    object_layouts: Sequence[Flux3ObjectLayoutHint],
+    canvas_width: int,
+    canvas_height: int,
+    material_interior_modes: Mapping[str, str],
+    global_ref: ReferenceImageSpec | None,
+    fallback_prompt: str = "",
+) -> str:
+    """Build a native FLUX 3 Klein multi-image & `0-1000` layout editing prompt.
+
+    Uses `<ref_image_0>` for the user's rough sketch (positions, proportions, and painted
+    base colors), optional `<ref_image_1>` for the global Style Reference ONLY, and
+    normalized `tgt_bbox [y_min, x_min, y_max, x_max]` spatial hints per Object Palette
+    material so all objects render coherently in a single forward pass.
+    """
+    clauses: list[str] = [
+        (
+            "Transform the rough hand-drawn sketch in <ref_image_0> into a polished, "
+            "game-ready 2D asset with convincing 3D volume, tactile material detail, and "
+            "clean silhouettes. Follow <ref_image_0> for overall layout, scale, object "
+            "placement, and painted base colors while naturally refining rough strokes "
+            "into crisp, well-formed shapes."
+        )
+    ]
+
+    scene_desc = lighting.atmosphere_english.strip() or fallback_prompt.strip()
+    if scene_desc:
+        clauses.append(f"Shared scene style and lighting: {scene_desc}.")
+
+    if object_layouts:
+        obj_parts: list[str] = []
+        for hint in object_layouts:
+            y_min, x_min, y_max, x_max = to_flux3_bbox_1000(
+                hint.bbox, canvas_width, canvas_height
+            )
+            hex_color = hint.palette_colors[0] if hint.palette_colors else (
+                f"#{hint.dominant_rgb[0]:02X}{hint.dominant_rgb[1]:02X}{hint.dominant_rgb[2]:02X}"
+            )
+            imode = material_interior_modes.get(hint.material_id, "preserve")
+            if imode == "lace_mesh":
+                mat_cue = "delicate embroidered lace with crisp open transparent mesh holes showing the plain white background through openings"
+            elif imode == "tinted_glass":
+                mat_cue = "translucent thick glass with crisp specular highlights, window reflections, and realistic interior depth"
+            else:
+                mat_cue = "solid opaque material with crisp edges and believable surface texture"
+            obj_parts.append(
+                f"{hint.material_prompt_en} at tgt_bbox [{y_min}, {x_min}, {y_max}, {x_max}] "
+                f"(base color {hex_color}; {mat_cue})"
+            )
+        clauses.append("Objects to render coherently together: " + "; ".join(obj_parts) + ".")
+    elif fallback_prompt.strip():
+        clauses.append(f"Subject details: {fallback_prompt.strip()}.")
+
+    if global_ref is not None:
+        w = float(global_ref.weight)
+        strength_word = "strong" if w >= 0.7 else ("moderate" if w >= 0.35 else "subtle")
+        clauses.append(
+            f"Adopt the artistic rendering style, brushwork, surface finish, and color mood "
+            f"from <ref_image_1> with {strength_word} stylistic fidelity, without copying "
+            "unrelated subjects or layout from <ref_image_1>."
+        )
+
+    clauses.append(
+        "Keep the empty studio backdrop outside the drawn objects completely clean, flat, "
+        "and uniform pure white with zero stray background clutter or tinted halos around edges."
+    )
+    return " ".join(clauses)
+
+
 # ---------------------------------------------------------------------------
 # Bounded prompt & global Style Reference conditioning cache (#149 pattern)
 # ---------------------------------------------------------------------------
@@ -684,6 +803,137 @@ def _resolve_flux3_pipeline_class(
     return None, None
 
 
+def _filter_callable_kwargs(fn: Any, candidate_kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    """Filter keyword arguments to those accepted by `fn`, preserving all when `**kwargs` exists."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return dict(candidate_kwargs)
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(candidate_kwargs)
+    return {k: v for k, v in candidate_kwargs.items() if k in params}
+
+
+def _walk_modular_denoise_loops(block: Any) -> list[Any]:
+    """Locate denoising loop blocks inside a Diffusers ModularPipeline block tree."""
+    found: list[Any] = []
+    seen: set[int] = set()
+
+    def _visit(node: Any) -> None:
+        if node is None or id(node) in seen:
+            return
+        seen.add(id(node))
+        sub_blocks = getattr(node, "sub_blocks", None)
+        if isinstance(sub_blocks, Mapping):
+            cls_name = type(node).__name__.lower()
+            is_loop_cls = "loop" in cls_name or bool(getattr(node, "is_denoise_loop", False))
+            has_denoiser = any(
+                k in sub_blocks for k in ("denoiser", "denoise", "step")
+            )
+            if is_loop_cls and has_denoiser:
+                found.append(node)
+            for child in sub_blocks.values():
+                _visit(child)
+
+    _visit(block)
+    return found
+
+
+def _inject_modular_step_callback(blocks: Any, diffusers_mod: Any) -> bool:
+    """Inject a `CallbackOnStepEnd` block into ModularPipeline denoising loops for cancellation."""
+    loops = _walk_modular_denoise_loops(blocks)
+    if not loops:
+        return False
+
+    cb_block: Any | None = None
+    # Prefer official diffusers.modular_pipelines.ModularPipelineBlocks subclass when installed
+    try:
+        mp_mod = getattr(diffusers_mod, "modular_pipelines", None)
+        if mp_mod is None and getattr(diffusers_mod, "__file__", None):
+            import diffusers.modular_pipelines as mp_mod  # type: ignore[import-not-found]
+        base_cls = getattr(mp_mod, "ModularPipelineBlocks", None) if mp_mod is not None else None
+        input_param_cls = getattr(mp_mod, "InputParam", None) if mp_mod is not None else None
+        if base_cls is not None and input_param_cls is not None:
+            class _AssetInkModularStepCallback(base_cls):  # type: ignore[misc,valid-type]
+                @property
+                def inputs(self) -> list[Any]:
+                    return [
+                        input_param_cls(
+                            "callback_on_step_end",
+                            description="AssetInk step-end cancellation & progress callback",
+                        ),
+                        input_param_cls("latents", required=True),
+                    ]
+
+                def __call__(self, components: Any, block_state: Any, i: int, t: Any) -> tuple[Any, Any]:
+                    cb = getattr(block_state, "callback_on_step_end", None)
+                    if callable(cb):
+                        outputs = cb(components, i, t, {"latents": getattr(block_state, "latents", None)})
+                        if isinstance(outputs, Mapping) and "latents" in outputs:
+                            block_state.latents = outputs["latents"]
+                    return components, block_state
+
+            cb_block = _AssetInkModularStepCallback()
+    except Exception:
+        cb_block = None
+
+    if cb_block is None:
+        class _LightweightStepCallbackBlock:
+            def __call__(self, components: Any, block_state: Any, i: int, t: Any) -> tuple[Any, Any]:
+                cb = getattr(block_state, "callback_on_step_end", None)
+                if callable(cb):
+                    outputs = cb(components, i, t, {"latents": getattr(block_state, "latents", None)})
+                    if isinstance(outputs, Mapping) and "latents" in outputs:
+                        block_state.latents = outputs["latents"]
+                return components, block_state
+
+        cb_block = _LightweightStepCallbackBlock()
+
+    injected = False
+    for loop in loops:
+        sub_blocks = getattr(loop, "sub_blocks", None)
+        if hasattr(sub_blocks, "__setitem__"):
+            sub_blocks["assetink_cancel_callback"] = cb_block
+            injected = True
+    return injected
+
+
+def _extract_first_pil_image(result: Any) -> Any:
+    """Extract the first output PIL image from ModularPipeline or DiffusionPipeline return values."""
+    if isinstance(result, (list, tuple)):
+        if result:
+            return result[0]
+        raise EngineRuntimeError("FLUX 3 pipeline returned empty images list")
+    if isinstance(result, Mapping):
+        images = result.get("images")
+        if images:
+            return images[0]
+        raise EngineRuntimeError("FLUX 3 ModularPipeline dict output contained no images")
+    images = getattr(result, "images", None)
+    if images:
+        return images[0]
+    raise EngineRuntimeError("FLUX 3 pipeline returned empty images list")
+
+
+def _extract_upsampled_prompt(result: Any, fallback: str) -> str:
+    """Extract expanded scene caption string from `flux-3-image-klein-pup` ModularPipeline output."""
+    if isinstance(result, str) and result.strip():
+        return result.strip()
+    if isinstance(result, (list, tuple)) and result and isinstance(result[0], str) and result[0].strip():
+        return result[0].strip()
+    if isinstance(result, Mapping):
+        val = result.get("prompt")
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+        if isinstance(val, (list, tuple)) and val and isinstance(val[0], str) and val[0].strip():
+            return val[0].strip()
+    val = getattr(result, "prompt", None)
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    return fallback
+
+
 def probe_flux3_runtime(
     *,
     device: str = "cuda:0",
@@ -696,8 +946,9 @@ def probe_flux3_runtime(
     """Safely check whether the dedicated FLUX 3 runtime and allowed GPU are available."""
     remediation = (
         f"Create a dedicated FLUX 3 virtual environment (e.g. `{dedicated_venv_hint}`) "
-        "with PyTorch (CUDA), Pillow, and a Diffusers build exporting a FLUX 3 pipeline "
-        f"class ({', '.join(FLUX3_PIPELINE_CANDIDATES)}), without modifying the SDXL venv."
+        "with PyTorch (CUDA), Pillow, and Diffusers main (`pip install git+https://github.com/huggingface/diffusers.git`) "
+        f"exporting `ModularPipeline` (or one of {', '.join(FLUX3_PIPELINE_CANDIDATES)}), "
+        "without modifying the SDXL `.venv-gpu`."
     )
 
     torch_mod = torch_module
@@ -726,10 +977,14 @@ def probe_flux3_runtime(
     pillow_ok = pil_mod is not None
 
     pipe_name: str | None = None
+    modular_ok = False
+    components_mgr_ok = False
     if diffusers_ok:
         pipe_name, _ = _resolve_flux3_pipeline_class(
             diffusers_mod, override_name=pipeline_class_override
         )
+        modular_ok = getattr(diffusers_mod, "ModularPipeline", None) is not None
+        components_mgr_ok = getattr(diffusers_mod, "ComponentsManager", None) is not None
 
     cuda_ok = False
     cuda_count = 0
@@ -783,6 +1038,8 @@ def probe_flux3_runtime(
         gpu_policy_matched=policy_matched,
         missing_reason=missing_reason,
         remediation=None if ready else remediation,
+        modular_pipeline_available=modular_ok,
+        components_manager_available=components_mgr_ok,
     )
 
 
@@ -980,6 +1237,16 @@ class Flux3InferenceEngine:
             raise EngineLoadError(
                 f"Unsupported interior_alpha_mode '{self._config.interior_alpha_mode}'"
             )
+        if self._config.cpu_offload not in VALID_FLUX3_CPU_OFFLOAD_MODES:
+            raise EngineLoadError(
+                f"Unsupported cpu_offload '{self._config.cpu_offload}' "
+                f"(expected one of {VALID_FLUX3_CPU_OFFLOAD_MODES})"
+            )
+        if self._config.execution_strategy not in VALID_FLUX3_EXECUTION_STRATEGIES:
+            raise EngineLoadError(
+                f"Unsupported execution_strategy '{self._config.execution_strategy}' "
+                f"(expected one of {VALID_FLUX3_EXECUTION_STRATEGIES})"
+            )
 
         self._torch_override = torch_module
         self._diffusers_override = diffusers_module
@@ -990,6 +1257,12 @@ class Flux3InferenceEngine:
         self._diffusers: Any | None = None
         self._pil: Any | None = None
         self._pipe: Any | None = None
+        self._pup_pipe: Any | None = None
+        self._components_manager: Any | None = None
+        self._is_modular_pipeline: bool = False
+        self._cpu_offload_enabled: bool = False
+        self._pup_mode: str = "not_applicable"
+        self._modular_step_callback_injected: bool = False
         self._torch_dtype: Any | None = None
 
         self._lock = threading.RLock()
@@ -1024,10 +1297,21 @@ class Flux3InferenceEngine:
         return self._cache
 
     def capabilities(self) -> dict[str, Any]:
-        """Return FLUX 3 capability descriptor (explicitly NO per-material references)."""
+        """Return FLUX 3 capability descriptor (explicitly NO per-material references, NO texture prior)."""
         return {
             "backend": self._config.backend,
             "model_id": self._config.model_id,
+            "prompt_upsampler_model_id": (
+                self._config.prompt_upsampler_model_id
+                if self._config.enable_prompt_upsampler
+                else None
+            ),
+            "prompt_upsampler_enabled": bool(self._config.enable_prompt_upsampler),
+            "prompt_upsampler_mode": self._pup_mode,
+            "pipeline_architecture": "modular" if self._is_modular_pipeline else "legacy",
+            "cpu_offload_policy": self._config.cpu_offload,
+            "cpu_offload_enabled": self._cpu_offload_enabled,
+            "execution_strategy": self._effective_execution_strategy(),
             "device": self._config.device,
             "gpu_slot_id": self._config.gpu_slot_id,
             "supports_global_reference_image": True,
@@ -1035,8 +1319,14 @@ class Flux3InferenceEngine:
             "supports_region_mask": True,
             "supports_interior_alpha": True,
             "supports_step_cancellation": True,
+            "depends_on_texture_prior": False,
             "auto_commit": False,
         }
+
+    def _effective_execution_strategy(self) -> str:
+        if self._config.execution_strategy != "auto":
+            return self._config.execution_strategy
+        return "single_pass_native" if self._is_modular_pipeline else "regional_multidiffusion"
 
     def load(self) -> ModelMetadata:
         """Load the resident FLUX 3 Klein pipeline once onto the configured device."""
@@ -1121,17 +1411,159 @@ class Flux3InferenceEngine:
                 "fp32": getattr(torch_mod, "float32", "fp32"),
             }
             torch_dtype = dtype_map[self._config.dtype]
+            vae_dtype = getattr(torch_mod, "float32", "fp32") if self._config.vae_fp32 else torch_dtype
 
-            load_kwargs: dict[str, Any] = {
-                "torch_dtype": torch_dtype,
-                "local_files_only": self._config.local_files_only,
-            }
-            if self._config.model_revision:
-                load_kwargs["revision"] = self._config.model_revision
+            vram_total_mb: float | None = None
+            get_props = getattr(torch_mod.cuda, "get_device_properties", None)
+            if callable(get_props):
+                try:
+                    props = get_props(self._device_index)
+                    total_bytes = getattr(props, "total_memory", None)
+                    if isinstance(total_bytes, (int, float)) and total_bytes > 0:
+                        vram_total_mb = _bytes_to_mb(int(total_bytes))
+                except Exception:
+                    vram_total_mb = None
+
+            is_modular = pipe_name == "ModularPipeline" or callable(
+                getattr(pipe_cls, "load_components", None)
+            )
+            components_manager: Any | None = None
+            pup_pipe: Any | None = None
+            pup_mode = "not_applicable"
+            step_cb_injected = False
+            cpu_offload_enabled = False
 
             try:
-                pipe = pipe_cls.from_pretrained(self._config.model_id, **load_kwargs)
-                pipe = pipe.to(self._config.device)
+                if is_modular:
+                    if self._config.cpu_offload == "always":
+                        should_offload = True
+                    elif self._config.cpu_offload == "never":
+                        should_offload = False
+                    else:
+                        should_offload = (
+                            vram_total_mb is None
+                            or vram_total_mb < AUTO_CPU_OFFLOAD_VRAM_THRESHOLD_MB
+                        )
+
+                    cm_cls = getattr(diffusers_mod, "ComponentsManager", None)
+                    if should_offload and cm_cls is not None:
+                        components_manager = cm_cls()
+                        offload_fn = getattr(components_manager, "enable_auto_cpu_offload", None)
+                        if callable(offload_fn):
+                            offload_kwargs = _filter_callable_kwargs(
+                                offload_fn, {"device": self._config.device}
+                            )
+                            offload_fn(**offload_kwargs)
+                        cpu_offload_enabled = True
+
+                    fp_candidates: dict[str, Any] = {
+                        "local_files_only": self._config.local_files_only,
+                        "trust_remote_code": self._config.trust_remote_code,
+                    }
+                    if self._config.model_revision:
+                        fp_candidates["revision"] = self._config.model_revision
+                    if components_manager is not None:
+                        fp_candidates["components_manager"] = components_manager
+                    fp_kwargs = _filter_callable_kwargs(pipe_cls.from_pretrained, fp_candidates)
+                    pipe = pipe_cls.from_pretrained(self._config.model_id, **fp_kwargs)
+
+                    # Inspect modular blocks: handle Prompt Upsampler + step-end cancellation block
+                    blocks = getattr(pipe, "blocks", None)
+                    sub_blocks = getattr(blocks, "sub_blocks", None) if blocks is not None else None
+                    blocks_modified = False
+                    init_pipe_fn = getattr(blocks, "init_pipeline", None) if blocks is not None else None
+
+                    if isinstance(sub_blocks, Mapping) and "prompt_upsampler" in sub_blocks:
+                        if not self._config.enable_prompt_upsampler:
+                            if hasattr(sub_blocks, "pop"):
+                                sub_blocks.pop("prompt_upsampler", None)
+                                blocks_modified = True
+                            pup_mode = "disabled"
+                        elif (
+                            self._config.reuse_upsampled_prompt_in_preview
+                            and hasattr(sub_blocks, "pop")
+                            and callable(init_pipe_fn)
+                        ):
+                            pup_block = sub_blocks.pop("prompt_upsampler")
+                            blocks_modified = True
+                            pup_init_fn = getattr(pup_block, "init_pipeline", None)
+                            if callable(pup_init_fn):
+                                pup_init_kwargs = _filter_callable_kwargs(
+                                    pup_init_fn, fp_candidates
+                                )
+                                pup_pipe = pup_init_fn(self._config.model_id, **pup_init_kwargs)
+                                pup_mode = "separated_cached"
+                            else:
+                                # Re-attach if block does not expose init_pipeline
+                                if hasattr(sub_blocks, "__setitem__"):
+                                    sub_blocks["prompt_upsampler"] = pup_block
+                                blocks_modified = False
+                                pup_mode = "integrated"
+                        else:
+                            pup_mode = "integrated"
+                    elif self._config.enable_prompt_upsampler:
+                        pup_mode = "integrated"
+                    else:
+                        pup_mode = "disabled"
+
+                    if blocks is not None and _inject_modular_step_callback(blocks, diffusers_mod):
+                        step_cb_injected = True
+                        blocks_modified = True
+
+                    if blocks_modified and callable(init_pipe_fn):
+                        reinit_kwargs = _filter_callable_kwargs(init_pipe_fn, fp_candidates)
+                        pipe = init_pipe_fn(self._config.model_id, **reinit_kwargs)
+
+                    # Official lazy weight loading: pipe.load_components(dtype=...)
+                    component_dtype: Any = (
+                        {"vae": vae_dtype, "default": torch_dtype}
+                        if self._config.vae_fp32
+                        else torch_dtype
+                    )
+                    load_comp_fn = getattr(pipe, "load_components", None)
+                    if callable(load_comp_fn):
+                        lc_candidates: dict[str, Any] = {
+                            "dtype": component_dtype,
+                            "local_files_only": self._config.local_files_only,
+                        }
+                        lc_kwargs = _filter_callable_kwargs(load_comp_fn, lc_candidates)
+                        load_comp_fn(**lc_kwargs)
+
+                    if pup_pipe is not None:
+                        pup_lc_fn = getattr(pup_pipe, "load_components", None)
+                        if callable(pup_lc_fn):
+                            pup_lc_kwargs = _filter_callable_kwargs(
+                                pup_lc_fn,
+                                {
+                                    "dtype": torch_dtype,
+                                    "local_files_only": self._config.local_files_only,
+                                },
+                            )
+                            pup_lc_fn(**pup_lc_kwargs)
+
+                    # Only move directly to GPU when ComponentsManager auto-offload is inactive
+                    if not cpu_offload_enabled:
+                        to_fn = getattr(pipe, "to", None)
+                        if callable(to_fn):
+                            pipe = to_fn(self._config.device) or pipe
+                        if pup_pipe is not None and callable(getattr(pup_pipe, "to", None)):
+                            pup_pipe = pup_pipe.to(self._config.device) or pup_pipe
+
+                    pb_fn = getattr(pipe, "set_progress_bar_config", None)
+                    if callable(pb_fn):
+                        try:
+                            pb_fn(disable=True)
+                        except Exception:
+                            pass
+                else:
+                    load_kwargs: dict[str, Any] = {
+                        "torch_dtype": torch_dtype,
+                        "local_files_only": self._config.local_files_only,
+                    }
+                    if self._config.model_revision:
+                        load_kwargs["revision"] = self._config.model_revision
+                    pipe = pipe_cls.from_pretrained(self._config.model_id, **load_kwargs)
+                    pipe = pipe.to(self._config.device)
             except Exception as exc:
                 if self._is_oom(torch_mod, exc):
                     self._cleanup_cuda(torch_mod)
@@ -1149,21 +1581,17 @@ class Flux3InferenceEngine:
                 requested_revision=self._config.model_revision,
                 pipe=pipe,
             )
-            vram_total_mb: float | None = None
-            get_props = getattr(torch_mod.cuda, "get_device_properties", None)
-            if callable(get_props):
-                try:
-                    props = get_props(self._device_index)
-                    total_bytes = getattr(props, "total_memory", None)
-                    if isinstance(total_bytes, (int, float)) and total_bytes > 0:
-                        vram_total_mb = _bytes_to_mb(int(total_bytes))
-                except Exception:
-                    vram_total_mb = None
 
             self._torch = torch_mod
             self._diffusers = diffusers_mod
             self._pil = pil_mod
             self._pipe = pipe
+            self._pup_pipe = pup_pipe
+            self._components_manager = components_manager
+            self._is_modular_pipeline = is_modular
+            self._cpu_offload_enabled = cpu_offload_enabled
+            self._pup_mode = pup_mode
+            self._modular_step_callback_injected = step_cb_injected
             self._torch_dtype = torch_dtype
             self._load_count += 1
             load_ms = round((time.perf_counter() - t0) * 1000.0, 3)
@@ -1187,6 +1615,20 @@ class Flux3InferenceEngine:
                     "gpu_slot_id": self._config.gpu_slot_id,
                     "device": self._config.device,
                     "device_index": self._device_index,
+                    "pipeline_architecture": "modular" if is_modular else "legacy",
+                    "cpu_offload_policy": self._config.cpu_offload,
+                    "cpu_offload_enabled": cpu_offload_enabled,
+                    "vae_fp32": self._config.vae_fp32,
+                    "prompt_upsampler_enabled": bool(self._config.enable_prompt_upsampler),
+                    "prompt_upsampler_mode": pup_mode,
+                    "prompt_upsampler_model_id": (
+                        self._config.prompt_upsampler_model_id
+                        if self._config.enable_prompt_upsampler
+                        else None
+                    ),
+                    "step_callback_injected": step_cb_injected,
+                    "execution_strategy": self._effective_execution_strategy(),
+                    "depends_on_texture_prior": False,
                     "supports_per_material_reference": False,
                 },
             )
@@ -1373,6 +1815,7 @@ class Flux3InferenceEngine:
             peak_alloc_mb: float | None = None
             peak_reserved_mb: float | None = None
             timing_method = "perf_counter_stub"
+            diffusers_extra_meta: dict[str, Any] = {}
 
             if self._config.backend == "flux3_stub":
                 t_start = time.perf_counter()
@@ -1493,22 +1936,32 @@ class Flux3InferenceEngine:
                 )
                 gpu_ms = round((time.perf_counter() - t_start) * 1000.0, 3)
             else:
-                generated_rgb, gpu_ms, steps_executed, peak_alloc_mb, peak_reserved_mb, pass_count = (
-                    self._run_diffusers_flux3(
-                        req=req,
-                        plan=plan,
-                        lighting=lighting,
-                        padded_rgb=padded_rgb,
-                        pad_w=pad_w,
-                        pad_h=pad_h,
-                        rgb_in=rgb_in,
-                        effective_steps=effective_steps,
-                        effective_guidance=effective_guidance,
-                        global_ref=global_ref,
-                        ref_conditioning=ref_conditioning,
-                        get_prompt_cond=_get_prompt_cond,
-                        cancel_event=cancel_event,
-                    )
+                (
+                    generated_rgb,
+                    gpu_ms,
+                    steps_executed,
+                    peak_alloc_mb,
+                    peak_reserved_mb,
+                    pass_count,
+                    diffusers_extra_meta,
+                ) = self._run_diffusers_flux3(
+                    req=req,
+                    plan=plan,
+                    lighting=lighting,
+                    object_layouts=object_layouts,
+                    material_interior_modes=material_interior_modes,
+                    mode_tier=mode_tier,
+                    padded_rgb=padded_rgb,
+                    pad_w=pad_w,
+                    pad_h=pad_h,
+                    rgb_in=rgb_in,
+                    effective_steps=effective_steps,
+                    effective_guidance=effective_guidance,
+                    global_ref=global_ref,
+                    ref_digest=ref_digest,
+                    ref_conditioning=ref_conditioning,
+                    get_prompt_cond=_get_prompt_cond,
+                    cancel_event=cancel_event,
                 )
                 timing_method = "cuda_event"
 
@@ -1574,8 +2027,17 @@ class Flux3InferenceEngine:
                 "prompt_cache_misses": prompt_cache_misses,
                 "conditioning_cache_stats": self._cache.stats(),
                 "regional_pass_count": pass_count,
+                "active_material_count": len(object_layouts),
+                "pipeline_architecture": "modular" if self._is_modular_pipeline else "legacy",
+                "execution_strategy": self._effective_execution_strategy(),
+                "cpu_offload_policy": self._config.cpu_offload,
+                "cpu_offload_enabled": self._cpu_offload_enabled,
+                "prompt_upsampler_enabled": bool(self._config.enable_prompt_upsampler),
+                "prompt_upsampler_mode": self._pup_mode,
+                "depends_on_texture_prior": False,
                 "peak_vram_allocated_mb": peak_alloc_mb,
                 "peak_vram_reserved_mb": peak_reserved_mb,
+                **diffusers_extra_meta,
                 **plan_applied,
             }
 
@@ -1660,6 +2122,9 @@ class Flux3InferenceEngine:
         req: GenerateRequest,
         plan: RegionalConditioningPlan,
         lighting: SceneLightingDirective,
+        object_layouts: Sequence[Flux3ObjectLayoutHint],
+        material_interior_modes: Mapping[str, str],
+        mode_tier: str,
         padded_rgb: bytes,
         pad_w: int,
         pad_h: int,
@@ -1667,10 +2132,11 @@ class Flux3InferenceEngine:
         effective_steps: int,
         effective_guidance: float,
         global_ref: ReferenceImageSpec | None,
+        ref_digest: str | None,
         ref_conditioning: dict[str, Any] | None,
         get_prompt_cond: Any,
         cancel_event: threading.Event,
-    ) -> tuple[bytes, float, int, float | None, float | None, int]:
+    ) -> tuple[bytes, float, int, float | None, float | None, int, dict[str, Any]]:
         assert self._torch is not None and self._pipe is not None and self._pil is not None
         torch_mod = self._torch
         pipe = self._pipe
@@ -1687,13 +2153,17 @@ class Flux3InferenceEngine:
         start_event = torch_mod.cuda.Event(enable_timing=True)
         end_event = torch_mod.cuda.Event(enable_timing=True)
         steps_executed = 0
+        extra_meta: dict[str, Any] = {}
 
         def _make_step_cb() -> Any:
             def _on_step_end(p: Any, step: int, timestep: Any, callback_kwargs: dict[str, Any]) -> dict[str, Any]:
                 nonlocal steps_executed
                 steps_executed += 1
                 if cancel_event.is_set():
-                    setattr(p, "_interrupt", True)
+                    try:
+                        setattr(p, "_interrupt", True)
+                    except Exception:
+                        pass
                     raise JobCancelledError(
                         f"Cancelled FLUX 3 job '{req.request_id}' at step {step}"
                     )
@@ -1701,19 +2171,154 @@ class Flux3InferenceEngine:
 
             return _on_step_end
 
-        def _invoke_pipe(prompt_text: str, mat_sig: str) -> bytes:
+        def _make_generator() -> Any:
+            gen_ctor = getattr(torch_mod, "Generator", None)
+            if not callable(gen_ctor):
+                return None
+            gen_device = "cpu" if self._cpu_offload_enabled else self._config.device
+            try:
+                return gen_ctor(device=gen_device).manual_seed(req.settings.seed)
+            except Exception:
+                try:
+                    return gen_ctor(gen_device).manual_seed(req.settings.seed)
+                except Exception:
+                    return gen_ctor().manual_seed(req.settings.seed)
+
+        def _accepted_modular_input_names(target_pipe: Any) -> tuple[set[str] | None, bool]:
+            """Return `(explicit_names, accepts_var_kwargs)` for a ModularPipeline or callable."""
+            raw_inputs = getattr(target_pipe, "input_names", None)
+            if isinstance(raw_inputs, (list, tuple, set, frozenset)) and len(raw_inputs) > 0:
+                names = {str(x) for x in raw_inputs}
+                return names, False
+            try:
+                sig = inspect.signature(target_pipe.__call__)
+                params = sig.parameters
+                has_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+                return set(params.keys()), has_var_kw
+            except (TypeError, ValueError):
+                return None, True
+
+        def _invoke_modular_single_pass() -> bytes:
+            if cancel_event.is_set():
+                raise JobCancelledError(f"Cancelled before FLUX 3 ModularPipeline pass '{req.request_id}'")
+
+            input_pil = pil_mod.frombytes("RGB", (pad_w, pad_h), padded_rgb)
+            ref_pil = ref_conditioning.get("pil_image") if ref_conditioning is not None else None
+            image_arg: Any = [input_pil, ref_pil] if (global_ref is not None and ref_pil is not None) else input_pil
+
+            native_prompt = compose_flux3_native_prompt(
+                lighting=lighting,
+                object_layouts=object_layouts,
+                canvas_width=req.image.width,
+                canvas_height=req.image.height,
+                material_interior_modes=material_interior_modes,
+                global_ref=global_ref,
+                fallback_prompt=plan.single_pass_prompt or plan.global_prompt,
+            )
+
+            # Prompt Upsampler (flux-3-image-klein-pup):
+            # - Separated mode: cache upsampled scene caption across live_preview strokes
+            #   when prompt/objects/global_ref are unchanged; always refresh on finish/high-detail!
+            # - Integrated mode: ModularPipeline runs its internal prompt_upsampler block automatically.
+            effective_prompt = native_prompt
+            pup_ran = False
+            pup_cache_hit = False
+
+            if self._pup_pipe is not None:
+                if cancel_event.is_set():
+                    raise JobCancelledError(f"Cancelled before FLUX 3 Prompt Upsampler '{req.request_id}'")
+
+                def _run_pup() -> str:
+                    nonlocal pup_ran
+                    pup_ran = True
+                    pup_names, pup_var_kw = _accepted_modular_input_names(self._pup_pipe)
+                    pup_cand: dict[str, Any] = {
+                        "prompt": native_prompt,
+                        "image": image_arg,
+                        "output": "prompt",
+                    }
+                    if pup_names is not None and not pup_var_kw:
+                        pup_kwargs = {k: v for k, v in pup_cand.items() if k in pup_names or k == "output"}
+                    else:
+                        pup_kwargs = pup_cand
+                    pup_res = self._pup_pipe(**pup_kwargs)
+                    return _extract_upsampled_prompt(pup_res, native_prompt)
+
+                use_cached_pup = (
+                    mode_tier == "live_preview"
+                    and self._config.reuse_upsampled_prompt_in_preview
+                )
+                force_fresh = mode_tier == "finish" and self._config.force_pup_on_finish
+                if use_cached_pup and not force_fresh:
+                    pup_key = (
+                        "flux3_pup_caption",
+                        lighting.signature,
+                        native_prompt,
+                        ref_digest,
+                        self._config.model_id,
+                    )
+                    effective_prompt, pup_cache_hit = self._cache.get_or_compute_prompt(
+                        pup_key,
+                        _run_pup,
+                        lighting_signature=lighting.signature,
+                    )
+                else:
+                    effective_prompt = _run_pup()
+
+                if cancel_event.is_set():
+                    raise JobCancelledError(f"Cancelled after FLUX 3 Prompt Upsampler '{req.request_id}'")
+
+            extra_meta["prompt_upsampler_ran"] = pup_ran or (self._pup_mode == "integrated")
+            extra_meta["prompt_upsampler_cache_hit"] = pup_cache_hit
+            extra_meta["reference_image_count"] = 2 if isinstance(image_arg, list) else 1
+
+            accepted_names, has_var_kw = _accepted_modular_input_names(pipe)
+
+            def _supports(param_name: str) -> bool:
+                return has_var_kw or accepted_names is None or param_name in accepted_names
+
+            pipe_kwargs: dict[str, Any] = {
+                "prompt": effective_prompt,
+                "image": image_arg,
+                "output": "images",
+            }
+            if _supports("height"):
+                pipe_kwargs["height"] = pad_h
+            if _supports("width"):
+                pipe_kwargs["width"] = pad_w
+            if _supports("num_inference_steps"):
+                pipe_kwargs["num_inference_steps"] = effective_steps
+            # Distilled flux-3-image-klein is guidance-free by default; pass guidance_scale
+            # ONLY when explicitly accepted (e.g. flux-3-image-klein-base or CFG-enabled blocks).
+            if accepted_names is not None and "guidance_scale" in accepted_names:
+                pipe_kwargs["guidance_scale"] = effective_guidance
+            generator = _make_generator()
+            if generator is not None and _supports("generator"):
+                pipe_kwargs["generator"] = generator
+            if self._modular_step_callback_injected or (
+                accepted_names is not None and "callback_on_step_end" in accepted_names
+            ):
+                pipe_kwargs["callback_on_step_end"] = _make_step_cb()
+
+            result = pipe(**pipe_kwargs)
+            out_img = _extract_first_pil_image(result)
+            if hasattr(out_img, "convert"):
+                out_img = out_img.convert("RGB")
+            if getattr(out_img, "size", (pad_w, pad_h)) != (pad_w, pad_h) and callable(
+                getattr(out_img, "resize", None)
+            ):
+                out_img = out_img.resize((pad_w, pad_h))
+            raw_rgb = out_img.tobytes()
+            return crop_rgb(raw_rgb, pad_w, pad_h, req.image.width, req.image.height)
+
+        def _invoke_legacy_pipe(prompt_text: str, mat_sig: str) -> bytes:
             if cancel_event.is_set():
                 raise JobCancelledError(f"Cancelled before FLUX 3 pass '{mat_sig}'")
             p_cond = get_prompt_cond(prompt_text, mat_sig)
             input_pil = pil_mod.frombytes("RGB", (pad_w, pad_h), padded_rgb)
-
-            gen_ctor = getattr(torch_mod, "Generator", None)
-            generator = None
-            if callable(gen_ctor):
-                try:
-                    generator = gen_ctor(device=self._config.device).manual_seed(req.settings.seed)
-                except Exception:
-                    generator = gen_ctor().manual_seed(req.settings.seed)
+            generator = _make_generator()
 
             try:
                 sig = inspect.signature(pipe.__call__)
@@ -1756,52 +2361,57 @@ class Flux3InferenceEngine:
                     pipe_kwargs["style_reference_weight"] = float(global_ref.weight)
 
             result = pipe(**pipe_kwargs)
-            images = getattr(result, "images", None)
-            if not images:
-                raise EngineRuntimeError("FLUX 3 pipeline returned empty images list")
-            out_img = images[0]
+            out_img = _extract_first_pil_image(result)
             if hasattr(out_img, "convert"):
                 out_img = out_img.convert("RGB")
             raw_rgb = out_img.tobytes()
             return crop_rgb(raw_rgb, pad_w, pad_h, req.image.width, req.image.height)
 
+        infer_ctx_fn = getattr(torch_mod, "inference_mode", None)
+        infer_ctx = infer_ctx_fn() if callable(infer_ctx_fn) else contextlib.nullcontext()
+        strategy = self._effective_execution_strategy()
+
         try:
-            start_event.record()
-            if plan.strategy == "regional_multidiffusion" and len(plan.regions) > 0:
-                regional_passes: list[tuple[bytes, bytes]] = []
-                for region in plan.regions:
-                    full_prompt = self._compose_flux3_region_prompt(
-                        lighting, region.combined_prompt, region.color
-                    )
-                    reg_rgb = _invoke_pipe(full_prompt, region.material_id)
-                    regional_passes.append((region.mask_weights, reg_rgb))
+            with infer_ctx:
+                start_event.record()
+                if strategy == "single_pass_native":
+                    generated_rgb = _invoke_modular_single_pass()
+                    pass_count = 1
+                elif plan.strategy == "regional_multidiffusion" and len(plan.regions) > 0:
+                    regional_passes: list[tuple[bytes, bytes]] = []
+                    for region in plan.regions:
+                        full_prompt = self._compose_flux3_region_prompt(
+                            lighting, region.combined_prompt, region.color
+                        )
+                        reg_rgb = _invoke_legacy_pipe(full_prompt, region.material_id)
+                        regional_passes.append((region.mask_weights, reg_rgb))
 
-                fallback_rgb = rgb_in
-                if plan.unassigned_mask_weights is not None and plan.unassigned_pixel_count > 0:
-                    base_prompt = self._compose_flux3_region_prompt(
-                        lighting, plan.global_prompt, None
+                    fallback_rgb = rgb_in
+                    if plan.unassigned_mask_weights is not None and plan.unassigned_pixel_count > 0:
+                        base_prompt = self._compose_flux3_region_prompt(
+                            lighting, plan.global_prompt, None
+                        )
+                        fallback_rgb = _invoke_legacy_pipe(base_prompt, "unassigned")
+                    generated_rgb = composite_regional_rgb(
+                        req.image.width,
+                        req.image.height,
+                        regional_passes,
+                        fallback_rgb=fallback_rgb,
+                        feather_radius=self._config.regional_feather_radius_px,
                     )
-                    fallback_rgb = _invoke_pipe(base_prompt, "unassigned")
-                generated_rgb = composite_regional_rgb(
-                    req.image.width,
-                    req.image.height,
-                    regional_passes,
-                    fallback_rgb=fallback_rgb,
-                    feather_radius=self._config.regional_feather_radius_px,
-                )
-                pass_count = len(regional_passes) + (1 if plan.unassigned_pixel_count > 0 else 0)
-            else:
-                single_prompt = self._compose_flux3_region_prompt(
-                    lighting, plan.single_pass_prompt, None
-                )
-                generated_rgb = _invoke_pipe(single_prompt, "single")
-                pass_count = 1
+                    pass_count = len(regional_passes) + (1 if plan.unassigned_pixel_count > 0 else 0)
+                else:
+                    single_prompt = self._compose_flux3_region_prompt(
+                        lighting, plan.single_pass_prompt, None
+                    )
+                    generated_rgb = _invoke_legacy_pipe(single_prompt, "single")
+                    pass_count = 1
 
-            end_event.record()
-            torch_mod.cuda.synchronize(dev_idx)
-            gpu_ms = round(float(start_event.elapsed_time(end_event)), 3)
-            peak_alloc_mb = _bytes_to_mb(int(torch_mod.cuda.max_memory_allocated(dev_idx)))
-            peak_reserved_mb = _bytes_to_mb(int(torch_mod.cuda.max_memory_reserved(dev_idx)))
+                end_event.record()
+                torch_mod.cuda.synchronize(dev_idx)
+                gpu_ms = round(float(start_event.elapsed_time(end_event)), 3)
+                peak_alloc_mb = _bytes_to_mb(int(torch_mod.cuda.max_memory_allocated(dev_idx)))
+                peak_reserved_mb = _bytes_to_mb(int(torch_mod.cuda.max_memory_reserved(dev_idx)))
         except JobCancelledError:
             try:
                 torch_mod.cuda.synchronize(dev_idx)
@@ -1830,7 +2440,7 @@ class Flux3InferenceEngine:
         if cancel_event.is_set():
             raise JobCancelledError(f"FLUX 3 job '{req.request_id}' cancelled post-sync")
 
-        return generated_rgb, gpu_ms, max(1, steps_executed), peak_alloc_mb, peak_reserved_mb, pass_count
+        return generated_rgb, gpu_ms, max(1, steps_executed), peak_alloc_mb, peak_reserved_mb, pass_count, extra_meta
 
     @staticmethod
     def _is_oom(torch_mod: Any, exc: BaseException) -> bool:
