@@ -434,6 +434,23 @@ button.project-title:hover {
   flex-shrink: 0;
 }
 
+/* During a polygon draft, replace the preview pair without moving pause or stop. */
+#polygon-actions[hidden],
+#btn-rasterize[hidden],
+#btn-regenerate[hidden] {
+  display: none;
+}
+
+#polygon-actions {
+  background: rgb(255 255 255 / 70%);
+  border-radius: 10px;
+}
+
+#btn-polygon-apply:enabled {
+  background: var(--border);
+  color: var(--text);
+}
+
 #btn-regenerate[aria-busy="true"] {
   color: var(--accent);
   opacity: 1;
