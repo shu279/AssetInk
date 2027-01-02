@@ -36,7 +36,10 @@ import {
 } from '../../web/src/storage/projectLibraryStore.js';
 import { WORKSPACE_VIEWS, SAVE_STATUSES } from '../../web/src/editor/projectSessionCoordinator.js';
 import { CONNECTION_STATES } from '../../web/src/editor/connectionManager.js';
-import { describeSharedGpuStatus } from '../../web/src/ui/projectMenuView.js';
+import {
+  describeSharedGpuStatus,
+  formatProjectTimestamp,
+} from '../../web/src/ui/projectMenuView.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1927,6 +1930,93 @@ test('Startup scratch QuotaExceededError surfaces "Save failed" (never "Saved") 
       assertCurrentCard(grid);
     }
   );
+});
+
+// =============================================================================
+// 7b. Issue #365: Project Card Date-Only Formatting & Same-Day Ordering
+// =============================================================================
+
+test('formatProjectTimestamp formats month, day, and year only under normal Intl and fallback paths', () => {
+  const sampleIso = new Date(2027, 0, 2, 16, 32, 0).toISOString();
+  const assertDateOnly = (label, value) => {
+    assert.equal(value, 'Jan 2, 2027', label);
+    assert.doesNotMatch(value, /\d{1,2}:\d{2}/, `${label}: must omit time`);
+    assert.doesNotMatch(value, /\b(AM|PM)\b/i, `${label}: must omit AM/PM`);
+    assert.doesNotMatch(value, /,\s*$/, `${label}: must have no trailing comma`);
+  };
+
+  assertDateOnly('normal Intl path', formatProjectTimestamp(sampleIso));
+  assert.equal(formatProjectTimestamp(''), 'Unknown');
+  assert.equal(formatProjectTimestamp('not-a-date'), 'Unknown');
+
+  const OrigDateTimeFormat = Intl.DateTimeFormat;
+  Intl.DateTimeFormat = function ThrowingDateTimeFormat() {
+    throw new Error('Intl unavailable');
+  };
+  try {
+    assertDateOnly('fallback path when Intl throws', formatProjectTimestamp(sampleIso));
+  } finally {
+    Intl.DateTimeFormat = OrigDateTimeFormat;
+  }
+});
+
+test('Project cards render date-only text while preserving full updatedAt/data-updated-at for same-day newest-first sorting', async () => {
+  await withMockProjectMenuApp({}, async ({ app, doc, libraryStore, advanceClockMs }) => {
+    // Advance to Jan 2, 2027 and create two projects on the same calendar day
+    advanceClockMs(24 * 60 * 60 * 1000);
+
+    doc.getElementById('btn-menu-new-project').click();
+    doc.getElementById('input-new-project-name').value = 'Dawn';
+    await app.projectMenu.submitNewProject();
+
+    advanceClockMs(60 * 60 * 1000);
+    await app.returnToProjectMenu();
+    doc.getElementById('btn-menu-new-project').click();
+    doc.getElementById('input-new-project-name').value = 'Dusk';
+    await app.projectMenu.submitNewProject();
+
+    await app.returnToProjectMenu();
+    await app.projectMenu.refreshProjects();
+
+    const stored = await libraryStore.listProjects();
+    assert.equal(stored.length, 2);
+    assert.equal(stored[0].name, 'Dusk', 'Same-day projects stay sorted newest-first in storage');
+    assert.equal(stored[1].name, 'Dawn');
+    assert.match(stored[0].updatedAt, /T\d{2}:\d{2}:\d{2}/, 'stored updatedAt keeps full time');
+    assert.match(stored[1].updatedAt, /T\d{2}:\d{2}:\d{2}/, 'stored updatedAt keeps full time');
+    assert.notEqual(stored[0].updatedAt, stored[1].updatedAt);
+
+    const grid = doc.getElementById('project-card-grid');
+    const cards = grid.querySelectorAll('.project-card');
+    assert.equal(cards.length, 2);
+    assert.equal(cards[0].querySelector('.project-card-name').textContent, 'Dusk', 'Newest same-day card rendered first');
+    assert.equal(cards[1].querySelector('.project-card-name').textContent, 'Dawn');
+
+    for (const card of cards) {
+      const updated = card.querySelector('.project-card-updated');
+      const text = updated.textContent;
+      const isoAttr = updated.getAttribute('data-updated-at') || '';
+      assert.match(text, /^[A-Z][a-z]{2} \d{1,2}, \d{4}$/, 'Card displays abbreviated month, day, and 4-digit year only');
+      assert.doesNotMatch(text, /\d{1,2}:\d{2}/, 'Card must not display time');
+      assert.doesNotMatch(text, /\b(AM|PM)\b/i, 'Card must not display AM/PM');
+      assert.doesNotMatch(text, /,\s*$/, 'Card must not have trailing comma');
+      assert.match(isoAttr, /T\d{2}:\d{2}:\d{2}/, 'data-updated-at keeps full ISO timestamp');
+    }
+
+    // Verify rendered card also omits time under Intl fallback
+    const OrigDateTimeFormat = Intl.DateTimeFormat;
+    Intl.DateTimeFormat = function ThrowingDateTimeFormat() {
+      throw new Error('Intl unavailable');
+    };
+    try {
+      await app.projectMenu.refreshProjects();
+      const fallbackText = grid.querySelector('.project-card-updated').textContent;
+      assert.match(fallbackText, /^[A-Z][a-z]{2} \d{1,2}, \d{4}$/, 'Fallback card displays date-only text');
+      assert.doesNotMatch(fallbackText, /\d{1,2}:\d{2}/);
+    } finally {
+      Intl.DateTimeFormat = OrigDateTimeFormat;
+    }
+  });
 });
 
 // =============================================================================

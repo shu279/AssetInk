@@ -233,7 +233,7 @@ function closeDialog(dlg) {
 }
 
 /**
- * Format an ISO timestamp into a concise, deterministic English timestamp for project cards.
+ * Format an ISO timestamp into a concise, deterministic English date for project cards.
  */
 export function formatProjectTimestamp(isoString) {
   const ms = Date.parse(isoString || '');
@@ -244,11 +244,10 @@ export function formatProjectTimestamp(isoString) {
       month: 'short',
       day: 'numeric',
       year: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
     }).format(date);
   } catch {
-    return date.toISOString().slice(0, 16).replace('T', ' ');
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    return `${months[date.getMonth()]} ${date.getDate()}, ${date.getFullYear()}`;
   }
 }
 
