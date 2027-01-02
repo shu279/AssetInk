@@ -37,7 +37,7 @@ python3 -m server.web_server --host 127.0.0.1 --port 4173
      - 原寸　「100%」
      - 全体表示　「Fit」
    - 元に戻す / やり直す: 上部中央ピルの `←` / `→` または `⌘Z` / `⇧⌘Z`（Windows/Linux は `Ctrl+Z` / `Ctrl+Y`）で戻します。
-5. 右端には左ツールバーと上端をそろえた 5 つの縦並びタブ（`Palette`、`Layers`、`Server`、`Global Prompt`、`Export`）があり、選択中のタブをもう一度押すと右側パネルだけを開閉できます。
+5. 画面右端の中央に 5 つのタブ（`Palette`、`Layers`、`Server`、`Global Prompt`、`Export`）が縦に並びます。タブを押すと、その左にパネルが画面の高さの中央にそろって開きます。同じタブをもう一度押すとパネルだけが閉じます。
 
 ## 3. Sidecar + iPad Apple Pencil 実機確認手順（Chrome / Safari）
 

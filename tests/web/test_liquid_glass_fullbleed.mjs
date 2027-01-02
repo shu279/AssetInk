@@ -272,7 +272,7 @@ test('CSS full-bleed stage sits at z-index 0 behind all floating Liquid Glass ch
   assert.ok(Number(zoomIndicator.get('z-index')) > 0);
 });
 
-test('Top and left toolbars center on their axes while right vertical tab dock aligns to tool-rail top (#325, #331)', () => {
+test('Toolbars and the active panel center independently on their respective axes (#325, #347)', () => {
   const html = readText(INDEX_HTML_PATH);
   const rules = parseCssRules(readText(STYLES_CSS_PATH));
   const base = (sel) => getEffectiveDeclarations(rules, sel, null);
@@ -340,7 +340,7 @@ test('Top and left toolbars center on their axes while right vertical tab dock a
 
   // Right sidebar sits beside the standalone vertical far-right studio dock rail.
   const sidebar = base('.sidebar');
-  assert.equal(sidebar.get('align-self'), 'flex-start');
+  assert.equal(sidebar.get('align-self'), 'center');
   assert.equal(sidebar.get('margin-block'), 'var(--studio-inset)');
   assert.equal(sidebar.get('max-height'), 'calc(100% - 2 * var(--studio-inset))');
   assert.equal(sidebar.get('overflow-y'), 'auto');
@@ -348,10 +348,13 @@ test('Top and left toolbars center on their axes while right vertical tab dock a
 
   const dockRail = base('.studio-dock-rail');
   assert.equal(dockRail.get('flex-direction'), 'column');
-  assert.equal(dockRail.get('align-self'), 'flex-start');
+  assert.equal(dockRail.get('align-self'), 'center');
   assert.equal(dockRail.get('flex-shrink'), '0');
   assert.equal(dockRail.get('width'), 'var(--studio-dock-width)');
-  assert.equal(dockRail.get('margin-top'), 'var(--tool-rail-top, var(--studio-inset))');
+  assert.equal(dockRail.get('margin-block'), sidebar.get('margin-block'));
+  assert.equal(dockRail.get('max-height'), sidebar.get('max-height'));
+  assert.equal(dockRail.has('margin-top'), false);
+  assert.equal(dockRail.has('margin-bottom'), false);
   assert.equal(dockRail.get('margin-right'), 'var(--studio-inset)');
   assert.equal(dockRail.get('border-radius'), '22px');
   assert.equal(dockRail.get('overflow-y'), 'auto');

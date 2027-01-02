@@ -780,37 +780,8 @@ export function createAssetInkApp(root = document, options = {}) {
     }
   }
 
-  function syncToolRailTopVar() {
-    if (
-      !appEl ||
-      !toolRailEl ||
-      !workspaceEl ||
-      !appEl.style ||
-      typeof appEl.style.setProperty !== 'function'
-    ) {
-      return;
-    }
-    const railRect =
-      typeof toolRailEl.getBoundingClientRect === 'function'
-        ? toolRailEl.getBoundingClientRect()
-        : null;
-    const wsRect =
-      typeof workspaceEl.getBoundingClientRect === 'function'
-        ? workspaceEl.getBoundingClientRect()
-        : null;
-    if (!railRect || !wsRect || railRect.height <= 0 || wsRect.height <= 0) {
-      return;
-    }
-    const rawTop = railRect.top - wsRect.top;
-    if (Number.isFinite(rawTop) && rawTop > 0) {
-      const topOffset = Math.round(rawTop * 100) / 100;
-      appEl.style.setProperty('--tool-rail-top', `${topOffset}px`);
-    }
-  }
-
   function syncChromeLayoutVars() {
     syncTopbarHeightVar();
-    syncToolRailTopVar();
     if (shapeFlyoutOpen) {
       syncShapeFlyoutPosition();
     }
