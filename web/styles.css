@@ -2514,8 +2514,7 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   color: var(--text-muted);
 }
 
-.menu-gpu-elapsed,
-.menu-gpu-cost {
+.menu-gpu-elapsed {
   white-space: nowrap;
   color: var(--text);
   font-weight: 500;
@@ -2526,6 +2525,10 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   font-family: var(--font-sans);
   font-size: 11px;
   color: var(--text-muted);
+}
+
+.menu-gpu-note.is-hidden {
+  display: none;
 }
 
 .menu-gpu-stop-btn {
