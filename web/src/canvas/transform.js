@@ -247,6 +247,91 @@ export function extractTransformTarget({
 }
 
 /**
+ * Copy target pixels (both drawing and committed RGBA + semanticMask) into tight-bounds buffers
+ * strictly inside `regionMaskData` (or all non-transparent pixels on the layer when null),
+ * without modifying or allocating base/remaining buffers.
+ */
+export function copyTransformTarget({
+  drawingData,
+  committedData,
+  semanticMaskData,
+  width,
+  height,
+  regionMaskData = null,
+}) {
+  const { empty, pixelCount, bounds } = computeTargetBounds({
+    drawingData,
+    committedData,
+    width,
+    height,
+    regionMaskData,
+  });
+
+  if (empty || !bounds) {
+    return {
+      empty: true,
+      pixelCount: 0,
+      sourceBounds: null,
+      drawingData: null,
+      committedData: null,
+      semanticData: null,
+    };
+  }
+
+  const bw = bounds.width;
+  const bh = bounds.height;
+  const bx = bounds.x;
+  const by = bounds.y;
+
+  const copiedDrawingData = new Uint8ClampedArray(bw * bh * 4);
+  const copiedCommittedData = new Uint8ClampedArray(bw * bh * 4);
+  const copiedSemanticData = new Uint16Array(bw * bh);
+
+  for (let row = 0; row < bh; row += 1) {
+    const sy = by + row;
+    const srcRowIdx = sy * width + bx;
+    const dstRowIdx = row * bw;
+    for (let col = 0; col < bw; col += 1) {
+      const idx = srcRowIdx + col;
+      const p = idx * 4;
+      if (regionMaskData && regionMaskData[p + 3] < 128) continue;
+
+      const da = drawingData[p + 3];
+      const ca = committedData[p + 3];
+      if (da === 0 && ca === 0) continue;
+
+      const lIdx = dstRowIdx + col;
+      const lp = lIdx * 4;
+
+      if (da > 0) {
+        copiedDrawingData[lp] = drawingData[p];
+        copiedDrawingData[lp + 1] = drawingData[p + 1];
+        copiedDrawingData[lp + 2] = drawingData[p + 2];
+        copiedDrawingData[lp + 3] = da;
+      }
+
+      if (ca > 0) {
+        copiedCommittedData[lp] = committedData[p];
+        copiedCommittedData[lp + 1] = committedData[p + 1];
+        copiedCommittedData[lp + 2] = committedData[p + 2];
+        copiedCommittedData[lp + 3] = ca;
+      }
+
+      copiedSemanticData[lIdx] = semanticMaskData[idx];
+    }
+  }
+
+  return {
+    empty: false,
+    pixelCount,
+    sourceBounds: { ...bounds },
+    drawingData: copiedDrawingData,
+    committedData: copiedCommittedData,
+    semanticData: copiedSemanticData,
+  };
+}
+
+/**
  * Compute minimum safe uniform scale factor so neither dimension collapses below 1px
  * (and larger artwork stays at least 2px on its major axis) while preserving exact aspect ratio.
  */
@@ -470,11 +555,17 @@ export function hitTestTransformBox(canvasPos, boxRect, zoom = 1) {
 }
 
 /**
- * Check whether `currentBounds` differs meaningfully from `sourceBounds`.
+ * Check whether `currentBounds` (or flip flags) differs meaningfully from `sourceBounds`.
  */
-export function isTransformDirty(sourceBounds, currentBounds) {
+export function isTransformDirty(
+  sourceBounds,
+  currentBounds,
+  { flipX = false, flipY = false } = {}
+) {
   if (!sourceBounds || !currentBounds) return false;
   return (
+    Boolean(flipX) ||
+    Boolean(flipY) ||
     normalizeAngle(currentBounds.angle || 0) !== 0 ||
     Math.abs(currentBounds.x - sourceBounds.x) > EPSILON ||
     Math.abs(currentBounds.y - sourceBounds.y) > EPSILON ||
@@ -874,7 +965,7 @@ function compositeLiftedPixelAt(
 
 /**
  * Produce the exact composited full-canvas `drawingData`, `committedData`, and `semanticData`
- * after moving/scaling lifted pixels from `sourceBounds` to `dstRect`.
+ * after moving/scaling/rotating/flipping lifted pixels from `sourceBounds` to `dstRect`.
  */
 export function composeTransformedLayer({
   baseDrawingData,
@@ -887,6 +978,8 @@ export function composeTransformedLayer({
   dstRect,
   width,
   height,
+  flipX = false,
+  flipY = false,
 }) {
   const outDrawing = new Uint8ClampedArray(baseDrawingData);
   const outCommitted = new Uint8ClampedArray(baseCommittedData);
@@ -905,7 +998,7 @@ export function composeTransformedLayer({
   const commRgba = new Uint8ClampedArray(4);
   const tmpComp = new Uint8ClampedArray(4);
 
-  // Fast, 100% lossless path for pure integer translation (no scaling).
+  // Fast, 100% lossless path for pure integer translation and/or axis-aligned flips (no scaling/rotation).
   const isPureIntMove =
     !dstRect.angle &&
     Math.abs(rw - bw) < EPSILON &&
@@ -924,9 +1017,11 @@ export function composeTransformedLayer({
     for (let row = rowStart; row < rowEnd; row += 1) {
       const dy = oy + row;
       const dstRowOff = dy * width;
-      const liftRowOff = row * bw;
+      const srcRow = flipY ? bh - 1 - row : row;
+      const liftRowOff = srcRow * bw;
       for (let col = colStart; col < colEnd; col += 1) {
-        const lIdx = liftRowOff + col;
+        const srcCol = flipX ? bw - 1 - col : col;
+        const lIdx = liftRowOff + srcCol;
         const lp = lIdx * 4;
         const da = liftedDrawingData[lp + 3];
         const ca = liftedCommittedData[lp + 3];
@@ -958,7 +1053,7 @@ export function composeTransformedLayer({
     return { drawingData: outDrawing, committedData: outCommitted, semanticData: outSemantic };
   }
 
-  // Scaled (or sub-pixel) transform path: clipped strictly to canvas pixel bounds [0..w, 0..h).
+  // Scaled / rotated (or sub-pixel) transform path: clipped strictly to canvas pixel bounds [0..w, 0..h).
   const extent = enclosingRect(dstRect);
   const x0 = Math.max(0, Math.floor(extent.x));
   const y0 = Math.max(0, Math.floor(extent.y));
@@ -985,12 +1080,22 @@ export function composeTransformedLayer({
       const localX = rowX + offset * c;
       const localY = rowY - offset * s;
       if (localX < 0 || localX >= rw || localY < 0 || localY >= rh) continue;
-      const u = (exactTurn ? Math.floor(localX) + 0.5 : localX) * invRw;
-      const v = (exactTurn ? Math.floor(localY) + 0.5 : localY) * invRh;
-      const sx0 = (localX - 0.5) * invRwBw;
-      const sx1 = (localX + 0.5) * invRwBw;
-      const sy0 = (localY - 0.5) * invRhBh;
-      const sy1 = (localY + 0.5) * invRhBh;
+      const sampleX = flipX ? rw - localX : localX;
+      const sampleY = flipY ? rh - localY : localY;
+      const u = (
+        exactTurn
+          ? (flipX ? bw - 1 - Math.floor(localX) : Math.floor(localX)) + 0.5
+          : sampleX
+      ) * invRw;
+      const v = (
+        exactTurn
+          ? (flipY ? bh - 1 - Math.floor(localY) : Math.floor(localY)) + 0.5
+          : sampleY
+      ) * invRh;
+      const sx0 = (sampleX - 0.5) * invRwBw;
+      const sx1 = (sampleX + 0.5) * invRwBw;
+      const sy0 = (sampleY - 0.5) * invRhBh;
+      const sy1 = (sampleY + 0.5) * invRhBh;
 
       if (isDownscale) {
         sampleAreaBoxPremul(liftedDrawingData, bw, bh, sx0, sx1, sy0, sy1, drawRgba);
@@ -1036,23 +1141,34 @@ export function composeTransformedLayer({
 }
 
 /**
- * Transform an array of polygon vertices `{ x, y }` using the affine mapping `sourceBounds -> dstRect`.
+ * Transform an array of polygon vertices `{ x, y }` using the affine mapping `sourceBounds -> dstRect`
+ * with optional horizontal/vertical mirroring around the transform box center.
  */
-export function transformPolygonPoints(points, sourceBounds, dstRect) {
+export function transformPolygonPoints(
+  points,
+  sourceBounds,
+  dstRect,
+  { flipX = false, flipY = false } = {}
+) {
   if (!Array.isArray(points) || points.length === 0 || !sourceBounds || !dstRect) {
     return [];
   }
-  const scaleX = dstRect.width / Math.max(1e-6, sourceBounds.width);
-  const scaleY = dstRect.height / Math.max(1e-6, sourceBounds.height);
-  return points.map((p) => rotatePoint({
-    x: dstRect.x + (p.x - sourceBounds.x) * scaleX,
-    y: dstRect.y + (p.y - sourceBounds.y) * scaleY,
-  }, dstRect, dstRect.angle));
+  const invW = 1 / Math.max(1e-6, sourceBounds.width);
+  const invH = 1 / Math.max(1e-6, sourceBounds.height);
+  return points.map((p) => {
+    const relX = (p.x - sourceBounds.x) * invW;
+    const relY = (p.y - sourceBounds.y) * invH;
+    return rotatePoint({
+      x: dstRect.x + (flipX ? 1 - relX : relX) * dstRect.width,
+      y: dstRect.y + (flipY ? 1 - relY : relY) * dstRect.height,
+    }, dstRect, dstRect.angle);
+  });
 }
 
 /**
  * Transform a canonical binary RGBA selection mask (`(255,255,255,255)` inside, `(0,0,0,0)` outside)
- * using the exact inverse affine mapping `dstRect -> sourceBounds` (nearest-neighbor, clipped to canvas).
+ * using the exact inverse affine mapping `dstRect -> sourceBounds` (nearest-neighbor, clipped to canvas),
+ * with optional horizontal/vertical mirroring around the transform box center.
  */
 export function transformBinaryMaskData({
   origMaskData,
@@ -1061,6 +1177,8 @@ export function transformBinaryMaskData({
   height,
   sourceBounds,
   dstRect,
+  flipX = false,
+  flipY = false,
 }) {
   const out = new Uint8ClampedArray(width * height * 4);
   if (!origMaskData || !sourceBounds || !dstRect || sourceBounds.width <= 0 || sourceBounds.height <= 0 || dstRect.width <= 0 || dstRect.height <= 0) {
@@ -1082,7 +1200,12 @@ export function transformBinaryMaskData({
   let x0 = 0;
   let x1 = width;
   if (origBounds) {
-    const points = transformPolygonPoints(Object.values(getTransformHandlePositions(origBounds)), sourceBounds, dstRect);
+    const points = transformPolygonPoints(
+      Object.values(getTransformHandlePositions(origBounds)),
+      sourceBounds,
+      dstRect,
+      { flipX, flipY }
+    );
     const xs = points.map((p) => p.x);
     const ys = points.map((p) => p.y);
     x0 = Math.max(0, Math.floor(Math.min(...xs)) - 1);
@@ -1104,8 +1227,12 @@ export function transformBinaryMaskData({
 
     for (let px = x0; px < x1; px += 1) {
       const offset = px + 0.5 - cx;
-      const ox = Math.floor(sourceBounds.x + (rowX + offset * c) * invScaleX);
-      const oy = Math.floor(sourceBounds.y + (rowY - offset * s) * invScaleY);
+      const lx = rowX + offset * c;
+      const ly = rowY - offset * s;
+      const mx = flipX ? dstRect.width - lx : lx;
+      const my = flipY ? dstRect.height - ly : ly;
+      const ox = Math.floor(sourceBounds.x + mx * invScaleX);
+      const oy = Math.floor(sourceBounds.y + my * invScaleY);
       if (ox < 0 || ox >= width || oy < 0 || oy >= height) continue;
 
       if (origMaskData[(oy * width + ox) * 4 + 3] >= 128) {

@@ -1073,6 +1073,9 @@ const engine = {
   applyLayerPreview(layerId, rev, source, meta) {
     return layerStore.applyPreview(layerId, rev, source, meta);
   },
+  setLayerAutoPreview(layerId, enabled) {
+    return layerStore.setLayerAutoPreview(layerId, enabled);
+  },
   clearAllPreviews() { return layerStore.clearAllPreviews(); },
   setOverlayRenderer() {},
   scheduleRender() {},
@@ -1110,6 +1113,7 @@ try {
   if (!cRes.ok) throw new Error('connect failed');
 
   const layer = layerStore.getActiveLayer();
+  engine.setLayerAutoPreview(layer.id, true);
   paletteStore.setGlobalPrompt('stylized carved cedar wood prop');
 
   // Condition C during-stroke frame + pen-up final against live enabled server
