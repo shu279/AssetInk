@@ -261,20 +261,14 @@ export function createGlobalPromptPanel(engine) {
   globalSection.id = 'global-prompt-panel';
   globalSection.setAttribute('aria-label', 'Global style prompts');
 
-  const globalTitle = doc.createElement('h2');
-  globalTitle.className = 'panel-title';
-  globalTitle.textContent = 'Global Style Prompts';
-
-  const globalPromptWrap = doc.createElement('label');
+  const globalPromptWrap = doc.createElement('div');
   globalPromptWrap.className = 'palette-field';
-  const globalPromptLabel = doc.createElement('span');
-  globalPromptLabel.textContent = 'Global Prompt';
   const globalPromptInput = doc.createElement('textarea');
   globalPromptInput.id = 'input-global-prompt';
   globalPromptInput.className = 'palette-textarea';
   globalPromptInput.rows = 2;
+  globalPromptInput.setAttribute('aria-label', 'Global Prompt');
   globalPromptInput.placeholder = 'Stylized game prop, clean shading...';
-  globalPromptWrap.appendChild(globalPromptLabel);
   globalPromptWrap.appendChild(globalPromptInput);
 
   const globalSuggest = createSuggestionChipsContainer(doc, {
@@ -296,7 +290,6 @@ export function createGlobalPromptPanel(engine) {
   negPromptWrap.appendChild(negPromptLabel);
   negPromptWrap.appendChild(negPromptInput);
 
-  globalSection.appendChild(globalTitle);
   globalSection.appendChild(globalPromptWrap);
   globalSection.appendChild(globalSuggest.container);
   globalSection.appendChild(negPromptWrap);

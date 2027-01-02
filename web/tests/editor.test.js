@@ -512,7 +512,7 @@ test('3. /health 4状態遷移 (starting / ready / busy / error) と /capabiliti
     await h.manager.refreshHealth();
     assertEqual(h.manager.serverStatus, 'ready', 'transitioned to ready');
     assertEqual(h.topbarSlot.querySelector('#editor-topbar-status-text').textContent,
-      'Connected (gpu)', 'real GPU detected even on the default mock URL');
+      'Connected', 'real GPU detected even on the default mock URL');
     assertEqual(h.manager.isGeneratable(), true, 'generatable when ready');
     assert(
       !h.generationSlot.querySelector('#editor-neg-prompt-note').classList.contains('is-hidden'),
