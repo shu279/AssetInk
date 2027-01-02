@@ -1363,15 +1363,19 @@ export function createPalettePanel(
     // Multi-color swatches for the active object + single trailing '+' add button
     const hadAddFocus = doc.activeElement === addSwatchBtn;
     matSwatches.innerHTML = '';
-    for (const hex of active.paletteColors) {
+    const swatchOpacities = Array.isArray(active.paletteOpacities) ? active.paletteOpacities : [];
+    for (let i = 0; i < active.paletteColors.length; i += 1) {
+      const hex = active.paletteColors[i];
+      const swatchOpacity = Number.isFinite(swatchOpacities[i]) ? swatchOpacities[i] : active.opacity;
       const btn = doc.createElement('button');
       btn.type = 'button';
       btn.className = 'material-swatch-btn';
       btn.setAttribute('aria-pressed', String(hex === active.color));
       if (hex === active.color) btn.classList.add('is-selected');
       btn.style.backgroundColor = hex;
+      btn.style.setProperty?.('--swatch-opacity', String(swatchOpacity));
       setTooltipAttrs(btn, {
-        title: `Saved Swatch ${hex}`,
+        title: `Saved Swatch ${hex} (${Math.round(swatchOpacity * 100)}%)`,
         desc: 'Click to select, right-click to remove',
         placement: 'top',
       });
@@ -1395,7 +1399,6 @@ export function createPalettePanel(
   function syncBrushControls() {
     // Older projects can restore a brush opacity override after the palette.
     opacity.sync(engine.brushOpacity * 100);
-    matSwatches.style.setProperty?.('--swatch-opacity', String(engine.brushOpacity));
     size.sync(engine.brushSize);
     tolerance.sync(engine.fillTolerance);
     overlayCb.checked = engine.showSemanticOverlay;

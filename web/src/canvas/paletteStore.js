@@ -110,21 +110,43 @@ export function hexToHsv(hex) {
   return rgbToHsv(r, g, b);
 }
 
-function dedupeHexList(colors, fallbackColor) {
-  const out = [];
+function clampOpacity(value, fallback = 1.0) {
+  const num = Number(value);
+  return clamp(Number.isFinite(num) ? num : fallback, 0.01, 1.0);
+}
+
+function normalizePaletteWithOpacities(colors, opacities, fallbackColor, fallbackOpacity) {
+  const outColors = [];
+  const outOpacities = [];
   const seen = new Set();
-  const push = (c) => {
-    const norm = normalizeHexColor(c, '');
-    if (norm && !seen.has(norm)) {
-      seen.add(norm);
-      out.push(norm);
-    }
+  const hasOpacities = Array.isArray(opacities);
+  const safeFallbackOpacity = clampOpacity(fallbackOpacity, 1.0);
+
+  const push = (color, rawOpacity) => {
+    const norm = normalizeHexColor(color, '');
+    if (!norm || seen.has(norm)) return;
+    seen.add(norm);
+    outColors.push(norm);
+    const hasExplicitOpacity =
+      rawOpacity !== null &&
+      rawOpacity !== undefined &&
+      rawOpacity !== '' &&
+      typeof rawOpacity !== 'boolean' &&
+      Number.isFinite(Number(rawOpacity));
+    outOpacities.push(
+      hasExplicitOpacity ? clampOpacity(rawOpacity, safeFallbackOpacity) : safeFallbackOpacity
+    );
   };
+
   if (Array.isArray(colors)) {
-    for (const c of colors) push(c);
+    for (let i = 0; i < colors.length; i += 1) {
+      push(colors[i], hasOpacities && i < opacities.length ? opacities[i] : undefined);
+    }
   }
-  if (out.length === 0) push(fallbackColor);
-  return out;
+  if (outColors.length === 0) {
+    push(fallbackColor, safeFallbackOpacity);
+  }
+  return { paletteColors: outColors, paletteOpacities: outOpacities };
 }
 
 export class PaletteStore {
@@ -215,7 +237,17 @@ export class PaletteStore {
    * and strictly monotonic `maskIndex` (never reused after deletion).
    */
   addMaterial(
-    { id = null, maskIndex = null, name = '', prompt = '', color = '#8B5A2B', paletteColors = null, opacity = 1.0 } = {},
+    {
+      id = null,
+      maskIndex = null,
+      name = '',
+      prompt = '',
+      color = '#8B5A2B',
+      paletteColors = null,
+      paletteOpacities = null,
+      palette_opacities = null,
+      opacity = 1.0,
+    } = {},
     { select = true } = {}
   ) {
     if (this.materials.length >= this.maxMaterials) {
@@ -248,8 +280,17 @@ export class PaletteStore {
     }
 
     const normColor = normalizeHexColor(color, '#8B5A2B');
-    const normPalette = dedupeHexList(paletteColors, normColor);
-    const normOpacity = clamp(Number.isFinite(Number(opacity)) ? Number(opacity) : 1.0, 0.01, 1.0);
+    const fallbackOpacity = clampOpacity(opacity, 1.0);
+    const rawOpacities = paletteOpacities !== null && paletteOpacities !== undefined
+      ? paletteOpacities
+      : palette_opacities;
+    const { paletteColors: normPalette, paletteOpacities: normOpacities } =
+      normalizePaletteWithOpacities(paletteColors, rawOpacities, normColor, fallbackOpacity);
+    const activeIdx = normPalette.indexOf(normColor);
+    const normOpacity =
+      activeIdx >= 0 && Array.isArray(rawOpacities) && activeIdx < rawOpacities.length
+        ? normOpacities[activeIdx]
+        : fallbackOpacity;
     const finalName = String(name || '').trim() || `Material ${this.materials.length + 1}`;
 
     const record = {
@@ -259,6 +300,7 @@ export class PaletteStore {
       prompt: String(prompt ?? ''),
       color: normColor,
       paletteColors: normPalette,
+      paletteOpacities: normOpacities,
       opacity: normOpacity,
     };
 
@@ -273,7 +315,7 @@ export class PaletteStore {
   }
 
   /**
-   * Update material metadata (name, prompt, color, paletteColors, opacity).
+   * Update material metadata (name, prompt, color, paletteColors, paletteOpacities, opacity).
    * Immutable `id` and `maskIndex` are NEVER modified so semantic masks stay intact.
    */
   updateMaterial(id, patch = {}) {
@@ -305,16 +347,63 @@ export class PaletteStore {
         changed = true;
       }
     }
+    const rawPatchOpacities =
+      patch.paletteOpacities !== undefined ? patch.paletteOpacities : patch.palette_opacities;
     if (Array.isArray(patch.paletteColors)) {
-      const nextPalette = dedupeHexList(patch.paletteColors, mat.color);
-      mat.paletteColors = nextPalette;
+      let seededOpacities = rawPatchOpacities;
+      if (!Array.isArray(seededOpacities)) {
+        const prevMap = new Map();
+        for (let i = 0; i < mat.paletteColors.length; i += 1) {
+          prevMap.set(mat.paletteColors[i], mat.paletteOpacities[i]);
+        }
+        seededOpacities = patch.paletteColors.map((c) => {
+          const norm = normalizeHexColor(c, '');
+          return prevMap.has(norm) ? prevMap.get(norm) : mat.opacity;
+        });
+      }
+      const normalized = normalizePaletteWithOpacities(
+        patch.paletteColors,
+        seededOpacities,
+        mat.color,
+        mat.opacity
+      );
+      mat.paletteColors = normalized.paletteColors;
+      mat.paletteOpacities = normalized.paletteOpacities;
+      if (Array.isArray(rawPatchOpacities) && patch.opacity === undefined) {
+        const activeIdx = mat.paletteColors.indexOf(mat.color);
+        if (activeIdx >= 0) {
+          mat.opacity = mat.paletteOpacities[activeIdx];
+        }
+      }
+      changed = true;
+    } else if (Array.isArray(rawPatchOpacities)) {
+      const normalized = normalizePaletteWithOpacities(
+        mat.paletteColors,
+        rawPatchOpacities,
+        mat.color,
+        mat.opacity
+      );
+      mat.paletteOpacities = normalized.paletteOpacities;
+      if (patch.opacity === undefined) {
+        const activeIdx = mat.paletteColors.indexOf(mat.color);
+        if (activeIdx >= 0) {
+          mat.opacity = mat.paletteOpacities[activeIdx];
+        }
+      }
       changed = true;
     }
     if (patch.opacity !== undefined) {
       const nextOpacity = clamp(Number(patch.opacity), 0.01, 1.0);
-      if (Number.isFinite(nextOpacity) && Math.abs(nextOpacity - mat.opacity) > 1e-6) {
-        mat.opacity = nextOpacity;
-        changed = true;
+      if (Number.isFinite(nextOpacity)) {
+        if (Math.abs(nextOpacity - mat.opacity) > 1e-6) {
+          mat.opacity = nextOpacity;
+          changed = true;
+        }
+        const activeIdx = mat.paletteColors.indexOf(mat.color);
+        if (activeIdx >= 0 && Math.abs(nextOpacity - mat.paletteOpacities[activeIdx]) > 1e-6) {
+          mat.paletteOpacities[activeIdx] = nextOpacity;
+          changed = true;
+        }
       }
     }
 
@@ -324,21 +413,56 @@ export class PaletteStore {
     return { ok: true, changed, material: this._cloneMaterial(mat) };
   }
 
-  addPaletteColor(id, hex) {
+  getPaletteColorOpacity(id, hex) {
+    const mat = this.getMaterial(id);
+    if (!mat) return null;
+    const norm = normalizeHexColor(hex, '');
+    const idx = mat.paletteColors.indexOf(norm);
+    return idx >= 0 ? mat.paletteOpacities[idx] : null;
+  }
+
+  addPaletteColor(id, hex, opacity = undefined) {
     const mat = this.getMaterial(id);
     if (!mat) return { ok: false, reason: 'not_found', id };
     const norm = normalizeHexColor(hex, '');
     if (!norm) return { ok: false, reason: 'invalid_color', hex };
-    if (!mat.paletteColors.includes(norm)) {
+    const existingIdx = mat.paletteColors.indexOf(norm);
+    if (existingIdx >= 0) {
+      mat.color = norm;
+      mat.opacity = mat.paletteOpacities[existingIdx];
+    } else {
+      const hasExplicitOpacity =
+        opacity !== undefined &&
+        opacity !== null &&
+        opacity !== '' &&
+        typeof opacity !== 'boolean' &&
+        Number.isFinite(Number(opacity));
+      const nextOpacity = hasExplicitOpacity ? clampOpacity(opacity, mat.opacity) : mat.opacity;
       mat.paletteColors.push(norm);
+      mat.paletteOpacities.push(nextOpacity);
+      mat.color = norm;
+      mat.opacity = nextOpacity;
     }
-    mat.color = norm;
     this._emit('material:update', { id: mat.id, material: this._cloneMaterial(mat) });
     return { ok: true, material: this._cloneMaterial(mat) };
   }
 
   selectPaletteColor(id, hex) {
-    return this.addPaletteColor(id, hex);
+    const mat = this.getMaterial(id);
+    if (!mat) return { ok: false, reason: 'not_found', id };
+    const norm = normalizeHexColor(hex, '');
+    if (!norm) return { ok: false, reason: 'invalid_color', hex };
+    const idx = mat.paletteColors.indexOf(norm);
+    if (idx >= 0) {
+      mat.color = norm;
+      mat.opacity = mat.paletteOpacities[idx];
+    } else {
+      mat.paletteColors.push(norm);
+      mat.paletteOpacities.push(mat.opacity);
+      mat.color = norm;
+    }
+    this._emit('material:update', { id: mat.id, material: this._cloneMaterial(mat) });
+    return { ok: true, material: this._cloneMaterial(mat) };
   }
 
   removePaletteColor(id, hex) {
@@ -351,8 +475,10 @@ export class PaletteStore {
     const idx = mat.paletteColors.indexOf(norm);
     if (idx < 0) return { ok: false, reason: 'color_not_found', hex };
     mat.paletteColors.splice(idx, 1);
+    mat.paletteOpacities.splice(idx, 1);
     if (mat.color === norm) {
       mat.color = mat.paletteColors[0];
+      mat.opacity = mat.paletteOpacities[0];
     }
     this._emit('material:update', { id: mat.id, material: this._cloneMaterial(mat) });
     return { ok: true, material: this._cloneMaterial(mat) };
@@ -428,12 +554,23 @@ export class PaletteStore {
     }
 
     const normColor = normalizeHexColor(materialRecord.color, '#8B5A2B');
-    const normPalette = dedupeHexList(materialRecord.paletteColors, normColor);
-    const normOpacity = clamp(
-      Number.isFinite(Number(materialRecord.opacity)) ? Number(materialRecord.opacity) : 1.0,
-      0.01,
-      1.0
-    );
+    const fallbackOpacity = clampOpacity(materialRecord.opacity, 1.0);
+    const rawOpacities =
+      materialRecord.paletteOpacities !== undefined
+        ? materialRecord.paletteOpacities
+        : materialRecord.palette_opacities;
+    const { paletteColors: normPalette, paletteOpacities: normOpacities } =
+      normalizePaletteWithOpacities(
+        materialRecord.paletteColors || materialRecord.palette_colors,
+        rawOpacities,
+        normColor,
+        fallbackOpacity
+      );
+    const activeIdx = normPalette.indexOf(normColor);
+    const normOpacity =
+      activeIdx >= 0 && Array.isArray(rawOpacities) && activeIdx < rawOpacities.length
+        ? normOpacities[activeIdx]
+        : fallbackOpacity;
     const finalName =
       String(materialRecord.name || '').trim() || `Material ${this.materials.length + 1}`;
 
@@ -444,6 +581,7 @@ export class PaletteStore {
       prompt: String(materialRecord.prompt ?? ''),
       color: normColor,
       paletteColors: normPalette,
+      paletteOpacities: normOpacities,
       opacity: normOpacity,
     };
 
@@ -681,6 +819,7 @@ export class PaletteStore {
           prompt: m.prompt,
           color: m.color,
           paletteColors: m.paletteColors || m.palette_colors || [m.color],
+          paletteOpacities: m.paletteOpacities || m.palette_opacities || null,
           opacity: m.opacity,
         },
         { select: false }
@@ -737,6 +876,7 @@ export class PaletteStore {
       prompt: m.prompt,
       color: m.color,
       paletteColors: m.paletteColors.slice(),
+      paletteOpacities: m.paletteOpacities.slice(),
       opacity: m.opacity,
     };
   }
