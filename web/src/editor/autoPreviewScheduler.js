@@ -615,6 +615,32 @@ export class AutoPreviewScheduler {
     this._emitState();
   }
 
+  /**
+   * Fence a single layer after explicit preview discard or commit so any in-flight
+   * auto-preview for that layer is cancelled and cannot resurrect on the same revision.
+   */
+  fenceLayerAfterDiscard(layerId) {
+    if (this._destroyed || !layerId) return;
+    const tracker = this._layerTrackers.get(layerId);
+    const layer = this._layerStore.getLayer(layerId);
+    if (tracker) {
+      tracker.guardEpoch += 1;
+      tracker.needsLatestDispatch = false;
+      const inFlight = tracker.inFlight;
+      if (inFlight) {
+        tracker.inFlight = null;
+        this._conn.stopGeneration(inFlight.requestId).catch(() => {});
+      }
+      if (layer) {
+        const fp = this._computeFingerprint(layer);
+        tracker.lastSettingsFingerprint = fp;
+        tracker.lastEditRevision = layer.editRevision;
+        tracker.lastCompletedKey = makeLayerVersionKey(layer.editRevision, fp);
+      }
+    }
+    this._emitState();
+  }
+
   _handleLayerDeleted(layerId) {
     const tracker = this._layerTrackers.get(layerId);
     if (tracker) {
@@ -798,6 +824,14 @@ export class AutoPreviewScheduler {
         continue;
       }
 
+      if (
+        typeof this._layerStore.isPreviewFrozen === 'function' &&
+        this._layerStore.isPreviewFrozen(layer.id)
+      ) {
+        skipped.push({ layerId: layer.id, reason: 'preview_guard_frozen' });
+        continue;
+      }
+
       if (!forceLayers && layer.editRevision === 0) {
         this._counters.skipped_unchanged += 1;
         skipped.push({ layerId: layer.id, reason: 'untouched_layer' });
@@ -856,6 +890,10 @@ export class AutoPreviewScheduler {
     const docEpoch = this._getDocumentEpoch();
     const stopEpoch = this._stopEpoch;
     const guardEpoch = tracker.guardEpoch;
+    const previewFenceEpoch =
+      typeof this._layerStore.getPreviewFenceEpoch === 'function'
+        ? this._layerStore.getPreviewFenceEpoch(layer.id)
+        : 0;
 
     const payload = {
       request_id: requestId,
@@ -915,6 +953,7 @@ export class AutoPreviewScheduler {
       docEpoch,
       stopEpoch,
       guardEpoch,
+      previewFenceEpoch,
       editAtMs,
       sentAtMs,
     };
@@ -956,6 +995,19 @@ export class AutoPreviewScheduler {
     }
     if (layer.editRevision !== entry.editRevision) {
       return { ok: false, reason: 'stale_revision' };
+    }
+    if (
+      typeof this._layerStore.isPreviewFrozen === 'function' &&
+      this._layerStore.isPreviewFrozen(entry.layerId)
+    ) {
+      return { ok: false, reason: 'preview_guard_frozen' };
+    }
+    if (
+      typeof this._layerStore.getPreviewFenceEpoch === 'function' &&
+      Number.isInteger(entry.previewFenceEpoch) &&
+      this._layerStore.getPreviewFenceEpoch(entry.layerId) !== entry.previewFenceEpoch
+    ) {
+      return { ok: false, reason: 'fenced_after_discard' };
     }
     const latestFp = this._computeFingerprint(layer);
     if (latestFp !== entry.settingsFingerprint) {
@@ -1245,6 +1297,7 @@ export class AutoPreviewScheduler {
         documentEpoch: entry.docEpoch,
         requestId: entry.requestId,
         settingsFingerprint: entry.settingsFingerprint,
+        previewFenceEpoch: entry.previewFenceEpoch,
       }
     );
     const displayedAtMs = this._nowMs();

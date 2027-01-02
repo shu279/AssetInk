@@ -77,9 +77,18 @@ export function mountPlaceImage(app, root) {
   }
 
   function choose() {
-    error.hidden = true;
-    input.value = '';
-    input.click();
+    const openPicker = () => {
+      error.hidden = true;
+      input.value = '';
+      input.click();
+    };
+    const guard = app.unconfirmedPreviewGuard;
+    const activeId = engine.layerStore.activeLayerId;
+    if (guard && activeId && guard.hasActionableUnconfirmed([activeId])) {
+      void guard.guardPlaceImage(openPicker);
+      return;
+    }
+    openPicker();
   }
 
   async function load() {
@@ -98,9 +107,23 @@ export function mountPlaceImage(app, root) {
       bitmap = await createImageBitmap(file);
       if (pending !== request) return;
       const name = file.name.replace(/\.[^.]+$/, '').trim() || 'Image';
-      const result = engine.beginImagePlacement(bitmap, name);
-      if (result.ok) bitmap = null; // The transform now owns the decoded source.
-      else showError(result.reason);
+      const guard = app.unconfirmedPreviewGuard;
+      const activeId = engine.layerStore.activeLayerId;
+      let result;
+      if (guard && activeId && guard.hasActionableUnconfirmed([activeId])) {
+        const guardRes = await guard.guardPlaceImage(() => {
+          if (pending !== request) return { ok: false, reason: 'cancelled' };
+          return engine.beginImagePlacement(bitmap, name);
+        });
+        if (!guardRes.ok) {
+          return;
+        }
+        result = guardRes.result;
+      } else {
+        result = engine.beginImagePlacement(bitmap, name);
+      }
+      if (result && result.ok) bitmap = null; // The transform now owns the decoded source.
+      else if (result) showError(result.reason);
     } catch {
       if (pending === request) showError('invalid_image');
     } finally {

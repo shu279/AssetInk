@@ -186,6 +186,7 @@ export class ProjectSessionCoordinator {
     now = () => Date.now(),
     activityThrottleMs = 0,
     onStaleResultDiscarded = null,
+    unconfirmedPreviewGuard = null,
   } = {}) {
     if (!libraryStore) {
       throw new Error('ProjectSessionCoordinator requires a libraryStore.');
@@ -217,6 +218,7 @@ export class ProjectSessionCoordinator {
     this._activityThrottleMs = Math.max(0, Number(activityThrottleMs) || 0);
     this._onStaleResultDiscarded =
       typeof onStaleResultDiscarded === 'function' ? onStaleResultDiscarded : null;
+    this._unconfirmedPreviewGuard = unconfirmedPreviewGuard || null;
 
     this._view = initialView === WORKSPACE_VIEWS.EDITOR ? WORKSPACE_VIEWS.EDITOR : WORKSPACE_VIEWS.MENU;
     this._activeProjectId = null;
@@ -913,15 +915,62 @@ export class ProjectSessionCoordinator {
     return this.getState();
   }
 
+  setUnconfirmedPreviewGuard(guard) {
+    this._unconfirmedPreviewGuard = guard || null;
+  }
+
+  async _runUnconfirmedPreviewGuard({ reason = 'project_leave' } = {}) {
+    const guard =
+      this._unconfirmedPreviewGuard ||
+      (this._app && this._app.unconfirmedPreviewGuard) ||
+      null;
+    if (!guard || typeof guard.guardProjectLeave !== 'function') {
+      return { ok: true, status: 'no_prompt', appliedLayerIds: [], discardedLayerIds: [] };
+    }
+    if (typeof guard.hasActionableUnconfirmed === 'function' && !guard.hasActionableUnconfirmed()) {
+      return { ok: true, status: 'no_prompt', appliedLayerIds: [], discardedLayerIds: [] };
+    }
+    return guard.guardProjectLeave({
+      reason,
+      afterApply: async () => {
+        if (this._activeProjectId) {
+          return this.flushAutoSave({ trigger: 'preview_guard_apply' });
+        }
+        return { ok: true };
+      },
+      action: () => ({ ok: true }),
+    });
+  }
+
   /**
    * Return to Main Menu while keeping the active editor canvas intact.
    * When auto-save is enabled, flushes any pending last-stroke auto-save BEFORE switching
    * so the menu immediately reflects the latest thumbnail & `updatedAt`.
    * NEVER disconnects/stops/starts the GPU or Studio session, and NEVER triggers inference.
    */
-  async returnToMenu({ recordActivity = true, flushPendingAutoSave = true } = {}) {
+  async returnToMenu({
+    recordActivity = true,
+    flushPendingAutoSave = true,
+    skipUnconfirmedGuard = false,
+  } = {}) {
     if (this._destroyed) {
       return { ok: false, reason: 'destroyed', view: this._view };
+    }
+
+    if (!skipUnconfirmedGuard && this._hasActiveEditorSession && this._view === WORKSPACE_VIEWS.EDITOR) {
+      const guardRes = await this._runUnconfirmedPreviewGuard({ reason: 'project_leave' });
+      if (!guardRes.ok) {
+        return {
+          ok: false,
+          cancelled: guardRes.status === 'cancelled',
+          reason: guardRes.reason || guardRes.status,
+          error: guardRes.error || null,
+          view: this._view,
+          activeProjectId: this._activeProjectId,
+          isDirty: this._isDirty,
+          saveStatus: this._saveStatus,
+        };
+      }
     }
 
     let autoSaveResult = null;
@@ -1236,6 +1285,7 @@ export class ProjectSessionCoordinator {
       unsavedDecision = null,
       forceReload = false,
       thumbnailDataUrl = undefined,
+      skipUnconfirmedGuard = false,
     } = {}
   ) {
     if (this._destroyed) {
@@ -1259,6 +1309,22 @@ export class ProjectSessionCoordinator {
         resumedActive: true,
         cancelledJobCount: 0,
       };
+    }
+
+    if (!skipUnconfirmedGuard && this._hasActiveEditorSession) {
+      const guardRes = await this._runUnconfirmedPreviewGuard({ reason: 'project_switch' });
+      if (!guardRes.ok) {
+        return {
+          ok: false,
+          cancelled: guardRes.status === 'cancelled',
+          reason: guardRes.reason || guardRes.status,
+          error: guardRes.error ? { code: guardRes.reason || 'PREVIEW_GUARD_FAILED', message: guardRes.error } : null,
+          activeProjectId: this._activeProjectId,
+          isDirty: this._isDirty,
+          saveStatus: this._saveStatus,
+          view: this._view,
+        };
+      }
     }
 
     this._isSwitching = true;
@@ -1547,9 +1613,26 @@ export class ProjectSessionCoordinator {
     id = null,
     onConfirmUnsaved = null,
     unsavedDecision = null,
+    skipUnconfirmedGuard = false,
   } = {}) {
     if (this._destroyed) {
       return { ok: false, reason: 'destroyed' };
+    }
+
+    if (!skipUnconfirmedGuard && this._hasActiveEditorSession) {
+      const guardRes = await this._runUnconfirmedPreviewGuard({ reason: 'project_new' });
+      if (!guardRes.ok) {
+        return {
+          ok: false,
+          cancelled: guardRes.status === 'cancelled',
+          reason: guardRes.reason || guardRes.status,
+          error: guardRes.error ? { code: guardRes.reason || 'PREVIEW_GUARD_FAILED', message: guardRes.error } : null,
+          activeProjectId: this._activeProjectId,
+          isDirty: this._isDirty,
+          saveStatus: this._saveStatus,
+          view: this._view,
+        };
+      }
     }
 
     const hasExplicitDecision =

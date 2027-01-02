@@ -23,6 +23,7 @@ import {
   ProjectSessionCoordinator,
   WORKSPACE_VIEWS,
   SAVE_STATUSES,
+  createUnconfirmedPreviewGuard,
 } from './editor/index.js';
 import { initStorage, serializeProject, triggerJsonDownload } from './storage/index.js';
 import { ProjectLibraryStore } from './storage/projectLibraryStore.js';
@@ -1010,9 +1011,11 @@ export function createAssetInkApp(root = document, options = {}) {
   });
 
   let projectMenu = null;
+  let unconfirmedPreviewGuard = null;
 
   // Keyboard shortcuts
   function handleKeyDown(e) {
+    const previewGuardOpen = Boolean(unconfirmedPreviewGuard && unconfirmedPreviewGuard.isOpen());
     const menuDialogOpen = Boolean(projectMenu && projectMenu.isAnyModalOpen());
     const focusInMenu = Boolean(
       doc &&
@@ -1020,7 +1023,7 @@ export function createAssetInkApp(root = document, options = {}) {
         typeof doc.activeElement.closest === 'function' &&
         doc.activeElement.closest('#project-menu-view')
     );
-    if (menuDialogOpen || isTextInputFocused(doc, e.target) || focusInMenu) return;
+    if (previewGuardOpen || menuDialogOpen || isTextInputFocused(doc, e.target) || focusInMenu) return;
 
     const mod = e.metaKey || e.ctrlKey;
     if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'c') {
@@ -1291,6 +1294,10 @@ export function createAssetInkApp(root = document, options = {}) {
       if (projectMenu) {
         projectMenu.destroy();
         projectMenu = null;
+      }
+      if (unconfirmedPreviewGuard) {
+        unconfirmedPreviewGuard.destroy();
+        unconfirmedPreviewGuard = null;
       }
       if (projectSession) {
         projectSession.destroy();
@@ -1575,13 +1582,21 @@ export function createAssetInkApp(root = document, options = {}) {
   }
 
   function exportActiveProjectBackup() {
-    const backup = projectSession.exportActiveProjectBackupJson({ pretty: true });
-    if (typeof options.downloadImpl === 'function') {
-      options.downloadImpl(backup.jsonText, backup.filename);
-    } else {
-      triggerJsonDownload(backup.jsonText, backup.filename, { doc });
+    const runBackup = () => {
+      const backup = projectSession.exportActiveProjectBackupJson({ pretty: true });
+      if (typeof options.downloadImpl === 'function') {
+        options.downloadImpl(backup.jsonText, backup.filename);
+      } else {
+        triggerJsonDownload(backup.jsonText, backup.filename, { doc });
+      }
+      return backup;
+    };
+    if (unconfirmedPreviewGuard && unconfirmedPreviewGuard.hasActionableUnconfirmed()) {
+      return unconfirmedPreviewGuard
+        .guardExport(null, runBackup, { reason: 'export_project' })
+        .then((res) => (res.ok ? res.result : { ok: false, cancelled: res.status === 'cancelled', reason: res.reason }));
     }
-    return backup;
+    return runBackup();
   }
 
   async function renameTitle(nextName) {
@@ -1607,6 +1622,25 @@ export function createAssetInkApp(root = document, options = {}) {
     titleEditor?.commit();
     if (pendingRename) await pendingRename;
     if (appDestroyed) return { ok: false, reason: 'destroyed' };
+    if (
+      projectSession.view === WORKSPACE_VIEWS.EDITOR &&
+      unconfirmedPreviewGuard &&
+      unconfirmedPreviewGuard.hasActionableUnconfirmed()
+    ) {
+      const guardRes = await unconfirmedPreviewGuard.guardProjectLeave({
+        reason: 'project_leave',
+        action: () => ({ ok: true }),
+      });
+      if (!guardRes.ok) {
+        return {
+          ok: false,
+          cancelled: guardRes.status === 'cancelled',
+          reason: guardRes.reason || guardRes.status,
+          error: guardRes.error || null,
+          view: projectSession.view,
+        };
+      }
+    }
     if (scratchPersistPromise) {
       await scratchPersistPromise;
     } else if (!projectSession.activeProjectId && projectSession.isDirty && !scratchSaveError) {
@@ -1614,7 +1648,10 @@ export function createAssetInkApp(root = document, options = {}) {
     }
     setShapeFlyoutOpen(false);
     hideZoomIndicator();
-    const res = await projectSession.returnToMenu({ flushPendingAutoSave: true });
+    const res = await projectSession.returnToMenu({
+      flushPendingAutoSave: true,
+      skipUnconfirmedGuard: true,
+    });
     syncAllSaveStatusUi();
     if (res && res.ok && projectMenu && projectMenu.element && typeof projectMenu.element.focus === 'function') {
       projectMenu.element.focus();
@@ -1718,6 +1755,20 @@ export function createAssetInkApp(root = document, options = {}) {
     displayCanvas.addEventListener('pointerdown', onCanvasActivity);
   }
 
+  unconfirmedPreviewGuard = createUnconfirmedPreviewGuard({
+    app,
+    root,
+    engine,
+    layerStore: engine.layerStore,
+    manualFinish: app.manualFinish,
+    connectionManager: app.connectionManager,
+    autoPreview: app.autoPreview,
+    streamPreview: app.streamPreview,
+    projectSession,
+  });
+  layersPanel.setPreviewGuard(unconfirmedPreviewGuard);
+  projectSession.setUnconfirmedPreviewGuard(unconfirmedPreviewGuard);
+
   projectMenu = mountProjectMenuView({
     app,
     libraryStore: projectLibrary,
@@ -1735,6 +1786,15 @@ export function createAssetInkApp(root = document, options = {}) {
   app.projectLibrary = projectLibrary;
   app.projectSession = projectSession;
   app.projectMenu = projectMenu;
+  app.unconfirmedPreviewGuard = unconfirmedPreviewGuard;
+  app.deleteLayerWithGuard = (layerId = engine.layerStore.activeLayerId) =>
+    unconfirmedPreviewGuard.guardLayerDelete(layerId, () => engine.deleteLayer(layerId));
+  app.clearActiveLayerWithGuard = () =>
+    unconfirmedPreviewGuard.guardLayerReset(engine.layerStore.activeLayerId, () =>
+      engine.clearActiveLayer()
+    );
+  app.newDocumentWithGuard = (width, height) =>
+    unconfirmedPreviewGuard.guardDocumentReset(() => engine.newDocument(width, height));
   app.openProjectMenu = returnToProjectMenu;
   app.returnToProjectMenu = returnToProjectMenu;
   app.returnToEditor = returnToEditor;

@@ -467,6 +467,25 @@ export function mountFinalRender(app, root, options = {}) {
       return;
     }
 
+    const guard = app.unconfirmedPreviewGuard;
+    const affectedLayerIds =
+      activeTargetMode === EXPORT_TARGET_MODES.INDIVIDUAL
+        ? targetLayerIds
+        : layers.filter((layer) => layer.visible !== false).map((layer) => layer.id);
+    if (guard && typeof guard.hasActionableUnconfirmed === 'function' && guard.hasActionableUnconfirmed(affectedLayerIds)) {
+      const guardRes = await guard.guardExport(affectedLayerIds, () => ({ ok: true }), {
+        reason: 'export_png',
+      });
+      if (!guardRes.ok) {
+        if (guardRes.status === 'apply_failed') {
+          errorMessage = guardRes.error || 'Could not apply generated result.';
+          statusMessage = '';
+          refresh();
+        }
+        return;
+      }
+    }
+
     const job = {
       controller: new AbortController(),
       quality: activeOption.quality,

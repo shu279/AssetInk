@@ -671,8 +671,9 @@ test('Issue #363 (AC 4): preview updates & engine state re-renders preserve moun
     assert.equal(row1After.querySelector('.layer-name-input'), input);
     assert.equal(doc.activeElement, input);
     assert.equal(input.value, 'Draft Name In Progress');
-    // PV badge should have appeared on l1 without clobbering input
-    assert.ok(row1After.querySelector('.layer-pv-badge'));
+    // Issue #358: PV badge is removed, while preview state exists without clobbering input
+    assert.equal(row1After.querySelector('.layer-pv-badge'), null);
+    assert.equal(app.layerStore.hasFreshPreview(l1.id), true);
     // Surrounding row l2 should reflect updated Generate & visibility
     const row2After = getRowByLayerId(listEl, l2.id);
     assert.equal(row2After.querySelector('.layer-auto-toggle').querySelector('input').checked, true);
