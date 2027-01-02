@@ -1870,8 +1870,39 @@ class Flux3InferenceEngine:
 
                 ref_rgb = ref_conditioning["avg_rgb"] if ref_conditioning is not None else None
                 ref_w = float(global_ref.weight) if global_ref is not None else 0.0
+                stub_strategy = self._effective_execution_strategy()
 
-                if plan.strategy == "regional_multidiffusion" and len(plan.regions) > 0:
+                if stub_strategy == "single_pass_native":
+                    native_prompt = compose_flux3_native_prompt(
+                        lighting=lighting,
+                        object_layouts=object_layouts,
+                        canvas_width=pad_w,
+                        canvas_height=pad_h,
+                        material_interior_modes=material_interior_modes,
+                        global_ref=global_ref,
+                        fallback_prompt=plan.single_pass_prompt or plan.global_prompt,
+                    )
+                    _get_prompt_cond(native_prompt, "single_native")
+                    styled_pad = _stylize_flux3_stub_rgb(
+                        padded_rgb,
+                        width=pad_w,
+                        height=pad_h,
+                        prompt=native_prompt,
+                        lighting=lighting,
+                        mode_tier=mode_tier,
+                        seed=req.settings.seed,
+                        steps=effective_steps,
+                        strength=req.settings.strength,
+                        material_color=plan.regions[0].color if len(plan.regions) == 1 else None,
+                        ref_rgb=ref_rgb,
+                        ref_weight=ref_w,
+                        ref_digest=ref_digest,
+                    )
+                    generated_rgb = crop_rgb(
+                        styled_pad, pad_w, pad_h, req.image.width, req.image.height
+                    )
+                    pass_count = 1
+                elif plan.strategy == "regional_multidiffusion" and len(plan.regions) > 0:
                     regional_passes: list[tuple[bytes, bytes]] = []
                     for region in plan.regions:
                         if cancel_event.is_set():
@@ -2058,6 +2089,7 @@ class Flux3InferenceEngine:
                 "prompt_cache_misses": prompt_cache_misses,
                 "conditioning_cache_stats": self._cache.stats(),
                 "regional_pass_count": pass_count,
+                "model_call_count": pass_count,
                 "active_material_count": len(object_layouts),
                 "pipeline_architecture": "modular" if self._is_modular_pipeline else "legacy",
                 "execution_strategy": self._effective_execution_strategy(),
@@ -2231,9 +2263,21 @@ class Flux3InferenceEngine:
             except (TypeError, ValueError):
                 return None, True
 
-        def _invoke_modular_single_pass() -> bytes:
+        pup_ran_any = False
+        pup_cache_hits = 0
+        modular_pass_calls = 0
+
+        def _invoke_modular_pass(
+            *,
+            target_layouts: Sequence[Flux3ObjectLayoutHint],
+            fallback_prompt: str,
+            pass_key: str,
+        ) -> bytes:
+            nonlocal pup_ran_any, pup_cache_hits, modular_pass_calls
             if cancel_event.is_set():
-                raise JobCancelledError(f"Cancelled before FLUX 3 ModularPipeline pass '{req.request_id}'")
+                raise JobCancelledError(
+                    f"Cancelled before FLUX 3 ModularPipeline pass '{req.request_id}:{pass_key}'"
+                )
 
             input_pil = pil_mod.frombytes("RGB", (pad_w, pad_h), padded_rgb)
             ref_pil = ref_conditioning.get("pil_image") if ref_conditioning is not None else None
@@ -2241,12 +2285,12 @@ class Flux3InferenceEngine:
 
             native_prompt = compose_flux3_native_prompt(
                 lighting=lighting,
-                object_layouts=object_layouts,
+                object_layouts=target_layouts,
                 canvas_width=pad_w,
                 canvas_height=pad_h,
                 material_interior_modes=material_interior_modes,
                 global_ref=global_ref,
-                fallback_prompt=plan.single_pass_prompt or plan.global_prompt,
+                fallback_prompt=fallback_prompt,
             )
 
             # Prompt Upsampler (flux-3-image-klein-pup):
@@ -2302,8 +2346,15 @@ class Flux3InferenceEngine:
                 if cancel_event.is_set():
                     raise JobCancelledError(f"Cancelled after FLUX 3 Prompt Upsampler '{req.request_id}'")
 
-            extra_meta["prompt_upsampler_ran"] = pup_ran or (self._pup_mode == "integrated")
-            extra_meta["prompt_upsampler_cache_hit"] = pup_cache_hit
+            modular_pass_calls += 1
+            if pup_ran:
+                pup_ran_any = True
+            if pup_cache_hit:
+                pup_cache_hits += 1
+            extra_meta["prompt_upsampler_ran"] = pup_ran_any or (self._pup_mode == "integrated")
+            extra_meta["prompt_upsampler_cache_hit"] = (
+                modular_pass_calls > 0 and pup_cache_hits == modular_pass_calls
+            )
             extra_meta["reference_image_count"] = 2 if isinstance(image_arg, list) else 1
 
             accepted_names, has_var_kw = _accepted_modular_input_names(pipe)
@@ -2344,6 +2395,13 @@ class Flux3InferenceEngine:
                 out_img = out_img.resize((pad_w, pad_h))
             raw_rgb = out_img.tobytes()
             return crop_rgb(raw_rgb, pad_w, pad_h, req.image.width, req.image.height)
+
+        def _invoke_modular_single_pass() -> bytes:
+            return _invoke_modular_pass(
+                target_layouts=object_layouts,
+                fallback_prompt=plan.single_pass_prompt or plan.global_prompt,
+                pass_key="single_native",
+            )
 
         def _invoke_legacy_pipe(prompt_text: str, mat_sig: str) -> bytes:
             if cancel_event.is_set():
@@ -2407,23 +2465,55 @@ class Flux3InferenceEngine:
             with infer_ctx:
                 start_event.record()
                 if strategy == "single_pass_native":
-                    generated_rgb = _invoke_modular_single_pass()
+                    if self._is_modular_pipeline:
+                        generated_rgb = _invoke_modular_single_pass()
+                    else:
+                        native_prompt = compose_flux3_native_prompt(
+                            lighting=lighting,
+                            object_layouts=object_layouts,
+                            canvas_width=pad_w,
+                            canvas_height=pad_h,
+                            material_interior_modes=material_interior_modes,
+                            global_ref=global_ref,
+                            fallback_prompt=plan.single_pass_prompt or plan.global_prompt,
+                        )
+                        generated_rgb = _invoke_legacy_pipe(native_prompt, "single_native")
                     pass_count = 1
                 elif plan.strategy == "regional_multidiffusion" and len(plan.regions) > 0:
+                    layout_by_id = {h.material_id: h for h in object_layouts}
                     regional_passes: list[tuple[bytes, bytes]] = []
                     for region in plan.regions:
-                        full_prompt = self._compose_flux3_region_prompt(
-                            lighting, region.combined_prompt, region.color
-                        )
-                        reg_rgb = _invoke_legacy_pipe(full_prompt, region.material_id)
+                        if self._is_modular_pipeline:
+                            region_layouts = (
+                                (layout_by_id[region.material_id],)
+                                if region.material_id in layout_by_id
+                                else ()
+                            )
+                            reg_rgb = _invoke_modular_pass(
+                                target_layouts=region_layouts,
+                                fallback_prompt=region.combined_prompt,
+                                pass_key=region.material_id,
+                            )
+                        else:
+                            full_prompt = self._compose_flux3_region_prompt(
+                                lighting, region.combined_prompt, region.color
+                            )
+                            reg_rgb = _invoke_legacy_pipe(full_prompt, region.material_id)
                         regional_passes.append((region.mask_weights, reg_rgb))
 
                     fallback_rgb = rgb_in
                     if plan.unassigned_mask_weights is not None and plan.unassigned_pixel_count > 0:
-                        base_prompt = self._compose_flux3_region_prompt(
-                            lighting, plan.global_prompt, None
-                        )
-                        fallback_rgb = _invoke_legacy_pipe(base_prompt, "unassigned")
+                        if self._is_modular_pipeline:
+                            fallback_rgb = _invoke_modular_pass(
+                                target_layouts=(),
+                                fallback_prompt=plan.global_prompt,
+                                pass_key="unassigned",
+                            )
+                        else:
+                            base_prompt = self._compose_flux3_region_prompt(
+                                lighting, plan.global_prompt, None
+                            )
+                            fallback_rgb = _invoke_legacy_pipe(base_prompt, "unassigned")
                     generated_rgb = composite_regional_rgb(
                         req.image.width,
                         req.image.height,
@@ -2433,10 +2523,17 @@ class Flux3InferenceEngine:
                     )
                     pass_count = len(regional_passes) + (1 if plan.unassigned_pixel_count > 0 else 0)
                 else:
-                    single_prompt = self._compose_flux3_region_prompt(
-                        lighting, plan.single_pass_prompt, None
-                    )
-                    generated_rgb = _invoke_legacy_pipe(single_prompt, "single")
+                    if self._is_modular_pipeline:
+                        generated_rgb = _invoke_modular_pass(
+                            target_layouts=object_layouts,
+                            fallback_prompt=plan.single_pass_prompt or plan.global_prompt,
+                            pass_key="single",
+                        )
+                    else:
+                        single_prompt = self._compose_flux3_region_prompt(
+                            lighting, plan.single_pass_prompt, None
+                        )
+                        generated_rgb = _invoke_legacy_pipe(single_prompt, "single")
                     pass_count = 1
 
                 end_event.record()
