@@ -777,6 +777,10 @@ button.project-title:hover {
   cursor: crosshair;
 }
 
+.display-canvas.cursor-eyedropper {
+  cursor: crosshair;
+}
+
 .display-canvas.cursor-move {
   cursor: move;
 }

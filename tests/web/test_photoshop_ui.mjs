@@ -600,6 +600,7 @@ test('Topbar, tool-rail, studio-dock, and extension buttons with hints carry SVG
       'tool-brush',
       'tool-eraser',
       'tool-fill',
+      'tool-eyedropper',
       'tool-move',
       'tool-rect-select',
       'tool-lasso',
@@ -1589,6 +1590,7 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
       'tool-brush',
       'tool-eraser',
       'tool-fill',
+      'tool-eyedropper',
       'tool-shape',
       'tool-blur',
       'tool-liquify',
@@ -1597,7 +1599,7 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
       'tool-lasso',
       'btn-place-image',
     ]);
-    for (const [key, tool] of [['m', 'rect-select'], ['l', 'lasso'], ['g', 'fill'], ['v', 'move'], ['b', 'brush']]) {
+    for (const [key, tool] of [['m', 'rect-select'], ['l', 'lasso'], ['g', 'fill'], ['i', 'eyedropper'], ['v', 'move'], ['b', 'brush']]) {
       win.dispatchKeyDown({ key });
       assert.equal(app.lassoTool.isActive(), key === 'm' || key === 'l');
       const active = doc.querySelectorAll('.tool-btn').filter((btn) => btn.classList.contains('is-active'));
