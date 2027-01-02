@@ -995,20 +995,36 @@ test('Object groups brush and fill controls in order and keeps them synchronized
     const description = editor.querySelector('#input-material-prompt')?.parentNode;
     const suggestions = editor.querySelector('#material-prompt-suggestions');
     const opacity = editor.querySelector('#input-material-opacity')?.parentNode;
-    const size = editor.querySelector('#input-size')?.parentNode;
-    const tolerance = editor.querySelector('#input-fill-tolerance');
-    assert.ok(tolerance, 'Fill Tolerance must be inside Object');
-    const toleranceBlock = tolerance.parentNode;
-    const toleranceNum = toleranceBlock.querySelector('#input-fill-tolerance-num');
     const toggle = editor.querySelector('.palette-overlay-toggle');
     const brush = editor.querySelector('#brush-panel');
+    const sizeSection = brush.querySelector('#size-tool-options');
+    const fillSection = brush.querySelector('#fill-tool-options');
+    const blurSection = brush.querySelector('#blur-tool-options');
+    const liquifySection = brush.querySelector('#liquify-tool-options');
+    assert.ok(sizeSection, 'Size (px) contextual section must live inside #brush-panel');
+    assert.ok(fillSection, 'Fill Tolerance contextual section must live inside #brush-panel');
+    assert.equal(sizeSection.classList.contains('is-hidden'), false, 'Size is visible for default Brush tool');
+    assert.equal(fillSection.classList.contains('is-hidden'), true, 'Fill Tolerance starts hidden for Brush tool');
+    const size = sizeSection.querySelector('#input-size')?.parentNode;
+    const tolerance = fillSection.querySelector('#input-fill-tolerance');
+    assert.ok(tolerance, 'Fill Tolerance must be inside #fill-tool-options');
+    const toleranceBlock = tolerance.parentNode;
+    const toleranceNum = toleranceBlock.querySelector('#input-fill-tolerance-num');
     const controls = Array.from(editor.children);
     assert.ok(controls.includes(picker) && picker.querySelector('#material-swatches'));
-    const afterPicker = [description, suggestions, opacity, size, toleranceBlock, toggle, brush];
+    const afterPicker = [description, suggestions, opacity, toggle, brush];
     for (const [i, control] of afterPicker.entries()) {
       assert.equal(controls.indexOf(control), controls.indexOf(picker) + 1 + i);
     }
-    assert.ok(!toleranceBlock.classList.contains('control-divider-top'));
+    const brushChildren = Array.from(brush.children);
+    assert.ok(
+      brushChildren.indexOf(sizeSection) + 1 === brushChildren.indexOf(blurSection),
+      '#size-tool-options must sit immediately above #blur-tool-options'
+    );
+    assert.ok(
+      brushChildren.indexOf(blurSection) + 1 === brushChildren.indexOf(liquifySection),
+      '#blur-tool-options must sit immediately above #liquify-tool-options'
+    );
     assert.ok(!brush.classList.contains('panel'));
     assert.ok(!brush.querySelector('.panel-title'));
     assert.doesNotMatch(panel.textContent, /Brush &(?:amp;)? Fill/);

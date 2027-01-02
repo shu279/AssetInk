@@ -728,16 +728,21 @@ test('Object remembers opacity per object and shares brush size across objects a
     const swatches = doc.getElementById('material-swatches');
     const wood = [...app.paletteStore.getMaterial('mat_wood').paletteColors];
     const metal = [...app.paletteStore.getMaterial('mat_metal').paletteColors];
-    function checkSwatches(alpha, colors) {
-      assert.equal(swatches.style.getPropertyValue('--swatch-opacity'), String(alpha));
+    function checkSwatches(alphas, colors) {
+      assert.equal(swatches.style.getPropertyValue('--swatch-opacity'), '');
       assert.deepEqual(app.paletteStore.getActiveMaterial().paletteColors, colors);
+      assert.deepEqual(app.paletteStore.getActiveMaterial().paletteOpacities, alphas);
       const buttons = swatches.querySelectorAll('.material-swatch-btn');
       assert.deepEqual(buttons.map((btn) => btn.style.backgroundColor), colors);
+      assert.deepEqual(
+        buttons.map((btn) => btn.style.getPropertyValue('--swatch-opacity')),
+        alphas.map(String)
+      );
     }
-    checkSwatches(1, wood);
+    checkSwatches([1, 1, 1], wood);
     // Older projects can restore a separate brush opacity after the palette.
     app.engine.setBrushOpacity(0.75);
-    checkSwatches(0.75, wood);
+    checkSwatches([1, 1, 1], wood);
     assert.equal(opacity.value, '75');
     assert.equal(opacityNum.value, '75');
     assert.equal(app.paletteStore.getActiveMaterial().opacity, 1);
@@ -745,7 +750,7 @@ test('Object remembers opacity per object and shares brush size across objects a
     size.dispatchEvent({ type: 'input' });
     opacity.value = '45';
     opacity.dispatchEvent({ type: 'input' });
-    checkSwatches(0.45, wood);
+    checkSwatches([0.45, 1, 1], wood);
     assert.equal(app.engine.brushSize, 24);
     assert.equal(sizeNum.value, '24');
     assert.equal(app.engine.brushOpacity, 0.45);
@@ -753,14 +758,14 @@ test('Object remembers opacity per object and shares brush size across objects a
     assert.equal(app.paletteStore.getActiveMaterial().opacity, 0.45);
 
     app.engine.selectMaterial('mat_metal');
-    checkSwatches(1, metal);
+    checkSwatches([1, 1, 1], metal);
     assert.equal(opacity.value, '100');
     assert.equal(opacityNum.value, '100');
     assert.equal(app.engine.brushOpacity, 1);
     assert.equal(size.value, '24');
     opacityNum.value = '65';
     opacityNum.dispatchEvent({ type: 'change' });
-    checkSwatches(0.65, metal);
+    checkSwatches([0.65, 1, 1], metal);
     assert.equal(opacity.value, '65');
     assert.equal(app.engine.brushOpacity, 0.65);
     assert.equal(app.paletteStore.getActiveMaterial().opacity, 0.65);
@@ -770,7 +775,7 @@ test('Object remembers opacity per object and shares brush size across objects a
     assert.equal(app.engine.brushSize, 16);
 
     app.engine.selectMaterial('mat_wood');
-    checkSwatches(0.45, wood);
+    checkSwatches([0.45, 1, 1], wood);
     assert.equal(app.engine.brushOpacity, 0.45);
     assert.equal(opacity.value, '45');
     assert.equal(opacityNum.value, '45');
@@ -981,10 +986,15 @@ test('Object Palette owns brush and fill colors and uses a trailing + swatch but
     assert.equal(matSwatches.querySelectorAll('.is-selected').length, 1);
     assert.equal(add.classList.contains('is-selected'), false);
 
-    // 6. Click-to-select, other-object isolation, right-click-to-delete, and save/reload preservation
+    // 6. Click-to-select restores each swatch's saved opacity, other-object isolation, right-click-to-delete, and save/reload preservation
+    swatches()[4].click();
+    assert.equal(app.engine.brushColor, '#128ABC');
+    assert.equal(app.engine.brushOpacity, 0.45);
+    assert.equal(app.engine.tool, 'fill');
+
     swatches()[1].click();
     assert.equal(app.engine.brushColor, initial[1]);
-    assert.equal(app.engine.brushOpacity, 0.45);
+    assert.equal(app.engine.brushOpacity, 1);
     assert.equal(app.engine.tool, 'fill');
 
     app.engine.selectMaterial('mat_metal');
@@ -998,13 +1008,22 @@ test('Object Palette owns brush and fill colors and uses a trailing + swatch but
     // Right-click removes target swatch cleanly
     swatches()[3].dispatchEvent({ type: 'contextmenu' });
     const afterDelete = expectedAll.filter((c) => c !== fourth);
+    const expectedOpacitiesAfterDelete = [1, 1, 1, 0.45, 0.45, 1, 1, 1];
     assert.deepEqual(colors(), afterDelete);
+    assert.deepEqual(
+      app.paletteStore.getActiveMaterial().paletteOpacities,
+      expectedOpacitiesAfterDelete
+    );
 
-    // Save -> wipe -> reload preserves exact swatch colors, order, active selection, and trailing '+'
+    // Save -> wipe -> reload preserves exact swatch colors, per-swatch opacities, order, active selection, and trailing '+'
     const savedJson = serializeProjectToJson(app, { savedAt: '2027-01-01T00:00:00.000Z' });
     const parsedSaved = JSON.parse(savedJson);
     const savedWood = parsedSaved.palette.materials.find((m) => m.id === 'mat_wood');
     assert.deepEqual(savedWood.palette_colors || savedWood.paletteColors, afterDelete);
+    assert.deepEqual(
+      savedWood.palette_opacities || savedWood.paletteOpacities,
+      expectedOpacitiesAfterDelete
+    );
     assert.equal(savedWood.color, initial[1]);
 
     app.paletteStore.updateMaterial('mat_wood', { paletteColors: ['#111111'], color: '#111111' });
@@ -1013,7 +1032,12 @@ test('Object Palette owns brush and fill colors and uses a trailing + swatch but
     app.paletteStore.deserialize(parsedSaved.palette);
     app.engine.selectMaterial(parsedSaved.palette.activeMaterialId, { switchToBrush: false });
     assert.deepEqual(colors(), afterDelete);
+    assert.deepEqual(
+      app.paletteStore.getActiveMaterial().paletteOpacities,
+      expectedOpacitiesAfterDelete
+    );
     assert.equal(app.engine.brushColor, initial[1]);
+    assert.equal(app.engine.brushOpacity, 1);
     assert.equal(swatches()[1].classList.contains('is-selected'), true);
     assert.equal(matSwatches.querySelectorAll('#btn-add-material-color').length, 1);
     assert.equal(matSwatches.children[matSwatches.children.length - 1], byId('btn-add-material-color'));

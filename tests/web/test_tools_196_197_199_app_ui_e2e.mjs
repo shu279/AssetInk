@@ -1087,3 +1087,141 @@ test('Enter commits active Polygon draft, Escape cancels active Shape draft with
     assert.equal(lasso.hasSelection(), true, 'Escape cancelling shape draft must NOT clear Lasso selection');
   });
 });
+
+test('Issue #350: #size-tool-options and #fill-tool-options toggle strictly per active tool across every tool, shortcut, and selection mode', async () => {
+  await withMockApp(async ({ app, doc, win }) => {
+    const { engine, lassoTool } = app;
+    const sizeOpts = doc.getElementById('size-tool-options');
+    const fillOpts = doc.getElementById('fill-tool-options');
+    const shapeOpts = doc.getElementById('shape-tool-options');
+    const blurOpts = doc.getElementById('blur-tool-options');
+    const liquifyOpts = doc.getElementById('liquify-tool-options');
+
+    const sizeRange = doc.getElementById('input-size');
+    const sizeNum = doc.getElementById('input-size-num');
+    const tolRange = doc.getElementById('input-fill-tolerance');
+    const tolNum = doc.getElementById('input-fill-tolerance-num');
+
+    assert.ok(sizeOpts && fillOpts, '#size-tool-options and #fill-tool-options must exist');
+    assert.equal(doc.getElementById('brush-panel').querySelector('#size-tool-options'), sizeOpts);
+    assert.equal(doc.getElementById('brush-panel').querySelector('#fill-tool-options'), fillOpts);
+
+    function assertVisibility(expected, label) {
+      assert.equal(sizeOpts.classList.contains('is-hidden'), !expected.size, `${label}: #size-tool-options`);
+      assert.equal(fillOpts.classList.contains('is-hidden'), !expected.fill, `${label}: #fill-tool-options`);
+      assert.equal(shapeOpts.classList.contains('is-hidden'), !expected.shape, `${label}: #shape-tool-options`);
+      assert.equal(blurOpts.classList.contains('is-hidden'), !expected.blur, `${label}: #blur-tool-options`);
+      assert.equal(liquifyOpts.classList.contains('is-hidden'), !expected.liquify, `${label}: #liquify-tool-options`);
+    }
+
+    // 1. Default active tool: Brush -> Size visible, Fill Tolerance hidden
+    assert.equal(engine.getState().tool, TOOLS.BRUSH);
+    assertVisibility({ size: true, fill: false, shape: false, blur: false, liquify: false }, 'initial brush');
+
+    // 2. Click every toolbar button in sequence and verify exact show/hide matrix
+    const clickTransitions = [
+      ['tool-eraser', { size: true, fill: false, shape: false, blur: false, liquify: false }],
+      ['tool-fill', { size: false, fill: true, shape: false, blur: false, liquify: false }],
+      ['tool-shape', { size: false, fill: false, shape: true, blur: false, liquify: false }],
+      ['tool-blur', { size: true, fill: false, shape: false, blur: true, liquify: false }],
+      ['tool-liquify', { size: true, fill: false, shape: false, blur: false, liquify: true }],
+      ['tool-move', { size: false, fill: false, shape: false, blur: false, liquify: false }],
+      ['tool-rect-select', { size: false, fill: false, shape: false, blur: false, liquify: false }],
+      ['tool-lasso', { size: false, fill: false, shape: false, blur: false, liquify: false }],
+      ['tool-brush', { size: true, fill: false, shape: false, blur: false, liquify: false }],
+    ];
+    for (const [btnId, expected] of clickTransitions) {
+      doc.getElementById(btnId).click();
+      assertVisibility(expected, `click #${btnId}`);
+    }
+
+    // 3. Selection modes activated directly from Brush, Blur, Liquify, and Paint Bucket hide ALL contextual options,
+    //    and toggling the selection button off restores the underlying tool's options cleanly
+    for (const [toolBtn, selBtn, expectedAfterRestore] of [
+      ['tool-brush', 'tool-lasso', { size: true, fill: false, shape: false, blur: false, liquify: false }],
+      ['tool-blur', 'tool-rect-select', { size: true, fill: false, shape: false, blur: true, liquify: false }],
+      ['tool-liquify', 'tool-lasso', { size: true, fill: false, shape: false, blur: false, liquify: true }],
+      ['tool-fill', 'tool-rect-select', { size: false, fill: true, shape: false, blur: false, liquify: false }],
+    ]) {
+      doc.getElementById(toolBtn).click();
+      assertVisibility(expectedAfterRestore, `before selection from ${toolBtn}`);
+      doc.getElementById(selBtn).click();
+      assert.equal(lassoTool.isActive(), true);
+      assertVisibility({ size: false, fill: false, shape: false, blur: false, liquify: false }, `${selBtn} from ${toolBtn}`);
+      doc.getElementById(selBtn).click();
+      assert.equal(lassoTool.isActive(), false);
+      assertVisibility(expectedAfterRestore, `toggle off ${selBtn} restores ${toolBtn}`);
+    }
+
+    // 4. Pan tool hides both Size and Fill Tolerance; temporary Space-pan keeps the selected tool's options visible
+    engine.setTool(TOOLS.PAN);
+    assertVisibility({ size: false, fill: false, shape: false, blur: false, liquify: false }, 'TOOLS.PAN');
+
+    doc.getElementById('tool-fill').click();
+    assertVisibility({ size: false, fill: true, shape: false, blur: false, liquify: false }, 'fill before spacePan');
+    engine.setSpacePan(true);
+    assertVisibility({ size: false, fill: true, shape: false, blur: false, liquify: false }, 'fill during spacePan');
+    engine.setSpacePan(false);
+
+    // 5. Keyboard shortcuts cover every tool cleanly
+    const keyTransitions = [
+      ['b', { size: true, fill: false, shape: false, blur: false, liquify: false }],
+      ['g', { size: false, fill: true, shape: false, blur: false, liquify: false }],
+      ['e', { size: true, fill: false, shape: false, blur: false, liquify: false }],
+      ['u', { size: false, fill: false, shape: true, blur: false, liquify: false }],
+      ['r', { size: true, fill: false, shape: false, blur: true, liquify: false }],
+      ['w', { size: true, fill: false, shape: false, blur: false, liquify: true }],
+      ['v', { size: false, fill: false, shape: false, blur: false, liquify: false }],
+      ['m', { size: false, fill: false, shape: false, blur: false, liquify: false }],
+      ['l', { size: false, fill: false, shape: false, blur: false, liquify: false }],
+      ['g', { size: false, fill: true, shape: false, blur: false, liquify: false }],
+      ['b', { size: true, fill: false, shape: false, blur: false, liquify: false }],
+    ];
+    for (const [key, expected] of keyTransitions) {
+      win.dispatchKeyDown({ key });
+      assertVisibility(expected, `shortcut "${key}"`);
+    }
+
+    // 6. Bidirectional sync, clamping, empty-string fallback, and [ / ] shortcuts for Size & Fill Tolerance
+    setRangeValue(sizeRange, 50);
+    assert.equal(engine.brushSize, 50);
+    assert.equal(sizeNum.value, '50');
+    win.dispatchKeyDown({ key: ']' });
+    assert.equal(engine.brushSize, 52);
+    assert.equal(sizeRange.value, '52');
+    assert.equal(sizeNum.value, '52');
+    win.dispatchKeyDown({ key: '[' });
+    assert.equal(engine.brushSize, 50);
+    assert.equal(sizeRange.value, '50');
+    assert.equal(sizeNum.value, '50');
+
+    setNumValue(sizeNum, 999);
+    assert.equal(engine.brushSize, 128);
+    assert.equal(sizeRange.value, '128');
+    assert.equal(sizeNum.value, '128');
+    // Out-of-bounds value when already clamped snaps input back cleanly
+    setNumValue(sizeNum, 500);
+    assert.equal(sizeNum.value, '128');
+    sizeNum.value = '';
+    sizeNum.dispatchEvent({ type: 'change' });
+    assert.equal(sizeNum.value, '128');
+
+    win.dispatchKeyDown({ key: 'g' });
+    setRangeValue(tolRange, 90);
+    assert.equal(engine.fillTolerance, 90);
+    assert.equal(tolNum.value, '90');
+    setNumValue(tolNum, 0);
+    assert.equal(engine.fillTolerance, 0);
+    assert.equal(tolRange.value, '0');
+    setNumValue(tolNum, -10);
+    assert.equal(engine.fillTolerance, 0);
+    assert.equal(tolNum.value, '0');
+    setNumValue(tolNum, 400);
+    assert.equal(engine.fillTolerance, 255);
+    assert.equal(tolRange.value, '255');
+    assert.equal(tolNum.value, '255');
+    tolNum.value = '';
+    tolNum.dispatchEvent({ type: 'change' });
+    assert.equal(tolNum.value, '255');
+  });
+});

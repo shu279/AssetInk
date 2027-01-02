@@ -12,6 +12,7 @@ SDXL (`stabilityai/stable-diffusion-xl-base-1.0`) を使ったスケッチから
 | `experiments/sdxl_baseline.py` | Issue #2: SDXL img2img 再現実行 CLI（A100/H100 Diffusers 実行 + CPU `--dry-run`） |
 | `experiments/compare_reference_style.py` | Issue #7: 参考画像の画風比較 CLI（文章のみ / IP-Adapter / InstantStyle、別トラック `--with-controlnet`） |
 | `experiments/compare_preview_finish.py` | Issue #8: プレビューと仕上げの比較 CLI（通常 SDXL vs LCM-LoRA、7 フレーム描画履歴再生、切り替え計測） |
+| `experiments/compare_flux3_dual_gpu.py` | Issue #159: FLUX 3 Image Klein 1 基・2 基 GPU と SDXL の比較 CLI（`--check-access` と CPU `--dry-run` 対応） |
 | `experiments/presets/mvp_inference_presets.json` | Issue #8 → #11/#16 引き継ぎ用の暫定推論プリセット・切り替え手順・非対応組み合わせ一覧 |
 | `experiments/generate_test_assets.py` | 基準スケッチ・参考画像・7 フレーム描画履歴仕様の再現生成スクリプト（標準ライブラリのみ） |
 | `experiments/assets/stroke_history_wood_metal.json` | Issue #8/#16 用の 7 フレーム描画履歴仕様（微小な描き足しフレーム 6・7 を含む） |
@@ -21,6 +22,7 @@ SDXL (`stabilityai/stable-diffusion-xl-base-1.0`) を使ったスケッチから
 | `experiments/assets/reference_style_paper_cutout_teacup.png` | Issue #7 用参考画像（1024×1024 切り絵・粗紙質感＋無関係被写体のティーカップ、CC0 相当） |
 | `experiments/assets/reference_style_paper_cutout_teacup.json` | 参考画像の SHA-256、被写体混入チェック項目、推奨比較設定 |
 | `experiments/requirements-gpu.txt` | A100 / H100 VM 向け Python 依存関係（Diffusers / Transformers / Accelerate / einops など） |
+| `experiments/requirements-flux3.txt` | Issue #159: FLUX 3 専用仮想環境 `.venv-flux3` 向け Python 依存関係（Diffusers `ModularPipeline` など） |
 | `experiments/gpu_plan.md` | A100 / H100 一時 VM の手配手順、権限・費用見積もり、#2/#7/#8/#9/#11/#16 共有スケジュール |
 
 モデルの重み（`*.safetensors` など）、未公開の作例、実験の実行出力（`experiments/runs/` など）は `experiments/.gitignore` で除外し、Git に含めない。
@@ -235,3 +237,57 @@ python3 experiments/compare_preview_finish.py --dry-run \
 ```
 
 `#11`（推論サーバー）と `#16`（実機検証）向けの暫定プリセットと切り替え手順は `experiments/presets/mvp_inference_presets.json` にまとめている。
+
+## 7. Issue #159 FLUX 3 Image Klein の環境構築と比較（`compare_flux3_dual_gpu.py`）
+
+SDXL 1 基を基準とし、`black-forest-labs/flux-3-image-klein` の 1 基構成と 2 基並列構成を比較する。FLUX 3 エンジンは Diffusers の `ModularPipeline` と `load_components()` を使い、付属の Prompt Upsampler（`black-forest-labs/flux-3-image-klein-pup`）と `ComponentsManager` の CPU オフロードに対応する。
+
+### 7.1 専用仮想環境 `.venv-flux3` の構築（SDXL 環境と分離）
+
+SDXL との比較環境を壊さないため、既存の `.venv-gpu` は変更しない。FLUX 3 専用の仮想環境 `.venv-flux3` を作り、`experiments/requirements-flux3.txt` を導入する。
+
+```sh
+python3 -m venv .venv-flux3
+.venv-flux3/bin/python -m pip install --upgrade pip
+.venv-flux3/bin/python -m pip install --index-url https://download.pytorch.org/whl/cu124 \
+  "torch>=2.6.0,<2.8.0" "torchvision>=0.21.0,<0.23.0"
+.venv-flux3/bin/python -m pip install -r experiments/requirements-flux3.txt
+```
+
+### 7.2 Hugging Face 事前アクセス確認（`--check-access`）
+
+GPU VM を起動する前に `hf auth login` または読み取り専用の `HF_TOKEN` で認証し、`modular_model_index.json` と付属の Prompt Upsampler へアクセスできるか確認する。認証トークンは標準出力やログへ出力しない。
+
+```sh
+hf auth login
+python3 -B experiments/compare_flux3_dual_gpu.py --check-access
+
+# Prompt Upsampler の確認を省く場合
+python3 -B experiments/compare_flux3_dual_gpu.py --check-access --flux3-disable-prompt-upsampler
+```
+
+### 7.3 CPU での模擬比較（`--dry-run`）と A100 / H100 実機実行
+
+CPU 環境では `--dry-run` で 3 場面の入出力、ブラインド比較表、信頼性検証を確認できる。実機では `--flux3-cpu-offload auto` が既定であり、VRAM 48 GiB 未満の A100 40 GB では `ComponentsManager` の自動 CPU オフロードを有効にし、H100 80 GB では GPU 常駐で動かす。Prompt Upsampler は `--flux3-pup-model-id` で差し替え、`--flux3-disable-prompt-upsampler` で無効化できる。
+
+```sh
+# CPU での模擬比較（real_gpu_verified=false）
+python3 -B experiments/compare_flux3_dual_gpu.py --dry-run \
+  --size 64 --seeds 42,101,202 \
+  --output-dir experiments/runs/issue159-dryrun
+
+# A100 40 GB（1 基、自動 CPU オフロード）での実機比較
+.venv-flux3/bin/python experiments/compare_flux3_dual_gpu.py \
+  --backend flux3 --device cuda --dtype bf16 \
+  --tracks flux3_1gpu --flux3-cpu-offload auto \
+  --size 1024 --seeds 42,101,202 \
+  --output-dir experiments/runs/issue159-a100-1gpu
+
+# 2x H100 80 GB（GPU 常駐、1 基・2 基並列）での実機比較
+.venv-flux3/bin/python experiments/compare_flux3_dual_gpu.py \
+  --backend flux3 --device cuda --dtype bf16 \
+  --tracks flux3_1gpu,flux3_2gpu_concurrent,flux3_2gpu_object_shard \
+  --flux3-cpu-offload auto \
+  --size 1024 --seeds 42,101,202 \
+  --output-dir experiments/runs/issue159-h100-2gpu
+```

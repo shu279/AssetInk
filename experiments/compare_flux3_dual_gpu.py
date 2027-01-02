@@ -90,6 +90,8 @@ from server.inference.dual_gpu_scheduler import (
 )
 from server.inference.flux3_engine import (
     DEFAULT_FLUX3_MODEL_ID,
+    DEFAULT_FLUX3_PUP_MODEL_ID,
+    VALID_FLUX3_CPU_OFFLOAD_MODES,
     Flux3EngineConfig,
     Flux3InferenceEngine,
     probe_flux3_runtime,
@@ -107,19 +109,33 @@ DEFAULT_SIZE = 1024
 DEFAULT_SEEDS: tuple[int, ...] = (42, 101, 202)
 DEFAULT_BLIND_SEED = 15901
 
+DEFAULT_FIXTURES: tuple[str, ...] = (
+    "apothecary_bottles_shelf",
+    "floral_lace_parasol",
+    "wood_metal_prop",
+)
 VALID_FIXTURES: tuple[str, ...] = (
     "apothecary_bottles_shelf",
     "floral_lace_parasol",
     "wood_metal_prop",
+    "single_material_baseline",
+    "wood_metal_leather_prop",
 )
 VALID_REF_CONDITIONS: tuple[str, ...] = (
     "no_ref",
     "with_global_ref",
     "replaced_global_ref",
 )
+DEFAULT_TRACKS: tuple[str, ...] = (
+    "sdxl_1gpu_baseline",
+    "flux3_1gpu",
+    "flux3_2gpu_concurrent",
+    "flux3_2gpu_object_shard",
+)
 VALID_TRACKS: tuple[str, ...] = (
     "sdxl_1gpu_baseline",
     "flux3_1gpu",
+    "flux3_1gpu_regional",
     "flux3_2gpu_concurrent",
     "flux3_2gpu_object_shard",
 )
@@ -213,6 +229,35 @@ def _summarize_latencies(values: Sequence[float]) -> dict[str, Any]:
         "min_ms": round(min(values), 3) if values else None,
         "max_ms": round(max(values), 3) if values else None,
     }
+
+
+def _summarize_material_count_bucket(
+    wall_values: Sequence[float],
+    gpu_values: Sequence[float],
+    model_call_counts: Sequence[int],
+    failure_count: int = 0,
+) -> dict[str, Any]:
+    summary = _summarize_latencies(wall_values)
+    summary["gpu_median_ms"] = _median(gpu_values)
+    summary["gpu_p95_ms"] = _percentile(gpu_values, 95.0)
+    summary["model_call_count_mean"] = (
+        round(sum(model_call_counts) / float(len(model_call_counts)), 3)
+        if model_call_counts
+        else None
+    )
+    summary["failure_count"] = int(failure_count)
+    return summary
+
+
+def _extract_model_call_count(res: ScheduledJobResult) -> int:
+    if res.output is None:
+        return 0
+    applied = res.output.applied_settings or {}
+    raw = applied.get("model_call_count", applied.get("regional_pass_count", 1))
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return 1
 
 
 def _git_info() -> dict[str, Any]:
@@ -700,11 +745,217 @@ def build_global_style_reference(variant: str, size: int = 64) -> ReferenceImage
     )
 
 
+def build_single_material_baseline_fixture(size: int) -> SceneFixture:
+    """Issue #159 1-material baseline fixture: carved wooden prop."""
+    w = h = size
+    base_px = bytearray(w * h * 4)
+    other_px = bytearray(w * h * 4)
+
+    mask_wood = bytearray(w * h)
+
+    # Carved wooden prop body (upper medallion + lower shaft, all 1 material)
+    _fill_rect_rgba(
+        base_px,
+        mask_wood,
+        w,
+        h,
+        int(w * 0.22),
+        int(h * 0.16),
+        int(w * 0.78),
+        int(h * 0.50),
+        (139, 90, 43, 255),
+    )
+    _fill_rect_rgba(
+        base_px,
+        mask_wood,
+        w,
+        h,
+        int(w * 0.38),
+        int(h * 0.50),
+        int(w * 0.62),
+        int(h * 0.88),
+        (124, 78, 36, 255),
+    )
+
+    # Stroke-added canvas: carved wood highlight stroke inside the body
+    stroke_px = bytearray(base_px)
+    _fill_rect_rgba(
+        stroke_px,
+        mask_wood,
+        w,
+        h,
+        int(w * 0.30),
+        int(h * 0.24),
+        int(w * 0.56),
+        int(h * 0.30) + 1,
+        (178, 128, 76, 255),
+    )
+
+    dummy_m = bytearray(w * h)
+    _fill_rect_rgba(other_px, dummy_m, w, h, 2, 2, max(6, w // 5), max(6, h // 5), (170, 160, 145, 255))
+
+    lasso = bytearray(w * h)
+    for y in range(h):
+        row = y * w
+        for x in range(w // 2):
+            lasso[row + x] = 255
+
+    materials = (
+        _make_material(
+            "mat_carved_wood",
+            "彫刻の木",
+            "木目の流れと彫刻の立体感がある茶色の木製小物",
+            "#8B5A2B",
+            bytes(mask_wood),
+            w,
+            h,
+            opacity=1.0,
+        ),
+    )
+
+    return SceneFixture(
+        fixture_id="single_material_baseline",
+        label="Single-Material Carved Wood Baseline (#159)",
+        issue_ref="#159",
+        global_prompt="落ち着いた工房の照明、左から暖かい光、手描き風のゲーム小物",
+        alt_lighting_prompt="右から冷たい光、手描き風のゲーム小物",
+        negative_prompt="blurry, text, watermark",
+        base_image=RgbaImage(width=w, height=h, pixels=bytes(base_px)),
+        stroke_added_image=RgbaImage(width=w, height=h, pixels=bytes(stroke_px)),
+        other_layer_image=RgbaImage(width=w, height=h, pixels=bytes(other_px)),
+        materials=materials,
+        lasso_mask_weights=bytes(lasso),
+    )
+
+
+def build_wood_metal_leather_prop_fixture(size: int) -> SceneFixture:
+    """Issue #159 3-material prop: carved wood + brushed silver metal + stitched leather."""
+    w = h = size
+    base_px = bytearray(w * h * 4)
+    other_px = bytearray(w * h * 4)
+
+    mask_metal = bytearray(w * h)
+    mask_wood = bytearray(w * h)
+    mask_leather = bytearray(w * h)
+
+    # Disjoint top brushed silver metal guard
+    _fill_rect_rgba(
+        base_px,
+        mask_metal,
+        w,
+        h,
+        int(w * 0.16),
+        int(h * 0.10),
+        int(w * 0.84),
+        int(h * 0.32),
+        (176, 184, 193, 255),
+    )
+
+    # Disjoint middle carved wooden body
+    _fill_rect_rgba(
+        base_px,
+        mask_wood,
+        w,
+        h,
+        int(w * 0.20),
+        int(h * 0.36),
+        int(w * 0.80),
+        int(h * 0.60),
+        (139, 90, 43, 255),
+    )
+
+    # Disjoint lower stitched leather grip/wrap
+    _fill_rect_rgba(
+        base_px,
+        mask_leather,
+        w,
+        h,
+        int(w * 0.32),
+        int(h * 0.64),
+        int(w * 0.68),
+        int(h * 0.90),
+        (107, 62, 38, 255),
+    )
+
+    # Stroke-added canvas: specular highlight stroke on the silver metal guard
+    stroke_px = bytearray(base_px)
+    _fill_rect_rgba(
+        stroke_px,
+        mask_metal,
+        w,
+        h,
+        int(w * 0.24),
+        int(h * 0.16),
+        int(w * 0.48),
+        int(h * 0.20) + 1,
+        (232, 238, 245, 255),
+    )
+
+    dummy_m = bytearray(w * h)
+    _fill_rect_rgba(other_px, dummy_m, w, h, 2, h - max(6, h // 5), max(6, w // 5), h - 2, (165, 150, 175, 255))
+
+    # Left-half lasso spanning all 3 materials while keeping the right half untouched
+    lasso = bytearray(w * h)
+    for y in range(h):
+        row = y * w
+        for x in range(w // 2):
+            lasso[row + x] = 255
+
+    materials = (
+        _make_material(
+            "mat_metal_trim",
+            "銀色の金属",
+            "光沢のある磨かれた銀色の金属飾り",
+            "#B0B8C1",
+            bytes(mask_metal),
+            w,
+            h,
+            opacity=1.0,
+        ),
+        _make_material(
+            "mat_wood_body",
+            "彫刻の木",
+            "木目の流れがはっきりした茶色の彫刻木製パーツ",
+            "#8B5A2B",
+            bytes(mask_wood),
+            w,
+            h,
+            opacity=1.0,
+        ),
+        _make_material(
+            "mat_leather_wrap",
+            "縫い目のある革",
+            "シボと縫い目のある濃い茶色の革巻きグリップ",
+            "#6B3E26",
+            bytes(mask_leather),
+            w,
+            h,
+            opacity=1.0,
+        ),
+    )
+
+    return SceneFixture(
+        fixture_id="wood_metal_leather_prop",
+        label="Wood, Metal & Leather 3-Material Prop (#159)",
+        issue_ref="#159",
+        global_prompt="落ち着いた工房の照明、左から暖かい光、手描き風のゲーム装備小物",
+        alt_lighting_prompt="右から冷たい光、手描き風のゲーム装備小物",
+        negative_prompt="blurry, text, watermark",
+        base_image=RgbaImage(width=w, height=h, pixels=bytes(base_px)),
+        stroke_added_image=RgbaImage(width=w, height=h, pixels=bytes(stroke_px)),
+        other_layer_image=RgbaImage(width=w, height=h, pixels=bytes(other_px)),
+        materials=materials,
+        lasso_mask_weights=bytes(lasso),
+    )
+
+
 def build_fixtures(fixture_ids: Sequence[str], size: int) -> dict[str, SceneFixture]:
     builders = {
         "apothecary_bottles_shelf": build_apothecary_fixture,
         "floral_lace_parasol": build_floral_lace_parasol_fixture,
         "wood_metal_prop": build_wood_metal_prop_fixture,
+        "single_material_baseline": build_single_material_baseline_fixture,
+        "wood_metal_leather_prop": build_wood_metal_leather_prop_fixture,
     }
     return {fid: builders[fid](size) for fid in fixture_ids}
 
@@ -1109,38 +1360,363 @@ def format_hardware_label(*, is_real_gpu: bool, gpu_device_name: str) -> str:
     return cleaned if cleaned else "CUDA GPU"
 
 
-def probe_hf_model_access(model_id: str, *, timeout_s: float = 10.0) -> dict[str, Any]:
-    """Read-only check whether a Hugging Face model repo is accessible.
+DEFAULT_HF_INDEX_CANDIDATES: tuple[str, ...] = (
+    "modular_model_index.json",
+    "model_index.json",
+)
+DEFAULT_HF_COMPANION_INDEX_CANDIDATES: tuple[str, ...] = (
+    "config.json",
+    "modular_model_index.json",
+    "model_index.json",
+)
 
-    Never accepts gated-repo terms or fabricates access. Explicitly surfaces
-    HTTP 401/403 GatedRepo errors before any paid GPU VM is launched.
+
+def _resolve_hf_token() -> tuple[str | None, str | None]:
+    """Resolve Hugging Face auth token from env vars or `hf auth login` storage.
+
+    Returns `(token_value, safe_source_label)`. Never logs or prints the token.
+    """
+    for env_key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+        raw = os.environ.get(env_key)
+        if raw and raw.strip():
+            return raw.strip(), f"env:{env_key}"
+
+    try:
+        import huggingface_hub  # type: ignore[import-not-found]
+
+        get_token_fn = getattr(huggingface_hub, "get_token", None)
+        if callable(get_token_fn):
+            hub_token = get_token_fn()
+            if isinstance(hub_token, str) and hub_token.strip():
+                return hub_token.strip(), "huggingface_hub"
+    except Exception:
+        pass
+
+    candidate_paths: list[Path] = []
+    explicit_path = os.environ.get("HF_TOKEN_PATH")
+    if explicit_path and explicit_path.strip():
+        candidate_paths.append(Path(explicit_path.strip()).expanduser())
+    hf_home = os.environ.get("HF_HOME")
+    if hf_home and hf_home.strip():
+        candidate_paths.append(Path(hf_home.strip()).expanduser() / "token")
+    xdg_cache = os.environ.get("XDG_CACHE_HOME")
+    if xdg_cache and xdg_cache.strip():
+        candidate_paths.append(Path(xdg_cache.strip()).expanduser() / "huggingface" / "token")
+    candidate_paths.append(Path.home() / ".cache" / "huggingface" / "token")
+    candidate_paths.append(Path.home() / ".huggingface" / "token")
+
+    seen: set[Path] = set()
+    for path in candidate_paths:
+        if path in seen:
+            continue
+        seen.add(path)
+        try:
+            if path.is_file():
+                for line in path.read_text(encoding="utf-8").splitlines():
+                    cleaned = line.strip()
+                    if cleaned:
+                        return cleaned, "token_file"
+        except OSError:
+            continue
+    return None, None
+
+
+def _redact_token(text: str, token: str | None) -> str:
+    """Replace any occurrence of the resolved HF token with `[REDACTED]`."""
+    if not token:
+        return text
+    return text.replace(token, "[REDACTED]")
+
+
+def _classify_hf_http_auth_error(
+    *,
+    model_id: str,
+    code: int,
+    x_err: str,
+    token_present: bool,
+    token_source: str | None,
+    checked_files: Sequence[str],
+    missing_files: Sequence[str],
+    token_value: str | None = None,
+) -> dict[str, Any]:
+    safe_x_err = _redact_token(x_err, token_value)
+    lower_err = safe_x_err.lower()
+    is_gated = ("gated" in lower_err) or (code == 403)
+    if is_gated:
+        error_code = "GatedRepo"
+    elif token_present:
+        error_code = "AuthError"
+    else:
+        error_code = "AuthRequired"
+
+    hint = (
+        "Run `hf auth login` (or set a read-only HF_TOKEN) and ensure model terms are accepted on Hugging Face."
+        if not token_present
+        else "Verify your Hugging Face token is valid and model terms are accepted for this repository."
+    )
+    return {
+        "accessible": False,
+        "auth_ok": False,
+        "file_found": False,
+        "index_file": None,
+        "pipeline_architecture": None,
+        "http_status": code,
+        "gated": is_gated or (code == 401 and not token_present),
+        "error_code": error_code,
+        "token_present": token_present,
+        "token_source": token_source,
+        "checked_files": list(checked_files),
+        "missing_files": list(missing_files),
+        "message": (
+            f"Access denied (HTTP {code} {safe_x_err or error_code}) for '{model_id}'. {hint}"
+        ),
+    }
+
+
+def probe_hf_model_access(
+    model_id: str,
+    *,
+    timeout_s: float = 10.0,
+    index_files: Sequence[str] = DEFAULT_HF_INDEX_CANDIDATES,
+    auth_probe_file: str | None = "config.json",
+) -> dict[str, Any]:
+    """Read-only check whether a Hugging Face model repo and its index file are accessible.
+
+    - Resolves credentials from `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN`, `huggingface_hub.get_token()`,
+      and `hf auth login` token files (`$HF_TOKEN_PATH`, `$HF_HOME/token`,
+      `~/.cache/huggingface/token`, `~/.huggingface/token`) without ever logging secrets.
+    - Supports both `modular_model_index.json` (FLUX 3 Image Klein) and legacy
+      `model_index.json` (SDXL), plus `config.json` for companion models (`flux-3-image-klein-pup`).
+    - Clearly distinguishes authentication/permission failures (`GatedRepo`, `AuthRequired`,
+      `AuthError`) from missing repository (`RepoNotFound`) and missing index files on an
+      accessible repository (`IndexFileMissing`).
     """
     if os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in ("1", "true", "yes"):
         return {
             "accessible": False,
+            "auth_ok": False,
+            "file_found": False,
+            "index_file": None,
+            "pipeline_architecture": None,
             "http_status": None,
             "gated": False,
             "error_code": "OfflineMode",
+            "token_present": False,
+            "token_source": None,
+            "checked_files": [],
+            "missing_files": [],
             "message": f"HF_HUB_OFFLINE is enabled; cannot probe remote access for '{model_id}'.",
         }
 
-    url = f"https://huggingface.co/{model_id}/resolve/main/model_index.json"
-    headers = {"User-Agent": "assetink-hf-access-probe/1.0"}
-    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    token, token_source = _resolve_hf_token()
+    token_present = bool(token)
+    headers = {"User-Agent": "assetink-hf-access-probe/2.0"}
     if token:
-        headers["Authorization"] = f"Bearer {token.strip()}"
+        headers["Authorization"] = f"Bearer {token}"
 
-    req = urllib.request.Request(url, headers=headers, method="HEAD")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            status = getattr(resp, "status", 200)
+    candidates = tuple(index_files) if index_files else DEFAULT_HF_INDEX_CANDIDATES
+    checked_files: list[str] = []
+    missing_files: list[str] = []
+
+    def _head_file(filename: str) -> tuple[int | None, str, Exception | None]:
+        url = f"https://huggingface.co/{model_id}/resolve/main/{filename}"
+        req = urllib.request.Request(url, headers=headers, method="HEAD")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                status = getattr(resp, "status", 200)
+                return int(status) if status is not None else 200, "", None
+        except urllib.error.HTTPError as exc:
+            x_err = ""
+            try:
+                x_err = str(exc.headers.get("X-Error-Code") or exc.headers.get("x-error-code") or "")
+            except Exception:
+                x_err = ""
+            return int(exc.code), x_err, exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            return None, "", exc
+
+    for filename in candidates:
+        checked_files.append(filename)
+        status, x_err, exc = _head_file(filename)
+        if status is None:
+            return {
+                "accessible": False,
+                "auth_ok": False,
+                "file_found": False,
+                "index_file": None,
+                "pipeline_architecture": None,
+                "http_status": None,
+                "gated": False,
+                "error_code": "NetworkError",
+                "token_present": token_present,
+                "token_source": token_source,
+                "checked_files": checked_files,
+                "missing_files": missing_files,
+                "message": _redact_token(
+                    f"Network error while probing '{model_id}' ({filename}): {exc}", token
+                ),
+            }
+        if 200 <= status < 300:
+            arch = (
+                "modular"
+                if filename == "modular_model_index.json"
+                else ("diffusers" if filename == "model_index.json" else "transformers")
+            )
             return {
                 "accessible": True,
-                "http_status": int(status) if status is not None else 200,
+                "auth_ok": True,
+                "file_found": True,
+                "index_file": filename,
+                "pipeline_architecture": arch,
+                "http_status": status,
                 "gated": False,
                 "error_code": None,
-                "message": f"Repository '{model_id}' is accessible.",
+                "token_present": token_present,
+                "token_source": token_source,
+                "checked_files": checked_files,
+                "missing_files": missing_files,
+                "message": f"Repository '{model_id}' is accessible (found '{filename}').",
             }
+        if status in (401, 403):
+            return _classify_hf_http_auth_error(
+                model_id=model_id,
+                code=status,
+                x_err=x_err,
+                token_present=token_present,
+                token_source=token_source,
+                checked_files=checked_files,
+                missing_files=missing_files,
+                token_value=token,
+            )
+        if status == 404:
+            if "reponotfound" in x_err.lower():
+                return {
+                    "accessible": False,
+                    "auth_ok": False,
+                    "file_found": False,
+                    "index_file": None,
+                    "pipeline_architecture": None,
+                    "http_status": 404,
+                    "gated": False,
+                    "error_code": "RepoNotFound",
+                    "token_present": token_present,
+                    "token_source": token_source,
+                    "checked_files": checked_files,
+                    "missing_files": missing_files,
+                    "message": f"Repository '{model_id}' not found (HTTP 404 RepoNotFound).",
+                }
+            missing_files.append(filename)
+            continue
+        return {
+            "accessible": False,
+            "auth_ok": False,
+            "file_found": False,
+            "index_file": None,
+            "pipeline_architecture": None,
+            "http_status": status,
+            "gated": False,
+            "error_code": f"HTTPError_{status}",
+            "token_present": token_present,
+            "token_source": token_source,
+            "checked_files": checked_files,
+            "missing_files": missing_files,
+            "message": f"HTTP {status} while probing '{model_id}' ({filename}).",
+        }
+
+    # All candidate index files returned 404 without RepoNotFound.
+    # Probe repository access separately so auth errors vs missing files vs missing repo are unambiguous.
+    if auth_probe_file and auth_probe_file not in candidates:
+        p_status, p_x_err, p_exc = _head_file(auth_probe_file)
+        if p_status is not None and 200 <= p_status < 300:
+            return {
+                "accessible": False,
+                "auth_ok": True,
+                "file_found": False,
+                "index_file": None,
+                "pipeline_architecture": None,
+                "http_status": 404,
+                "gated": False,
+                "error_code": "IndexFileMissing",
+                "token_present": token_present,
+                "token_source": token_source,
+                "checked_files": checked_files,
+                "missing_files": missing_files,
+                "message": (
+                    f"Repository '{model_id}' is authorized and accessible ('{auth_probe_file}' OK), "
+                    f"but expected pipeline index files are missing: {', '.join(missing_files)}."
+                ),
+            }
+        if p_status in (401, 403):
+            return _classify_hf_http_auth_error(
+                model_id=model_id,
+                code=p_status,
+                x_err=p_x_err,
+                token_present=token_present,
+                token_source=token_source,
+                checked_files=checked_files,
+                missing_files=missing_files,
+                token_value=token,
+            )
+        if p_status == 404 and "reponotfound" in p_x_err.lower():
+            return {
+                "accessible": False,
+                "auth_ok": False,
+                "file_found": False,
+                "index_file": None,
+                "pipeline_architecture": None,
+                "http_status": 404,
+                "gated": False,
+                "error_code": "RepoNotFound",
+                "token_present": token_present,
+                "token_source": token_source,
+                "checked_files": checked_files,
+                "missing_files": missing_files,
+                "message": f"Repository '{model_id}' not found (HTTP 404 RepoNotFound).",
+            }
+        if p_status is None and p_exc is not None:
+            return {
+                "accessible": False,
+                "auth_ok": False,
+                "file_found": False,
+                "index_file": None,
+                "pipeline_architecture": None,
+                "http_status": None,
+                "gated": False,
+                "error_code": "NetworkError",
+                "token_present": token_present,
+                "token_source": token_source,
+                "checked_files": checked_files,
+                "missing_files": missing_files,
+                "message": _redact_token(
+                    f"Network error while verifying repository '{model_id}': {p_exc}", token
+                ),
+            }
+
+    # Final disambiguation via Hub metadata API
+    api_url = f"https://huggingface.co/api/models/{model_id}"
+    api_req = urllib.request.Request(api_url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(api_req, timeout=timeout_s) as resp:
+            api_status = int(getattr(resp, "status", 200) or 200)
+            if 200 <= api_status < 300:
+                return {
+                    "accessible": False,
+                    "auth_ok": True,
+                    "file_found": False,
+                    "index_file": None,
+                    "pipeline_architecture": None,
+                    "http_status": 404,
+                    "gated": False,
+                    "error_code": "IndexFileMissing",
+                    "token_present": token_present,
+                    "token_source": token_source,
+                    "checked_files": checked_files,
+                    "missing_files": missing_files,
+                    "message": (
+                        f"Repository '{model_id}' exists and metadata is accessible, "
+                        f"but expected index files are missing: {', '.join(missing_files)}."
+                    ),
+                }
     except urllib.error.HTTPError as exc:
         code = int(exc.code)
         x_err = ""
@@ -1149,39 +1725,71 @@ def probe_hf_model_access(model_id: str, *, timeout_s: float = 10.0) -> dict[str
         except Exception:
             x_err = ""
         if code in (401, 403):
-            return {
-                "accessible": False,
-                "http_status": code,
-                "gated": True,
-                "error_code": "GatedRepo",
-                "message": (
-                    f"Access denied (HTTP {code} {x_err or 'GatedRepo'}) for '{model_id}'. "
-                    "Accept model terms manually on Hugging Face and provide a read-only HF_TOKEN."
-                ),
-            }
-        if code == 404:
-            return {
-                "accessible": False,
-                "http_status": 404,
-                "gated": False,
-                "error_code": "RepoNotFound",
-                "message": f"Repository '{model_id}' not found (HTTP 404).",
-            }
-        return {
-            "accessible": False,
-            "http_status": code,
-            "gated": False,
-            "error_code": f"HTTPError_{code}",
-            "message": f"HTTP {code} while probing '{model_id}'.",
-        }
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        return {
-            "accessible": False,
-            "http_status": None,
-            "gated": False,
-            "error_code": "NetworkError",
-            "message": f"Network error while probing '{model_id}': {exc}",
-        }
+            return _classify_hf_http_auth_error(
+                model_id=model_id,
+                code=code,
+                x_err=x_err,
+                token_present=token_present,
+                token_source=token_source,
+                checked_files=checked_files,
+                missing_files=missing_files,
+                token_value=token,
+            )
+    except (urllib.error.URLError, TimeoutError, OSError):
+        pass
+
+    return {
+        "accessible": False,
+        "auth_ok": False,
+        "file_found": False,
+        "index_file": None,
+        "pipeline_architecture": None,
+        "http_status": 404,
+        "gated": False,
+        "error_code": "RepoNotFound",
+        "token_present": token_present,
+        "token_source": token_source,
+        "checked_files": checked_files,
+        "missing_files": missing_files,
+        "message": f"Repository '{model_id}' not found (HTTP 404).",
+    }
+
+
+def probe_flux3_access_bundle(
+    flux3_model_id: str,
+    *,
+    pup_model_id: str | None = DEFAULT_FLUX3_PUP_MODEL_ID,
+    timeout_s: float = 10.0,
+) -> dict[str, Any]:
+    """Probe both the main FLUX 3 repo and its companion Prompt Upsampler repo."""
+    main_res = probe_hf_model_access(flux3_model_id, timeout_s=timeout_s)
+    result: dict[str, Any] = {"model_id": flux3_model_id, **main_res}
+    companions: dict[str, Any] = {}
+
+    cleaned_pup = (pup_model_id or "").strip()
+    if main_res.get("accessible") and cleaned_pup and cleaned_pup != flux3_model_id:
+        pup_res = probe_hf_model_access(
+            cleaned_pup,
+            timeout_s=timeout_s,
+            index_files=DEFAULT_HF_COMPANION_INDEX_CANDIDATES,
+            auth_probe_file=None,
+        )
+        companions["prompt_upsampler"] = {"model_id": cleaned_pup, **pup_res}
+        if not pup_res.get("accessible"):
+            result["accessible"] = False
+            result["auth_ok"] = bool(main_res.get("auth_ok") and pup_res.get("auth_ok"))
+            result["file_found"] = bool(main_res.get("file_found") and pup_res.get("file_found"))
+            result["error_code"] = pup_res.get("error_code") or "CompanionModelInaccessible"
+            result["http_status"] = pup_res.get("http_status")
+            result["gated"] = bool(pup_res.get("gated"))
+            result["message"] = (
+                f"Main model '{flux3_model_id}' is accessible, but companion prompt upsampler "
+                f"'{cleaned_pup}' failed access check: {pup_res.get('message')}"
+            )
+
+    if companions:
+        result["companion_models"] = companions
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1196,6 +1804,9 @@ def _build_track_scheduler(
     device: str,
     dtype: str,
     flux3_model_id: str,
+    flux3_pup_model_id: str | None = DEFAULT_FLUX3_PUP_MODEL_ID,
+    flux3_enable_pup: bool = True,
+    flux3_cpu_offload: str = "auto",
     sdxl_model_id: str,
     local_files_only: bool,
     step_delay_ms: int,
@@ -1240,10 +1851,19 @@ def _build_track_scheduler(
             else step_delay_ms
         )
     )
+    flux_strategy = (
+        "regional_multidiffusion"
+        if track_id == "flux3_1gpu_regional"
+        else "single_pass_native"
+    )
     eng0 = Flux3InferenceEngine(
         Flux3EngineConfig(
             backend=flux_backend,
             model_id=flux3_model_id,
+            prompt_upsampler_model_id=flux3_pup_model_id,
+            enable_prompt_upsampler=flux3_enable_pup,
+            cpu_offload=flux3_cpu_offload,
+            execution_strategy=flux_strategy,
             device=dev0,
             dtype=dtype,
             local_files_only=local_files_only,
@@ -1252,7 +1872,7 @@ def _build_track_scheduler(
             interior_alpha_mode="auto",
         )
     )
-    if track_id == "flux3_1gpu":
+    if track_id in ("flux3_1gpu", "flux3_1gpu_regional"):
         return DualGpuInferenceScheduler(eng0, None)
 
     # 2-GPU tracks: `flux3_2gpu_concurrent` and `flux3_2gpu_object_shard`
@@ -1263,6 +1883,10 @@ def _build_track_scheduler(
         Flux3EngineConfig(
             backend=flux_backend,
             model_id=flux3_model_id,
+            prompt_upsampler_model_id=flux3_pup_model_id,
+            enable_prompt_upsampler=flux3_enable_pup,
+            cpu_offload=flux3_cpu_offload,
+            execution_strategy=flux_strategy,
             device=dev1,
             dtype=dtype,
             local_files_only=local_files_only,
@@ -1285,12 +1909,14 @@ def resolve_provenance_revisions(
     backend: str,
     flux3_model_id: str,
     sdxl_model_id: str,
+    flux3_pup_model_id: str | None = DEFAULT_FLUX3_PUP_MODEL_ID,
     loaded_revisions: dict[str, str | None] | None = None,
 ) -> tuple[str | None, dict[str, dict[str, Any]]]:
     """Return `(model_revision, auxiliary_model_revisions)` — strictly `None` on CPU dry-run!"""
-    if backend != "diffusers":
+    if backend not in ("diffusers", "flux3"):
         return None, {
             "flux3_klein": {"repo_id": flux3_model_id, "model_revision": None},
+            "flux3_pup": {"repo_id": flux3_pup_model_id, "model_revision": None},
             "sdxl_base": {"repo_id": sdxl_model_id, "model_revision": None},
             "sdxl_lcm_lora": {"repo_id": DEFAULT_SDXL_LCM_LORA_REPO, "model_revision": None},
             "sdxl_taesdxl": {"repo_id": DEFAULT_SDXL_TINY_VAE_REPO, "model_revision": None},
@@ -1299,9 +1925,14 @@ def resolve_provenance_revisions(
 
     loaded = loaded_revisions or {}
     flux3_rev = loaded.get("flux3_klein") or resolve_hf_commit_hash(flux3_model_id)
+    flux3_pup_rev = (
+        loaded.get("flux3_pup")
+        or (resolve_hf_commit_hash(flux3_pup_model_id) if flux3_pup_model_id else None)
+    )
     sdxl_rev = loaded.get("sdxl_base") or resolve_hf_commit_hash(sdxl_model_id)
     return flux3_rev, {
         "flux3_klein": {"repo_id": flux3_model_id, "model_revision": flux3_rev},
+        "flux3_pup": {"repo_id": flux3_pup_model_id, "model_revision": flux3_pup_rev},
         "sdxl_base": {"repo_id": sdxl_model_id, "model_revision": sdxl_rev},
         "sdxl_lcm_lora": {
             "repo_id": DEFAULT_SDXL_LCM_LORA_REPO,
@@ -1611,10 +2242,13 @@ def run_flux3_dual_gpu_comparison(
     dtype: str = "bf16",
     size: int = 64,
     seeds: Sequence[int] = DEFAULT_SEEDS,
-    fixtures: Sequence[str] = VALID_FIXTURES,
+    fixtures: Sequence[str] = DEFAULT_FIXTURES,
     ref_conditions: Sequence[str] = VALID_REF_CONDITIONS,
-    tracks: Sequence[str] = VALID_TRACKS,
+    tracks: Sequence[str] = DEFAULT_TRACKS,
     flux3_model_id: str = DEFAULT_FLUX3_MODEL_ID,
+    flux3_pup_model_id: str | None = DEFAULT_FLUX3_PUP_MODEL_ID,
+    flux3_enable_pup: bool = True,
+    flux3_cpu_offload: str = "auto",
     sdxl_model_id: str = DEFAULT_SDXL_MODEL_ID,
     blind_seed: int = DEFAULT_BLIND_SEED,
     local_files_only: bool = False,
@@ -1631,36 +2265,43 @@ def run_flux3_dual_gpu_comparison(
         raise ValueError(f"Unsupported backend '{backend}'")
     if dtype not in VALID_DTYPES:
         raise ValueError(f"Unsupported dtype '{dtype}'")
+    if flux3_cpu_offload not in VALID_FLUX3_CPU_OFFLOAD_MODES:
+        raise ValueError(f"Unsupported flux3_cpu_offload '{flux3_cpu_offload}'")
 
     is_real_gpu = backend in ("diffusers", "flux3")
+    has_flux3_tracks = any("flux3" in t for t in tracks)
     if is_real_gpu:
         # Honest runtime & GPU check before writing anything
         if device.strip().lower() == "cpu":
             raise RuntimeError(
                 "Real FLUX 3 / SDXL diffusers comparison requires CUDA on NVIDIA A100/H100 (got --device cpu)."
             )
-        avail = probe_flux3_runtime(device="cuda:0")
-        if not avail.ready:
-            raise RuntimeError(
-                f"Cannot execute real CUDA FLUX 3 comparison: {avail.missing_reason} {avail.remediation or ''}".strip()
-            )
-        if any(t in ("flux3_2gpu_concurrent", "flux3_2gpu_object_shard") for t in tracks):
-            if avail.cuda_device_count < 2:
+        if backend == "flux3" or has_flux3_tracks:
+            avail = probe_flux3_runtime(device="cuda:0")
+            if not avail.ready:
                 raise RuntimeError(
-                    f"2-GPU tracks require >= 2 CUDA GPUs, detected {avail.cuda_device_count}."
+                    f"Cannot execute real CUDA FLUX 3 comparison: {avail.missing_reason} {avail.remediation or ''}".strip()
                 )
-            avail1 = probe_flux3_runtime(device="cuda:1")
-            if not avail1.ready:
-                raise RuntimeError(
-                    f"Second GPU cuda:1 unavailable: {avail1.missing_reason}"
+            if any(t in ("flux3_2gpu_concurrent", "flux3_2gpu_object_shard") for t in tracks):
+                if avail.cuda_device_count < 2:
+                    raise RuntimeError(
+                        f"2-GPU tracks require >= 2 CUDA GPUs, detected {avail.cuda_device_count}."
+                    )
+                avail1 = probe_flux3_runtime(device="cuda:1")
+                if not avail1.ready:
+                    raise RuntimeError(
+                        f"Second GPU cuda:1 unavailable: {avail1.missing_reason}"
+                    )
+            if not local_files_only:
+                access = probe_flux3_access_bundle(
+                    flux3_model_id,
+                    pup_model_id=flux3_pup_model_id if flux3_enable_pup else None,
                 )
-        if not local_files_only and (backend == "flux3" or any("flux3" in t for t in tracks)):
-            access = probe_hf_model_access(flux3_model_id)
-            if not access["accessible"]:
-                raise RuntimeError(
-                    f"Pre-flight Hugging Face access check failed for '{flux3_model_id}': "
-                    f"{access['error_code']} (HTTP {access['http_status']}): {access['message']}"
-                )
+                if not access["accessible"]:
+                    raise RuntimeError(
+                        f"Pre-flight Hugging Face access check failed for '{flux3_model_id}': "
+                        f"{access['error_code']} (HTTP {access['http_status']}): {access['message']}"
+                    )
 
     game_bg_rgba: RgbaImage | None = None
     if game_bg_image is not None:
@@ -1741,6 +2382,9 @@ def run_flux3_dual_gpu_comparison(
             device=effective_device,
             dtype=dtype,
             flux3_model_id=flux3_model_id,
+            flux3_pup_model_id=flux3_pup_model_id,
+            flux3_enable_pup=flux3_enable_pup,
+            flux3_cpu_offload=flux3_cpu_offload,
             sdxl_model_id=sdxl_model_id,
             local_files_only=local_files_only,
             step_delay_ms=step_delay_ms,
@@ -1772,6 +2416,14 @@ def run_flux3_dual_gpu_comparison(
         warm_high_detail_ms: list[float] = []
         cold_finish_ms: list[float] = []
         warm_finish_ms: list[float] = []
+        preview_ms_by_mat_count: dict[str, list[float]] = {}
+        preview_gpu_ms_by_mat_count: dict[str, list[float]] = {}
+        preview_calls_by_mat_count: dict[str, list[int]] = {}
+        preview_failures_by_mat_count: dict[str, int] = {}
+        finish_ms_by_mat_count: dict[str, list[float]] = {}
+        finish_gpu_ms_by_mat_count: dict[str, list[float]] = {}
+        finish_calls_by_mat_count: dict[str, list[int]] = {}
+        finish_failures_by_mat_count: dict[str, int] = {}
 
         failure_count = 0
         cancelled_count = 0
@@ -1817,7 +2469,16 @@ def run_flux3_dual_gpu_comparison(
                             guidance_scale=1.0 if "flux3" in track_id else 1.5,
                         )
                         res_live = sched.execute(req_live, dispatch_mode=dispatch_mode)
+                        mat_bucket = str(len(scene.materials))
                         if res_live.status == "completed" and res_live.accepted:
+                            preview_ms_by_mat_count.setdefault(mat_bucket, []).append(res_live.wall_ms)
+                            if res_live.output is not None:
+                                preview_gpu_ms_by_mat_count.setdefault(mat_bucket, []).append(
+                                    res_live.output.gpu_ms
+                                )
+                                preview_calls_by_mat_count.setdefault(mat_bucket, []).append(
+                                    _extract_model_call_count(res_live)
+                                )
                             if not first_preview_seen:
                                 cold_first_preview_ms.append(res_live.wall_ms)
                                 first_preview_seen = True
@@ -1825,6 +2486,9 @@ def run_flux3_dual_gpu_comparison(
                                 warm_first_preview_normal_ms.append(res_live.wall_ms)
                         elif res_live.status == "failed":
                             failure_count += 1
+                            preview_failures_by_mat_count[mat_bucket] = (
+                                preview_failures_by_mat_count.get(mat_bucket, 0) + 1
+                            )
                         elif res_live.status == "cancelled":
                             cancelled_count += 1
                         elif res_live.status == "superseded":
@@ -1898,6 +2562,14 @@ def run_flux3_dual_gpu_comparison(
                         res_finish = h_finish.wait()
 
                         if res_finish.status == "completed" and res_finish.accepted:
+                            finish_ms_by_mat_count.setdefault(mat_bucket, []).append(res_finish.wall_ms)
+                            if res_finish.output is not None:
+                                finish_gpu_ms_by_mat_count.setdefault(mat_bucket, []).append(
+                                    res_finish.output.gpu_ms
+                                )
+                                finish_calls_by_mat_count.setdefault(mat_bucket, []).append(
+                                    _extract_model_call_count(res_finish)
+                                )
                             if not first_finish_seen:
                                 cold_finish_ms.append(res_finish.wall_ms)
                                 first_finish_seen = True
@@ -1905,6 +2577,9 @@ def run_flux3_dual_gpu_comparison(
                                 warm_finish_ms.append(res_finish.wall_ms)
                         elif res_finish.status == "failed":
                             failure_count += 1
+                            finish_failures_by_mat_count[mat_bucket] = (
+                                finish_failures_by_mat_count.get(mat_bucket, 0) + 1
+                            )
 
                         if res_during.status == "completed" and res_during.accepted:
                             warm_first_preview_during_finish_ms.append(res_during.wall_ms)
@@ -2005,6 +2680,9 @@ def run_flux3_dual_gpu_comparison(
                                 "high_detail_auto_commit": res_hd.auto_commit,
                                 "finish_auto_commit": res_finish.auto_commit,
                                 "preview_to_finish_l1_rgba": preview_to_finish_l1,
+                                "material_count": len(scene.materials),
+                                "live_preview_model_call_count": _extract_model_call_count(res_live),
+                                "finish_model_call_count": _extract_model_call_count(res_finish),
                                 "sharded": res_finish.sharded,
                                 "shard_material_map": res_finish.shard_material_map,
                                 "blinded_finish_png": blind_finish_rel,
@@ -2024,10 +2702,23 @@ def run_flux3_dual_gpu_comparison(
             contact_panels.append((blind_id.upper().replace("_", " "), contact_sample_img))
 
         warm_all_first_preview = warm_first_preview_normal_ms + warm_first_preview_during_finish_ms
+        all_mc_keys = sorted(
+            set(preview_ms_by_mat_count.keys())
+            | set(finish_ms_by_mat_count.keys())
+            | set(preview_failures_by_mat_count.keys())
+            | set(finish_failures_by_mat_count.keys()),
+            key=int,
+        )
+        track_execution_strategy = (
+            "regional_multidiffusion"
+            if track_id in ("sdxl_1gpu_baseline", "flux3_1gpu_regional")
+            else "single_pass_native"
+        )
         track_reports[track_id] = {
             "track_id": track_id,
             "blind_id": blind_id,
             "model_id": sdxl_model_id if track_id == "sdxl_1gpu_baseline" else flux3_model_id,
+            "execution_strategy": track_execution_strategy,
             "gpu_count": 2 if "2gpu" in track_id else 1,
             "cold_load_ms": cold_load_ms,
             "counts": {
@@ -2048,6 +2739,23 @@ def run_flux3_dual_gpu_comparison(
                 "pen_up_to_high_detail_preview_warm": _summarize_latencies(warm_high_detail_ms),
                 "finish_cold": _summarize_latencies(cold_finish_ms),
                 "finish_warm": _summarize_latencies(warm_finish_ms),
+                "by_material_count": {
+                    k: {
+                        "preview": _summarize_material_count_bucket(
+                            preview_ms_by_mat_count.get(k, []),
+                            preview_gpu_ms_by_mat_count.get(k, []),
+                            preview_calls_by_mat_count.get(k, []),
+                            preview_failures_by_mat_count.get(k, 0),
+                        ),
+                        "finish": _summarize_material_count_bucket(
+                            finish_ms_by_mat_count.get(k, []),
+                            finish_gpu_ms_by_mat_count.get(k, []),
+                            finish_calls_by_mat_count.get(k, []),
+                            finish_failures_by_mat_count.get(k, 0),
+                        ),
+                    }
+                    for k in all_mc_keys
+                },
             },
             "per_gpu_vram_mb": {
                 gid: {
@@ -2089,6 +2797,7 @@ def run_flux3_dual_gpu_comparison(
         backend=backend,
         flux3_model_id=flux3_model_id,
         sdxl_model_id=sdxl_model_id,
+        flux3_pup_model_id=flux3_pup_model_id if flux3_enable_pup else None,
         loaded_revisions=loaded_revisions,
     )
 
@@ -2258,6 +2967,30 @@ def render_summary_markdown(
     summary_lines.extend(
         [
             "",
+            "## Latency & Model Calls by Material Count",
+            "",
+            "| Track | Materials | Mode | Samples | Model Calls (mean) | GPU Med/p95 (ms) | Wall Med/p95 (ms) | Failures |",
+            "| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for tid in ordered_tracks:
+        tr = track_reports[tid]
+        by_mc = tr.get("latencies", {}).get("by_material_count", {})
+        for mc in sorted(by_mc.keys(), key=int):
+            mc_entry = by_mc[mc]
+            for mode_name in ("preview", "finish"):
+                bucket = mc_entry.get(mode_name, {})
+                summary_lines.append(
+                    f"| `{tid}` | {mc} | `{mode_name}` | {bucket.get('count', 0)} | "
+                    f"{bucket.get('model_call_count_mean')} | "
+                    f"{bucket.get('gpu_median_ms')}/{bucket.get('gpu_p95_ms')} | "
+                    f"{bucket.get('median_ms')}/{bucket.get('p95_ms')} | "
+                    f"{bucket.get('failure_count', 0)} |"
+                )
+
+    summary_lines.extend(
+        [
+            "",
             "## Per-Asset Verdict Ledger (All Samples)",
             "",
             f"- **Total Samples**: `{verdict_ledger.get('total_samples', 0)}`",
@@ -2356,8 +3089,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--fixtures",
-        default=",".join(VALID_FIXTURES),
-        help=f"Comma-separated fixtures (choices: {','.join(VALID_FIXTURES)}).",
+        default=",".join(DEFAULT_FIXTURES),
+        help=(
+            f"Comma-separated fixtures (choices: {','.join(VALID_FIXTURES)}; "
+            f"default: {','.join(DEFAULT_FIXTURES)})."
+        ),
     )
     parser.add_argument(
         "--ref-conditions",
@@ -2366,13 +3102,33 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--tracks",
-        default=",".join(VALID_TRACKS),
-        help=f"Comma-separated comparison tracks (choices: {','.join(VALID_TRACKS)}).",
+        default=",".join(DEFAULT_TRACKS),
+        help=(
+            f"Comma-separated comparison tracks (choices: {','.join(VALID_TRACKS)}; "
+            f"default: {','.join(DEFAULT_TRACKS)})."
+        ),
     )
     parser.add_argument(
         "--flux3-model-id",
         default=DEFAULT_FLUX3_MODEL_ID,
         help=f"FLUX 3 Hugging Face repo ID (default: {DEFAULT_FLUX3_MODEL_ID}).",
+    )
+    parser.add_argument(
+        "--flux3-pup-model-id",
+        default=DEFAULT_FLUX3_PUP_MODEL_ID,
+        help=f"Companion FLUX 3 Prompt Upsampler repo ID (default: {DEFAULT_FLUX3_PUP_MODEL_ID}).",
+    )
+    parser.add_argument(
+        "--flux3-disable-prompt-upsampler",
+        action="store_true",
+        default=False,
+        help="Disable FLUX 3 Prompt Upsampler (flux-3-image-klein-pup) loading and access probe.",
+    )
+    parser.add_argument(
+        "--flux3-cpu-offload",
+        choices=VALID_FLUX3_CPU_OFFLOAD_MODES,
+        default="auto",
+        help="FLUX 3 ComponentsManager CPU offload policy: 'auto' (<48GB VRAM like A100 40GB), 'always', or 'never'.",
     )
     parser.add_argument(
         "--sdxl-model-id",
@@ -2426,8 +3182,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.check_access:
-        access = probe_hf_model_access(args.flux3_model_id)
-        print(json.dumps({"model_id": args.flux3_model_id, **access}, ensure_ascii=False))
+        pup_id = None if args.flux3_disable_prompt_upsampler else args.flux3_pup_model_id
+        access = probe_flux3_access_bundle(args.flux3_model_id, pup_model_id=pup_id)
+        print(json.dumps(access, ensure_ascii=False))
         return 0 if access["accessible"] else 2
 
     if not args.output_dir:
@@ -2455,6 +3212,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             ref_conditions=ref_conditions,
             tracks=tracks,
             flux3_model_id=args.flux3_model_id,
+            flux3_pup_model_id=None if args.flux3_disable_prompt_upsampler else args.flux3_pup_model_id,
+            flux3_enable_pup=not args.flux3_disable_prompt_upsampler,
+            flux3_cpu_offload=args.flux3_cpu_offload,
             sdxl_model_id=args.sdxl_model_id,
             blind_seed=args.blind_seed,
             local_files_only=args.local_files_only,

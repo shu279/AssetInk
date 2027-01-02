@@ -1,0 +1,28 @@
+# Dedicated FLUX 3 Image Klein inference dependencies for AssetInk (Issue #159)
+# Keep this environment STRICTLY SEPARATE from the SDXL environment (`.venv-gpu` /
+# `experiments/requirements-gpu.txt`) so SDXL vs FLUX 3 A/B comparisons stay intact.
+#
+# Target hardware: NVIDIA A100 40GB (a2-highgpu-1g, with ComponentsManager auto CPU offload)
+#                  or NVIDIA H100 80GB (a3-highgpu-1g / a3-highgpu-2g, fully GPU-resident)
+# Target OS / Python: Ubuntu 24.04 LTS, Python 3.12, CUDA 12.4+
+#
+# Setup example on a GPU VM (never modifies `.venv-gpu`):
+#   python3 -m venv .venv-flux3
+#   .venv-flux3/bin/python -m pip install --upgrade pip
+#   .venv-flux3/bin/python -m pip install --index-url https://download.pytorch.org/whl/cu124 \
+#     "torch>=2.6.0,<2.8.0" "torchvision>=0.21.0,<0.23.0"
+#   .venv-flux3/bin/python -m pip install -r experiments/requirements-flux3.txt
+#
+# Pre-flight Hugging Face access check (uses `hf auth login` credentials or HF_TOKEN):
+#   .venv-flux3/bin/python experiments/compare_flux3_dual_gpu.py --check-access
+
+git+https://github.com/huggingface/diffusers.git
+transformers>=4.51.0
+accelerate>=1.5.0
+safetensors>=0.4.5
+huggingface-hub>=0.30.0
+sentencepiece>=0.2.0
+protobuf>=4.25.0
+einops>=0.7.0
+Pillow>=10.4.0,<12.0.0
+numpy>=1.26.0,<3.0.0

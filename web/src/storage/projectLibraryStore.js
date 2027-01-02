@@ -383,6 +383,9 @@ function buildCanonicalProjectObject(validated, { savedAt = null } = {}) {
         prompt: m.prompt,
         color: m.color,
         palette_colors: m.paletteColors.slice(),
+        palette_opacities: Array.isArray(m.paletteOpacities)
+          ? m.paletteOpacities.slice()
+          : m.paletteColors.map(() => m.opacity),
         opacity: m.opacity,
       })),
       ...(hasCanonicalMatRefs

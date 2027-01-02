@@ -8,6 +8,8 @@
  */
 
 import { CanvasEngine, TOOLS } from './canvas/engine.js';
+import { MIN_BRUSH_SIZE, MAX_BRUSH_SIZE } from './canvas/stroke.js';
+import { MIN_FILL_TOLERANCE, MAX_FILL_TOLERANCE } from './canvas/fill.js';
 import { createLayersPanel } from './canvas/layersPanel.js';
 import { createPalettePanel, createGlobalPromptPanel } from './canvas/palettePanel.js';
 import { clamp } from './canvas/coordinates.js';
@@ -29,6 +31,7 @@ import { createWorkspaceChrome, STUDIO_TABS } from './ui/workspaceChrome.js';
 import { bindProjectNameEditor, mountProjectMenuView, describeSaveStatus } from './ui/projectMenuView.js';
 
 const NARROW_SIDEBAR_BREAKPOINT_PX = 960;
+const SIZE_TOOLS = new Set([TOOLS.BRUSH, TOOLS.ERASER, TOOLS.BLUR, TOOLS.LIQUIFY]);
 
 function isTextInputFocused(doc = document) {
   const el = doc && doc.activeElement;
@@ -283,6 +286,14 @@ export function createAssetInkApp(root = document, options = {}) {
   const inputShapeStrokeWidthNum = root.getElementById('input-shape-stroke-width-num');
   const inputShapeStrokeColor = root.getElementById('input-shape-stroke-color');
 
+  const fillToolOptions = root.getElementById('fill-tool-options');
+  const inputFillTolerance = root.getElementById('input-fill-tolerance');
+  const inputFillToleranceNum = root.getElementById('input-fill-tolerance-num');
+
+  const sizeToolOptions = root.getElementById('size-tool-options');
+  const inputSize = root.getElementById('input-size');
+  const inputSizeNum = root.getElementById('input-size-num');
+
   const blurToolOptions = root.getElementById('blur-tool-options');
   const inputBlurStrength = root.getElementById('input-blur-strength');
   const inputBlurStrengthNum = root.getElementById('input-blur-strength-num');
@@ -416,13 +427,14 @@ export function createAssetInkApp(root = document, options = {}) {
     if (inputFillContiguous) {
       inputFillContiguous.checked = Boolean(state.fillContiguous);
     }
-    fillArea.hidden = !!activeSelectionMode || state.tool !== TOOLS.FILL;
-    rotationOption.hidden = !!activeSelectionMode || state.tool !== TOOLS.MOVE;
+    const activeTool = activeSelectionMode ? null : state.tool;
+    fillArea.hidden = activeTool !== TOOLS.FILL;
+    rotationOption.hidden = activeTool !== TOOLS.MOVE;
 
     if (shapeToolOptions) {
-      shapeToolOptions.classList.toggle('is-hidden', state.tool !== TOOLS.SHAPE);
+      shapeToolOptions.classList.toggle('is-hidden', activeTool !== TOOLS.SHAPE);
     }
-    if (shapeFlyoutOpen && (activeSelectionMode || state.tool !== TOOLS.SHAPE)) {
+    if (shapeFlyoutOpen && activeTool !== TOOLS.SHAPE) {
       setShapeFlyoutOpen(false);
     }
     for (const btn of shapeTypeButtons) {
@@ -447,8 +459,26 @@ export function createAssetInkApp(root = document, options = {}) {
       inputShapeStrokeColor.value = state.shapeStrokeColor;
     }
 
+    if (fillToolOptions) {
+      fillToolOptions.classList.toggle('is-hidden', activeTool !== TOOLS.FILL);
+    }
+    if (Number.isFinite(state.fillTolerance)) {
+      const fillTolerance = Math.round(state.fillTolerance);
+      if (inputFillTolerance) inputFillTolerance.value = String(fillTolerance);
+      if (inputFillToleranceNum) inputFillToleranceNum.value = String(fillTolerance);
+    }
+
+    if (sizeToolOptions) {
+      sizeToolOptions.classList.toggle('is-hidden', !SIZE_TOOLS.has(activeTool));
+    }
+    if (Number.isFinite(state.brushSize)) {
+      const brushSize = Math.round(state.brushSize);
+      if (inputSize) inputSize.value = String(brushSize);
+      if (inputSizeNum) inputSizeNum.value = String(brushSize);
+    }
+
     if (blurToolOptions) {
-      blurToolOptions.classList.toggle('is-hidden', state.tool !== TOOLS.BLUR);
+      blurToolOptions.classList.toggle('is-hidden', activeTool !== TOOLS.BLUR);
     }
     if (Number.isFinite(state.blurStrength)) {
       const blurStrengthPct = Math.round(state.blurStrength * 100);
@@ -457,7 +487,7 @@ export function createAssetInkApp(root = document, options = {}) {
     }
 
     if (liquifyToolOptions) {
-      liquifyToolOptions.classList.toggle('is-hidden', state.tool !== TOOLS.LIQUIFY);
+      liquifyToolOptions.classList.toggle('is-hidden', activeTool !== TOOLS.LIQUIFY);
     }
     if (Number.isFinite(state.liquifyStrength)) {
       const liquifyStrengthPct = Math.round(state.liquifyStrength * 100);
@@ -673,6 +703,41 @@ export function createAssetInkApp(root = document, options = {}) {
     const onStrokeColorChange = () => engine.setShapeStrokeColor(inputShapeStrokeColor.value);
     inputShapeStrokeColor.addEventListener('input', onStrokeColorChange);
     inputShapeStrokeColor.addEventListener('change', onStrokeColorChange);
+  }
+
+  if (inputFillTolerance) {
+    const onFillToleranceRange = () => engine.setFillTolerance(Number(inputFillTolerance.value));
+    inputFillTolerance.addEventListener('input', onFillToleranceRange);
+    inputFillTolerance.addEventListener('change', onFillToleranceRange);
+  }
+  if (inputFillToleranceNum) {
+    inputFillToleranceNum.addEventListener('change', () => {
+      const raw =
+        inputFillToleranceNum.value === ''
+          ? engine.fillTolerance
+          : Number(inputFillToleranceNum.value);
+      const next = Number.isFinite(raw)
+        ? Math.round(clamp(raw, MIN_FILL_TOLERANCE, MAX_FILL_TOLERANCE))
+        : Math.round(engine.fillTolerance);
+      inputFillToleranceNum.value = String(next);
+      engine.setFillTolerance(next);
+    });
+  }
+
+  if (inputSize) {
+    const onSizeRange = () => engine.setBrushSize(Number(inputSize.value));
+    inputSize.addEventListener('input', onSizeRange);
+    inputSize.addEventListener('change', onSizeRange);
+  }
+  if (inputSizeNum) {
+    inputSizeNum.addEventListener('change', () => {
+      const raw = inputSizeNum.value === '' ? engine.brushSize : Number(inputSizeNum.value);
+      const next = Number.isFinite(raw)
+        ? Math.round(clamp(raw, MIN_BRUSH_SIZE, MAX_BRUSH_SIZE))
+        : Math.round(engine.brushSize);
+      inputSizeNum.value = String(next);
+      engine.setBrushSize(next);
+    });
   }
 
   if (inputBlurStrength) {

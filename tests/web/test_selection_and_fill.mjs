@@ -1391,7 +1391,15 @@ test('Paint Bucket respects committed AI shape boundaries (composite committed +
     assert.deepEqual(getPixel(layer.drawingCanvas, 24, 24), [0, 0, 0, 0]);
     assert.deepEqual(getPixel(layer.committedCanvas, 8, 8), [15, 84, 116, 255]);
 
-    // Verify Brush & Fill panel controls sync bidirectionally with engine state
+    // Verify Brush & Fill panel controls sync bidirectionally with engine state and contextual visibility
+    const fillOpts = doc.getElementById('fill-tool-options');
+    const sizeOpts = doc.getElementById('size-tool-options');
+    assert.equal(fillOpts.classList.contains('is-hidden'), true, 'Fill Tolerance hidden while Brush is selected');
+    assert.equal(sizeOpts.classList.contains('is-hidden'), false, 'Size visible while Brush is selected');
+    doc.getElementById('tool-fill').click();
+    assert.equal(fillOpts.classList.contains('is-hidden'), false, 'Fill Tolerance visible when Paint Bucket is selected');
+    assert.equal(sizeOpts.classList.contains('is-hidden'), true, 'Size hidden when Paint Bucket is selected');
+
     const tolSlider = doc.getElementById('input-fill-tolerance');
     const tolNum = doc.getElementById('input-fill-tolerance-num');
     const contigBox = doc.getElementById('input-fill-contiguous');

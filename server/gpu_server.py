@@ -67,6 +67,8 @@ from server.inference.dual_gpu_scheduler import (
 )
 from server.inference.flux3_engine import (
     DEFAULT_FLUX3_MODEL_ID,
+    DEFAULT_FLUX3_PUP_MODEL_ID,
+    VALID_FLUX3_CPU_OFFLOAD_MODES,
     Flux3DependencyError,
     Flux3EngineConfig,
     Flux3InferenceEngine,
@@ -476,11 +478,15 @@ class GpuServerRuntime:
                 f"expected one of {VALID_PREVIEW_PRESETS}"
             )
         self._preview_preset = resolved_preview_preset
-        self._texture_prior_enabled = (
-            bool(enable_texture_prior)
-            if enable_texture_prior is not None
-            else bool(getattr(engine, "enable_texture_prior", False))
-        )
+        if self._is_flux3:
+            # Issue #346: FLUX 3 must never depend on or advertise Material Texture Prior.
+            self._texture_prior_enabled = False
+        else:
+            self._texture_prior_enabled = (
+                bool(enable_texture_prior)
+                if enable_texture_prior is not None
+                else bool(getattr(engine, "enable_texture_prior", False))
+            )
 
         engine_presets = getattr(engine, "presets", None)
         enable_stream_preview = bool(getattr(engine, "enable_stream_preview", False))
@@ -533,19 +539,7 @@ class GpuServerRuntime:
             self.capabilities.pop("prompt_suggestions", None)
 
         if self._is_flux3:
-            flux3_caps = (
-                engine.capabilities()
-                if hasattr(engine, "capabilities") and callable(engine.capabilities)
-                else {}
-            )
-            self.capabilities["flux3"] = {
-                "supported": True,
-                "backend": flux3_caps.get("backend", "flux3_diffusers"),
-                "model_id": flux3_caps.get("model_id", DEFAULT_FLUX3_MODEL_ID),
-                "supports_global_reference_image": True,
-                "supports_per_material_reference": False,
-                "auto_commit": False,
-            }
+            self.capabilities["flux3"] = self._build_flux3_capabilities_dict()
             if not custom_caps:
                 features["supports_per_material_reference"] = False
                 if isinstance(self.capabilities.get("reference_image"), dict):
@@ -596,6 +590,52 @@ class GpuServerRuntime:
     @property
     def dual_gpu_scheduler(self) -> DualGpuInferenceScheduler | None:
         return self._dual_gpu_scheduler
+
+    def _build_flux3_capabilities_dict(self) -> dict[str, Any]:
+        candidates: list[InferenceEngine] = [self._engine]
+        for _, eng in self._dual_gpu_engines:
+            if eng is not self._engine:
+                candidates.append(eng)
+        flux3_candidates = [eng for eng in candidates if _is_flux3_engine(eng)]
+        source_engine: InferenceEngine = self._engine
+        for eng in flux3_candidates:
+            if getattr(eng, "metadata", None) is not None:
+                source_engine = eng
+                break
+        else:
+            if flux3_candidates:
+                source_engine = flux3_candidates[0]
+        flux3_caps = (
+            source_engine.capabilities()
+            if hasattr(source_engine, "capabilities") and callable(source_engine.capabilities)
+            else {}
+        )
+        pup_enabled = bool(flux3_caps.get("prompt_upsampler_enabled", True))
+        pup_model_id = (
+            flux3_caps.get("prompt_upsampler_model_id", DEFAULT_FLUX3_PUP_MODEL_ID)
+            if pup_enabled
+            else None
+        )
+        return {
+            "supported": True,
+            "backend": flux3_caps.get("backend", "flux3_diffusers"),
+            "model_id": flux3_caps.get("model_id", DEFAULT_FLUX3_MODEL_ID),
+            "pipeline_architecture": flux3_caps.get("pipeline_architecture", "legacy"),
+            "prompt_upsampler_enabled": pup_enabled,
+            "prompt_upsampler_model_id": pup_model_id,
+            "prompt_upsampler_mode": flux3_caps.get(
+                "prompt_upsampler_mode", "not_applicable"
+            ),
+            "cpu_offload_policy": flux3_caps.get("cpu_offload_policy", "auto"),
+            "cpu_offload_enabled": bool(flux3_caps.get("cpu_offload_enabled", False)),
+            "execution_strategy": flux3_caps.get(
+                "execution_strategy", "regional_multidiffusion"
+            ),
+            "depends_on_texture_prior": False,
+            "supports_global_reference_image": True,
+            "supports_per_material_reference": False,
+            "auto_commit": False,
+        }
 
     def emit_log(self, event: str, **fields: Any) -> None:
         """Emit structured operational logs without secrets, headers, prompts, or base64 images."""
@@ -766,6 +806,8 @@ class GpuServerRuntime:
 
         with self._cond:
             self._metadata = meta
+            if self._is_flux3:
+                self.capabilities["flux3"] = self._build_flux3_capabilities_dict()
             self._status = "ready"
             self._load_error_code = None
             self._load_error_message = None
@@ -2363,6 +2405,9 @@ def create_engine_from_config(
     enable_texture_prior: bool = False,
     gpu_slot_id: str = "gpu0",
     flux3_stub: bool = False,
+    flux3_cpu_offload: str = "auto",
+    flux3_enable_prompt_upsampler: bool = True,
+    flux3_pup_model_id: str | None = DEFAULT_FLUX3_PUP_MODEL_ID,
 ) -> InferenceEngine:
     if config.backend == "stub":
         return StubInferenceEngine(config)
@@ -2392,6 +2437,11 @@ def create_engine_from_config(
                 regional_feather_radius_px=config.regional_feather_radius_px,
                 stub_step_delay_ms=config.stub_step_delay_ms,
                 gpu_slot_id=gpu_slot_id,
+                prompt_upsampler_model_id=(
+                    flux3_pup_model_id if flux3_enable_prompt_upsampler else None
+                ),
+                enable_prompt_upsampler=flux3_enable_prompt_upsampler,
+                cpu_offload=flux3_cpu_offload,
             )
         )
     raise ValueError(f"Unsupported backend '{config.backend}'")
@@ -2405,6 +2455,9 @@ def create_dual_gpu_engines_from_config(
     preview_preset: str = DEFAULT_PREVIEW_PRESET,
     enable_texture_prior: bool = False,
     flux3_stub: bool = False,
+    flux3_cpu_offload: str = "auto",
+    flux3_enable_prompt_upsampler: bool = True,
+    flux3_pup_model_id: str | None = DEFAULT_FLUX3_PUP_MODEL_ID,
 ) -> tuple[InferenceEngine, InferenceEngine]:
     """Create a pair of resident engines bound to `(gpu0, gpu1)` for `--dual-gpu`."""
     dev0, dev1 = devices
@@ -2432,6 +2485,9 @@ def create_dual_gpu_engines_from_config(
             enable_texture_prior=enable_texture_prior,
             gpu_slot_id="gpu0",
             flux3_stub=flux3_stub,
+            flux3_cpu_offload=flux3_cpu_offload,
+            flux3_enable_prompt_upsampler=flux3_enable_prompt_upsampler,
+            flux3_pup_model_id=flux3_pup_model_id,
         )
         eng1 = create_engine_from_config(
             replace(config, device=dev1),
@@ -2440,6 +2496,9 @@ def create_dual_gpu_engines_from_config(
             enable_texture_prior=enable_texture_prior,
             gpu_slot_id="gpu1",
             flux3_stub=flux3_stub,
+            flux3_cpu_offload=flux3_cpu_offload,
+            flux3_enable_prompt_upsampler=flux3_enable_prompt_upsampler,
+            flux3_pup_model_id=flux3_pup_model_id,
         )
         return eng0, eng1
     if config.backend == "diffusers":
@@ -2664,6 +2723,33 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--flux3-cpu-offload",
+        choices=VALID_FLUX3_CPU_OFFLOAD_MODES,
+        default="auto",
+        help=(
+            "Opt-in ComponentsManager CPU offload policy for --backend flux3 "
+            "(Issue #159): 'auto' (default, enables offload below 48 GiB VRAM such as "
+            "A100 40 GB and stays GPU-resident on H100 80 GB), 'always', or 'never'."
+        ),
+    )
+    parser.add_argument(
+        "--flux3-disable-prompt-upsampler",
+        action="store_true",
+        default=False,
+        help=(
+            "Disable the companion FLUX 3 Prompt Upsampler (flux-3-image-klein-pup) "
+            "when running --backend flux3 (default: False)."
+        ),
+    )
+    parser.add_argument(
+        "--flux3-pup-model-id",
+        default=DEFAULT_FLUX3_PUP_MODEL_ID,
+        help=(
+            "Companion FLUX 3 Prompt Upsampler Hugging Face model ID for --backend flux3 "
+            f"(default: {DEFAULT_FLUX3_PUP_MODEL_ID})."
+        ),
+    )
+    parser.add_argument(
         "--dual-gpu",
         action="store_true",
         default=False,
@@ -2747,7 +2833,14 @@ def main(argv: list[str] | None = None) -> int:
     preload_mode = str(args.preload_ip_adapter or "off")
     preload_sync = preload_mode == "sync"
     preview_preset = str(args.preview_preset or DEFAULT_PREVIEW_PRESET)
-    enable_texture_prior = bool(args.enable_texture_prior)
+    enable_texture_prior = (
+        False if args.backend == "flux3" else bool(args.enable_texture_prior)
+    )
+    flux3_cpu_offload = str(args.flux3_cpu_offload or "auto")
+    flux3_enable_prompt_upsampler = not bool(args.flux3_disable_prompt_upsampler)
+    flux3_pup_model_id = (
+        args.flux3_pup_model_id if flux3_enable_prompt_upsampler else None
+    )
 
     secondary_engine: InferenceEngine | None = None
     if args.dual_gpu:
@@ -2757,6 +2850,9 @@ def main(argv: list[str] | None = None) -> int:
             preload_ip_adapter=preload_sync,
             preview_preset=preview_preset,
             enable_texture_prior=enable_texture_prior,
+            flux3_cpu_offload=flux3_cpu_offload,
+            flux3_enable_prompt_upsampler=flux3_enable_prompt_upsampler,
+            flux3_pup_model_id=flux3_pup_model_id,
         )
     else:
         engine = create_engine_from_config(
@@ -2764,6 +2860,9 @@ def main(argv: list[str] | None = None) -> int:
             preload_ip_adapter=preload_sync,
             preview_preset=preview_preset,
             enable_texture_prior=enable_texture_prior,
+            flux3_cpu_offload=flux3_cpu_offload,
+            flux3_enable_prompt_upsampler=flux3_enable_prompt_upsampler,
+            flux3_pup_model_id=flux3_pup_model_id,
         )
 
     prompt_suggester: PromptSuggesterBackend | None = None
