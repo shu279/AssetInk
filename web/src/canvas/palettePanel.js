@@ -10,7 +10,6 @@
  */
 
 import { clamp } from './coordinates.js';
-import { MIN_BRUSH_SIZE, MAX_BRUSH_SIZE } from './stroke.js';
 import { hexToHsv, hsvToHex } from './paletteStore.js';
 import { setTooltipAttrs } from '../ui/tooltip.js';
 import {
@@ -578,23 +577,6 @@ export function createPalettePanel(
     },
   });
 
-  const size = createBrushControl(doc, {
-    id: 'input-size',
-    label: 'Size (px)',
-    min: MIN_BRUSH_SIZE,
-    max: MAX_BRUSH_SIZE,
-    onChange: (px) => engine.setBrushSize(px),
-  });
-
-  const tolerance = createBrushControl(doc, {
-    id: 'input-fill-tolerance',
-    label: 'Fill Tolerance',
-    description: 'Color and alpha similarity range (0–255) for Paint Bucket fills',
-    min: 0,
-    max: 255,
-    onChange: (value) => engine.setFillTolerance(value),
-  });
-
   const overlayLabel = doc.createElement('label');
   overlayLabel.className = 'checkbox-row palette-overlay-toggle';
   const overlayCb = doc.createElement('input');
@@ -614,8 +596,6 @@ export function createPalettePanel(
   editor.appendChild(promptField);
   editor.appendChild(matSuggest.container);
   editor.appendChild(opacity.block);
-  editor.appendChild(size.block);
-  editor.appendChild(tolerance.block);
   editor.appendChild(overlayLabel);
   if (brushPanel) editor.appendChild(brushPanel);
 
@@ -1363,15 +1343,19 @@ export function createPalettePanel(
     // Multi-color swatches for the active object + single trailing '+' add button
     const hadAddFocus = doc.activeElement === addSwatchBtn;
     matSwatches.innerHTML = '';
-    for (const hex of active.paletteColors) {
+    const swatchOpacities = Array.isArray(active.paletteOpacities) ? active.paletteOpacities : [];
+    for (let i = 0; i < active.paletteColors.length; i += 1) {
+      const hex = active.paletteColors[i];
+      const swatchOpacity = Number.isFinite(swatchOpacities[i]) ? swatchOpacities[i] : active.opacity;
       const btn = doc.createElement('button');
       btn.type = 'button';
       btn.className = 'material-swatch-btn';
       btn.setAttribute('aria-pressed', String(hex === active.color));
       if (hex === active.color) btn.classList.add('is-selected');
       btn.style.backgroundColor = hex;
+      btn.style.setProperty?.('--swatch-opacity', String(swatchOpacity));
       setTooltipAttrs(btn, {
-        title: `Saved Swatch ${hex}`,
+        title: `Saved Swatch ${hex} (${Math.round(swatchOpacity * 100)}%)`,
         desc: 'Click to select, right-click to remove',
         placement: 'top',
       });
@@ -1395,9 +1379,6 @@ export function createPalettePanel(
   function syncBrushControls() {
     // Older projects can restore a brush opacity override after the palette.
     opacity.sync(engine.brushOpacity * 100);
-    matSwatches.style.setProperty?.('--swatch-opacity', String(engine.brushOpacity));
-    size.sync(engine.brushSize);
-    tolerance.sync(engine.fillTolerance);
     overlayCb.checked = engine.showSemanticOverlay;
   }
 

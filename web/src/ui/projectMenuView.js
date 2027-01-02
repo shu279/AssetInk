@@ -383,15 +383,23 @@ export function buildBlankProjectBundle({ width = 512, height = 512, createCanva
       negativePrompt: '',
       referenceImage: null,
       activeMaterialId: rawPalette.activeMaterialId,
-      materials: rawPalette.materials.map((m) => ({
-        id: m.id,
-        maskIndex: m.maskIndex,
-        name: m.name,
-        prompt: m.prompt,
-        color: m.color,
-        palette_colors: Array.isArray(m.paletteColors) ? m.paletteColors.slice() : [m.color],
-        opacity: m.opacity,
-      })),
+      materials: rawPalette.materials.map((m) => {
+        const colors = Array.isArray(m.paletteColors) ? m.paletteColors.slice() : [m.color];
+        const opacities =
+          Array.isArray(m.paletteOpacities) && m.paletteOpacities.length === colors.length
+            ? m.paletteOpacities.slice()
+            : colors.map(() => m.opacity);
+        return {
+          id: m.id,
+          maskIndex: m.maskIndex,
+          name: m.name,
+          prompt: m.prompt,
+          color: m.color,
+          palette_colors: colors,
+          palette_opacities: opacities,
+          opacity: m.opacity,
+        };
+      }),
     },
     settings: {
       manual_finish_scope: 'whole',
