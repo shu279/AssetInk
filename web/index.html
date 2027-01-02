@@ -260,6 +260,26 @@
             </div>
           </div>
 
+          <div id="fill-tool-options" class="tool-options-section control-divider-top is-hidden">
+            <div class="control-block">
+              <div class="control-header">
+                <label for="input-fill-tolerance" data-tooltip-title="Fill Tolerance" data-tooltip-desc="Color and alpha similarity range (0–255) for Paint Bucket fills" data-tooltip-placement="left">Fill Tolerance</label>
+                <input id="input-fill-tolerance-num" class="num-input" type="number" min="0" max="255" step="1" value="32" aria-label="Fill Tolerance">
+              </div>
+              <input id="input-fill-tolerance" type="range" min="0" max="255" step="1" value="32">
+            </div>
+          </div>
+
+          <div id="size-tool-options" class="tool-options-section control-divider-top">
+            <div class="control-block">
+              <div class="control-header">
+                <label for="input-size">Size (px)</label>
+                <input id="input-size-num" class="num-input" type="number" min="1" max="128" step="1" value="12" aria-label="Size (px)">
+              </div>
+              <input id="input-size" type="range" min="1" max="128" step="1" value="12">
+            </div>
+          </div>
+
           <div id="blur-tool-options" class="tool-options-section control-divider-top is-hidden">
             <div class="control-block">
               <div class="control-header">

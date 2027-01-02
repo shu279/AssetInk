@@ -242,20 +242,21 @@ test('Zero permanent Shape, Blur, or Liquify controls exist inside <header class
   );
 });
 
-test('#shape-tool-options, #blur-tool-options, and #liquify-tool-options live inside #brush-panel and start with .is-hidden', () => {
+test('#shape-tool-options, #fill-tool-options, #size-tool-options, #blur-tool-options, and #liquify-tool-options live inside #brush-panel with exact initial visibility and order', () => {
   const html = readText(INDEX_HTML_PATH);
 
   const brushPanel = extractElementById(html, 'brush-panel');
   assert.ok(brushPanel, '#brush-panel must exist in web/index.html');
   assert.equal(brushPanel.tagName, 'section', '#brush-panel must be a <section>');
 
-  const optionsSectionIds = [
+  const hiddenSectionIds = [
     'shape-tool-options',
+    'fill-tool-options',
     'blur-tool-options',
     'liquify-tool-options',
   ];
 
-  for (const id of optionsSectionIds) {
+  for (const id of hiddenSectionIds) {
     assert.ok(
       brushPanel.innerHtml.includes(`id="${id}"`),
       `#${id} must be placed inside #brush-panel`
@@ -269,10 +270,44 @@ test('#shape-tool-options, #blur-tool-options, and #liquify-tool-options live in
       `#${id} must carry .tool-options-section class`
     );
     assert.ok(
+      classes.includes('control-divider-top'),
+      `#${id} must carry .control-divider-top class`
+    );
+    assert.ok(
       classes.includes('is-hidden'),
       `#${id} must start with .is-hidden class by default`
     );
   }
+
+  // #size-tool-options lives inside #brush-panel right above #blur-tool-options and starts visible for default Brush tool
+  const sizeSection = extractElementById(brushPanel.innerHtml, 'size-tool-options');
+  assert.ok(sizeSection, '#size-tool-options must be placed inside #brush-panel');
+  const sizeClasses = (sizeSection.attrs.class || '').split(/\s+/);
+  assert.ok(
+    sizeClasses.includes('tool-options-section'),
+    '#size-tool-options must carry .tool-options-section class'
+  );
+  assert.ok(
+    sizeClasses.includes('control-divider-top'),
+    '#size-tool-options must carry .control-divider-top class'
+  );
+  assert.equal(
+    sizeClasses.includes('is-hidden'),
+    false,
+    '#size-tool-options must start visible because default active tool is Brush'
+  );
+
+  const sizeIdx = brushPanel.innerHtml.indexOf('id="size-tool-options"');
+  const blurIdx = brushPanel.innerHtml.indexOf('id="blur-tool-options"');
+  const liquifyIdx = brushPanel.innerHtml.indexOf('id="liquify-tool-options"');
+  assert.ok(sizeIdx >= 0 && blurIdx > sizeIdx && liquifyIdx > blurIdx, '#size-tool-options must precede #blur-tool-options and #liquify-tool-options');
+
+  // Fill Tolerance label carries its tooltip metadata matching the previous palettePanel tooltip
+  const fillSection = extractElementById(brushPanel.innerHtml, 'fill-tool-options');
+  assert.match(
+    fillSection.innerHtml,
+    /<label\b[^>]*for="input-fill-tolerance"[^>]*data-tooltip-title="Fill Tolerance"[^>]*data-tooltip-desc="Color and alpha similarity range \(0–255\) for Paint Bucket fills"[^>]*data-tooltip-placement="left"[^>]*>\s*Fill Tolerance\s*<\/label>/
+  );
 });
 
 test('#shape-type-flyout houses icon buttons for Rect/Ellipse/Polygon beside .tool-rail, and #shape-tool-options initializes with Fill active and #shape-stroke-options .is-hidden', () => {
@@ -375,6 +410,38 @@ test('Shape, Blur, and Liquify option controls define exact input IDs, types, an
       type: 'color',
       value: '#1f2937',
       classIncludes: 'color-swatch-input',
+    },
+    // Fill Tolerance: 0..255, default 32 (contextual for Paint Bucket #350)
+    {
+      id: 'input-fill-tolerance-num',
+      type: 'number',
+      min: '0',
+      max: '255',
+      value: '32',
+      classIncludes: 'num-input',
+    },
+    {
+      id: 'input-fill-tolerance',
+      type: 'range',
+      min: '0',
+      max: '255',
+      value: '32',
+    },
+    // Size (px): 1..128, default 12 (contextual for Brush, Eraser, Blur, Liquify #350)
+    {
+      id: 'input-size-num',
+      type: 'number',
+      min: '1',
+      max: '128',
+      value: '12',
+      classIncludes: 'num-input',
+    },
+    {
+      id: 'input-size',
+      type: 'range',
+      min: '1',
+      max: '128',
+      value: '12',
     },
     // Blur Strength: 5..100, default 35 (Blur shares Palette Brush Size #335)
     {
@@ -490,6 +557,8 @@ test('Zero Japanese or CJK characters appear in any new tool labels, titles, or 
     'tool-liquify',
     'shape-type-flyout',
     'shape-tool-options',
+    'fill-tool-options',
+    'size-tool-options',
     'blur-tool-options',
     'liquify-tool-options',
     'shape-stroke-options',

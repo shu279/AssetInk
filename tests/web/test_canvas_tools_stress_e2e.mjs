@@ -2557,8 +2557,13 @@ test('7. 1024x1024 Chained E2E Workflow (#71, #80, #89, #91): draw -> Rect Marqu
     assert.ok(sidebarChildrenIds.includes('palette-panel-slot'));
     assert.ok(!sidebarChildrenIds.includes('brush-panel'));
     const paletteEditor = doc.getElementById('object-palette-panel').querySelector('.material-editor');
-    assert.ok(paletteEditor.querySelector('#input-fill-tolerance'));
-    assert.ok(paletteEditor.querySelector('#brush-panel').querySelector('#input-fill-contiguous'));
+    const brushPanel = paletteEditor.querySelector('#brush-panel');
+    assert.ok(brushPanel.querySelector('#size-tool-options'));
+    assert.equal(brushPanel.querySelector('#size-tool-options').classList.contains('is-hidden'), false);
+    assert.ok(brushPanel.querySelector('#fill-tool-options'));
+    assert.equal(brushPanel.querySelector('#fill-tool-options').classList.contains('is-hidden'), true);
+    assert.ok(brushPanel.querySelector('#input-fill-tolerance'));
+    assert.ok(brushPanel.querySelector('#input-fill-contiguous'));
     assert.equal(doc.getElementById('btn-lasso-clear'), null, '#btn-lasso-clear strictly absent');
     const eraser = doc.getElementById('tool-eraser');
     assert.equal(doc.getElementById('btn-lasso-delete'), null);
