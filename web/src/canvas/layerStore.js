@@ -293,6 +293,7 @@ export class LayerStore {
     this.height = DEFAULT_CANVAS_HEIGHT;
     this.layers = [];
     this.activeLayerId = null;
+    this._frozenPreviewLayers = new Set();
 
     this.resetDocument(width, height);
   }
@@ -311,6 +312,9 @@ export class LayerStore {
     this.width = dims.width;
     this.height = dims.height;
     this._layerSeq = 0;
+    if (this._frozenPreviewLayers) {
+      this._frozenPreviewLayers.clear();
+    }
     const initialLayer = this._createLayerRecord('Layer 1');
     this.layers = [initialLayer];
     this.activeLayerId = initialLayer.id;
@@ -359,6 +363,8 @@ export class LayerStore {
       previewRequestId: null,
       previewMeta: null,
       previewVisible: true,
+      previewFenceEpoch: 0,
+      previewFencedRevision: null,
       // Per-layer semantic material index map (Issue #6), exact (width, height).
       semanticMask: new SemanticMaskBuffer(this.width, this.height),
     };
@@ -733,6 +739,7 @@ export class LayerStore {
     const layer = this.getLayer(layerId);
     if (!layer) return -1;
     layer.editRevision += 1;
+    layer.previewFencedRevision = null;
     discardPreview(layer);
     this._emit('layer:revision', { layerId: layer.id, editRevision: layer.editRevision, generationCommit });
     return layer.editRevision;
@@ -848,6 +855,40 @@ export class LayerStore {
       };
     }
 
+    if (this._frozenPreviewLayers.has(layer.id)) {
+      return {
+        accepted: false,
+        reason: 'preview_guard_frozen',
+        layerId: layer.id,
+        expectedRevision: expectedEditRevision,
+      };
+    }
+
+    const currentFenceEpoch = layer.previewFenceEpoch || 0;
+    const metaFenceEpoch =
+      meta && Number.isInteger(meta.previewFenceEpoch) ? meta.previewFenceEpoch : null;
+    if (metaFenceEpoch !== null && metaFenceEpoch < currentFenceEpoch) {
+      return {
+        accepted: false,
+        reason: 'fenced_after_discard',
+        layerId: layer.id,
+        expectedFenceEpoch: currentFenceEpoch,
+        actualFenceEpoch: metaFenceEpoch,
+      };
+    }
+    if (
+      layer.previewFencedRevision !== null &&
+      layer.previewFencedRevision === expectedEditRevision &&
+      (metaFenceEpoch === null || metaFenceEpoch < currentFenceEpoch)
+    ) {
+      return {
+        accepted: false,
+        reason: 'fenced_after_discard',
+        layerId: layer.id,
+        fencedRevision: layer.previewFencedRevision,
+      };
+    }
+
     const dims = getSourceDimensions(source);
     if (!dims || dims.width !== this.width || dims.height !== this.height) {
       return {
@@ -868,6 +909,7 @@ export class LayerStore {
     writeSourceToContext(layer.previewCtx, source, this.width, this.height);
     layer.previewRevision = expectedEditRevision;
     layer.previewRequestId = meta?.requestId ?? null;
+    layer.previewFencedRevision = null;
     layer.previewMeta = {
       phase: meta?.phase,
       progressive: Boolean(meta?.progressive),
@@ -888,9 +930,49 @@ export class LayerStore {
     };
   }
 
-  clearPreview(layerId) {
+  getPreviewFenceEpoch(layerId) {
+    const layer = this.getLayer(layerId);
+    return layer ? layer.previewFenceEpoch || 0 : 0;
+  }
+
+  bumpPreviewFenceEpoch(layerId, { fenceCurrentRevision = false } = {}) {
+    const layer = this.getLayer(layerId);
+    if (!layer) return 0;
+    layer.previewFenceEpoch = (layer.previewFenceEpoch || 0) + 1;
+    if (fenceCurrentRevision) {
+      layer.previewFencedRevision = layer.editRevision;
+    }
+    return layer.previewFenceEpoch;
+  }
+
+  freezePreviewLayers(layerIds) {
+    if (!layerIds) return;
+    for (const id of layerIds) {
+      if (id) this._frozenPreviewLayers.add(id);
+    }
+  }
+
+  unfreezePreviewLayers(layerIds) {
+    if (!layerIds) {
+      this._frozenPreviewLayers.clear();
+      return;
+    }
+    for (const id of layerIds) {
+      this._frozenPreviewLayers.delete(id);
+    }
+  }
+
+  isPreviewFrozen(layerId) {
+    return Boolean(layerId && this._frozenPreviewLayers.has(layerId));
+  }
+
+  clearPreview(layerId, { fence = false } = {}) {
     const layer = this.getLayer(layerId);
     if (!layer) return false;
+    if (fence) {
+      layer.previewFenceEpoch = (layer.previewFenceEpoch || 0) + 1;
+      layer.previewFencedRevision = layer.editRevision;
+    }
     if (!layer.previewCanvas && layer.previewRevision === null) {
       return false;
     }

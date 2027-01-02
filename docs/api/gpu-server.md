@@ -57,7 +57,6 @@ python3 -B experiments/compare_flux3_dual_gpu.py --check-access
 - `--regional-feather-radius 1`: 隣り合う素材領域の境界を滑らかに合成するフェザー幅（0〜4 px、既定 1 px）。
 - `--preload-ip-adapter {off,background,sync}`: 常駐 IP-Adapter 重みの起動時プリロード方式を選ぶ（CLI 既定は `off`、Studio A100 の `server/studio/prepare.sh` では `background` を指定して起動遅延なしで初回参照待ち時間を短縮する）。
 - `--preview-preset {lcm_default,nonlcm_karras_fast,nonlcm_karras_detail}`: プレビュー推論プリセットを切り替える（CLI 既定は `lcm_default`、Studio A100 の `server/studio/prepare.sh` では `nonlcm_karras_fast` を指定）。
-- `--enable-texture-prior`: 推論時のテクスチャ事前条件付けを有効化する（CLI 既定は無効、Studio A100 の `server/studio/prepare.sh` では有効化）。
 
 Issue #158 のローカルプロンプト提案（`POST /suggest-prompts`）を有効にする場合は、次の起動オプションを指定する。既定では無効であり、`GET /capabilities` は `features.prompt_suggestions: false`、`POST /suggest-prompts` は HTTP `422`（`UNSUPPORTED_FEATURE`）を返す。
 
@@ -76,7 +75,7 @@ Issue #159 の FLUX 3 バックエンドおよび 2 基 GPU 並列実行を有�
 - `--dual-gpu-devices cuda:0,cuda:1`: `--dual-gpu` で割り当てる 2 基の CUDA デバイスをカンマ区切りで指定する。
 - `--dual-gpu-object-sharding`: 2 基とも正常稼働しているときに、重ならない複数素材の領域を GPU 0 と GPU 1 へ分割並列実行する（既定無効）。
 
-`--backend flux3` は Material Texture Prior（`--enable-texture-prior`）に依存しない。`--enable-texture-prior` を併用しても無効として扱い、`GET /health` の `texture_prior_enabled` と `GET /capabilities` の `flux3.depends_on_texture_prior` は常に `false` を返す。`GET /capabilities` の `flux3` ブロックには、読み込み後の `pipeline_architecture`、`prompt_upsampler_enabled`、`prompt_upsampler_model_id`、`prompt_upsampler_mode`、`cpu_offload_policy`、`cpu_offload_enabled`、`execution_strategy` も反映される。
+`GET /capabilities` の `flux3` ブロックには、読み込み後の `pipeline_architecture`、`prompt_upsampler_enabled`、`prompt_upsampler_model_id`、`prompt_upsampler_mode`、`cpu_offload_policy`、`cpu_offload_enabled`、`execution_strategy` が反映される。
 
 A100 40 GB で自動 CPU オフロードを使う 1 基起動と、2x H100 で 2 基並列とローカルプロンプト提案を組み合わせる起動例を次に示す。
 

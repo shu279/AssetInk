@@ -23,7 +23,6 @@ Key Issue #159 / #155 / #156 / #149 / #346 guarantees:
     material counts (`O(1)` passes instead of SDXL's `O(N)` regional passes).
   - Step-level cancellation via injected `CallbackOnStepEnd` modular block + inter-stage
     `cancel_event` guards and CUDA OOM cleanup.
-  - Zero dependency on `material_texture_prior.py` (scheduled for removal in Issue #346).
 - **Actionable runtime gating**: verifies `ModularPipeline` (or legacy FLUX 3 pipeline
   classes), PyTorch/Pillow presence, CUDA availability, and NVIDIA A100/H100 policy
   (`AGENTS.md`) at `load()` time, raising `Flux3DependencyError` with setup guidance for
@@ -1332,7 +1331,7 @@ class Flux3InferenceEngine:
         return self._cache
 
     def capabilities(self) -> dict[str, Any]:
-        """Return FLUX 3 capability descriptor (explicitly NO per-material references, NO texture prior)."""
+        """Return FLUX 3 capability descriptor (explicitly NO per-material references)."""
         return {
             "backend": self._config.backend,
             "model_id": self._config.model_id,
@@ -1354,7 +1353,6 @@ class Flux3InferenceEngine:
             "supports_region_mask": True,
             "supports_interior_alpha": True,
             "supports_step_cancellation": True,
-            "depends_on_texture_prior": False,
             "auto_commit": False,
         }
 
@@ -1659,7 +1657,6 @@ class Flux3InferenceEngine:
                     ),
                     "step_callback_injected": step_cb_injected,
                     "execution_strategy": self._effective_execution_strategy(),
-                    "depends_on_texture_prior": False,
                     "supports_per_material_reference": False,
                 },
             )
@@ -2097,7 +2094,6 @@ class Flux3InferenceEngine:
                 "cpu_offload_enabled": self._cpu_offload_enabled,
                 "prompt_upsampler_enabled": bool(self._config.enable_prompt_upsampler),
                 "prompt_upsampler_mode": self._pup_mode,
-                "depends_on_texture_prior": False,
                 "peak_vram_allocated_mb": peak_alloc_mb,
                 "peak_vram_reserved_mb": peak_reserved_mb,
                 **diffusers_extra_meta,

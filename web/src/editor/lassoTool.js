@@ -482,6 +482,7 @@ export class LassoTool {
       key === 'b' ||
       key === 'e' ||
       key === 'g' ||
+      key === 'i' ||
       key === 'v' ||
       key === 'h' ||
       key === 'u' ||
@@ -968,10 +969,10 @@ export class LassoTool {
   }
 
   /**
-   * Move, scale and rotate the active selection mask and contour in lockstep with
+   * Move, scale, rotate, and flip the active selection mask and contour in lockstep with
    * `sourceBounds -> dstRect` from an immutable `baseSnapshot` captured at transform start.
    */
-  applyTransformedSelection(baseSnapshot, sourceBounds, dstRect) {
+  applyTransformedSelection(baseSnapshot, sourceBounds, dstRect, { flipX = false, flipY = false } = {}) {
     if (!baseSnapshot || !baseSnapshot.maskData || !sourceBounds || !dstRect) {
       return false;
     }
@@ -984,6 +985,8 @@ export class LassoTool {
       height: h,
       sourceBounds,
       dstRect,
+      flipX,
+      flipY,
     });
 
     this._rectStart = null;
@@ -1019,7 +1022,7 @@ export class LassoTool {
     if (this.selectionShape === SELECTION_MODES.RECT) {
       this.points = this._rectBoundsToPoints(transformed.bounds);
     } else if (Array.isArray(baseSnapshot.points) && baseSnapshot.points.length >= 3) {
-      this.points = transformPolygonPoints(baseSnapshot.points, sourceBounds, dstRect);
+      this.points = transformPolygonPoints(baseSnapshot.points, sourceBounds, dstRect, { flipX, flipY });
     } else {
       this.points = [];
     }

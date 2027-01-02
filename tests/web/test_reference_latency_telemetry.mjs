@@ -201,7 +201,6 @@ test('ConnectionManager.getState() exposes IP-Adapter preload & load-count telem
     ip_adapter_preload_state: 'loading',
     ip_adapter_preload_ms: 0.0,
     preview_preset: 'nonlcm_karras_fast',
-    texture_prior_enabled: true,
     prompt_embed_cache: {
       enabled: true,
       hits: 12,
@@ -233,7 +232,6 @@ test('ConnectionManager.getState() exposes IP-Adapter preload & load-count telem
   assert.equal(state.ipAdapterPreloadState, 'loading');
   assert.equal(state.ipAdapterPreloadMs, 0.0);
   assert.equal(state.previewPreset, 'nonlcm_karras_fast');
-  assert.equal(state.texturePriorEnabled, true);
   assert.deepEqual(state.promptEmbedCache, {
     enabled: true,
     hits: 12,
@@ -281,7 +279,6 @@ test('ConnectionManager.getState() exposes IP-Adapter preload & load-count telem
   assert.equal(state.ipAdapterPreloadState, null);
   assert.equal(state.ipAdapterPreloadMs, null);
   assert.equal(state.previewPreset, null);
-  assert.equal(state.texturePriorEnabled, null);
   assert.equal(state.promptEmbedCache, null);
   assert.equal(state.promptEmbedCacheHits, null);
   assert.equal(state.promptEmbedCacheMisses, null);
@@ -331,12 +328,10 @@ test('normalizePromptEmbedCacheHealthTelemetry and normalizePreviewPresetHealthT
 
   assert.deepEqual(normalizePreviewPresetHealthTelemetry(null), {
     previewPreset: null,
-    texturePriorEnabled: null,
   });
 
-  assert.deepEqual(normalizePreviewPresetHealthTelemetry({ preview_preset: ' lcm_default ', texture_prior_enabled: false }), {
+  assert.deepEqual(normalizePreviewPresetHealthTelemetry({ preview_preset: ' lcm_default ' }), {
     previewPreset: 'lcm_default',
-    texturePriorEnabled: false,
   });
 });
 

@@ -600,6 +600,7 @@ test('Topbar, tool-rail, studio-dock, and extension buttons with hints carry SVG
       'tool-brush',
       'tool-eraser',
       'tool-fill',
+      'tool-eyedropper',
       'tool-move',
       'tool-rect-select',
       'tool-lasso',
@@ -1589,6 +1590,7 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
       'tool-brush',
       'tool-eraser',
       'tool-fill',
+      'tool-eyedropper',
       'tool-shape',
       'tool-blur',
       'tool-liquify',
@@ -1597,7 +1599,7 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
       'tool-lasso',
       'btn-place-image',
     ]);
-    for (const [key, tool] of [['m', 'rect-select'], ['l', 'lasso'], ['g', 'fill'], ['v', 'move'], ['b', 'brush']]) {
+    for (const [key, tool] of [['m', 'rect-select'], ['l', 'lasso'], ['g', 'fill'], ['i', 'eyedropper'], ['v', 'move'], ['b', 'brush']]) {
       win.dispatchKeyDown({ key });
       assert.equal(app.lassoTool.isActive(), key === 'm' || key === 'l');
       const active = doc.querySelectorAll('.tool-btn').filter((btn) => btn.classList.contains('is-active'));
@@ -1875,4 +1877,101 @@ test('Global Prompt tab mounts #global-prompt-panel above #editor-ref-panel with
     if (savedImage === undefined) delete globalThis.Image;
     else globalThis.Image = savedImage;
   }
+});
+
+test('Topbar GPU idle badge shows Connected without (gpu) while preserving test, offline, busy, and error states (#360)', async () => {
+  await withMockStudioApp({}, async ({ app, doc }) => {
+    const manager = app.connectionManager;
+    const pill = doc.getElementById('editor-topbar-status');
+    const text = doc.getElementById('editor-topbar-status-text');
+
+    assert.equal(text.textContent, 'Offline');
+    assert.ok(pill.classList.contains('is-disconnected'));
+
+    manager.connectionState = 'error';
+    manager._emitState();
+    assert.equal(text.textContent, 'Connection Error');
+    assert.ok(pill.classList.contains('is-error'));
+
+    manager.connectionState = 'connected';
+    manager.serverStatus = 'error';
+    manager.health = { status: 'error', server_kind: 'gpu', gpu: { available: true } };
+    manager._emitState();
+    assert.equal(text.textContent, 'Server Error');
+    assert.ok(pill.classList.contains('is-error'));
+
+    manager.serverStatus = 'ready';
+    manager.health = { status: 'ready', server_kind: 'gpu', gpu: { available: true } };
+    manager._emitState();
+    assert.equal(text.textContent, 'Connected');
+    assert.ok(pill.classList.contains('is-ready'));
+
+    manager._activeJobs.set('job-1', { requestId: 'job-1', state: 'running' });
+    manager._emitState();
+    assert.equal(text.textContent, 'Generating (1)');
+    assert.ok(pill.classList.contains('is-busy'));
+
+    manager._activeJobs.clear();
+    manager.serverStatus = 'busy';
+    manager._emitState();
+    assert.equal(text.textContent, 'Connected · Busy');
+    assert.ok(pill.classList.contains('is-busy'));
+
+    manager.serverStatus = 'ready';
+    manager.health = { status: 'ready', server_kind: 'mock', gpu: { available: false } };
+    manager._emitState();
+    assert.equal(text.textContent, 'No AI (Test)');
+    assert.ok(pill.classList.contains('is-test'));
+
+    manager.serverStatus = 'busy';
+    manager._emitState();
+    assert.equal(text.textContent, 'No AI · Busy');
+    assert.ok(pill.classList.contains('is-busy'));
+  });
+});
+
+test('Regenerate stays disabled, static, and dimmed while busy and restores enabled state on completion, cancel, or error (#360)', async () => {
+  const css = fs.readFileSync(path.join(REPO_ROOT, 'web/styles.css'), 'utf8');
+  assert.equal(css.includes('#btn-regenerate[aria-busy="true"]'), false, 'no blue/opacity override while busy');
+  assert.equal(css.includes('regenerate-spin'), false, 'no spin animation keyframes or rule');
+  assert.match(css, /\.btn:disabled\s*\{[^}]*opacity:\s*0\.4/);
+
+  await withMockStudioApp({}, async ({ app, doc }) => {
+    const { engine, connectionManager: manager, manualFinish } = app;
+    const button = doc.getElementById('btn-regenerate');
+    manager.connectionState = 'connected';
+    manager.isGeneratable = () => true;
+    manager.capabilities = { modes: { finish: { supported: true } } };
+    manager._emitState();
+
+    const { layer } = engine.addLayer({ autoPreviewEnabled: true });
+    engine.applyLayerPreview(layer.id, layer.editRevision, layer.drawingCanvas, { requestId: 'init' });
+    assert.equal(button.disabled, false);
+    assert.equal(button.getAttribute('aria-busy'), null);
+
+    let finish;
+    let calls = 0;
+    manualFinish.generateFinish = () => new Promise((resolve, reject) => {
+      calls += 1;
+      finish = { resolve, reject };
+    });
+
+    for (const outcome of [
+      () => finish.resolve({ status: 'ready', requestId: 'ok', previewCanvas: layer.drawingCanvas }),
+      () => finish.resolve({ status: 'cancelled' }),
+      () => finish.resolve({ status: 'error' }),
+      () => finish.reject(new Error('network fail')),
+    ]) {
+      button.click();
+      assert.equal(button.disabled, true);
+      assert.equal(button.getAttribute('aria-busy'), 'true');
+      button.click();
+      assert.equal(calls, 1, 'duplicate taps ignored while regenerating');
+      calls = 0;
+      outcome();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(button.disabled, false);
+      assert.equal(button.getAttribute('aria-busy'), null);
+    }
+  });
 });

@@ -93,6 +93,11 @@ export {
   DEFAULT_IDLE_TIMEOUT_MS,
   DEFAULT_AUTO_SAVE_DEBOUNCE_MS,
 } from './projectSessionCoordinator.js';
+export {
+  createUnconfirmedPreviewGuard,
+  GUARD_DECISIONS,
+  GUARD_REASONS,
+} from './unconfirmedPreviewGuard.js';
 
 function parseDurationTextToSeconds(text) {
   const match = String(text || '').match(/(\d{2,}):(\d{2}):(\d{2})/);
@@ -632,11 +637,14 @@ export function initEditorConnection(app, options = {}) {
 
     if (lassoTool) {
       if (typeof lassoTool.clearSelection === 'function') {
-        lassoTool.clearSelection();
+        lassoTool.clearSelection({ commitTransform: false });
       }
       if (typeof lassoTool.deactivate === 'function') {
         lassoTool.deactivate();
       }
+    }
+    if (app.engine && typeof app.engine.clearClipboard === 'function') {
+      app.engine.clearClipboard();
     }
     if (manualFinish && typeof manualFinish.setCompareMode === 'function') {
       manualFinish.setCompareMode('candidate');

@@ -1260,10 +1260,14 @@ test('Issue #251: Offline Original Composite 1-click Export auto-downloads exact
     const undoBefore = app.history.undoCount;
     const revSnapshot = app.layerStore.getLayers().map((l) => [l.id, l.editRevision]);
 
-    // 1-click Export!
+    // 1-click Export! With #358 preview guard active for Bottle's unconfirmed preview,
+    // clicking Discard discards only the preview and completes export with 0 mutations.
     const runBtn = doc.getElementById('btn-final-render');
     assert.equal(runBtn.disabled, false);
     runBtn.click();
+    await flushMicrotasks(8);
+    assert.equal(app.unconfirmedPreviewGuard.isOpen(), true, 'Guard prompts for unconfirmed preview on Bottle');
+    doc.getElementById('btn-preview-guard-discard').click();
     await flushMicrotasks(20);
 
     assert.equal(serverCalls, 0, 'Original export makes 0 server calls');

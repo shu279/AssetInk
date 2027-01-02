@@ -23,6 +23,7 @@ import {
   ProjectSessionCoordinator,
   WORKSPACE_VIEWS,
   SAVE_STATUSES,
+  createUnconfirmedPreviewGuard,
 } from './editor/index.js';
 import { initStorage, serializeProject, triggerJsonDownload } from './storage/index.js';
 import { ProjectLibraryStore } from './storage/projectLibraryStore.js';
@@ -33,11 +34,20 @@ import { bindProjectNameEditor, mountProjectMenuView, describeSaveStatus } from 
 const NARROW_SIDEBAR_BREAKPOINT_PX = 960;
 const SIZE_TOOLS = new Set([TOOLS.BRUSH, TOOLS.ERASER, TOOLS.BLUR, TOOLS.LIQUIFY]);
 
-function isTextInputFocused(doc = document) {
-  const el = doc && doc.activeElement;
+function isTextInputElement(el) {
   if (!el) return false;
-  const tag = el.tagName;
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(el.isContentEditable);
+  const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (Boolean(el.isContentEditable)) return true;
+  if (typeof el.getAttribute === 'function') {
+    const ce = el.getAttribute('contenteditable');
+    if (ce === '' || ce === 'true' || ce === 'plaintext-only') return true;
+  }
+  return false;
+}
+
+function isTextInputFocused(doc = document, eventTarget = null) {
+  return isTextInputElement(doc && doc.activeElement) || isTextInputElement(eventTarget);
 }
 
 function isNarrowViewport() {
@@ -252,6 +262,12 @@ export function createAssetInkApp(root = document, options = {}) {
   const btnTransformApply = root.getElementById('btn-transform-apply');
   const btnTransformCancel = root.getElementById('btn-transform-cancel');
 
+  const toolRailSelectionActions = root.getElementById('tool-rail-selection-actions');
+  const btnFlipHorizontal = root.getElementById('btn-flip-horizontal');
+  const btnFlipVertical = root.getElementById('btn-flip-vertical');
+  const btnCopySelection = root.getElementById('btn-copy-selection');
+  const btnPasteSelection = root.getElementById('btn-paste-selection');
+
   const zoomIndicator = root.getElementById('zoom-indicator');
   const btnToggleDiag = root.getElementById('btn-toggle-diagnostics');
 
@@ -411,6 +427,10 @@ export function createAssetInkApp(root = document, options = {}) {
       'cursor-fill',
       !isPanCursor && !activeSelectionMode && state.tool === TOOLS.FILL
     );
+    displayCanvas.classList.toggle(
+      'cursor-eyedropper',
+      !isPanCursor && !activeSelectionMode && state.tool === TOOLS.EYEDROPPER
+    );
     displayCanvas.classList.toggle('cursor-move', isMoveMode && moveHit === 'move');
     displayCanvas.classList.toggle('cursor-rotate', isMoveMode && moveHit === 'rotate');
     const angle = state.transform?.currentBounds?.angle || 0;
@@ -505,6 +525,27 @@ export function createAssetInkApp(root = document, options = {}) {
         topbarTransformReadout.textContent = showAngle
           ? `${Math.round(angle * 180 / Math.PI)}°`
           : `${Math.round((state.transform.scale || 1) * 100)}%`;
+      }
+    }
+    if (toolRailSelectionActions) {
+      const hasSelection = Boolean(state.transform && state.transform.hasSelection);
+      const isPlacingImage = Boolean(state.transform && state.transform.placingImage);
+      const isTransformActive = Boolean(
+        state.transform && state.transform.active && !isPlacingImage
+      );
+      const hasTargetPixels = Boolean(state.hasTransformTarget);
+      const showSelectionActions =
+        !isPlacingImage &&
+        (hasSelection || (isMoveMode && hasTargetPixels) || isTransformActive);
+      toolRailSelectionActions.classList.toggle('is-hidden', !showSelectionActions);
+      toolRailSelectionActions.hidden = !showSelectionActions;
+
+      const disableTargetOps = !hasTargetPixels;
+      if (btnFlipHorizontal) btnFlipHorizontal.disabled = disableTargetOps;
+      if (btnFlipVertical) btnFlipVertical.disabled = disableTargetOps;
+      if (btnCopySelection) btnCopySelection.disabled = disableTargetOps;
+      if (btnPasteSelection) {
+        btnPasteSelection.disabled = !Boolean(state.clipboard && state.clipboard.canPaste);
       }
     }
     if (dockLayersBadge) {
@@ -618,6 +659,18 @@ export function createAssetInkApp(root = document, options = {}) {
   }
   if (btnTransformCancel) {
     btnTransformCancel.addEventListener('click', () => engine.cancelTransform());
+  }
+  if (btnFlipHorizontal) {
+    btnFlipHorizontal.addEventListener('click', () => engine.flipHorizontal());
+  }
+  if (btnFlipVertical) {
+    btnFlipVertical.addEventListener('click', () => engine.flipVertical());
+  }
+  if (btnCopySelection) {
+    btnCopySelection.addEventListener('click', () => engine.copySelection());
+  }
+  if (btnPasteSelection) {
+    btnPasteSelection.addEventListener('click', () => engine.pasteSelection());
   }
 
   // Only zoom changes show the percentage. Panning and resizing also emit viewport events.
@@ -958,9 +1011,11 @@ export function createAssetInkApp(root = document, options = {}) {
   });
 
   let projectMenu = null;
+  let unconfirmedPreviewGuard = null;
 
   // Keyboard shortcuts
   function handleKeyDown(e) {
+    const previewGuardOpen = Boolean(unconfirmedPreviewGuard && unconfirmedPreviewGuard.isOpen());
     const menuDialogOpen = Boolean(projectMenu && projectMenu.isAnyModalOpen());
     const focusInMenu = Boolean(
       doc &&
@@ -968,9 +1023,19 @@ export function createAssetInkApp(root = document, options = {}) {
         typeof doc.activeElement.closest === 'function' &&
         doc.activeElement.closest('#project-menu-view')
     );
-    if (menuDialogOpen || isTextInputFocused(doc) || focusInMenu) return;
+    if (previewGuardOpen || menuDialogOpen || isTextInputFocused(doc, e.target) || focusInMenu) return;
 
     const mod = e.metaKey || e.ctrlKey;
+    if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'c') {
+      e.preventDefault();
+      engine.copySelection();
+      return;
+    }
+    if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'v') {
+      e.preventDefault();
+      engine.pasteSelection();
+      return;
+    }
     if (mod && e.key.toLowerCase() === 'z') {
       e.preventDefault();
       if (e.shiftKey) engine.redo();
@@ -1052,6 +1117,9 @@ export function createAssetInkApp(root = document, options = {}) {
         break;
       case 'g':
         engine.setTool(TOOLS.FILL);
+        break;
+      case 'i':
+        engine.setTool(TOOLS.EYEDROPPER);
         break;
       case 'v':
         engine.setTool(TOOLS.MOVE);
@@ -1227,6 +1295,10 @@ export function createAssetInkApp(root = document, options = {}) {
         projectMenu.destroy();
         projectMenu = null;
       }
+      if (unconfirmedPreviewGuard) {
+        unconfirmedPreviewGuard.destroy();
+        unconfirmedPreviewGuard = null;
+      }
       if (projectSession) {
         projectSession.destroy();
         projectSession = null;
@@ -1270,12 +1342,14 @@ export function createAssetInkApp(root = document, options = {}) {
       const eraser = root.getElementById('tool-eraser');
       const eraserDesc = eraser?.getAttribute('data-tooltip-desc');
       let erasesSelection = false;
+      let lastHasSelection = false;
       unsubLassoTool = app.lassoTool.subscribe((lassoState) => {
-        eraserBrush.hidden = !lassoState.hasSelection;
-        const label = lassoState.hasSelection ? 'Fill Selection' : 'Fill Layer';
+        const hasSel = Boolean(lassoState && lassoState.hasSelection);
+        eraserBrush.hidden = !hasSel;
+        const label = hasSel ? 'Fill Selection' : 'Fill Layer';
         if (fillArea.textContent !== label) fillArea.textContent = label;
-        if (eraser && lassoState.hasSelection !== erasesSelection) {
-          erasesSelection = lassoState.hasSelection;
+        if (eraser && hasSel !== erasesSelection) {
+          erasesSelection = hasSel;
           setTooltipAttrs(eraser, {
             title: erasesSelection ? 'Erase Selection' : 'Eraser',
             desc: erasesSelection ? 'Clear selected pixels on this layer. For strokes, use Eraser Brush in Palette or press E.' : eraserDesc,
@@ -1284,8 +1358,9 @@ export function createAssetInkApp(root = document, options = {}) {
         }
         const nextMode =
           lassoState && lassoState.active ? lassoState.mode || 'lasso' : null;
-        if (nextMode !== activeSelectionMode) {
+        if (nextMode !== activeSelectionMode || hasSel !== lastHasSelection) {
           activeSelectionMode = nextMode;
+          lastHasSelection = hasSel;
           updateUI(engine.getState());
         }
       });
@@ -1507,13 +1582,21 @@ export function createAssetInkApp(root = document, options = {}) {
   }
 
   function exportActiveProjectBackup() {
-    const backup = projectSession.exportActiveProjectBackupJson({ pretty: true });
-    if (typeof options.downloadImpl === 'function') {
-      options.downloadImpl(backup.jsonText, backup.filename);
-    } else {
-      triggerJsonDownload(backup.jsonText, backup.filename, { doc });
+    const runBackup = () => {
+      const backup = projectSession.exportActiveProjectBackupJson({ pretty: true });
+      if (typeof options.downloadImpl === 'function') {
+        options.downloadImpl(backup.jsonText, backup.filename);
+      } else {
+        triggerJsonDownload(backup.jsonText, backup.filename, { doc });
+      }
+      return backup;
+    };
+    if (unconfirmedPreviewGuard && unconfirmedPreviewGuard.hasActionableUnconfirmed()) {
+      return unconfirmedPreviewGuard
+        .guardExport(null, runBackup, { reason: 'export_project' })
+        .then((res) => (res.ok ? res.result : { ok: false, cancelled: res.status === 'cancelled', reason: res.reason }));
     }
-    return backup;
+    return runBackup();
   }
 
   async function renameTitle(nextName) {
@@ -1539,6 +1622,25 @@ export function createAssetInkApp(root = document, options = {}) {
     titleEditor?.commit();
     if (pendingRename) await pendingRename;
     if (appDestroyed) return { ok: false, reason: 'destroyed' };
+    if (
+      projectSession.view === WORKSPACE_VIEWS.EDITOR &&
+      unconfirmedPreviewGuard &&
+      unconfirmedPreviewGuard.hasActionableUnconfirmed()
+    ) {
+      const guardRes = await unconfirmedPreviewGuard.guardProjectLeave({
+        reason: 'project_leave',
+        action: () => ({ ok: true }),
+      });
+      if (!guardRes.ok) {
+        return {
+          ok: false,
+          cancelled: guardRes.status === 'cancelled',
+          reason: guardRes.reason || guardRes.status,
+          error: guardRes.error || null,
+          view: projectSession.view,
+        };
+      }
+    }
     if (scratchPersistPromise) {
       await scratchPersistPromise;
     } else if (!projectSession.activeProjectId && projectSession.isDirty && !scratchSaveError) {
@@ -1546,7 +1648,10 @@ export function createAssetInkApp(root = document, options = {}) {
     }
     setShapeFlyoutOpen(false);
     hideZoomIndicator();
-    const res = await projectSession.returnToMenu({ flushPendingAutoSave: true });
+    const res = await projectSession.returnToMenu({
+      flushPendingAutoSave: true,
+      skipUnconfirmedGuard: true,
+    });
     syncAllSaveStatusUi();
     if (res && res.ok && projectMenu && projectMenu.element && typeof projectMenu.element.focus === 'function') {
       projectMenu.element.focus();
@@ -1650,6 +1755,20 @@ export function createAssetInkApp(root = document, options = {}) {
     displayCanvas.addEventListener('pointerdown', onCanvasActivity);
   }
 
+  unconfirmedPreviewGuard = createUnconfirmedPreviewGuard({
+    app,
+    root,
+    engine,
+    layerStore: engine.layerStore,
+    manualFinish: app.manualFinish,
+    connectionManager: app.connectionManager,
+    autoPreview: app.autoPreview,
+    streamPreview: app.streamPreview,
+    projectSession,
+  });
+  layersPanel.setPreviewGuard(unconfirmedPreviewGuard);
+  projectSession.setUnconfirmedPreviewGuard(unconfirmedPreviewGuard);
+
   projectMenu = mountProjectMenuView({
     app,
     libraryStore: projectLibrary,
@@ -1667,6 +1786,15 @@ export function createAssetInkApp(root = document, options = {}) {
   app.projectLibrary = projectLibrary;
   app.projectSession = projectSession;
   app.projectMenu = projectMenu;
+  app.unconfirmedPreviewGuard = unconfirmedPreviewGuard;
+  app.deleteLayerWithGuard = (layerId = engine.layerStore.activeLayerId) =>
+    unconfirmedPreviewGuard.guardLayerDelete(layerId, () => engine.deleteLayer(layerId));
+  app.clearActiveLayerWithGuard = () =>
+    unconfirmedPreviewGuard.guardLayerReset(engine.layerStore.activeLayerId, () =>
+      engine.clearActiveLayer()
+    );
+  app.newDocumentWithGuard = (width, height) =>
+    unconfirmedPreviewGuard.guardDocumentReset(() => engine.newDocument(width, height));
   app.openProjectMenu = returnToProjectMenu;
   app.returnToProjectMenu = returnToProjectMenu;
   app.returnToEditor = returnToEditor;

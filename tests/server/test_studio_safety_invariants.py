@@ -1710,7 +1710,7 @@ class TestSecretAndLogHygiene(_StudioTestCase):
         self.assertIn("--presets-path experiments/presets/mvp_inference_presets.json", prepare_text)
         self.assertIn("--preload-ip-adapter background", prepare_text)
         self.assertIn("--preview-preset nonlcm_karras_fast", prepare_text)
-        self.assertIn("--enable-texture-prior", prepare_text)
+        self.assertNotIn("--enable-texture-prior", prepare_text)
         self.assertIn('"$@"', prepare_text)
         self.assertIn("HF_HUB_DISABLE_TELEMETRY=1", prepare_text)
         self.assertIn("flock -n 9", prepare_text)

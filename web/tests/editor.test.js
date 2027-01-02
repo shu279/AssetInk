@@ -512,7 +512,7 @@ test('3. /health 4状態遷移 (starting / ready / busy / error) と /capabiliti
     await h.manager.refreshHealth();
     assertEqual(h.manager.serverStatus, 'ready', 'transitioned to ready');
     assertEqual(h.topbarSlot.querySelector('#editor-topbar-status-text').textContent,
-      'Connected (gpu)', 'real GPU detected even on the default mock URL');
+      'Connected', 'real GPU detected even on the default mock URL');
     assertEqual(h.manager.isGeneratable(), true, 'generatable when ready');
     assert(
       !h.generationSlot.querySelector('#editor-neg-prompt-note').classList.contains('is-hidden'),
@@ -1032,7 +1032,9 @@ test('9. UIパネル操作統合テスト（登録フォーム・エラーバナ
     const topbarPause = h.topbarSlot.querySelector('#editor-btn-topbar-pause');
     topbarPause.click();
     assertEqual(h.manager.isAutoPreviewPaused(), true, 'topbar pause button toggles pause');
-    assert(topbarPause.textContent.includes('Paused'), 'topbar pause label updated');
+    assert(topbarPause.textContent.includes('Resume Generate'), 'topbar pause label updated');
+    assertEqual(topbarPause.getAttribute('aria-label'), 'Resume Generate', 'topbar pause aria-label updated');
+    assert(topbarPause.classList.contains('is-paused'), 'topbar pause button shows paused state');
 
     const btnConnect = h.generationSlot.querySelector('#editor-btn-connect');
     btnConnect.click();

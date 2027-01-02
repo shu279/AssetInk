@@ -233,7 +233,7 @@ function closeDialog(dlg) {
 }
 
 /**
- * Format an ISO timestamp into a concise, deterministic English timestamp for project cards.
+ * Format an ISO timestamp into a concise, deterministic English date for project cards.
  */
 export function formatProjectTimestamp(isoString) {
   const ms = Date.parse(isoString || '');
@@ -244,11 +244,10 @@ export function formatProjectTimestamp(isoString) {
       month: 'short',
       day: 'numeric',
       year: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
     }).format(date);
   } catch {
-    return date.toISOString().slice(0, 16).replace('T', ' ');
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    return `${months[date.getMonth()]} ${date.getDate()}, ${date.getFullYear()}`;
   }
 }
 
@@ -271,14 +270,12 @@ export function describeSharedGpuStatus(gpu) {
   const safe = gpu || {};
   const phase = safe.sessionState || 'off';
   const elapsed = safe.formattedElapsed || '00:00:00';
-  const cost = Number.isFinite(safe.estimatedUsd) ? safe.estimatedUsd.toFixed(2) : '0.00';
 
   if (STOPPING_STUDIO_PHASES.has(phase)) {
     return {
       cls: 'is-starting',
       label: 'Stopping GPU...',
       elapsed,
-      costText: `≈ $${cost}`,
       note: safe.message || 'Waiting for shutdown confirmation',
       canStop: false,
     };
@@ -293,7 +290,6 @@ export function describeSharedGpuStatus(gpu) {
       cls: 'is-starting',
       label: 'Starting GPU...',
       elapsed,
-      costText: `≈ $${cost}`,
       note: safe.message || 'Preparing GPU session',
       canStop: Boolean(safe.canStop),
     };
@@ -311,14 +307,13 @@ export function describeSharedGpuStatus(gpu) {
       cls: 'is-ready',
       label: 'GPU Connected',
       elapsed,
-      costText: `≈ $${cost}`,
       note,
       canStop: true,
     };
   }
 
   let stopNote = 'Works offline';
-  if (safe.stopReason === 'manual') stopNote = 'Stopped manually';
+  if (safe.stopReason === 'manual') stopNote = '';
   else if (safe.stopReason === 'idle') stopNote = 'Auto-stopped (idle)';
   else if (safe.stopReason === 'limit') stopNote = 'Stopped (session limit)';
   else if (safe.stopReason === 'error' || phase === 'error') stopNote = safe.message || 'GPU error';
@@ -327,7 +322,6 @@ export function describeSharedGpuStatus(gpu) {
     cls: phase === 'error' ? 'is-error' : 'is-stopped',
     label: 'GPU Stopped',
     elapsed,
-    costText: `≈ $${cost}`,
     note: stopNote,
     canStop: false,
   };
@@ -519,18 +513,12 @@ export function mountProjectMenuView({
     className: 'menu-gpu-elapsed',
     text: '00:00:00',
   });
-  const gpuCostEl = createEl(doc, 'span', {
-    id: 'menu-gpu-cost',
-    className: 'menu-gpu-cost',
-    text: '≈ $0.00',
-  });
   const gpuNoteEl = createEl(doc, 'span', {
     id: 'menu-gpu-note',
     className: 'menu-gpu-note',
     text: 'Works offline',
   });
   gpuMetrics.appendChild(gpuElapsedEl);
-  gpuMetrics.appendChild(gpuCostEl);
   gpuMetrics.appendChild(gpuNoteEl);
 
   const btnMenuGpuStop = createEl(doc, 'button', {
@@ -859,8 +847,8 @@ export function mountProjectMenuView({
     gpuBar.className = `menu-gpu-bar ${info.cls}`;
     gpuStatusText.textContent = info.label;
     gpuElapsedEl.textContent = info.elapsed;
-    gpuCostEl.textContent = info.costText;
-    gpuNoteEl.textContent = info.note;
+    gpuNoteEl.textContent = info.note || '';
+    gpuNoteEl.classList.toggle('is-hidden', !info.note);
 
     btnMenuGpuStop.disabled = !info.canStop;
     btnMenuGpuStop.classList.toggle('is-hidden', !info.canStop);
@@ -1111,6 +1099,9 @@ export function mountProjectMenuView({
     });
 
     if (!res.ok) {
+      if (res.cancelled) {
+        return res;
+      }
       const msg =
         (res.error && res.error.message) ||
         (res.reason === 'save_failed'
@@ -1131,6 +1122,9 @@ export function mountProjectMenuView({
     showFeedback('');
     const res = await coordinator.openProject(projectId);
     if (!res.ok) {
+      if (res.cancelled) {
+        return res;
+      }
       const msg =
         (res.error && res.error.message) ||
         (res.reason === 'save_failed'
@@ -1144,6 +1138,27 @@ export function mountProjectMenuView({
 
   async function openDeleteDialog(projectId) {
     try {
+      const guard = app && app.unconfirmedPreviewGuard;
+      if (
+        projectId === coordinator.activeProjectId &&
+        guard &&
+        typeof guard.hasActionableUnconfirmed === 'function' &&
+        guard.hasActionableUnconfirmed()
+      ) {
+        const guardRes = await guard.guardProjectLeave({
+          reason: 'project_leave',
+          afterApply: async () => {
+            if (coordinator.activeProjectId) {
+              return coordinator.flushAutoSave({ trigger: 'delete_preview_apply' });
+            }
+            return { ok: true };
+          },
+          action: () => ({ ok: true }),
+        });
+        if (!guardRes.ok) {
+          return null;
+        }
+      }
       const prompt = await coordinator.prepareDeleteConfirmation(projectId);
       pendingDeletePrompt = prompt;
       deleteDialogTitle.textContent = prompt.title;
@@ -1191,6 +1206,32 @@ export function mountProjectMenuView({
 
   async function handleExportProject(projectId) {
     try {
+      const guard = app && app.unconfirmedPreviewGuard;
+      if (
+        projectId === coordinator.activeProjectId &&
+        guard &&
+        typeof guard.hasActionableUnconfirmed === 'function' &&
+        guard.hasActionableUnconfirmed()
+      ) {
+        const guardRes = await guard.guardExport(
+          null,
+          async () => {
+            const exported = await libraryStore.exportProjectFileJson(projectId, { pretty: true });
+            downloadProjectJson(exported.jsonText, exported.filename);
+            coordinator.recordUserActivity('menu-action');
+            showFeedback(`Exported ${exported.filename}.`);
+            return { ok: true, ...exported };
+          },
+          {
+            reason: 'export_project',
+            afterApply: async () => coordinator.flushAutoSave({ trigger: 'export_project' }),
+          }
+        );
+        if (!guardRes.ok) {
+          return { ok: false, cancelled: guardRes.status === 'cancelled', reason: guardRes.reason };
+        }
+        return guardRes.result;
+      }
       const exported = await libraryStore.exportProjectFileJson(projectId, { pretty: true });
       downloadProjectJson(exported.jsonText, exported.filename);
       coordinator.recordUserActivity('menu-action');
@@ -1204,20 +1245,45 @@ export function mountProjectMenuView({
   }
 
   function handleExportActiveBackup() {
-    try {
-      const backup = coordinator.exportActiveProjectBackupJson({ pretty: true });
-      downloadProjectJson(backup.jsonText, backup.filename);
-      showFeedback(`Exported ${backup.filename}.`);
-      return backup;
-    } catch (err) {
-      const msg = err && err.message ? err.message : 'Failed to export project.';
-      showFeedback(msg, { isError: true });
-      return { ok: false, error: msg };
+    const runBackup = () => {
+      try {
+        const backup = coordinator.exportActiveProjectBackupJson({ pretty: true });
+        downloadProjectJson(backup.jsonText, backup.filename);
+        showFeedback(`Exported ${backup.filename}.`);
+        return backup;
+      } catch (err) {
+        const msg = err && err.message ? err.message : 'Failed to export project.';
+        showFeedback(msg, { isError: true });
+        return { ok: false, error: msg };
+      }
+    };
+    const guard = app && app.unconfirmedPreviewGuard;
+    if (guard && typeof guard.hasActionableUnconfirmed === 'function' && guard.hasActionableUnconfirmed()) {
+      return guard
+        .guardExport(null, runBackup, { reason: 'export_project' })
+        .then((res) => (res.ok ? res.result : { ok: false, cancelled: res.status === 'cancelled', reason: res.reason }));
     }
+    return runBackup();
   }
 
   async function handleImportFile(fileOrText, { name = '' } = {}) {
     try {
+      const guard = app && app.unconfirmedPreviewGuard;
+      if (guard && typeof guard.hasActionableUnconfirmed === 'function' && guard.hasActionableUnconfirmed()) {
+        const guardRes = await guard.guardProjectLeave({
+          reason: 'project_import',
+          afterApply: async () => {
+            if (coordinator.activeProjectId) {
+              return coordinator.flushAutoSave({ trigger: 'import_preview_apply' });
+            }
+            return { ok: true };
+          },
+          action: () => ({ ok: true }),
+        });
+        if (!guardRes.ok) {
+          return { ok: false, cancelled: guardRes.status === 'cancelled', reason: guardRes.reason };
+        }
+      }
       let jsonText;
       let resolvedName = name;
       if (typeof fileOrText === 'string') {
@@ -1380,7 +1446,11 @@ export function mountProjectMenuView({
       }
     },
     isAnyModalOpen() {
-      return Boolean(newProjectDialog.open || deleteDialog.open);
+      return Boolean(
+        newProjectDialog.open ||
+          deleteDialog.open ||
+          (app && app.unconfirmedPreviewGuard && app.unconfirmedPreviewGuard.isOpen())
+      );
     },
     destroy() {
       if (destroyed) return;

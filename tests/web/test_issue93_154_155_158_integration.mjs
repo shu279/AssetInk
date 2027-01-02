@@ -1627,8 +1627,9 @@ test('4. #156: Legacy .assetink.json with materials[0].reference preserves data 
         }
       }
 
-      // Cancel candidate before switching so canvas stays clean, then save Legacy project
+      // Cancel candidate & clear previews before switching so canvas stays clean, then save Legacy project
       await app.manualFinish.cancelCandidate();
+      app.engine.clearAllPreviews();
       assert.equal((await app.projectSession.saveActiveProject()).ok, true);
 
       // Switch to Project B (has global Style Reference, zero material references) & generate
@@ -1655,6 +1656,7 @@ test('4. #156: Legacy .assetink.json with materials[0].reference preserves data 
       }
 
       // Switch BACK to Legacy project -> verify legacy ref STILL preserved & STILL ZERO transmission
+      app.engine.clearAllPreviews();
       const backToLegacy = await app.projectSession.openProject(importedLegacy.id);
       assert.equal(backToLegacy.ok, true);
       assert.deepEqual(app.paletteStore.getMaterialReference('mat_wood'), {
@@ -1690,6 +1692,7 @@ test('4. #156: Legacy .assetink.json with materials[0].reference preserves data 
       const reImported = await libraryStore.importProjectFileJson(reExported.jsonText, {
         name: 'Legacy Re-Imported Copy',
       });
+      app.engine.clearAllPreviews();
       assert.equal((await app.projectSession.openProject(reImported.id)).ok, true);
       assert.deepEqual(app.paletteStore.getMaterialReference('mat_wood'), {
         image_png_base64: LEGACY_WOOD_PNG,
@@ -2149,6 +2152,7 @@ test('6. Full Cross-Issue Regression: #93 + #154 + #155 + #156 + #158 stay mutua
       await flushMicrotasks();
 
       // Return to Project Menu (#93 active card is Project A) & click Project B
+      app.engine.clearAllPreviews();
       await app.returnToProjectMenu();
       await app.projectMenu.refreshProjects();
       assertActiveProjectCard(grid, importedA.id);
@@ -2234,6 +2238,7 @@ test('6. Full Cross-Issue Regression: #93 + #154 + #155 + #156 + #158 stay mutua
       assert.equal(matChipsEl.querySelectorAll('.prompt-suggestion-chip').length, 3);
 
       // #93 menu active card reflects the round-tripped copy cleanly (blue border + aria-current, no "Active" badge)
+      app.engine.clearAllPreviews();
       await app.returnToProjectMenu();
       await app.projectMenu.refreshProjects();
       assertActiveProjectCard(grid, reImportedA.id);

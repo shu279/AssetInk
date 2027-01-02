@@ -145,14 +145,13 @@ export function normalizePromptEmbedCacheHealthTelemetry(health) {
 }
 
 /**
- * Cleanly normalize optional server preview preset and texture prior flags
+ * Cleanly normalize optional server preview preset flag
  * from /health responses (Issue #75).
  */
 export function normalizePreviewPresetHealthTelemetry(health) {
   if (!health || typeof health !== 'object') {
     return {
       previewPreset: null,
-      texturePriorEnabled: null,
     };
   }
 
@@ -162,15 +161,8 @@ export function normalizePreviewPresetHealthTelemetry(health) {
       ? rawPreset.trim()
       : null;
 
-  const rawTexture = health.texture_prior_enabled;
-  const texturePriorEnabled =
-    typeof rawTexture === 'boolean'
-      ? rawTexture
-      : null;
-
   return {
     previewPreset,
-    texturePriorEnabled,
   };
 }
 
@@ -1022,14 +1014,41 @@ export class ConnectionManager {
     }
   }
 
+  _cancelActiveAutoPreviewJobs() {
+    const targets = [];
+    for (const job of this._activeJobs.values()) {
+      if (job.trigger === 'auto_preview') {
+        targets.push(job);
+      }
+    }
+    for (const job of targets) {
+      job.state = 'cancelling';
+      this._markCancelledId(job.requestId);
+      this._activeJobs.delete(job.requestId);
+      this._api.cancelJob(job.serverUrl, job.requestId).catch(() => {
+        // Best-effort cancellation; pausing must never disrupt GPU connection or drawing.
+      });
+      try {
+        job.abortController.abort();
+      } catch {
+        // Ignore
+      }
+    }
+    return targets.length;
+  }
+
   /**
    * Pause or resume automatic preview generation.
-   * Pausing auto-preview NEVER blocks manual one-shot generation.
+   * Pausing immediately cancels in-flight auto_preview jobs and drops late responses,
+   * while keeping the GPU connection alive and NEVER blocking manual generation.
    */
   setAutoPreviewPaused(paused) {
     const next = Boolean(paused);
     if (this.autoPreviewPaused === next) return this.autoPreviewPaused;
     this.autoPreviewPaused = next;
+    if (next) {
+      this._cancelActiveAutoPreviewJobs();
+    }
     this._persistState();
     this._emit('autoPreview:change', { paused: this.autoPreviewPaused });
     this._emitState();
@@ -1247,6 +1266,12 @@ export class ConnectionManager {
 
       if (this._cancelledRequestIds.has(requestId)) {
         this._recordStaleDiscard({ phase: 'generate:cancelled_race', requestId, epoch, serverUrl });
+        this._emitState();
+        return { status: 'cancelled', requestId, epoch };
+      }
+
+      if (trigger === 'auto_preview' && this.autoPreviewPaused) {
+        this._recordStaleDiscard({ phase: 'generate:paused_race', requestId, epoch, serverUrl });
         this._emitState();
         return { status: 'cancelled', requestId, epoch };
       }
@@ -1542,7 +1567,6 @@ export class ConnectionManager {
       promptEmbedCacheEntries: promptEmbedCacheTelemetry.promptEmbedCacheEntries,
       promptEmbedCacheMaxsize: promptEmbedCacheTelemetry.promptEmbedCacheMaxsize,
       previewPreset: previewPresetTelemetry.previewPreset,
-      texturePriorEnabled: previewPresetTelemetry.texturePriorEnabled,
       supportsPerMaterialReference: this.supportsPerMaterialReference(),
       lastMaterialReferenceWarnings: this.lastMaterialReferenceWarnings.slice(),
       autoPreviewPaused: this.autoPreviewPaused,

@@ -273,7 +273,7 @@ function renderOriginalTargets(layerStore, targetLayers, targetMode, { signal, o
 // supporting both 100% offline Original export and AI finish (including 4096 px tiling).
 // Canvas previews, selection masks, and Undo history never participate or mutate.
 export async function renderExportTargets(
-  { layerStore, connectionManager: manager = null } = {},
+  { layerStore, connectionManager: manager = null, confirmUnconfirmed = null } = {},
   { quality, targetMode = EXPORT_TARGET_MODES.COMPOSITE, layerIds = null, signal = null, onProgress = null } = {}
 ) {
   if (!layerStore || typeof layerStore.getLayers !== 'function') {
@@ -282,6 +282,19 @@ export async function renderExportTargets(
   const resolvedQuality = validateQuality(quality);
   const resolvedMode = validateTargetMode(targetMode);
   throwIfAborted(signal);
+  if (typeof confirmUnconfirmed === 'function') {
+    const preTargetLayers = selectTargetLayers(layerStore, resolvedMode, layerIds, {
+      skipZeroOpacity: resolvedQuality !== ORIGINAL_QUALITY && resolvedMode === EXPORT_TARGET_MODES.COMPOSITE,
+    });
+    const guardOutcome = await confirmUnconfirmed(preTargetLayers.map((l) => l.id));
+    if (guardOutcome && guardOutcome.ok === false) {
+      if (guardOutcome.status === 'cancelled') {
+        throw createAbortError('Export cancelled.');
+      }
+      throw new Error(guardOutcome.error || 'Export cancelled.');
+    }
+    throwIfAborted(signal);
+  }
   const fingerprint = captureDocumentFingerprint(layerStore);
 
   if (resolvedQuality === ORIGINAL_QUALITY) {

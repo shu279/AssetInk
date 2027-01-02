@@ -413,6 +413,10 @@ export class ManualFinishController {
       documentEpoch: docEpoch,
       connectionEpoch: connEpoch,
       candidateEpoch: myEpoch,
+      previewFenceEpoch:
+        typeof this._layerStore.getPreviewFenceEpoch === 'function'
+          ? this._layerStore.getPreviewFenceEpoch(layer.id)
+          : 0,
       scope: resolvedScope,
       regionMaskCanvas: snapshotMaskCanvas,
       invalidatedReason: null,
@@ -437,7 +441,13 @@ export class ManualFinishController {
       !this._destroyed &&
       myEpoch === this._candidateEpoch &&
       this._conn.getConnectionEpoch() === connEpoch &&
-      this._getDocumentEpoch() === docEpoch;
+      this._getDocumentEpoch() === docEpoch &&
+      !(
+        typeof this._layerStore.isPreviewFrozen === 'function' &&
+        this._layerStore.isPreviewFrozen(reqEntry.layerId)
+      ) &&
+      (typeof this._layerStore.getPreviewFenceEpoch !== 'function' ||
+        this._layerStore.getPreviewFenceEpoch(reqEntry.layerId) === reqEntry.previewFenceEpoch);
 
     if (this.activeRequest && this.activeRequest.requestId === requestId) {
       this.activeRequest = null;
@@ -620,6 +630,63 @@ export class ManualFinishController {
       scope: cand.scope,
       requestId: cand.requestId,
     };
+  }
+
+  /**
+   * Discard candidate / active finish request ONLY if it targets `layerId` (leaving unrelated layers untouched).
+   */
+  discardCandidateForLayer(layerId) {
+    if (!layerId) return { ok: false };
+    let changed = false;
+    if (this.activeRequest && this.activeRequest.layerId === layerId) {
+      const reqId = this.activeRequest.requestId;
+      this._candidateEpoch += 1;
+      this.activeRequest = null;
+      this._conn.stopGeneration(reqId).catch(() => {});
+      changed = true;
+    }
+    if (this.candidate && this.candidate.layerId === layerId) {
+      this._candidateEpoch += 1;
+      this.candidate = null;
+      this.compareMode = COMPARE_MODES.CANDIDATE;
+      changed = true;
+    }
+    if (changed) {
+      this.lastStatusMessage = 'Candidate discarded. Original artwork is preserved.';
+      this._emitState();
+      this._engine.render();
+    }
+    return { ok: true, changed };
+  }
+
+  /**
+   * Clear candidate bookkeeping after an external frozen-snapshot commit succeeded for `layerId`.
+   */
+  consumeCandidateAfterExternalCommit(layerId, requestId = null) {
+    if (!layerId) return false;
+    let changed = false;
+    if (
+      this.candidate &&
+      this.candidate.layerId === layerId &&
+      (!requestId || this.candidate.requestId === requestId)
+    ) {
+      this._candidateEpoch += 1;
+      this.candidate = null;
+      this.compareMode = COMPARE_MODES.CANDIDATE;
+      changed = true;
+    }
+    if (this.activeRequest && this.activeRequest.layerId === layerId) {
+      const reqId = this.activeRequest.requestId;
+      this._candidateEpoch += 1;
+      this.activeRequest = null;
+      this._conn.stopGeneration(reqId).catch(() => {});
+      changed = true;
+    }
+    if (changed) {
+      this._emitState();
+      this._engine.render();
+    }
+    return changed;
   }
 
   /**

@@ -127,6 +127,14 @@
           </svg>
         </button>
 
+        <button id="tool-eyedropper" class="tool-btn" type="button" data-tool="eyedropper" aria-label="Eyedropper (I)" data-tooltip-title="Eyedropper" data-tooltip-desc="Pick a color from the canvas into the active object's swatches" data-tooltip-shortcut="I" data-tooltip-placement="right">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2 22l1-1h3l9-9" />
+            <path d="M3 21v-3l9-9" />
+            <path d="M15 6l3.4-3.4a2.1 2.1 0 1 1 3 3L18 9l.4.4a2.1 2.1 0 1 1-3 3l-3.8-3.8a2.1 2.1 0 1 1 3-3L15 6z" />
+          </svg>
+        </button>
+
         <button id="tool-shape" class="tool-btn" type="button" data-tool="shape" aria-label="Shape (U)" aria-haspopup="true" aria-expanded="false" aria-controls="shape-type-flyout" data-tooltip-title="Shape" data-tooltip-desc="Draw Rectangle, Ellipse, or Polygon with Fill or Stroke" data-tooltip-shortcut="U" data-tooltip-placement="right">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="3" y="3" width="10" height="10" rx="1.5" />
@@ -162,6 +170,40 @@
 
         <!-- Extension slot for #13 (selection tools) -->
         <div id="tool-rail-ext-slot" class="ext-slot-stack"></div>
+
+        <!-- Contextual selection & transform actions (#357) -->
+        <div id="tool-rail-selection-actions" class="tool-rail-selection-actions is-hidden" role="group" aria-label="Selection and transform actions" hidden>
+          <div class="tool-rail-divider" aria-hidden="true"></div>
+          <button id="btn-flip-horizontal" class="tool-context-btn" type="button" aria-label="Flip Horizontal" data-tooltip-title="Flip Horizontal" data-tooltip-desc="Mirror the selected content or active layer left to right" data-tooltip-placement="right">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="12" y1="3" x2="12" y2="21" stroke-dasharray="2.5 2.5" />
+              <polygon points="9 7 4 12 9 17 9 7" />
+              <polygon points="15 7 20 12 15 17 15 7" fill="currentColor" />
+            </svg>
+          </button>
+
+          <button id="btn-flip-vertical" class="tool-context-btn" type="button" aria-label="Flip Vertical" data-tooltip-title="Flip Vertical" data-tooltip-desc="Mirror the selected content or active layer top to bottom" data-tooltip-placement="right">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="3" y1="12" x2="21" y2="12" stroke-dasharray="2.5 2.5" />
+              <polygon points="7 9 12 4 17 9 7 9" />
+              <polygon points="7 15 12 20 17 15 7 15" fill="currentColor" />
+            </svg>
+          </button>
+
+          <button id="btn-copy-selection" class="tool-context-btn" type="button" aria-label="Copy (⌘C)" data-tooltip-title="Copy" data-tooltip-desc="Copy the selected content or active layer to paste on the same layer" data-tooltip-shortcut="⌘C" data-tooltip-placement="right">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="9" y="9" width="11" height="11" rx="2" />
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+            </svg>
+          </button>
+
+          <button id="btn-paste-selection" class="tool-context-btn" type="button" disabled aria-label="Paste (⌘V)" data-tooltip-title="Paste" data-tooltip-desc="Paste the copied content onto the same layer as a movable duplicate" data-tooltip-shortcut="⌘V" data-tooltip-placement="right">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
+              <rect x="8" y="2" width="8" height="4" rx="1" />
+            </svg>
+          </button>
+        </div>
 
         <button id="btn-place-image" class="tool-btn" type="button" aria-label="Place Image" data-tooltip-title="Place Image" data-tooltip-desc="Move and resize an image before adding it as a new layer" data-tooltip-placement="right">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">

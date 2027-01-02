@@ -239,8 +239,9 @@ export class AutoPreviewScheduler {
     this._destroyed = false;
     this._listeners = new Set();
 
-    // Monotonic settings version & stop guard epoch
+    // Monotonic settings version, pause guard epoch & stop guard epoch
     this.settingsVersion = 0;
+    this._pauseEpoch = 0;
     this._stopEpoch = 0;
     this._layerTrackers = new Map();
 
@@ -550,6 +551,9 @@ export class AutoPreviewScheduler {
             if (matched) {
               tracker.guardEpoch += 1;
               tracker.needsLatestDispatch = false;
+              if (tracker.inFlight && (reqSet.size === 0 || reqSet.has(tracker.inFlight.requestId))) {
+                tracker.inFlight = null;
+              }
               // Prevent immediate re-resurrection of the stopped snapshot until a new edit/setting change
               // or explicit resume/manual trigger.
               const layer = this._layerStore.getLayer(tracker.layerId);
@@ -566,6 +570,14 @@ export class AutoPreviewScheduler {
       this._unsubs.push(
         this._conn.on('autoPreview:change', ({ paused }) => {
           if (this._destroyed) return;
+          if (paused) {
+            this._pauseEpoch += 1;
+            for (const tracker of this._layerTrackers.values()) {
+              tracker.guardEpoch += 1;
+              tracker.inFlight = null;
+              tracker.needsLatestDispatch = false;
+            }
+          }
           this._emitState();
           if (!paused && this._dispatchOnResume && this._conn.isGeneratable()) {
             this.tick({ reason: 'resume' });
@@ -612,6 +624,32 @@ export class AutoPreviewScheduler {
     }
     this._layerTrackers.clear();
     this._initExistingLayerTrackers();
+    this._emitState();
+  }
+
+  /**
+   * Fence a single layer after explicit preview discard or commit so any in-flight
+   * auto-preview for that layer is cancelled and cannot resurrect on the same revision.
+   */
+  fenceLayerAfterDiscard(layerId) {
+    if (this._destroyed || !layerId) return;
+    const tracker = this._layerTrackers.get(layerId);
+    const layer = this._layerStore.getLayer(layerId);
+    if (tracker) {
+      tracker.guardEpoch += 1;
+      tracker.needsLatestDispatch = false;
+      const inFlight = tracker.inFlight;
+      if (inFlight) {
+        tracker.inFlight = null;
+        this._conn.stopGeneration(inFlight.requestId).catch(() => {});
+      }
+      if (layer) {
+        const fp = this._computeFingerprint(layer);
+        tracker.lastSettingsFingerprint = fp;
+        tracker.lastEditRevision = layer.editRevision;
+        tracker.lastCompletedKey = makeLayerVersionKey(layer.editRevision, fp);
+      }
+    }
     this._emitState();
   }
 
@@ -798,6 +836,14 @@ export class AutoPreviewScheduler {
         continue;
       }
 
+      if (
+        typeof this._layerStore.isPreviewFrozen === 'function' &&
+        this._layerStore.isPreviewFrozen(layer.id)
+      ) {
+        skipped.push({ layerId: layer.id, reason: 'preview_guard_frozen' });
+        continue;
+      }
+
       if (!forceLayers && layer.editRevision === 0) {
         this._counters.skipped_unchanged += 1;
         skipped.push({ layerId: layer.id, reason: 'untouched_layer' });
@@ -854,8 +900,13 @@ export class AutoPreviewScheduler {
     const settingsVersion = this.settingsVersion;
     const connEpoch = this._conn.getConnectionEpoch();
     const docEpoch = this._getDocumentEpoch();
+    const pauseEpoch = this._pauseEpoch;
     const stopEpoch = this._stopEpoch;
     const guardEpoch = tracker.guardEpoch;
+    const previewFenceEpoch =
+      typeof this._layerStore.getPreviewFenceEpoch === 'function'
+        ? this._layerStore.getPreviewFenceEpoch(layer.id)
+        : 0;
 
     const payload = {
       request_id: requestId,
@@ -913,8 +964,10 @@ export class AutoPreviewScheduler {
       settingsFingerprint,
       connEpoch,
       docEpoch,
+      pauseEpoch,
       stopEpoch,
       guardEpoch,
+      previewFenceEpoch,
       editAtMs,
       sentAtMs,
     };
@@ -938,6 +991,9 @@ export class AutoPreviewScheduler {
 
   _checkFreshness(tracker, entry) {
     if (this._destroyed) return { ok: false, reason: 'destroyed' };
+    if (this._conn.isAutoPreviewPaused() || this._pauseEpoch !== entry.pauseEpoch) {
+      return { ok: false, reason: 'auto_preview_paused' };
+    }
     if (this._conn.getConnectionEpoch() !== entry.connEpoch) {
       return { ok: false, reason: 'stale_connection_epoch' };
     }
@@ -956,6 +1012,19 @@ export class AutoPreviewScheduler {
     }
     if (layer.editRevision !== entry.editRevision) {
       return { ok: false, reason: 'stale_revision' };
+    }
+    if (
+      typeof this._layerStore.isPreviewFrozen === 'function' &&
+      this._layerStore.isPreviewFrozen(entry.layerId)
+    ) {
+      return { ok: false, reason: 'preview_guard_frozen' };
+    }
+    if (
+      typeof this._layerStore.getPreviewFenceEpoch === 'function' &&
+      Number.isInteger(entry.previewFenceEpoch) &&
+      this._layerStore.getPreviewFenceEpoch(entry.layerId) !== entry.previewFenceEpoch
+    ) {
+      return { ok: false, reason: 'fenced_after_discard' };
     }
     const latestFp = this._computeFingerprint(layer);
     if (latestFp !== entry.settingsFingerprint) {
@@ -1245,6 +1314,7 @@ export class AutoPreviewScheduler {
         documentEpoch: entry.docEpoch,
         requestId: entry.requestId,
         settingsFingerprint: entry.settingsFingerprint,
+        previewFenceEpoch: entry.previewFenceEpoch,
       }
     );
     const displayedAtMs = this._nowMs();

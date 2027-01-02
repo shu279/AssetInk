@@ -51,6 +51,7 @@ import {
   normalizeAngle,
   computeTargetBounds,
   extractTransformTarget,
+  copyTransformTarget,
   computeMovedRect,
   computeScaledRect,
   getTransformHandlePositions,
@@ -130,9 +131,19 @@ function rotateAroundCenter(ctx, rect, angle) {
   ctx.translate(-cx, -cy);
 }
 
-function drawPlacedImage(ctx, { placement, currentBounds: rect }) {
+function applyTransformAroundCenter(ctx, rect, angle, flipX = false, flipY = false) {
+  if (!angle && !flipX && !flipY) return;
+  const cx = rect.x + rect.width / 2;
+  const cy = rect.y + rect.height / 2;
+  ctx.translate(cx, cy);
+  if (angle) ctx.rotate(angle);
+  if (flipX || flipY) ctx.scale(flipX ? -1 : 1, flipY ? -1 : 1);
+  ctx.translate(-cx, -cy);
+}
+
+function drawPlacedImage(ctx, { placement, currentBounds: rect, flipX = false, flipY = false }) {
   ctx.save();
-  rotateAroundCenter(ctx, rect, rect.angle);
+  applyTransformAroundCenter(ctx, rect, rect.angle, flipX, flipY);
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(placement.image, rect.x, rect.y, rect.width, rect.height);
@@ -153,6 +164,7 @@ export const TOOLS = Object.freeze({
   BRUSH: 'brush',
   ERASER: 'eraser',
   FILL: 'fill',
+  EYEDROPPER: 'eyedropper',
   SHAPE: 'shape',
   BLUR: 'blur',
   LIQUIFY: 'liquify',
@@ -318,6 +330,7 @@ export class CanvasEngine {
     this._transformSession = null;
     this._transformHoverHit = null;
     this._displayTransformBounds = undefined;
+    this._clipboard = null;
     this._panState = null;
     this._panSawButtons = false;
     this._trackedPointers = new Map();
@@ -367,6 +380,26 @@ export class CanvasEngine {
     });
     this._unsubLayers = this.layerStore.subscribe((event) => {
       this._displayTransformBounds = undefined;
+      if (event && event.type === 'document:reset') {
+        this._clipboard = null;
+        if (this._transformSession?.isPaste) {
+          this.cancelTransform({ silent: true, restoreTool: false });
+        }
+      } else if (this._transformSession?.isPaste) {
+        if (
+          event &&
+          event.type === 'layer:active' &&
+          this._transformSession.layerId !== this.layerStore.activeLayerId
+        ) {
+          this.cancelTransform({ silent: false, restoreTool: false });
+        } else if (
+          event &&
+          event.type === 'layer:delete' &&
+          !this.layerStore.getLayer(this._transformSession.layerId)
+        ) {
+          this.cancelTransform({ silent: false, restoreTool: false });
+        }
+      }
       this._emit('layers', event);
       this._emit('state', this.getState());
     });
@@ -605,6 +638,7 @@ export class CanvasEngine {
    */
   newDocument(width, height) {
     this.interruptActiveStroke('new-document');
+    this._clipboard = null;
     if (this._panState) {
       this._releasePointerCaptureSafe(this._panState.pointerId);
       this._panState = null;
@@ -958,6 +992,7 @@ export class CanvasEngine {
       switchToBrush &&
       this.tool !== TOOLS.BRUSH &&
       this.tool !== TOOLS.FILL &&
+      this.tool !== TOOLS.EYEDROPPER &&
       this.tool !== TOOLS.SHAPE
     ) {
       this.tool = TOOLS.BRUSH;
@@ -1734,6 +1769,9 @@ export class CanvasEngine {
     const h = this.layerStore.height;
     const resolvedMask =
       regionMaskCanvas !== undefined ? regionMaskCanvas : this.getSelectionMaskCanvas();
+    if (resolvedMask && (resolvedMask.width !== w || resolvedMask.height !== h)) {
+      return null;
+    }
     const regionMaskData = this._extractRegionMaskData(resolvedMask);
     const drawingData = layer.drawingCtx.getImageData(0, 0, w, h).data;
     const committedData = layer.committedCtx.getImageData(0, 0, w, h).data;
@@ -1751,11 +1789,69 @@ export class CanvasEngine {
     return Boolean(this._transformSession);
   }
 
+  hasTransformTarget() {
+    if (this._transformSession && !this._transformSession.placement) {
+      return true;
+    }
+    if (this._displayTransformBounds === undefined) {
+      this._displayTransformBounds = this.getTransformTargetBounds();
+    }
+    return Boolean(this._displayTransformBounds);
+  }
+
+  canPaste() {
+    const clip = this._clipboard;
+    if (!clip) return false;
+    if (this._transformSession?.placement) return false;
+    const layer = this.layerStore.getActiveLayer();
+    if (!layer) return false;
+    return (
+      clip.documentEpoch === this.layerStore.documentEpoch &&
+      clip.layerId === layer.id &&
+      clip.width === this.layerStore.width &&
+      clip.height === this.layerStore.height
+    );
+  }
+
+  getClipboardState() {
+    const clip = this._clipboard;
+    if (!clip) {
+      return {
+        hasEntry: false,
+        canPaste: false,
+        layerId: null,
+        documentEpoch: null,
+        hasSelection: false,
+        sourceBounds: null,
+      };
+    }
+    return {
+      hasEntry: true,
+      canPaste: this.canPaste(),
+      layerId: clip.layerId,
+      documentEpoch: clip.documentEpoch,
+      hasSelection: clip.hasSelection,
+      sourceBounds: { ...clip.sourceBounds },
+    };
+  }
+
+  clearClipboard() {
+    if (!this._clipboard) return false;
+    this._clipboard = null;
+    this._emit('clipboard', this.getClipboardState());
+    this._emit('state', this.getState());
+    return true;
+  }
+
   getTransformState() {
     const s = this._transformSession;
     if (!s) {
       return {
         active: false,
+        placingImage: false,
+        isPaste: false,
+        flipX: false,
+        flipY: false,
         isDragging: false,
         isDirty: false,
         dragMode: null,
@@ -1771,6 +1867,9 @@ export class CanvasEngine {
     return {
       active: true,
       placingImage: Boolean(s.placement),
+      isPaste: Boolean(s.isPaste),
+      flipX: Boolean(s.flipX),
+      flipY: Boolean(s.flipY),
       isDragging: Boolean(s.drag),
       isDirty: Boolean(s.isDirty),
       dragMode: s.drag ? s.drag.mode : null,
@@ -1840,6 +1939,8 @@ export class CanvasEngine {
       hasSelection: false,
       sourceBounds: { x, y, ...size },
       currentBounds: { x, y, width: w, height: h },
+      flipX: false,
+      flipY: false,
       isDirty: true,
       drag: null,
     };
@@ -1849,13 +1950,17 @@ export class CanvasEngine {
     return { ok: true };
   }
 
-  _clearTransformSession(session) {
+  _clearTransformSession(session, { restoreTool = true } = {}) {
     this._transformSession = null;
     this._transformHoverHit = null;
     this._displayTransformBounds = undefined;
     if (session.placement) {
-      this.tool = session.placement.previousTool;
+      if (restoreTool) {
+        this.tool = session.placement.previousTool;
+      }
       session.placement.image.close?.();
+    } else if (session.isPaste && session.pasteMeta && restoreTool) {
+      this.tool = session.pasteMeta.previousTool;
     }
   }
 
@@ -2252,6 +2357,8 @@ export class CanvasEngine {
         : null;
 
     this._transformSession = {
+      isPaste: false,
+      documentEpoch: this.layerStore.documentEpoch,
       layerId: layer.id,
       width: w,
       height: h,
@@ -2259,6 +2366,8 @@ export class CanvasEngine {
       beforeSelection,
       sourceBounds: { ...extracted.sourceBounds },
       currentBounds: { ...extracted.sourceBounds },
+      flipX: false,
+      flipY: false,
       baseDrawingData: extracted.baseDrawingData,
       baseCommittedData: extracted.baseCommittedData,
       baseSemanticData: extracted.baseSemanticData,
@@ -2305,9 +2414,83 @@ export class CanvasEngine {
     if (!Number.isFinite(angle)) return false;
     session.currentBounds = { x, y, width: w, height: h };
     if (angle) session.currentBounds.angle = angle;
-    session.isDirty = Boolean(session.placement) || isTransformDirty(session.sourceBounds, session.currentBounds);
+    session.isDirty =
+      Boolean(session.placement || session.isPaste) ||
+      isTransformDirty(session.sourceBounds, session.currentBounds, {
+        flipX: Boolean(session.flipX),
+        flipY: Boolean(session.flipY),
+      });
     this._displayTransformBounds = { ...session.currentBounds };
 
+    if (
+      session.hasSelection &&
+      !session.isPaste &&
+      session.beforeSelection &&
+      this._selectionController &&
+      typeof this._selectionController.applyTransformedSelection === 'function'
+    ) {
+      this._selectionController.applyTransformedSelection(
+        session.beforeSelection,
+        session.sourceBounds,
+        session.currentBounds,
+        { flipX: Boolean(session.flipX), flipY: Boolean(session.flipY) }
+      );
+    }
+
+    this._emit('state', this.getState());
+    this.scheduleRender();
+    return true;
+  }
+
+  /**
+   * Flip the active selection (or whole active layer when no selection is active) horizontally
+   * or vertically around its transform box center (Issue #357).
+   * - If a transform/paste preview session is already active, flips the floating preview in-place
+   *   without committing (base layer pixels stay 0-px mutated).
+   * - Otherwise, performs an immediate in-place flip committed as 1 atomic Undo/Redo step.
+   */
+  _flipTransform(axis, regionMaskCanvas = undefined) {
+    const isHorizontal = axis === 'horizontal';
+    if (this._transformSession) {
+      const session = this._transformSession;
+      if (isHorizontal) {
+        session.flipX = !session.flipX;
+      } else {
+        session.flipY = !session.flipY;
+      }
+      // Screen-axis reflection across box center commutes with rotation via F * R(theta) = R(-theta) * F.
+      const nextAngle = normalizeAngle(-(session.currentBounds.angle || 0));
+      const nextBounds = {
+        x: session.currentBounds.x,
+        y: session.currentBounds.y,
+        width: session.currentBounds.width,
+        height: session.currentBounds.height,
+      };
+      if (nextAngle) nextBounds.angle = nextAngle;
+      this._applyTransformBounds(nextBounds);
+      return {
+        ok: true,
+        changed: true,
+        committed: false,
+        activeTransform: true,
+        axis,
+        layerId: session.layerId,
+        flipX: Boolean(session.flipX),
+        flipY: Boolean(session.flipY),
+        sourceBounds: { ...session.sourceBounds },
+        currentBounds: { ...session.currentBounds },
+      };
+    }
+
+    this.interruptActiveStroke('flip');
+    const started = this.beginTransform(regionMaskCanvas);
+    if (!started.ok) {
+      return { ok: false, changed: false, reason: started.reason };
+    }
+    const session = this._transformSession;
+    session.flipX = isHorizontal;
+    session.flipY = !isHorizontal;
+    session.isDirty = true;
     if (
       session.hasSelection &&
       session.beforeSelection &&
@@ -2317,13 +2500,289 @@ export class CanvasEngine {
       this._selectionController.applyTransformedSelection(
         session.beforeSelection,
         session.sourceBounds,
-        session.currentBounds
+        session.currentBounds,
+        { flipX: session.flipX, flipY: session.flipY }
       );
     }
+    return this.commitTransform({
+      label: isHorizontal ? 'Flip Horizontal' : 'Flip Vertical',
+    });
+  }
 
+  flipHorizontal(regionMaskCanvas = undefined) {
+    return this._flipTransform('horizontal', regionMaskCanvas);
+  }
+
+  flipVertical(regionMaskCanvas = undefined) {
+    return this._flipTransform('vertical', regionMaskCanvas);
+  }
+
+  /**
+   * Snapshot pixels (`drawingCanvas` + `committedCanvas` straight-alpha RGBA) and `semanticMask`
+   * for the active selection (or whole active layer when no selection is active) into the
+   * same-project, same-layer clipboard without mutating layer pixels or history (Issue #357).
+   * Never includes unconfirmed AI preview overlays (`layer.previewCanvas`).
+   */
+  copySelection(regionMaskCanvas = undefined) {
+    const layer = this.layerStore.getActiveLayer();
+    if (!layer) {
+      return { ok: false, reason: 'no_layer' };
+    }
+    if (this._transformSession?.placement) {
+      return { ok: false, reason: 'busy' };
+    }
+
+    const w = this.layerStore.width;
+    const h = this.layerStore.height;
+
+    // If a live transform/paste session is active on this layer, snapshot its floating artwork
+    // (including any unapplied flip/scale/rotate/move) without mutating or closing the session.
+    if (
+      this._transformSession &&
+      !this._transformSession.placement &&
+      this._transformSession.layerId === layer.id
+    ) {
+      const session = this._transformSession;
+      const emptyRgba = new Uint8ClampedArray(w * h * 4);
+      const emptyMask = new Uint16Array(w * h);
+      const composed = composeTransformedLayer({
+        baseDrawingData: emptyRgba,
+        baseCommittedData: emptyRgba,
+        baseSemanticData: emptyMask,
+        liftedDrawingData: session.liftedDrawingData,
+        liftedCommittedData: session.liftedCommittedData,
+        liftedSemanticData: session.liftedSemanticData,
+        sourceBounds: session.sourceBounds,
+        dstRect: session.currentBounds,
+        width: w,
+        height: h,
+        flipX: Boolean(session.flipX),
+        flipY: Boolean(session.flipY),
+      });
+      const copied = copyTransformTarget({
+        drawingData: composed.drawingData,
+        committedData: composed.committedData,
+        semanticMaskData: composed.semanticData,
+        width: w,
+        height: h,
+        regionMaskData: null,
+      });
+      if (copied.empty || !copied.sourceBounds) {
+        return { ok: false, reason: session.hasSelection ? 'empty_selection' : 'empty_layer' };
+      }
+      this._clipboard = {
+        documentEpoch: this.layerStore.documentEpoch,
+        layerId: layer.id,
+        width: w,
+        height: h,
+        hasSelection: Boolean(session.hasSelection),
+        pixelCount: copied.pixelCount,
+        sourceBounds: { ...copied.sourceBounds },
+        drawingData: copied.drawingData,
+        committedData: copied.committedData,
+        semanticData: copied.semanticData,
+      };
+      this._emit('clipboard', this.getClipboardState());
+      this._emit('state', this.getState());
+      return {
+        ok: true,
+        documentEpoch: this._clipboard.documentEpoch,
+        layerId: layer.id,
+        hasSelection: this._clipboard.hasSelection,
+        pixelCount: copied.pixelCount,
+        sourceBounds: { ...copied.sourceBounds },
+      };
+    }
+
+    if (
+      this._activeStroke ||
+      this._blurSession ||
+      this._liquifySession ||
+      this.hasActiveShapeDraft()
+    ) {
+      this.interruptActiveStroke('copy');
+    }
+
+    const resolvedMask =
+      regionMaskCanvas !== undefined ? regionMaskCanvas : this.getSelectionMaskCanvas();
+    const hasSelection = Boolean(resolvedMask);
+    const regionMaskData = this._extractRegionMaskData(resolvedMask);
+
+    const drawingData = layer.drawingCtx.getImageData(0, 0, w, h).data;
+    const committedData = layer.committedCtx.getImageData(0, 0, w, h).data;
+    const copied = copyTransformTarget({
+      drawingData,
+      committedData,
+      semanticMaskData: layer.semanticMask.data,
+      width: w,
+      height: h,
+      regionMaskData,
+    });
+
+    if (copied.empty || !copied.sourceBounds) {
+      return {
+        ok: false,
+        reason: hasSelection ? 'empty_selection' : 'empty_layer',
+      };
+    }
+
+    this._clipboard = {
+      documentEpoch: this.layerStore.documentEpoch,
+      layerId: layer.id,
+      width: w,
+      height: h,
+      hasSelection,
+      pixelCount: copied.pixelCount,
+      sourceBounds: { ...copied.sourceBounds },
+      drawingData: copied.drawingData,
+      committedData: copied.committedData,
+      semanticData: copied.semanticData,
+    };
+
+    this._emit('clipboard', this.getClipboardState());
+    this._emit('state', this.getState());
+    return {
+      ok: true,
+      documentEpoch: this._clipboard.documentEpoch,
+      layerId: layer.id,
+      hasSelection,
+      pixelCount: copied.pixelCount,
+      sourceBounds: { ...copied.sourceBounds },
+    };
+  }
+
+  /**
+   * Place a floating, transformable duplicate from the clipboard onto the SAME layer of the
+   * SAME project inside a live transform session (Issue #357).
+   * Base layer pixels remain 0-px mutated until `commitTransform()` (`✓` Apply).
+   */
+  pasteSelection() {
+    const clip = this._clipboard;
+    if (!clip) {
+      return { ok: false, reason: 'no_clipboard' };
+    }
+    if (this._transformSession?.placement) {
+      return { ok: false, reason: 'busy' };
+    }
+    const layer = this.layerStore.getActiveLayer();
+    if (!layer) {
+      return { ok: false, reason: 'no_layer' };
+    }
+    if (clip.documentEpoch !== this.layerStore.documentEpoch) {
+      return { ok: false, reason: 'wrong_project' };
+    }
+    if (clip.layerId !== layer.id) {
+      return { ok: false, reason: 'wrong_layer' };
+    }
+
+    const w = this.layerStore.width;
+    const h = this.layerStore.height;
+    if (clip.width !== w || clip.height !== h) {
+      return { ok: false, reason: 'size_mismatch' };
+    }
+
+    if (this._transformSession) {
+      if (this._transformSession.isDirty) {
+        this.commitTransform({ restoreTool: false });
+      } else {
+        this.cancelTransform({ silent: true, restoreTool: false });
+      }
+    } else if (
+      this._activeStroke ||
+      this._blurSession ||
+      this._liquifySession ||
+      this.hasActiveShapeDraft()
+    ) {
+      this.interruptActiveStroke('paste');
+    }
+
+    // Re-validate after interrupting any active interaction.
+    const activeLayer = this.layerStore.getActiveLayer();
+    if (
+      !activeLayer ||
+      activeLayer.id !== clip.layerId ||
+      this.layerStore.documentEpoch !== clip.documentEpoch
+    ) {
+      return { ok: false, reason: 'wrong_layer' };
+    }
+
+    const baseDrawingData = new Uint8ClampedArray(activeLayer.drawingCtx.getImageData(0, 0, w, h).data);
+    const baseCommittedData = new Uint8ClampedArray(activeLayer.committedCtx.getImageData(0, 0, w, h).data);
+    const baseSemanticData = new Uint16Array(activeLayer.semanticMask.data);
+
+    const liftedDrawingData = new Uint8ClampedArray(clip.drawingData);
+    const liftedCommittedData = new Uint8ClampedArray(clip.committedData);
+    const liftedSemanticData = new Uint16Array(clip.semanticData);
+
+    const bw = clip.sourceBounds.width;
+    const bh = clip.sourceBounds.height;
+
+    const baseCompositeCanvas = createOffscreenCanvas(w, h);
+    const baseCompCtx = baseCompositeCanvas.getContext('2d', { willReadFrequently: true });
+    baseCompCtx.putImageData(this._makeImageData(baseCommittedData, w, h), 0, 0);
+    const tmpBaseDraw = createOffscreenCanvas(w, h);
+    tmpBaseDraw
+      .getContext('2d', { willReadFrequently: true })
+      .putImageData(this._makeImageData(baseDrawingData, w, h), 0, 0);
+    baseCompCtx.drawImage(tmpBaseDraw, 0, 0);
+
+    const liftedCompositeCanvas = createOffscreenCanvas(bw, bh);
+    const liftCompCtx = liftedCompositeCanvas.getContext('2d', { willReadFrequently: true });
+    liftCompCtx.putImageData(this._makeImageData(liftedCommittedData, bw, bh), 0, 0);
+    const tmpLiftDraw = createOffscreenCanvas(bw, bh);
+    tmpLiftDraw
+      .getContext('2d', { willReadFrequently: true })
+      .putImageData(this._makeImageData(liftedDrawingData, bw, bh), 0, 0);
+    liftCompCtx.drawImage(tmpLiftDraw, 0, 0);
+
+    const previousTool = this.tool;
+    const selectionMode = this.isSelectionToolActive() ? this._selectionController.getMode() : null;
+    this._selectionController?.deactivate?.();
+    this.tool = TOOLS.MOVE;
+    this._transformHoverHit = null;
+
+    this._transformSession = {
+      isPaste: true,
+      pasteMeta: { previousTool, selectionMode },
+      documentEpoch: this.layerStore.documentEpoch,
+      layerId: activeLayer.id,
+      width: w,
+      height: h,
+      hasSelection: false,
+      beforeSelection: null,
+      sourceBounds: { ...clip.sourceBounds },
+      currentBounds: { ...clip.sourceBounds },
+      flipX: false,
+      flipY: false,
+      baseDrawingData,
+      baseCommittedData,
+      baseSemanticData,
+      liftedDrawingData,
+      liftedCommittedData,
+      liftedSemanticData,
+      baseCompositeCanvas,
+      liftedCompositeCanvas,
+      isDirty: true,
+      drag: null,
+    };
+    this._displayTransformBounds = { ...clip.sourceBounds };
+
+    this._emit('transform:start', {
+      layerId: activeLayer.id,
+      isPaste: true,
+      hasSelection: false,
+      sourceBounds: { ...clip.sourceBounds },
+    });
     this._emit('state', this.getState());
     this.scheduleRender();
-    return true;
+
+    return {
+      ok: true,
+      isPaste: true,
+      layerId: activeLayer.id,
+      sourceBounds: { ...clip.sourceBounds },
+      currentBounds: { ...clip.sourceBounds },
+    };
   }
 
   /**
@@ -2395,10 +2854,10 @@ export class CanvasEngine {
   }
 
   /**
-   * Cancel the active Move/Transform session cleanly, restoring original pixels, `semanticMask`,
-   * and selection mask/contour with zero Undo entry or revision bump.
+   * Cancel the active Move/Transform or Paste session cleanly, restoring original pixels,
+   * `semanticMask`, and selection mask/contour with zero Undo entry or revision bump.
    */
-  cancelTransform({ silent = false } = {}) {
+  cancelTransform({ silent = false, restoreTool = true } = {}) {
     const session = this._transformSession;
     if (!session) {
       return { ok: false, reason: 'no_active_transform' };
@@ -2410,13 +2869,18 @@ export class CanvasEngine {
       this._trackedPointers.delete(pid);
     }
 
-    this._clearTransformSession(session);
-    if (!silent && session.placement?.selectionMode) {
-      this._selectionController?.activate(session.placement.selectionMode);
+    this._clearTransformSession(session, { restoreTool });
+    if (!silent && restoreTool) {
+      if (session.placement?.selectionMode) {
+        this._selectionController?.activate(session.placement.selectionMode);
+      } else if (session.isPaste && session.pasteMeta?.selectionMode) {
+        this._selectionController?.activate(session.pasteMeta.selectionMode);
+      }
     }
 
     if (
       session.hasSelection &&
+      !session.isPaste &&
       session.beforeSelection &&
       this._selectionController &&
       typeof this._selectionController.restoreSelectionSnapshot === 'function'
@@ -2427,20 +2891,21 @@ export class CanvasEngine {
     if (!silent) {
       this._emit('transform:cancel', {
         layerId: session.layerId,
+        isPaste: Boolean(session.isPaste),
         hasSelection: session.hasSelection,
       });
       this._emit('state', this.getState());
       this.render();
     }
-    return { ok: true, layerId: session.layerId };
+    return { ok: true, layerId: session.layerId, isPaste: Boolean(session.isPaste) };
   }
 
   /**
-   * Commit the active Move/Transform session onto the target layer (`drawingCanvas`,
+   * Commit the active Move/Transform or Paste session onto the target layer (`drawingCanvas`,
    * `committedCanvas`, `semanticMask`, and selection contour) as ONE atomic Undo/Redo entry,
    * bumping `editRevision` to invalidate any stale pre-transform AI previews.
    */
-  commitTransform() {
+  commitTransform({ label: explicitLabel = null, restoreTool = true } = {}) {
     const session = this._transformSession;
     if (!session) {
       return { ok: false, changed: false, reason: 'no_active_transform' };
@@ -2455,13 +2920,31 @@ export class CanvasEngine {
 
     if (session.placement) return this._commitImagePlacement(session);
 
+    // Strict same-project, same-layer guard for floating paste sessions (#357).
+    if (session.isPaste) {
+      if (session.documentEpoch !== this.layerStore.documentEpoch) {
+        this._clearTransformSession(session, { restoreTool: false });
+        this._emit('state', this.getState());
+        this.render();
+        return { ok: false, changed: false, reason: 'wrong_project' };
+      }
+      if (session.layerId !== this.layerStore.activeLayerId) {
+        this._clearTransformSession(session, { restoreTool: false });
+        this._emit('state', this.getState());
+        this.render();
+        return { ok: false, changed: false, reason: 'wrong_layer' };
+      }
+    }
+
     const layer = this.layerStore.getLayer(session.layerId);
     if (!layer || !session.isDirty) {
-      this._transformSession = null;
-      this._transformHoverHit = null;
-      this._displayTransformBounds = undefined;
+      this._clearTransformSession(session, { restoreTool });
+      if (restoreTool && session.isPaste && session.pasteMeta?.selectionMode) {
+        this._selectionController?.activate(session.pasteMeta.selectionMode);
+      }
       if (
         session.hasSelection &&
+        !session.isPaste &&
         session.beforeSelection &&
         this._selectionController &&
         typeof this._selectionController.restoreSelectionSnapshot === 'function'
@@ -2477,12 +2960,17 @@ export class CanvasEngine {
     const h = this.layerStore.height;
     const sourceBounds = { ...session.sourceBounds };
     const dstBounds = { ...session.currentBounds };
-    const dirtyRect = computeTransformDirtyRect(sourceBounds, dstBounds, w, h);
+    const flipX = Boolean(session.flipX);
+    const flipY = Boolean(session.flipY);
+    const dirtyRect = session.isPaste
+      ? computeTransformDirtyRect(dstBounds, dstBounds, w, h)
+      : computeTransformDirtyRect(sourceBounds, dstBounds, w, h);
 
     if (!dirtyRect) {
-      this._transformSession = null;
-      this._transformHoverHit = null;
-      this._displayTransformBounds = undefined;
+      this._clearTransformSession(session, { restoreTool });
+      if (restoreTool && session.isPaste && session.pasteMeta?.selectionMode) {
+        this._selectionController?.activate(session.pasteMeta.selectionMode);
+      }
       this._emit('state', this.getState());
       this.render();
       return { ok: true, changed: false, reason: 'empty_dirty_rect' };
@@ -2513,6 +3001,8 @@ export class CanvasEngine {
       dstRect: dstBounds,
       width: w,
       height: h,
+      flipX,
+      flipY,
     });
 
     const extractRgbaPatch = (fullData) => {
@@ -2543,41 +3033,59 @@ export class CanvasEngine {
     // Finalize transformed selection mask & capture afterSelection for Undo/Redo.
     let afterSelection = null;
     const beforeSelection = session.beforeSelection;
-    if (session.hasSelection && beforeSelection && this._selectionController) {
+    if (session.hasSelection && !session.isPaste && beforeSelection && this._selectionController) {
       if (typeof this._selectionController.applyTransformedSelection === 'function') {
-        this._selectionController.applyTransformedSelection(beforeSelection, sourceBounds, dstBounds);
+        this._selectionController.applyTransformedSelection(
+          beforeSelection,
+          sourceBounds,
+          dstBounds,
+          { flipX, flipY }
+        );
       }
       if (typeof this._selectionController.captureSelectionSnapshot === 'function') {
         afterSelection = this._selectionController.captureSelectionSnapshot();
       }
     }
 
-    this._transformSession = null;
-    this._transformHoverHit = null;
-    this._displayTransformBounds = undefined;
+    const isPaste = Boolean(session.isPaste);
+    this._clearTransformSession(session, { restoreTool });
+    if (restoreTool && isPaste && session.pasteMeta?.selectionMode) {
+      this._selectionController?.activate(session.pasteMeta.selectionMode);
+    }
 
     // Bump editRevision to clear layer.previewCanvas & invalidate in-flight stale AI previews!
     const editRevision = this.layerStore.incrementEditRevision(layer.id);
 
-    const hasSelection = session.hasSelection;
+    const hasSelection = session.hasSelection && !isPaste;
     const selectionController = this._selectionController;
     const isScaled =
       Math.abs(dstBounds.width - sourceBounds.width) > 1e-3 ||
       Math.abs(dstBounds.height - sourceBounds.height) > 1e-3;
-    const label = isScaled || dstBounds.angle
-      ? hasSelection
-        ? 'Transform Selection'
-        : 'Transform Layer'
-      : hasSelection
-        ? 'Move Selection'
-        : 'Move Layer';
+    const isMoved =
+      Math.abs(dstBounds.x - sourceBounds.x) > 1e-3 ||
+      Math.abs(dstBounds.y - sourceBounds.y) > 1e-3;
+    let label = explicitLabel;
+    if (!label) {
+      if (isPaste) {
+        label = 'Paste';
+      } else if ((flipX || flipY) && !isScaled && !isMoved && !dstBounds.angle) {
+        label = flipX && !flipY ? 'Flip Horizontal' : !flipX && flipY ? 'Flip Vertical' : 'Flip';
+      } else if (isScaled || dstBounds.angle || flipX || flipY) {
+        label = hasSelection ? 'Transform Selection' : 'Transform Layer';
+      } else {
+        label = hasSelection ? 'Move Selection' : 'Move Layer';
+      }
+    }
 
     this.history.push({
-      type: 'transform',
+      type: isPaste ? 'paste' : 'transform',
       label,
       layerId: layer.id,
       meta: {
+        isPaste,
         hasSelection,
+        flipX,
+        flipY,
         sourceBounds,
         dstBounds,
         rect: { ...dirtyRect },
@@ -2621,7 +3129,10 @@ export class CanvasEngine {
     this._emit('transform:commit', {
       layerId: layer.id,
       editRevision,
+      isPaste,
       hasSelection,
+      flipX,
+      flipY,
       sourceBounds,
       dstBounds,
       rect: { ...dirtyRect },
@@ -2632,9 +3143,12 @@ export class CanvasEngine {
     return {
       ok: true,
       changed: true,
+      isPaste,
       layerId: layer.id,
       editRevision,
       hasSelection,
+      flipX,
+      flipY,
       sourceBounds,
       dstBounds,
     };
@@ -2929,6 +3443,147 @@ export class CanvasEngine {
         masked: Boolean(regionMaskCanvas),
       },
     });
+  }
+
+  /**
+   * Sample the rendered visible artwork composite at exact canvas coordinates `(canvasX, canvasY)`.
+   * Composites all visible layers' `committedCanvas` + `drawingCanvas` bottom-to-top in straight-alpha
+   * RGBA (respecting `layer.visible` and `layer.opacity`) — strictly excluding checkerboard,
+   * selection marquee/lasso outlines, semantic overlays, and unconfirmed previews.
+   */
+  sampleVisibleColorAt(canvasX, canvasY) {
+    const cx = Number(canvasX);
+    const cy = Number(canvasY);
+    if (!Number.isFinite(cx) || !Number.isFinite(cy)) {
+      return { ok: false, reason: 'out_of_bounds', x: NaN, y: NaN };
+    }
+    const px = Math.floor(cx);
+    const py = Math.floor(cy);
+    if (px < 0 || py < 0 || px >= this.layerStore.width || py >= this.layerStore.height) {
+      return { ok: false, reason: 'out_of_bounds', x: px, y: py };
+    }
+
+    let outR = 0;
+    let outG = 0;
+    let outB = 0;
+    let outA = 0;
+
+    for (const layer of this.layerStore.getLayers()) {
+      if (!layer.visible) continue;
+      const layerOpacity = clamp(Number(layer.opacity), 0, 1);
+      if (layerOpacity <= 0) continue;
+
+      const committed = layer.committedCtx.getImageData(px, py, 1, 1).data;
+      const drawing = layer.drawingCtx.getImageData(px, py, 1, 1).data;
+
+      let lr = 0;
+      let lg = 0;
+      let lb = 0;
+      let la = 0;
+
+      const ca = committed[3] / 255;
+      if (ca > 0) {
+        lr = committed[0];
+        lg = committed[1];
+        lb = committed[2];
+        la = ca;
+      }
+
+      const da = drawing[3] / 255;
+      if (da > 0) {
+        const nextLa = da + la * (1 - da);
+        if (nextLa > 0) {
+          const dw = la * (1 - da);
+          lr = (drawing[0] * da + lr * dw) / nextLa;
+          lg = (drawing[1] * da + lg * dw) / nextLa;
+          lb = (drawing[2] * da + lb * dw) / nextLa;
+          la = nextLa;
+        }
+      }
+
+      if (la <= 0) continue;
+
+      const effA = la * layerOpacity;
+      const nextOutA = effA + outA * (1 - effA);
+      if (nextOutA > 0) {
+        const ow = outA * (1 - effA);
+        outR = (lr * effA + outR * ow) / nextOutA;
+        outG = (lg * effA + outG * ow) / nextOutA;
+        outB = (lb * effA + outB * ow) / nextOutA;
+        outA = nextOutA;
+      }
+    }
+
+    const alpha = Math.round(outA * 255);
+    if (alpha <= 0) {
+      return { ok: false, reason: 'transparent', x: px, y: py, alpha: 0 };
+    }
+
+    const r = clamp(Math.round(outR), 0, 255);
+    const g = clamp(Math.round(outG), 0, 255);
+    const b = clamp(Math.round(outB), 0, 255);
+    const hex = rgbToHex(r, g, b);
+    return { ok: true, x: px, y: py, r, g, b, alpha, hex };
+  }
+
+  /**
+   * Eyedropper tool action at exact canvas coordinates `(canvasX, canvasY)`:
+   * - Samples the rendered visible artwork composite (all visible layers' committed + drawing pixels).
+   * - Out-of-bounds or fully transparent pixels are strict no-ops.
+   * - Searches ONLY the currently selected object's swatches (`active.paletteColors`) for an exact
+   *   RGB hex match without switching active object, active layer, pixels, or semantic masks:
+   *     * Matched: selects that existing swatch and restores its saved per-swatch opacity (#349).
+   *     * Unmatched: appends the color to the active object's swatches inheriting current brush
+   *       opacity and selects it immediately without creating duplicates.
+   */
+  pickColorAt(canvasX, canvasY) {
+    const sample = this.sampleVisibleColorAt(canvasX, canvasY);
+    if (!sample.ok) {
+      return {
+        ok: false,
+        picked: false,
+        reason: sample.reason,
+        x: sample.x,
+        y: sample.y,
+      };
+    }
+
+    const active = this.paletteStore.getActiveMaterial();
+    if (!active) {
+      return {
+        ok: false,
+        picked: false,
+        reason: 'no_active_material',
+        x: sample.x,
+        y: sample.y,
+      };
+    }
+
+    const matchedExisting = active.paletteColors.includes(sample.hex);
+    const res = matchedExisting
+      ? this.selectMaterialPaletteColor(active.id, sample.hex)
+      : this.addMaterialPaletteColor(active.id, sample.hex);
+    if (!res.ok) {
+      return {
+        ok: false,
+        picked: false,
+        reason: res.reason || 'palette_update_failed',
+        x: sample.x,
+        y: sample.y,
+      };
+    }
+
+    const detail = {
+      materialId: active.id,
+      color: sample.hex,
+      opacity: res.material.opacity,
+      added: !matchedExisting,
+      matchedExisting,
+      x: sample.x,
+      y: sample.y,
+    };
+    this._emit('eyedropper:pick', detail);
+    return { ok: true, picked: true, ...detail };
   }
 
   /**
@@ -3378,7 +4033,7 @@ export class CanvasEngine {
   }
 
   undo() {
-    if (this._transformSession?.placement) {
+    if (this._transformSession?.placement || this._transformSession?.isPaste) {
       this.cancelTransform();
       return null;
     }
@@ -3392,7 +4047,7 @@ export class CanvasEngine {
   }
 
   redo() {
-    if (this._transformSession?.placement) {
+    if (this._transformSession?.placement || this._transformSession?.isPaste) {
       this.cancelTransform();
       return null;
     }
@@ -4468,11 +5123,20 @@ export class CanvasEngine {
     let interrupted = false;
 
     if (this._transformSession) {
-      // Autosave/export/material-delete must not accept an unfinished placement.
-      if (this._transformSession.placement &&
-          ['project-save', 'png-export-direct', 'png-export-all', 'material-delete'].includes(reason)) return false;
+      // Autosave/export/material-delete must not accept an unfinished placement or floating paste.
+      if (
+        (this._transformSession.placement || this._transformSession.isPaste) &&
+        ['project-save', 'png-export-direct', 'png-export-all', 'material-delete'].includes(reason)
+      ) {
+        return false;
+      }
       if (reason === 'new-document' || reason === 'destroy') {
-        this.cancelTransform({ silent: true });
+        this.cancelTransform({ silent: true, restoreTool: false });
+      } else if (
+        this._transformSession.isPaste &&
+        ['layer-select', 'layer-delete', 'layer-clear', 'layer-add', 'undo', 'redo'].includes(reason)
+      ) {
+        this.cancelTransform({ silent: false, restoreTool: false });
       } else if (
         reason === 'pan-start' ||
         reason === 'window-blur' ||
@@ -4484,7 +5148,7 @@ export class CanvasEngine {
           this._endTransformDrag(reason);
         }
       } else {
-        this.commitTransform();
+        this.commitTransform({ restoreTool: reason !== 'tool-change' });
       }
       interrupted = true;
     }
@@ -4762,6 +5426,24 @@ export class CanvasEngine {
         role: 'fill',
       });
       this.floodFillAt(canvasPos.x, canvasPos.y);
+      return;
+    }
+
+    if (this.tool === TOOLS.EYEDROPPER) {
+      e.preventDefault();
+      this._trackedPointers.set(e.pointerId, {
+        role: 'eyedropper',
+        pointerType: incomingType,
+        strokeId: null,
+        active: false,
+        endReason: 'eyedropper-click',
+      });
+      this._pruneTrackedPointers();
+      this.diagnostics.recordPointerEvent('pointerdown', e, canvasPos, {
+        isDrawing: false,
+        role: 'eyedropper',
+      });
+      this.pickColorAt(canvasPos.x, canvasPos.y);
       return;
     }
 
@@ -5830,7 +6512,14 @@ export class CanvasEngine {
         // Live non-destructive transform preview (base layer + floating transformed pixels)
         ctx.drawImage(activeTransform.baseCompositeCanvas, 0, 0);
         const dst = activeTransform.currentBounds;
-        rotateAroundCenter(ctx, dst, dst.angle);
+        ctx.save();
+        applyTransformAroundCenter(
+          ctx,
+          dst,
+          dst.angle,
+          Boolean(activeTransform.flipX),
+          Boolean(activeTransform.flipY)
+        );
         ctx.drawImage(
           activeTransform.liftedCompositeCanvas,
           dst.x,
@@ -5838,6 +6527,7 @@ export class CanvasEngine {
           dst.width,
           dst.height
         );
+        ctx.restore();
       } else if (isActiveBlur || isActiveLiquify) {
         ctx.drawImage(this.liveToolCanvas, 0, 0);
       } else if (hasFreshPreview && !isActiveDrawing && !isActiveShaping) {
@@ -5890,7 +6580,7 @@ export class CanvasEngine {
         t.liftedOverlay ??= createMaskOverlay(t.liftedSemanticData, src.width, src.height);
         ctx.save();
         ctx.drawImage(t.baseOverlay, 0, 0);
-        rotateAroundCenter(ctx, dst, dst.angle);
+        applyTransformAroundCenter(ctx, dst, dst.angle, Boolean(t.flipX), Boolean(t.flipY));
         ctx.imageSmoothingEnabled = false;
         ctx.drawImage(t.liftedOverlay, dst.x, dst.y, dst.width, dst.height);
         ctx.restore();
@@ -6104,6 +6794,12 @@ export class CanvasEngine {
       ),
       transform: this.getTransformState(),
       transformHoverHit: this._transformHoverHit,
+      hasTransformTarget: Boolean(
+        (this._transformSession && !this._transformSession.placement) ||
+          ((this.tool === TOOLS.MOVE || Boolean(this.getSelectionMaskCanvas())) &&
+            this.hasTransformTarget())
+      ),
+      clipboard: this.getClipboardState(),
     };
   }
 
@@ -6132,6 +6828,7 @@ export class CanvasEngine {
     if (this._destroyed) return;
     this._destroyed = true;
     this.interruptActiveStroke('destroy');
+    this._clipboard = null;
     this._panState = null;
     this._panSawButtons = false;
     this._trackedPointers.clear();

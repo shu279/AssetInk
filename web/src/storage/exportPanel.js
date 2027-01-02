@@ -392,6 +392,16 @@ export function mountExportPanel({
 
   async function runDirectLayerExport(overrides = {}) {
     if (directBusy) return { ok: false, code: 'BUSY' };
+    const targetId = overrides.layerId || getTargetLayerId();
+    const guard = app && app.unconfirmedPreviewGuard;
+    if (guard && typeof guard.hasActionableUnconfirmed === 'function' && guard.hasActionableUnconfirmed([targetId])) {
+      const guardRes = await guard.guardExport([targetId], () => ({ ok: true }), {
+        reason: 'export_png',
+      });
+      if (!guardRes.ok) {
+        return { ok: false, cancelled: guardRes.status === 'cancelled', code: guardRes.reason || 'CANCELLED' };
+      }
+    }
     directBusy = true;
     controller.clearFeedback();
     lastRenderedFeedbackKey = '';
@@ -399,7 +409,7 @@ export function mountExportPanel({
     btnDirectAll.disabled = true;
     try {
       const res = await exportLayerDirect(app, {
-        layerId: overrides.layerId || getTargetLayerId(),
+        layerId: targetId,
         prefix: overrides.prefix !== undefined ? overrides.prefix : getPrefix(),
         downloadImpl: overrides.downloadImpl || downloadImpl,
         doc,
@@ -422,6 +432,18 @@ export function mountExportPanel({
 
   async function runDirectAllExport(overrides = {}) {
     if (directBusy) return { ok: false, code: 'BUSY' };
+    const guard = app && app.unconfirmedPreviewGuard;
+    const affectedIds = overrides.visibleOnly
+      ? app.layerStore.getLayers().filter((l) => l.visible !== false).map((l) => l.id)
+      : null;
+    if (guard && typeof guard.hasActionableUnconfirmed === 'function' && guard.hasActionableUnconfirmed(affectedIds)) {
+      const guardRes = await guard.guardExport(affectedIds, () => ({ ok: true }), {
+        reason: 'export_png',
+      });
+      if (!guardRes.ok) {
+        return { ok: false, cancelled: guardRes.status === 'cancelled', code: guardRes.reason || 'CANCELLED' };
+      }
+    }
     directBusy = true;
     controller.clearFeedback();
     lastRenderedFeedbackKey = '';
