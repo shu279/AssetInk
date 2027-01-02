@@ -106,13 +106,16 @@ body {
   }
 }
 
-/* Reserve the tool column and leave one inset between neighboring surfaces. */
+/* Equal side tracks center the controls until a neighboring panel needs clearance. */
 .topbar {
   position: absolute;
   top: 0;
-  left: calc(var(--tool-rail-width) + var(--studio-inset));
-  right: calc(var(--sidebar-width) + var(--studio-inset));
-  display: flex;
+  left: 0;
+  right: 0;
+  --left-clearance: calc(var(--tool-rail-width) + var(--studio-inset));
+  --right-clearance: calc(var(--sidebar-width) + var(--studio-inset));
+  display: grid;
+  grid-template-columns: minmax(var(--left-clearance), 1fr) minmax(0, max-content) minmax(var(--right-clearance), 1fr);
   align-items: flex-start;
   flex-shrink: 0;
   height: auto;
@@ -134,9 +137,10 @@ body {
 }
 
 .topbar-stack {
+  grid-column: 2;
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
+  align-items: center;
   gap: 6px;
   min-width: 0;
   max-width: 100%;
@@ -543,16 +547,16 @@ button.project-title:hover {
   background: rgb(15 23 42 / 14%);
 }
 
-/* Align the left tools, top controls, and inspector at the same inset. */
+/* The rail stays vertically centered and scrolls when the window is short. */
 .tool-rail,
 .studio-inspector {
-  align-self: flex-start;
   margin-block: var(--studio-inset);
   max-height: calc(100% - 2 * var(--studio-inset));
   border-radius: 22px;
 }
 
 .tool-rail {
+  align-self: center;
   overscroll-behavior: contain;
   position: relative;
   display: flex;
@@ -729,6 +733,7 @@ button.project-title:hover {
 
 /* The tabs and current panel share a surface. Only the panel contents scroll. */
 .studio-inspector {
+  align-self: flex-start;
   position: relative;
   display: flex;
   flex-direction: column;
@@ -1667,7 +1672,7 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   }
 
   .topbar {
-    right: 0;
+    --right-clearance: 0px;
   }
 
   .studio-inspector {

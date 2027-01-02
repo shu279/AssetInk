@@ -268,7 +268,7 @@ test('CSS full-bleed stage sits at z-index 0 behind all floating Liquid Glass ch
   assert.ok(Number(zoomIndicator.get('z-index')) > 0);
 });
 
-test('One toolbar starts beside the left rail and tabs stay above the inspector (#325)', () => {
+test('Top and left toolbars center on their axes while clearing the inspector (#325)', () => {
   const html = readText(INDEX_HTML_PATH);
   const rules = parseCssRules(readText(STYLES_CSS_PATH));
   const base = (sel) => getEffectiveDeclarations(rules, sel, null);
@@ -289,22 +289,26 @@ test('One toolbar starts beside the left rail and tabs stay above the inspector 
   );
   assert.ok(transformPos > utilitiesPos, '#topbar-transform-actions stays inside .topbar-stack');
 
-  // The title and controls share a surface beside the left tool rail.
+  // The title and controls share a surface between two equal, bounded tracks.
   const titlePos = stackHtml.indexOf('id="active-project-name"');
   assert.ok(titlePos > pillPos && titlePos < actionsPos);
   assert.equal(base('.topbar-brand').has('backdrop-filter'), false);
   const topbar = base('.topbar');
   assert.equal(topbar.get('position'), 'absolute');
   assert.equal(topbar.get('top'), '0');
-  assert.equal(topbar.get('left'), 'calc(var(--tool-rail-width) + var(--studio-inset))');
-  assert.equal(topbar.get('right'), 'calc(var(--sidebar-width) + var(--studio-inset))');
+  assert.equal(topbar.get('left'), '0');
+  assert.equal(topbar.get('right'), '0');
+  assert.equal(topbar.get('--left-clearance'), 'calc(var(--tool-rail-width) + var(--studio-inset))');
+  assert.equal(topbar.get('--right-clearance'), 'calc(var(--sidebar-width) + var(--studio-inset))');
+  assert.equal(topbar.get('grid-template-columns'),
+    'minmax(var(--left-clearance), 1fr) minmax(0, max-content) minmax(var(--right-clearance), 1fr)');
   assert.equal(topbar.get('padding'), 'var(--studio-inset) var(--studio-inset) 0');
-  assert.equal(getEffectiveDeclarations(rules, '.topbar', '(max-width: 960px)').has('right'), false);
-  assert.equal(getEffectiveDeclarations(rules, '.topbar', '(max-width: 719px)').get('right'), '0');
+  assert.equal(getEffectiveDeclarations(rules, '.topbar', '(max-width: 960px)').has('--right-clearance'), false);
+  assert.equal(getEffectiveDeclarations(rules, '.topbar', '(max-width: 719px)').get('--right-clearance'), '0px');
 
   const topbarStack = base('.topbar-stack');
-  assert.equal(topbarStack.get('align-items'), 'flex-start');
-  assert.notEqual(topbarStack.get('margin-inline'), 'auto');
+  assert.equal(topbarStack.get('grid-column'), '2');
+  assert.equal(topbarStack.get('align-items'), 'center');
   assert.equal(topbarStack.get('flex-direction'), 'column');
   assert.equal(topbarStack.get('pointer-events'), 'none');
 
@@ -328,6 +332,7 @@ test('One toolbar starts beside the left rail and tabs stay above the inspector 
   assert.match(html, /<div class="studio-inspector">\s*<nav id="studio-dock-rail"[\s\S]*?<\/nav>\s*<aside id="inspector-sidebar"/);
 
   const toolRail = base('.tool-rail');
+  assert.equal(toolRail.get('align-self'), 'center');
   assert.equal(toolRail.get('margin-block'), inspector.get('margin-block'));
   assert.equal(toolRail.get('max-height'), inspector.get('max-height'));
 });
