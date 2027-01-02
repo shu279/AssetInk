@@ -185,31 +185,50 @@ export function mountStoragePanel({ app, root = document, downloadImpl = null, d
 
   function saveCurrentProject(overrides = {}) {
     if (isBusy) return { ok: false, code: 'BUSY', message: 'Operation in progress.' };
-    try {
-      const res = saveProjectFile(app, {
-        projectName: overrides.projectName !== undefined ? overrides.projectName : inputProjectName.value,
-        doc,
-        downloadImpl: overrides.downloadImpl || downloadImpl,
-        savedAt: overrides.savedAt || null,
-      });
-      const s = res.summary;
-      const extras = [];
-      if (s.hasRegionMask) extras.push('lasso mask');
-      if (s.hasReferenceImage) extras.push('reference image');
-      const extraText = extras.length > 0 ? ` · ${extras.join(' · ')}` : '';
-      showStatus(
-        `Created ${res.filename} (${s.width}×${s.height} · ${s.layerCount} layers · ${s.materialCount} materials${extraText} · ${formatByteSize(res.byteLength)}). Check browser Downloads history.`
-      );
-      return res;
-    } catch (err) {
-      const msg = err && err.message ? err.message : 'Failed to save project file.';
-      showError('SAVE_FAILED', msg);
-      return { ok: false, code: 'SAVE_FAILED', message: msg };
+    const runSave = () => {
+      try {
+        const res = saveProjectFile(app, {
+          projectName: overrides.projectName !== undefined ? overrides.projectName : inputProjectName.value,
+          doc,
+          downloadImpl: overrides.downloadImpl || downloadImpl,
+          savedAt: overrides.savedAt || null,
+        });
+        const s = res.summary;
+        const extras = [];
+        if (s.hasRegionMask) extras.push('lasso mask');
+        if (s.hasReferenceImage) extras.push('reference image');
+        const extraText = extras.length > 0 ? ` · ${extras.join(' · ')}` : '';
+        showStatus(
+          `Created ${res.filename} (${s.width}×${s.height} · ${s.layerCount} layers · ${s.materialCount} materials${extraText} · ${formatByteSize(res.byteLength)}). Check browser Downloads history.`
+        );
+        return res;
+      } catch (err) {
+        const msg = err && err.message ? err.message : 'Failed to save project file.';
+        showError('SAVE_FAILED', msg);
+        return { ok: false, code: 'SAVE_FAILED', message: msg };
+      }
+    };
+    const guard = app && app.unconfirmedPreviewGuard;
+    if (guard && typeof guard.hasActionableUnconfirmed === 'function' && guard.hasActionableUnconfirmed()) {
+      return guard
+        .guardExport(null, runSave, { reason: 'export_project' })
+        .then((res) => (res.ok ? res.result : { ok: false, cancelled: res.status === 'cancelled', code: res.reason || 'CANCELLED' }));
     }
+    return runSave();
   }
 
   async function loadProjectFile(fileOrInput) {
     if (isBusy) return { ok: false, code: 'BUSY', message: 'Operation in progress.' };
+    const guard = app && app.unconfirmedPreviewGuard;
+    if (guard && typeof guard.hasActionableUnconfirmed === 'function' && guard.hasActionableUnconfirmed()) {
+      const guardRes = await guard.guardProjectLeave({
+        reason: 'project_import',
+        action: () => ({ ok: true }),
+      });
+      if (!guardRes.ok) {
+        return { ok: false, cancelled: guardRes.status === 'cancelled', code: guardRes.reason || 'CANCELLED' };
+      }
+    }
     setBusy(true);
     showStatus('Validating and loading project...');
 

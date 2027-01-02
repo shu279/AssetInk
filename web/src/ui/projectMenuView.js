@@ -1099,6 +1099,9 @@ export function mountProjectMenuView({
     });
 
     if (!res.ok) {
+      if (res.cancelled) {
+        return res;
+      }
       const msg =
         (res.error && res.error.message) ||
         (res.reason === 'save_failed'
@@ -1119,6 +1122,9 @@ export function mountProjectMenuView({
     showFeedback('');
     const res = await coordinator.openProject(projectId);
     if (!res.ok) {
+      if (res.cancelled) {
+        return res;
+      }
       const msg =
         (res.error && res.error.message) ||
         (res.reason === 'save_failed'
@@ -1132,6 +1138,27 @@ export function mountProjectMenuView({
 
   async function openDeleteDialog(projectId) {
     try {
+      const guard = app && app.unconfirmedPreviewGuard;
+      if (
+        projectId === coordinator.activeProjectId &&
+        guard &&
+        typeof guard.hasActionableUnconfirmed === 'function' &&
+        guard.hasActionableUnconfirmed()
+      ) {
+        const guardRes = await guard.guardProjectLeave({
+          reason: 'project_leave',
+          afterApply: async () => {
+            if (coordinator.activeProjectId) {
+              return coordinator.flushAutoSave({ trigger: 'delete_preview_apply' });
+            }
+            return { ok: true };
+          },
+          action: () => ({ ok: true }),
+        });
+        if (!guardRes.ok) {
+          return null;
+        }
+      }
       const prompt = await coordinator.prepareDeleteConfirmation(projectId);
       pendingDeletePrompt = prompt;
       deleteDialogTitle.textContent = prompt.title;
@@ -1179,6 +1206,32 @@ export function mountProjectMenuView({
 
   async function handleExportProject(projectId) {
     try {
+      const guard = app && app.unconfirmedPreviewGuard;
+      if (
+        projectId === coordinator.activeProjectId &&
+        guard &&
+        typeof guard.hasActionableUnconfirmed === 'function' &&
+        guard.hasActionableUnconfirmed()
+      ) {
+        const guardRes = await guard.guardExport(
+          null,
+          async () => {
+            const exported = await libraryStore.exportProjectFileJson(projectId, { pretty: true });
+            downloadProjectJson(exported.jsonText, exported.filename);
+            coordinator.recordUserActivity('menu-action');
+            showFeedback(`Exported ${exported.filename}.`);
+            return { ok: true, ...exported };
+          },
+          {
+            reason: 'export_project',
+            afterApply: async () => coordinator.flushAutoSave({ trigger: 'export_project' }),
+          }
+        );
+        if (!guardRes.ok) {
+          return { ok: false, cancelled: guardRes.status === 'cancelled', reason: guardRes.reason };
+        }
+        return guardRes.result;
+      }
       const exported = await libraryStore.exportProjectFileJson(projectId, { pretty: true });
       downloadProjectJson(exported.jsonText, exported.filename);
       coordinator.recordUserActivity('menu-action');
@@ -1192,20 +1245,45 @@ export function mountProjectMenuView({
   }
 
   function handleExportActiveBackup() {
-    try {
-      const backup = coordinator.exportActiveProjectBackupJson({ pretty: true });
-      downloadProjectJson(backup.jsonText, backup.filename);
-      showFeedback(`Exported ${backup.filename}.`);
-      return backup;
-    } catch (err) {
-      const msg = err && err.message ? err.message : 'Failed to export project.';
-      showFeedback(msg, { isError: true });
-      return { ok: false, error: msg };
+    const runBackup = () => {
+      try {
+        const backup = coordinator.exportActiveProjectBackupJson({ pretty: true });
+        downloadProjectJson(backup.jsonText, backup.filename);
+        showFeedback(`Exported ${backup.filename}.`);
+        return backup;
+      } catch (err) {
+        const msg = err && err.message ? err.message : 'Failed to export project.';
+        showFeedback(msg, { isError: true });
+        return { ok: false, error: msg };
+      }
+    };
+    const guard = app && app.unconfirmedPreviewGuard;
+    if (guard && typeof guard.hasActionableUnconfirmed === 'function' && guard.hasActionableUnconfirmed()) {
+      return guard
+        .guardExport(null, runBackup, { reason: 'export_project' })
+        .then((res) => (res.ok ? res.result : { ok: false, cancelled: res.status === 'cancelled', reason: res.reason }));
     }
+    return runBackup();
   }
 
   async function handleImportFile(fileOrText, { name = '' } = {}) {
     try {
+      const guard = app && app.unconfirmedPreviewGuard;
+      if (guard && typeof guard.hasActionableUnconfirmed === 'function' && guard.hasActionableUnconfirmed()) {
+        const guardRes = await guard.guardProjectLeave({
+          reason: 'project_import',
+          afterApply: async () => {
+            if (coordinator.activeProjectId) {
+              return coordinator.flushAutoSave({ trigger: 'import_preview_apply' });
+            }
+            return { ok: true };
+          },
+          action: () => ({ ok: true }),
+        });
+        if (!guardRes.ok) {
+          return { ok: false, cancelled: guardRes.status === 'cancelled', reason: guardRes.reason };
+        }
+      }
       let jsonText;
       let resolvedName = name;
       if (typeof fileOrText === 'string') {
@@ -1368,7 +1446,11 @@ export function mountProjectMenuView({
       }
     },
     isAnyModalOpen() {
-      return Boolean(newProjectDialog.open || deleteDialog.open);
+      return Boolean(
+        newProjectDialog.open ||
+          deleteDialog.open ||
+          (app && app.unconfirmedPreviewGuard && app.unconfirmedPreviewGuard.isOpen())
+      );
     },
     destroy() {
       if (destroyed) return;

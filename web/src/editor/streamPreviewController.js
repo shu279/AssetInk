@@ -661,6 +661,33 @@ export class StreamPreviewController {
   }
 
   /**
+   * Fence a single layer after explicit preview discard or commit so any in-flight
+   * streaming preview for that layer is cancelled and cannot resurrect on the same revision.
+   */
+  fenceLayerAfterDiscard(layerId) {
+    if (this._destroyed || !layerId) return;
+    const tracker = this._layerTrackers.get(layerId);
+    const layer = this._layerStore.getLayer(layerId);
+    if (tracker) {
+      tracker.guardEpoch += 1;
+      tracker.streamEpoch += 1;
+      tracker.pendingDispatch = null;
+      tracker.needsLatestDispatch = false;
+      tracker.unsentRevision = null;
+      tracker.expectedFinalRevision = null;
+      tracker.pendingPenUpAtMs = null;
+      this._cancelTrackerInFlight(tracker, { internal: true });
+      if (layer) {
+        const fp = this._computeFingerprint(layer);
+        tracker.lastSettingsFingerprint = fp;
+        tracker.lastEditRevision = layer.editRevision;
+        tracker.lastCompletedKey = makeLayerVersionKey(layer.editRevision, fp);
+      }
+    }
+    this._emitState();
+  }
+
+  /**
    * Explicitly notify the controller of a `#93` project switch when operating
    * without a wired `ProjectSessionCoordinator`.
    */
@@ -1551,6 +1578,14 @@ export class StreamPreviewController {
         continue;
       }
 
+      if (
+        typeof this._layerStore.isPreviewFrozen === 'function' &&
+        this._layerStore.isPreviewFrozen(layer.id)
+      ) {
+        skipped.push({ layerId: layer.id, reason: 'preview_guard_frozen' });
+        continue;
+      }
+
       if (!forceLayers && layer.editRevision === 0) {
         this._counters.skipped_unchanged += 1;
         skipped.push({ layerId: layer.id, reason: 'untouched_layer' });
@@ -2065,6 +2100,10 @@ export class StreamPreviewController {
     const guardEpoch = tracker.guardEpoch;
     const streamEpoch = tracker.streamEpoch;
     const projCtx = this._getProjectContext();
+    const previewFenceEpoch =
+      typeof this._layerStore.getPreviewFenceEpoch === 'function'
+        ? this._layerStore.getPreviewFenceEpoch(layer.id)
+        : 0;
 
     // Resolve Condition C compatibility and automatic C -> B fallback
     let effectiveMode = this._mode;
@@ -2227,6 +2266,7 @@ export class StreamPreviewController {
       layerSwitchEpoch,
       guardEpoch,
       streamEpoch,
+      previewFenceEpoch,
       requestedMode: this._mode,
       effectiveMode,
       streamMode,
@@ -2301,6 +2341,19 @@ export class StreamPreviewController {
     const layer = this._layerStore.getLayer(entry.layerId);
     if (!layer) {
       return { ok: false, reason: 'layer_deleted', isCrossLeak: true };
+    }
+    if (
+      typeof this._layerStore.isPreviewFrozen === 'function' &&
+      this._layerStore.isPreviewFrozen(entry.layerId)
+    ) {
+      return { ok: false, reason: 'preview_guard_frozen', isCrossLeak: false };
+    }
+    if (
+      typeof this._layerStore.getPreviewFenceEpoch === 'function' &&
+      Number.isInteger(entry.previewFenceEpoch) &&
+      this._layerStore.getPreviewFenceEpoch(entry.layerId) !== entry.previewFenceEpoch
+    ) {
+      return { ok: false, reason: 'fenced_after_discard', isCrossLeak: false };
     }
     if (!layer.autoPreviewEnabled) {
       return { ok: false, reason: 'layer_auto_preview_off', isCrossLeak: false };
@@ -2698,6 +2751,7 @@ export class StreamPreviewController {
       progressive: Boolean(postCheck.progressive),
       projectId: entry.projectId,
       projectSwitchEpoch: entry.projectSwitchEpoch,
+      previewFenceEpoch: entry.previewFenceEpoch,
     };
 
     const applyRes = this._onApplyPreview

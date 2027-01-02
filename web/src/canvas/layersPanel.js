@@ -29,7 +29,8 @@ function makeSvg(paths, size = 14) {
   return svg;
 }
 
-export function createLayersPanel(engine) {
+export function createLayersPanel(engine, { previewGuard = null } = {}) {
+  let activePreviewGuard = previewGuard || null;
   const section = document.createElement('section');
   section.className = 'panel layers-panel';
   section.id = 'layers-panel';
@@ -139,11 +140,7 @@ export function createLayersPanel(engine) {
     input.addEventListener('focusout', () => finish(!composing));
 
     nameSpan.hidden = true;
-    if (refs.pvBadge && typeof nameRow.insertBefore === 'function') {
-      nameRow.insertBefore(input, refs.pvBadge);
-    } else {
-      nameRow.appendChild(input);
-    }
+    nameRow.appendChild(input);
     input.focus();
     input.select?.();
   }
@@ -327,23 +324,6 @@ export function createLayersPanel(engine) {
         nameEdit.visBtn.setAttribute('aria-pressed', String(layer.visible));
         nameEdit.autoCb.checked = layer.autoPreviewEnabled;
         nameEdit.delBtn.disabled = count <= 1;
-        if (layer.hasPreview && !nameEdit.pvBadge) {
-          const pvBadge = document.createElement('span');
-          pvBadge.className = 'layer-pv-badge';
-          pvBadge.textContent = 'PV';
-          setTooltipAttrs(pvBadge, {
-            title: 'Preview Active',
-            desc: 'Showing an uncommitted auto-preview overlay',
-            placement: 'top',
-          });
-          nameEdit.nameRow.appendChild(pvBadge);
-          nameEdit.pvBadge = pvBadge;
-        } else if (!layer.hasPreview && nameEdit.pvBadge) {
-          if (nameEdit.pvBadge.parentNode) {
-            nameEdit.pvBadge.parentNode.removeChild(nameEdit.pvBadge);
-          }
-          nameEdit.pvBadge = null;
-        }
         continue;
       }
 
@@ -399,18 +379,6 @@ export function createLayersPanel(engine) {
       });
 
       nameRow.appendChild(nameSpan);
-      let pvBadge = null;
-      if (layer.hasPreview) {
-        pvBadge = document.createElement('span');
-        pvBadge.className = 'layer-pv-badge';
-        pvBadge.textContent = 'PV';
-        setTooltipAttrs(pvBadge, {
-          title: 'Preview Active',
-          desc: 'Showing an uncommitted generated preview overlay',
-          placement: 'top',
-        });
-        nameRow.appendChild(pvBadge);
-      }
 
       info.appendChild(nameRow);
 
@@ -449,13 +417,21 @@ export function createLayersPanel(engine) {
       delBtn.disabled = count <= 1;
       delBtn.addEventListener('click', (e) => {
         e.stopPropagation();
-        const res = engine.deleteLayer(layer.id);
-        if (!res.ok && res.reason === 'min_layers_reached') {
-          showFeedback('At least 1 layer is required.', true);
+        const runDelete = () => {
+          const res = engine.deleteLayer(layer.id);
+          if (!res.ok && res.reason === 'min_layers_reached') {
+            showFeedback('At least 1 layer is required.', true);
+          }
+          return res;
+        };
+        if (activePreviewGuard && typeof activePreviewGuard.guardLayerDelete === 'function') {
+          void activePreviewGuard.guardLayerDelete(layer.id, runDelete);
+          return;
         }
+        runDelete();
       });
 
-      const refs = { visBtn, autoCb, delBtn, pvBadge };
+      const refs = { visBtn, autoCb, delBtn };
       nameSpan.addEventListener('dblclick', (e) => {
         e.stopPropagation();
         startRename(layer, nameSpan, nameRow, li, refs);
@@ -482,6 +458,11 @@ export function createLayersPanel(engine) {
       li.appendChild(controls);
 
       li.addEventListener('click', () => {
+        if (layer.id === engine.layerStore.activeLayerId) return;
+        if (activePreviewGuard && typeof activePreviewGuard.guardLayerSwitch === 'function') {
+          void activePreviewGuard.guardLayerSwitch(layer.id, () => engine.setActiveLayer(layer.id));
+          return;
+        }
         engine.setActiveLayer(layer.id);
       });
 
@@ -498,6 +479,9 @@ export function createLayersPanel(engine) {
 
   return {
     element: section,
+    setPreviewGuard(guard) {
+      activePreviewGuard = guard || null;
+    },
     destroy() {
       if (drag) clearDrag();
       if (nameEdit) nameEdit.cancel();

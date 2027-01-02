@@ -2571,7 +2571,14 @@ export function mountEditorPanels({
             }))
           : [];
     const anyPreview = summaries.some((l) => Boolean(l && l.hasPreview));
-    clearPreviewsButton.disabled = !anyPreview;
+    const finishCtrl = getActiveManualFinish();
+    const finishState =
+      finishCtrl && typeof finishCtrl.getState === 'function'
+        ? finishCtrl.getState()
+        : finishCtrl;
+    const candidate = finishState ? finishState.candidate : null;
+    const hasPendingFinishCandidate = Boolean(candidate && !candidate.stale);
+    clearPreviewsButton.disabled = !(anyPreview || hasPendingFinishCandidate);
   }
 
   function syncAutoShowPreviews(connStateInput = null) {
@@ -2608,6 +2615,14 @@ export function mountEditorPanels({
       if (ls && typeof ls.clearAllPreviews === 'function') {
         ls.clearAllPreviews();
       }
+    }
+    const finishCtrl = getActiveManualFinish();
+    if (
+      finishCtrl &&
+      finishCtrl.candidate &&
+      typeof finishCtrl.cancelCandidate === 'function'
+    ) {
+      void finishCtrl.cancelCandidate();
     }
     syncClearPreviewsButton();
   });
