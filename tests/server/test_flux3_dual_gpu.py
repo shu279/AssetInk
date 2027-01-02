@@ -1584,7 +1584,7 @@ class TestFlux3ModularPipeline(unittest.TestCase):
         self.assertEqual(meta.extra["pipeline_architecture"], "modular")
         self.assertEqual(meta.extra["execution_strategy"], "single_pass_native")
         self.assertTrue(meta.extra["step_callback_injected"])
-        self.assertFalse(meta.extra["depends_on_texture_prior"])
+        self.assertNotIn("depends_on_texture_prior", meta.extra)
 
         # Order: from_pretrained MUST happen before pipe.load_components
         self.assertEqual(len(log["from_pretrained_calls"]), 1)
@@ -1603,7 +1603,7 @@ class TestFlux3ModularPipeline(unittest.TestCase):
         caps = eng.capabilities()
         self.assertEqual(caps["pipeline_architecture"], "modular")
         self.assertEqual(caps["execution_strategy"], "single_pass_native")
-        self.assertFalse(caps["depends_on_texture_prior"])
+        self.assertNotIn("depends_on_texture_prior", caps)
         self.assertFalse(caps["supports_per_material_reference"])
 
     def test_auto_cpu_offload_a100_40gb_vs_h100_80gb_and_explicit_overrides(self) -> None:
@@ -2252,7 +2252,7 @@ class TestFlux3ModularPipeline(unittest.TestCase):
             all("texture_prior" not in f.name.lower() for f in fields(Flux3EngineConfig))
         )
 
-        # 3. Runtime capabilities, metadata, and applied_settings explicitly report False
+        # 3. Runtime capabilities, metadata, and applied_settings have zero texture_prior fields
         fake_torch, _ = _build_fake_torch(
             device_names=("NVIDIA H100 80GB HBM3",), total_memory_gib=80
         )
@@ -2265,14 +2265,14 @@ class TestFlux3ModularPipeline(unittest.TestCase):
             pil_image_module=fake_pil,
         )
         meta = eng_mod.load()
-        self.assertIs(meta.extra["depends_on_texture_prior"], False)
-        self.assertIs(eng_mod.capabilities()["depends_on_texture_prior"], False)
+        self.assertNotIn("depends_on_texture_prior", meta.extra)
+        self.assertNotIn("depends_on_texture_prior", eng_mod.capabilities())
         img, mat_l, _, _ = _make_two_object_scene(32)
         out = eng_mod.generate(
             _make_request(request_id="no-tp", image=img, materials=(mat_l,), steps=2),
             cancel_event=threading.Event(),
         )
-        self.assertIs(out.applied_settings["depends_on_texture_prior"], False)
+        self.assertNotIn("depends_on_texture_prior", out.applied_settings)
 
     def test_single_pass_native_vs_regional_multidiffusion_on_modular_and_stub_3mat_prop(self) -> None:
         from experiments.compare_flux3_dual_gpu import (
