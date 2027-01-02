@@ -2274,6 +2274,171 @@ class TestFlux3ModularPipeline(unittest.TestCase):
         )
         self.assertIs(out.applied_settings["depends_on_texture_prior"], False)
 
+    def test_single_pass_native_vs_regional_multidiffusion_on_modular_and_stub_3mat_prop(self) -> None:
+        from experiments.compare_flux3_dual_gpu import (
+            build_single_material_baseline_fixture,
+            build_wood_metal_leather_prop_fixture,
+        )
+
+        scene_3 = build_wood_metal_leather_prop_fixture(32)
+        scene_1 = build_single_material_baseline_fixture(32)
+        self.assertEqual(len(scene_3.materials), 3)
+        self.assertEqual(len(scene_1.materials), 1)
+
+        fake_torch, _ = _build_fake_torch(
+            device_names=("NVIDIA A100-PCIE-40GB",), total_memory_gib=40
+        )
+        fake_pil = _build_fake_pil()
+
+        # 1. Mock ModularPipeline: 1 call (single_pass_native) vs 3 calls (regional_multidiffusion)
+        #    on 3-material wood_metal_leather_prop (both full canvas and lasso-masked!)
+        diff_bbox, log_bbox = _build_fake_modular_diffusers(preserve_white_backdrop_holes=True)
+        eng_bbox = Flux3InferenceEngine(
+            Flux3EngineConfig(
+                backend="flux3_diffusers",
+                device="cuda:0",
+                execution_strategy="single_pass_native",
+                enable_prompt_upsampler=False,
+            ),
+            torch_module=fake_torch,
+            diffusers_module=diff_bbox,
+            pil_image_module=fake_pil,
+        )
+        eng_bbox.load()
+
+        diff_reg, log_reg = _build_fake_modular_diffusers(preserve_white_backdrop_holes=True)
+        eng_reg = Flux3InferenceEngine(
+            Flux3EngineConfig(
+                backend="flux3_diffusers",
+                device="cuda:0",
+                execution_strategy="regional_multidiffusion",
+                enable_prompt_upsampler=False,
+            ),
+            torch_module=fake_torch,
+            diffusers_module=diff_reg,
+            pil_image_module=fake_pil,
+        )
+        eng_reg.load()
+
+        req_full = _make_request(
+            request_id="ab-3mat-full",
+            image=scene_3.base_image,
+            materials=scene_3.materials,
+            mode="finish",
+            phase=None,
+            global_prompt=scene_3.global_prompt,
+            steps=2,
+        )
+        out_bbox = eng_bbox.generate(req_full, cancel_event=threading.Event())
+        out_reg = eng_reg.generate(req_full, cancel_event=threading.Event())
+
+        self.assertEqual(len(log_bbox["pipe_calls"]), 1)
+        self.assertEqual(out_bbox.applied_settings["model_call_count"], 1)
+        self.assertEqual(out_bbox.applied_settings["regional_pass_count"], 1)
+        self.assertEqual(out_bbox.applied_settings["execution_strategy"], "single_pass_native")
+        self.assertEqual(log_bbox["pipe_calls"][0]["kwargs"]["prompt"].count("tgt_bbox ["), 3)
+        self.assertEqual(log_bbox["pipe_calls"][0]["kwargs"]["output"], "images")
+        self.assertNotIn("strength", log_bbox["pipe_calls"][0]["kwargs"])
+
+        self.assertEqual(len(log_reg["pipe_calls"]), 3)
+        self.assertEqual(out_reg.applied_settings["model_call_count"], 3)
+        self.assertEqual(out_reg.applied_settings["regional_pass_count"], 3)
+        self.assertEqual(out_reg.applied_settings["execution_strategy"], "regional_multidiffusion")
+        for call in log_reg["pipe_calls"]:
+            self.assertEqual(call["kwargs"]["output"], "images")
+            self.assertNotIn("strength", call["kwargs"])
+            self.assertEqual(call["kwargs"]["prompt"].count("tgt_bbox ["), 1)
+
+        # 2. Lasso invariance (0 px outside lasso, 0 px uncommitted base mutation) in BOTH strategies
+        base_before = bytes(scene_3.base_image.pixels)
+        req_lasso = _make_request(
+            request_id="ab-3mat-lasso",
+            image=scene_3.base_image,
+            materials=scene_3.materials,
+            mode="finish",
+            phase=None,
+            global_prompt=scene_3.global_prompt,
+            region_mask_weights=scene_3.lasso_mask_weights,
+            steps=2,
+        )
+        bbox_before = len(log_bbox["pipe_calls"])
+        reg_before = len(log_reg["pipe_calls"])
+        out_bbox_lasso = eng_bbox.generate(req_lasso, cancel_event=threading.Event())
+        out_reg_lasso = eng_reg.generate(req_lasso, cancel_event=threading.Event())
+
+        self.assertEqual(scene_3.base_image.pixels, base_before)
+        self.assertEqual(len(log_bbox["pipe_calls"]) - bbox_before, 1)
+        self.assertEqual(len(log_reg["pipe_calls"]) - reg_before, 3)
+        self.assertEqual(out_bbox_lasso.applied_settings["model_call_count"], 1)
+        self.assertEqual(out_reg_lasso.applied_settings["model_call_count"], 3)
+
+        for label, out_obj in (("single_pass_native", out_bbox_lasso), ("regional_multidiffusion", out_reg_lasso)):
+            outside_changed = sum(
+                1
+                for idx, mv in enumerate(scene_3.lasso_mask_weights)
+                if mv == 0 and out_obj.image.pixels[idx * 4 : idx * 4 + 4] != base_before[idx * 4 : idx * 4 + 4]
+            )
+            self.assertEqual(outside_changed, 0, f"{label} mutated pixels outside lasso")
+            inside_changed = sum(
+                1
+                for idx, mv in enumerate(scene_3.lasso_mask_weights)
+                if mv > 0 and out_obj.image.pixels[idx * 4 : idx * 4 + 4] != base_before[idx * 4 : idx * 4 + 4]
+            )
+            self.assertGreater(inside_changed, 0, f"{label} did not modify pixels inside lasso")
+
+        # 3. Lace openwork hole preservation on ModularPipeline under BOTH strategies
+        lace_img, mat_lace, hole_indices = _make_lace_scene(32)
+        lace_req = _make_request(
+            request_id="ab-lace",
+            image=lace_img,
+            materials=(mat_lace,),
+            mode="finish",
+            phase=None,
+            interior_alpha_mode="lace_mesh",
+            steps=2,
+        )
+        for label, eng_obj in (("single_pass_native", eng_bbox), ("regional_multidiffusion", eng_reg)):
+            lace_out = eng_obj.generate(lace_req, cancel_event=threading.Event())
+            for h_idx in hole_indices:
+                self.assertEqual(
+                    lace_out.image.pixels[h_idx * 4 : h_idx * 4 + 4],
+                    b"\x00\x00\x00\x00",
+                    f"{label} filled lace transparent hole",
+                )
+
+        # 4. flux3_stub parity: 1 vs 3 model calls on 3-material scene, 1 vs 1 on 1-material scene, 0 px lasso drift
+        stub_bbox = Flux3InferenceEngine(
+            Flux3EngineConfig(backend="flux3_stub", execution_strategy="single_pass_native")
+        )
+        stub_reg = Flux3InferenceEngine(
+            Flux3EngineConfig(backend="flux3_stub", execution_strategy="regional_multidiffusion")
+        )
+        out_s3_bbox = stub_bbox.generate(req_lasso, cancel_event=threading.Event())
+        out_s3_reg = stub_reg.generate(req_lasso, cancel_event=threading.Event())
+        self.assertEqual(out_s3_bbox.applied_settings["model_call_count"], 1)
+        self.assertEqual(out_s3_bbox.applied_settings["regional_pass_count"], 1)
+        self.assertEqual(out_s3_reg.applied_settings["model_call_count"], 3)
+        self.assertEqual(out_s3_reg.applied_settings["regional_pass_count"], 3)
+        for out_obj in (out_s3_bbox, out_s3_reg):
+            outside_changed = sum(
+                1
+                for idx, mv in enumerate(scene_3.lasso_mask_weights)
+                if mv == 0 and out_obj.image.pixels[idx * 4 : idx * 4 + 4] != base_before[idx * 4 : idx * 4 + 4]
+            )
+            self.assertEqual(outside_changed, 0)
+
+        req_1mat = _make_request(
+            request_id="ab-1mat",
+            image=scene_1.base_image,
+            materials=scene_1.materials,
+            mode="finish",
+            phase=None,
+            global_prompt=scene_1.global_prompt,
+            steps=2,
+        )
+        self.assertEqual(stub_bbox.generate(req_1mat, cancel_event=threading.Event()).applied_settings["model_call_count"], 1)
+        self.assertEqual(stub_reg.generate(req_1mat, cancel_event=threading.Event()).applied_settings["model_call_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

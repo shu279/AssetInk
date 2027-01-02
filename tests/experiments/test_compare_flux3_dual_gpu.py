@@ -920,6 +920,96 @@ class TestIssue159HfTokenResolutionAndModularProbe(unittest.TestCase):
                 mocked_rt.assert_not_called()
                 mocked_acc.assert_not_called()
 
+    def test_bbox_vs_regional_cli_dry_run_material_counts_blinding_and_summary_table(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="assetink_i159_bbox_vs_reg_") as td:
+            out_dir = Path(td) / "run"
+            proc = _run_cli(
+                [
+                    "--dry-run",
+                    "--size",
+                    "32",
+                    "--seeds",
+                    "42",
+                    "--ref-conditions",
+                    "no_ref",
+                    "--tracks",
+                    "flux3_1gpu,flux3_1gpu_regional",
+                    "--fixtures",
+                    "single_material_baseline,wood_metal_leather_prop",
+                    "--output-dir",
+                    str(out_dir),
+                ]
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            cli_payload = json.loads(proc.stdout)
+            self.assertEqual(cli_payload["status"], "ok")
+            self.assertIs(cli_payload["all_invariants_passed"], True)
+
+            manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+            summary = (out_dir / "summary.md").read_text(encoding="utf-8")
+            blind_key = json.loads((out_dir / "blind_key.json").read_text(encoding="utf-8"))
+            blind_rubric_raw = (out_dir / "blinded" / "blind_rubric.json").read_text(encoding="utf-8")
+
+            tracks = manifest["h100_tracks"]
+            self.assertEqual(set(tracks.keys()), {"flux3_1gpu", "flux3_1gpu_regional"})
+            self.assertEqual(tracks["flux3_1gpu"]["execution_strategy"], "single_pass_native")
+            self.assertEqual(tracks["flux3_1gpu_regional"]["execution_strategy"], "regional_multidiffusion")
+            self.assertEqual(tracks["flux3_1gpu_regional"]["gpu_count"], 1)
+
+            expected_calls = {
+                "flux3_1gpu": {"1": 1.0, "3": 1.0},
+                "flux3_1gpu_regional": {"1": 1.0, "3": 3.0},
+            }
+            for tid, by_k in expected_calls.items():
+                by_mc = tracks[tid]["latencies"]["by_material_count"]
+                self.assertEqual(list(by_mc.keys()), ["1", "3"])
+                for k, expected_mean in by_k.items():
+                    for mode_name in ("preview", "finish"):
+                        bucket = by_mc[k][mode_name]
+                        for req_key in (
+                            "count",
+                            "median_ms",
+                            "p95_ms",
+                            "min_ms",
+                            "max_ms",
+                            "gpu_median_ms",
+                            "gpu_p95_ms",
+                            "model_call_count_mean",
+                            "failure_count",
+                        ):
+                            self.assertIn(req_key, bucket, f"{tid}.{k}.{mode_name} missing {req_key}")
+                        self.assertEqual(bucket["count"], 1)
+                        self.assertEqual(bucket["failure_count"], 0)
+                        self.assertIsNotNone(bucket["median_ms"])
+                        self.assertIsNotNone(bucket["p95_ms"])
+                        self.assertIsNotNone(bucket["gpu_median_ms"])
+                        self.assertIsNotNone(bucket["gpu_p95_ms"])
+                        self.assertEqual(
+                            bucket["model_call_count_mean"],
+                            expected_mean,
+                            f"{tid} materials={k} {mode_name} expected {expected_mean} calls",
+                        )
+
+            # Blinded contact sheet & rubric MUST hide flux3_1gpu_regional & flux3_1gpu
+            self.assertTrue((out_dir / "blinded" / "contact_sheet_blind.png").is_file())
+            for leaked in ("flux3_1gpu_regional", "flux3_1gpu", "black-forest-labs"):
+                self.assertNotIn(leaked, blind_rubric_raw)
+            for p in (out_dir / "blinded").rglob("*"):
+                rel = str(p.relative_to(out_dir / "blinded"))
+                self.assertNotIn("flux3_1gpu_regional", rel)
+                self.assertNotIn("flux3_1gpu", rel)
+            self.assertEqual(
+                set(blind_key["track_to_blind"].keys()),
+                {"flux3_1gpu", "flux3_1gpu_regional"},
+            )
+            self.assertEqual(set(blind_key["blind_ids"]), {"track_A", "track_B"})
+
+            # Summary renders Latency & Model Calls by Material Count table without H100
+            self.assertIn("## Latency & Model Calls by Material Count", summary)
+            self.assertIn("| `flux3_1gpu` | 3 | `finish` | 1 | 1.0 |", summary)
+            self.assertIn("| `flux3_1gpu_regional` | 3 | `finish` | 1 | 3.0 |", summary)
+            self.assertNotIn("H100", summary)
+
 
 if __name__ == "__main__":
     unittest.main()
