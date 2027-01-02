@@ -875,13 +875,8 @@ export class ProjectSessionCoordinator {
       }
       this._gpu.sessionStartedAtMs = null;
       this._gpu.idleDeadlineMs = null;
-      if (snapshot.reason) {
-        this._gpu.stopReason = snapshot.reason;
-      } else if (nextState === 'error') {
-        this._gpu.stopReason = 'error';
-      } else if (!this._gpu.stopReason) {
-        this._gpu.stopReason = 'manual';
-      }
+      // An initial off snapshot (including an older saved record) is not a user stop.
+      this._gpu.stopReason = nextState === 'error' ? 'error' : (snapshot.reason || null);
 
       if (
         !STOPPED_STUDIO_STATES.has(prevState) &&

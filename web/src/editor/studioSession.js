@@ -85,6 +85,7 @@ export function mountStudio({ panel, manager, autoPreview, layerStore, onAvailab
     const ready = s.state === 'ready';
     box.hidden = false;
     box.dataset.phase = s.state;
+    box.dataset.stopReason = s.state === 'off' ? (s.reason || '') : '';
     state.textContent = linked() && ready ? 'Connected' : phases[s.state];
     by('[data-time]').textContent = (off && s.seconds ? 'Last ' : '') + duration(s.seconds);
     by('[data-cost]').textContent = `≈ $${s.estimatedUsd.toFixed(2)}`;

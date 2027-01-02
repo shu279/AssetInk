@@ -112,10 +112,10 @@ function parseUsdText(text) {
 }
 
 /**
- * Non-invasive DOM bridge syncing the mounted `#studio-session` widget (if present on 127.0.0.1)
- * with ProjectSessionCoordinator without altering `studioSession.js` or tearing down the session.
+ * Sync the local Studio widget with the project library. Keep the reason code
+ * separate from the human-readable status, which can change independently.
  */
-function createStudioSessionBridge({ panelEl }) {
+export function createStudioSessionBridge({ panelEl }) {
   const listeners = new Set();
   let observer = null;
   let lastKey = '';
@@ -157,6 +157,7 @@ function createStudioSessionBridge({ panelEl }) {
     return {
       state: phase,
       session: sessionId,
+      reason: box.dataset?.stopReason || '',
       ...(seconds !== null ? { seconds } : {}),
       ...(estimatedUsd !== null ? { estimatedUsd } : {}),
       message,
@@ -182,7 +183,7 @@ function createStudioSessionBridge({ panelEl }) {
       observer = new MutationObserver(() => notifyIfChanged());
       observer.observe(box, {
         attributes: true,
-        attributeFilter: ['hidden', 'data-phase'],
+        attributeFilter: ['hidden', 'data-phase', 'data-stop-reason'],
         childList: true,
         subtree: true,
         characterData: true,
