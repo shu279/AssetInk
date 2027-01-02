@@ -1268,9 +1268,7 @@ test('Issue #262 (2): Multi-layer deletion covers visible + hidden layers, hand-
     layerStore.incrementEditRevision(layer1.id);
 
     // Layer 2 (HIDDEN: visible = false): BOTH committed AI pixels AND hand-drawn pixels
-    const layer2 = layerStore.getLayers()[1];
-    engine.renameLayer(layer2.id, 'Hidden Layer');
-    engine.setActiveLayer(layer2.id);
+    const layer2 = engine.addLayer({ name: 'Hidden Layer' }).layer;
     paintRect(layer2, 6, 6, 16, 16, '#8B5A2B', targetMat.maskIndex, { target: 'committed' });
     paintRect(layer2, 36, 6, 16, 16, '#8B5A2B', otherMat.maskIndex, { target: 'committed' });
     paintRect(layer2, 6, 36, 16, 16, '#F59E0B', targetMat.maskIndex, { target: 'drawing' });
@@ -1280,9 +1278,7 @@ test('Issue #262 (2): Multi-layer deletion covers visible + hidden layers, hand-
     assert.equal(layer2.visible, false);
 
     // Layer 3 (visible, UNAFFECTED): ONLY otherMat pixels + active fresh preview
-    const layer3 = layerStore.getLayers()[2];
-    engine.renameLayer(layer3.id, 'Unaffected Layer');
-    engine.setActiveLayer(layer3.id);
+    const layer3 = engine.addLayer({ name: 'Unaffected Layer' }).layer;
     paintRect(layer3, 10, 10, 16, 16, '#8B5A2B', otherMat.maskIndex, { target: 'drawing' });
     const rev3Before = layerStore.incrementEditRevision(layer3.id);
     const preview3 = doc.createElement('canvas');
@@ -1387,9 +1383,7 @@ test('Issue #262 (3): Atomic 1-step Undo/Redo restores exact palette index, meta
     assert.equal(setRefRes.ok, true);
 
     const layer1 = layerStore.getActiveLayer();
-    const layer2 = layerStore.getLayers()[1];
-    engine.renameLayer(layer2.id, 'Hidden Detail');
-    engine.setActiveLayer(layer2.id);
+    const layer2 = engine.addLayer({ name: 'Hidden Detail' }).layer;
     paintRect(layer1, 6, 6, 14, 14, '#8B5A2B', midObj.maskIndex, { target: 'drawing' });
     paintRect(layer1, 24, 6, 10, 10, '#DC2626', midObj.maskIndex, { target: 'committed' });
     paintRect(layer1, 40, 6, 12, 12, '#8B5A2B', paletteStore.getMaterial('mat_wood').maskIndex);
@@ -1720,9 +1714,7 @@ test('Issue #262 (6): .assetink.json save/reload and transparent PNG export pres
     paintRect(layer1, 34, 6, 16, 16, SHARED_BROWN, ribbon.maskIndex, { target: 'drawing' });
     layerStore.incrementEditRevision(layer1.id);
 
-    const layer2 = layerStore.getLayers()[1];
-    engine.renameLayer(layer2.id, 'Hidden Props');
-    engine.setActiveLayer(layer2.id);
+    const layer2 = engine.addLayer({ name: 'Hidden Props' }).layer;
     layer2Id = layer2.id;
     paintRect(layer2, 8, 30, 14, 14, '#22C55E', umbrella.maskIndex, { target: 'committed' });
     paintRect(layer2, 34, 30, 14, 14, SHARED_BROWN, ribbon.maskIndex, { target: 'committed' });
@@ -1808,27 +1800,26 @@ test('Issue #262 (7): Place Image (#227) Undo/Redo composes cleanly, and active 
     const woodMat = paletteStore.getMaterial('mat_wood');
     const metalMat = paletteStore.getMaterial('mat_metal');
 
-    // (a) Place Image -> immediate 1-step Undo (#227) still resets reused empty layer & removes material cleanly!
+    // (a) Place Image -> immediate 1-step Undo (#227) still removes BOTH placed layer & material cleanly!
     engine.selectMaterial(woodMat.id);
     assert.equal(engine.beginImagePlacement(makePlacedImageFixture(doc), 'Sprite A').ok, true);
     win.dispatchKeyDown({ key: 'Enter' });
     const placedLayer = layerStore.getActiveLayer();
     const placedMat = paletteStore.getActiveMaterial();
-    assert.equal(layerStore.getLayers().length, 10);
+    assert.equal(layerStore.getLayers().length, 2);
     assert.equal(placedLayer.name, 'Sprite A');
     assert.equal(paletteStore.getMaterials().length, 3);
 
     engine.undo();
-    assert.equal(layerStore.getLayers().length, 10);
-    assert.equal(placedLayer.name, 'Layer 2');
-    assert.equal(placedLayer.editRevision, 0);
+    assert.equal(layerStore.getLayers().length, 1);
+    assert.equal(layerStore.getLayer(placedLayer.id), null);
     assert.equal(paletteStore.getMaterials().length, 2);
     assert.equal(paletteStore.activeMaterialId, woodMat.id);
 
     // (b) Redo Place Image -> delete placed object via engine.deleteMaterial -> 2x Undo -> 2x Redo
     engine.redo();
-    assert.equal(layerStore.getLayers().length, 10);
-    assert.equal(placedLayer.name, 'Sprite A');
+    assert.equal(layerStore.getLayers().length, 2);
+    assert.equal(layerStore.getActiveLayer().name, 'Sprite A');
     assert.equal(paletteStore.getMaterial(placedMat.id).maskIndex, placedMat.maskIndex);
     const placedPixelsBeforeDel = cloneCanvasPixels(placedLayer.drawingCanvas);
     const placedMaskBeforeDel = placedLayer.semanticMask.cloneData();
@@ -1843,16 +1834,16 @@ test('Issue #262 (7): Place Image (#227) Undo/Redo composes cleanly, and active 
     assert.equal(countDiffs(cloneCanvasPixels(placedLayer.drawingCanvas), placedPixelsBeforeDel), 0);
     assert.equal(countDiffs(placedLayer.semanticMask.data, placedMaskBeforeDel), 0);
 
-    // Undo #2 undoes Place Image (resets placedLayer & removes placedMat cleanly!)
+    // Undo #2 undoes Place Image (removes placedLayer + placedMat cleanly!)
     engine.undo();
-    assert.equal(layerStore.getLayers().length, 10);
-    assert.equal(placedLayer.editRevision, 0);
+    assert.equal(layerStore.getLayers().length, 1);
+    assert.equal(layerStore.getLayer(placedLayer.id), null);
     assert.equal(paletteStore.getMaterial(placedMat.id), null);
 
     // Redo #1 + Redo #2 reapply both cleanly!
     engine.redo();
-    assert.equal(layerStore.getLayers().length, 10);
-    assert.equal(placedLayer.name, 'Sprite A');
+    assert.equal(layerStore.getLayers().length, 2);
+    assert.equal(layerStore.getActiveLayer().name, 'Sprite A');
     assert.equal(paletteStore.getMaterial(placedMat.id).maskIndex, placedMat.maskIndex);
     engine.redo();
     assert.equal(paletteStore.getMaterial(placedMat.id), null);

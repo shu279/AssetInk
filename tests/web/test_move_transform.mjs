@@ -1221,10 +1221,9 @@ test('1. Multi-object layer move & aspect-ratio scale preserves relative positio
     const bgMaskBefore = bgLayer.semanticMask.cloneData();
 
     // Upper layer (layer_02): Disconnected Potion bottle (left) + Gem (right)
-    const propsLayer = layerStore.getLayers()[1];
-    assert.ok(propsLayer);
-    engine.renameLayer(propsLayer.id, 'Props');
-    engine.setActiveLayer(propsLayer.id);
+    const addRes = engine.addLayer({ name: 'Props' });
+    assert.equal(addRes.ok, true);
+    const propsLayer = addRes.layer;
     // Potion bottle: x=10..21 (12px), y=12..27 (16px) -> wood
     paintRectWithMaterial(propsLayer, 10, 12, 12, 16, '#8B5A2B', woodMat.maskIndex);
     // Gem: x=34..41 (8px), y=20..27 (8px) -> metal (gap of 12px between x=22..33)
@@ -2062,9 +2061,7 @@ test('8. .assetink.json save/reload and per-layer transparent PNG export stay pi
     layerStore.incrementEditRevision(l1.id);
 
     // Layer 2: committed AI potion + hand-drawn gem
-    const l2 = layerStore.getLayers()[1];
-    engine.renameLayer(l2.id, 'Props');
-    engine.setActiveLayer(l2.id);
+    const l2 = engine.addLayer({ name: 'Props' }).layer;
     const aiCanvas = doc.createElement('canvas');
     aiCanvas.width = 64;
     aiCanvas.height = 64;
@@ -2208,8 +2205,7 @@ test('Lasso rotation after zoom and pan keeps drawing, committed pixels and mate
     const { engine, lassoTool, layerStore } = app;
     const bg = layerStore.getActiveLayer();
     paintRectWithMaterial(bg, 0, 0, 64, 64, '#FF0000', 1);
-    const layer = layerStore.getLayers()[1];
-    engine.setActiveLayer(layer.id);
+    const layer = engine.addLayer().layer;
     paintRectWithMaterial(layer, 16, 24, 16, 16, '#00FF00', 1);
     paintRectWithMaterial(layer, 32, 24, 16, 16, '#0000FF', 2, { committed: true });
     paintRectWithMaterial(layer, 4, 4, 3, 3, '#FF0000', 1);
@@ -2339,7 +2335,7 @@ test('Place Image uses a temporary frame, then adds one editable layer with exac
     drag(30, 30, 22, 23);
     drag(40, 33, 56, 41);
     assert.deepEqual(engine.getTransformState().currentBounds, { x: 8, y: 17, width: 48, height: 24 });
-    assert.equal(JSON.parse(serializeProjectToJson(app)).layers.length, 10);
+    assert.equal(JSON.parse(serializeProjectToJson(app)).layers.length, 1);
     const oldExport = await exportLayerDirect(app, { downloadImpl: () => {} });
     assert.equal(oldExport.ok, true);
     assert.ok(engine.hasActiveTransform(), 'saving and exporting cannot accept a placement');
@@ -2360,10 +2356,8 @@ test('Place Image uses a temporary frame, then adds one editable layer with exac
     const expected = cloneCanvasPixels(placed.drawingCanvas);
     engine.undo();
     assert.equal(layerStore.getActiveLayer(), original);
-    assert.equal(layerStore.getLayers().length, 10);
-    assert.equal(placed.name, 'Layer 2');
-    assert.equal(placed.editRevision, 0);
-    assert.deepEqual(getPixel(placed.drawingCanvas, 8, 17), [0, 0, 0, 0]);
+    assert.equal(layerStore.getLayers().length, 1);
+    assert.equal(layerStore.getLayer(placed.id), null);
     engine.redo();
     assert.equal(layerStore.getActiveLayer(), placed);
     assert.equal(placed.name, 'Gem');
@@ -2390,13 +2384,14 @@ test('Place Image fits large sources, accepts an unmoved frame, and cancels with
     assert.equal(engine.hasActiveTransform(), false);
     assert.equal(engine.tool, TOOLS.ERASER);
     assert.equal(history.undoCount, 0);
-    assert.equal(layerStore.getLayers().length, 10);
+    assert.equal(layerStore.getLayers().length, 1);
     assert.ok(engine.beginImagePlacement(source, 'Large').ok);
     win.dispatchKeyDown({ key: 'Enter' });
     assert.equal(history.undoCount, 1);
-    assert.equal(layerStore.getLayers().length, 10);
+    assert.equal(layerStore.getLayers().length, 2);
     assert.deepEqual(getPixel(layerStore.getActiveLayer().drawingCanvas, 1, 20), [15, 84, 116, 255]);
     // Fill all remaining empty layers so all 10 layers have content -> Place Image hits limit
+    while (layerStore.layers.length < layerStore.maxLayers) engine.addLayer();
     for (const l of layerStore.getLayers()) {
       if (l.editRevision === 0) {
         paintRectWithMaterial(l, 0, 0, 2, 2, '#112233', 1);
@@ -2555,9 +2550,9 @@ test('Issue #227 (1): Place Image auto-registers Embedded Image with exact visib
     // Begin placement of multi-color potion with semi-transparent edge + transparent interior hole
     const potion1 = makePotionBottleFixture(doc);
     assert.equal(engine.beginImagePlacement(potion1, 'Potion').ok, true);
-    // Before commit: ZERO new objects and ZERO mutated layers
+    // Before commit: ZERO new objects and ZERO new layers
     assert.equal(paletteStore.getMaterials().length, initialMatCount);
-    assert.equal(layerStore.getLayers().length, 10);
+    assert.equal(layerStore.getLayers().length, 1);
 
     // Move near right edge (triggers canvas-edge cropping!), scale 1.0, rotate 90 deg clockwise!
     // Initial centered bounds on 64x64 for 24x24 are (20, 20, 24, 24).
@@ -2890,16 +2885,12 @@ test('Issue #227 (3): Atomic 1-step Undo/Redo restores exact id & maskIndex, plu
     const placedPixelsBeforeUndo = cloneCanvasPixels(placedLayer.drawingCanvas);
     const placedMaskBeforeUndo = placedLayer.semanticMask.cloneData();
 
-    // SINGLE 1-step Undo: resets reused empty layer (pixels, mask, name, rev=0) AND removes new Object Palette entry;
+    // SINGLE 1-step Undo: removes placed layer, its mask, AND new Object Palette entry;
     // restores BOTH previous active layer AND previous active palette material!
     engine.undo();
-    assert.equal(layerStore.getLayers().length, 10);
+    assert.equal(layerStore.getLayers().length, 1);
     assert.equal(layerStore.activeLayerId, baseLayer.id);
-    const undoneLayer = layerStore.getLayer(expectedLayerId);
-    assert.ok(undoneLayer);
-    assert.equal(undoneLayer.name, 'Layer 2');
-    assert.equal(undoneLayer.editRevision, 0);
-    assert.equal(layerStore.isLayerEmptyUnused(undoneLayer, { checkPixels: true }), true);
+    assert.equal(layerStore.getLayer(expectedLayerId), null);
     assert.equal(paletteStore.getMaterials().length, 2);
     assert.equal(paletteStore.getMaterial(expectedMatId), null);
     assert.equal(paletteStore.activeMaterialId, 'mat_wood', 'Undo must restore previous active material');
@@ -2908,7 +2899,7 @@ test('Issue #227 (3): Atomic 1-step Undo/Redo restores exact id & maskIndex, plu
 
     // SINGLE 1-step Redo: restores placed layer, its mask, AND Object Palette entry with EXACT SAME id & maskIndex!
     engine.redo();
-    assert.equal(layerStore.getLayers().length, 10);
+    assert.equal(layerStore.getLayers().length, 2);
     assert.equal(layerStore.activeLayerId, expectedLayerId);
     const restoredLayer = layerStore.getActiveLayer();
     const restoredMat = paletteStore.getActiveMaterial();
@@ -2933,8 +2924,7 @@ test('Issue #227 (3): Atomic 1-step Undo/Redo restores exact id & maskIndex, plu
 
     engine.undo(); // undo stroke
     engine.undo(); // undo placement
-    assert.equal(layerStore.getLayers().length, 10);
-    assert.equal(layerStore.getLayer(expectedLayerId).editRevision, 0);
+    assert.equal(layerStore.getLayers().length, 1);
     assert.equal(paletteStore.getMaterial(expectedMatId), null);
     assert.equal(paletteStore.activeMaterialId, 'mat_wood');
 
@@ -3203,6 +3193,7 @@ test('Issue #227 (4): Zero partial state on cancel, all-transparent, out-of-boun
     assert.equal(placeBtn.disabled, false);
 
     // (g) Layer 10-layer limit (with palette below 16): all 10 layers populated -> zero partial layer AND zero partial object!
+    while (layerStore.layers.length < layerStore.maxLayers) engine.addLayer();
     for (const l of layerStore.getLayers()) {
       if (l.editRevision === 0) {
         paintRectWithMaterial(l, 2, 2, 4, 4, '#8B5A2B', woodMat.maskIndex);

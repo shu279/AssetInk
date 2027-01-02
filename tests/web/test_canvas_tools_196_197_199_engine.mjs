@@ -1164,9 +1164,9 @@ test('Shape Tool (#196): stroke-only leaves interior pixels/materials untouched 
     const { engine, pointerDown, pointerMove, pointerUp, createSelectionMask, createSolidPreviewCanvas } = h;
     const layer1 = engine.layerStore.getActiveLayer();
 
-    // Use pre-created layer_02 with untouched artwork + fresh uncommitted AI preview
-    const layer2 = engine.layerStore.getLayers()[1];
-    engine.setActiveLayer(layer2.id);
+    // Create layer_02 with untouched artwork + fresh uncommitted AI preview
+    const addRes = engine.addLayer({ name: 'Layer 2' });
+    const layer2 = addRes.layer;
     fillRectRgba(layer2.drawingCanvas, 4, 4, 24, 24, 200, 100, 50, 255);
     fillRectMask(layer2.semanticMask, 4, 4, 24, 24, 1);
     const l2Preview = createSolidPreviewCanvas(10, 250, 10, 255);
@@ -1261,9 +1261,8 @@ test('Blur Brush (#197): blurs unified committed+drawing seamlessly with zero pa
     } = h;
 
     const layer1 = engine.layerStore.getActiveLayer();
-    // Use pre-created layer_02 with untouched pixels & fresh preview
-    const layer2 = engine.layerStore.getLayers()[1];
-    engine.setActiveLayer(layer2.id);
+    // Create layer_02 with untouched pixels & fresh preview
+    const layer2 = engine.addLayer({ name: 'Layer 2' }).layer;
     fillRectRgba(layer2.committedCanvas, 5, 5, 30, 30, 120, 40, 200, 255);
     assert.equal(
       engine.applyLayerPreview(layer2.id, layer2.editRevision, createSolidPreviewCanvas(9, 9, 9, 255)).accepted,
@@ -1447,8 +1446,7 @@ test('Liquify Brush (#199): warps unified committed+drawing and semanticMask in 
     const [mat1, mat2] = engine.paletteStore.getMaterials();
 
     // Untouched layer_02 + fresh preview
-    const layer2 = engine.layerStore.getLayers()[1];
-    engine.setActiveLayer(layer2.id);
+    const layer2 = engine.addLayer({ name: 'Layer 2' }).layer;
     fillRectRgba(layer2.drawingCanvas, 10, 10, 30, 30, 44, 180, 99, 255);
     fillRectMask(layer2.semanticMask, 10, 10, 30, 30, mat1.maskIndex);
     assert.equal(

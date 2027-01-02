@@ -1933,8 +1933,7 @@ test('5. Project switch (#93), layer switch, Stop, Disconnect, and Manual Finish
     await h.connect();
     const { engine, controller, connectionManager, clock, serverCalls } = h;
     const l1 = engine.layerStore.getActiveLayer();
-    const l2 = engine.layerStore.getLayers()[1];
-    engine.setLayerAutoPreview(l2.id, true);
+    const l2 = engine.addLayer({ name: 'Layer 2', autoPreviewEnabled: true }).layer;
     engine.setActiveLayer(l1.id);
 
     // (a) Layer switch mid-drag -> cancels l1 live stream, 0 leaks to l2

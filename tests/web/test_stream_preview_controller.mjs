@@ -488,10 +488,6 @@ function createStreamTestHarness({
   initialMaterials = null,
 } = {}) {
   const layerStore = new LayerStore({ width, height, createCanvas: makeMockCanvas });
-  while (layerStore.layers.length > 1) {
-    layerStore.deleteLayer(layerStore.layers[layerStore.layers.length - 1].id);
-  }
-  layerStore._layerSeq = 1;
   layerStore.setLayerAutoPreview(layerStore.activeLayerId, true);
   const paletteStore = new PaletteStore({ initialMaterials });
   layerStore.setPaletteStore(paletteStore);

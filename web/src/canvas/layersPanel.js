@@ -1,7 +1,7 @@
 /**
  * Self-contained Layers Panel UI for Issues #5 and #351, mounted into the `layers` extension slot.
  *
- * Displays up to 10 pre-populated layers top-to-bottom (top-most z-order first) with:
+ * Displays up to 10 layers top-to-bottom (top-most z-order first) with:
  * - Active layer selection, rename (double-click), compact eye visibility icon, drag handles, delete
  * - Per-layer `Generate` (`autoPreviewEnabled`) toggle (unchecked by default)
  */
@@ -45,7 +45,27 @@ export function createLayersPanel(engine) {
   listEl.className = 'layers-list';
   listEl.id = 'layers-list';
 
+  const addBtn = document.createElement('button');
+  addBtn.type = 'button';
+  addBtn.id = 'btn-layer-add';
+  addBtn.className = 'btn layer-add-btn';
+  addBtn.appendChild(makeSvg(['M5 12h14', 'M12 5v14'], 18));
+  setTooltipAttrs(addBtn, {
+    title: 'Add Layer',
+    desc: 'Add a transparent layer above the selected layer',
+    disabledDesc: 'Layer limit reached',
+    placement: 'left',
+  });
+  addBtn.addEventListener('click', () => {
+    if (addBtn.disabled) return;
+    const result = engine.addLayer();
+    if (result.ok) {
+      listEl.querySelector('.is-active')?.scrollIntoView?.({ block: 'nearest' });
+    }
+  });
+
   section.appendChild(listEl);
+  section.appendChild(addBtn);
   section.appendChild(feedbackEl);
 
   let feedbackTimer = null;
@@ -215,6 +235,7 @@ export function createLayersPanel(engine) {
       clearDrag();
     }
     const count = state.layerCount;
+    addBtn.disabled = count >= state.maxLayers;
 
     listEl.innerHTML = '';
 

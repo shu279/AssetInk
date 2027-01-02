@@ -1050,9 +1050,9 @@ test('Layer changes stay in Layers and leave the project title unchanged', async
     const projectName = title.textContent;
     const first = app.layerStore.activeLayerId;
     assert.equal(doc.getElementById('layer-badge'), null);
-    const top = app.layerStore.getLayers().at(-1);
-    app.engine.setActiveLayer(top.id);
-    app.engine.renameLayer(top.id, 'Glass');
+    app.engine.addLayer();
+    const second = app.layerStore.activeLayerId;
+    app.engine.renameLayer(second, 'Glass');
     assert.equal(doc.querySelector('.layer-name').textContent, 'Glass');
     assert.equal(title.textContent, projectName);
     app.engine.setActiveLayer(first);
@@ -1087,8 +1087,8 @@ test('Undo and Redo show arrows without counts or tooltips and stay in sync with
     }
 
     checkButtons(false, false);
-    assert.ok(app.engine.deleteLayer('layer_10').ok);
-    assert.ok(app.engine.deleteLayer('layer_09').ok);
+    assert.ok(app.engine.addLayer().ok);
+    assert.ok(app.engine.addLayer().ok);
     checkButtons(true, false);
     undo.click();
     checkButtons(true, true);
@@ -1098,7 +1098,7 @@ test('Undo and Redo show arrows without counts or tooltips and stay in sync with
     checkButtons(true, true);
     redo.click();
     checkButtons(true, false);
-    assert.equal(app.layerStore.getLayers().length, 8);
+    assert.equal(app.layerStore.getLayers().length, 3);
   });
 });
 
@@ -1289,9 +1289,7 @@ test('Regenerate targets the current layer or selection, blocks double sends and
     manager.isGeneratable = () => true;
     manager.capabilities = { modes: { finish: { supported: true } } };
     manager._emitState();
-    const layer = app.layerStore.getLayers()[1];
-    engine.setActiveLayer(layer.id);
-    engine.setLayerAutoPreview(layer.id, true);
+    const { layer } = engine.addLayer({ autoPreviewEnabled: true });
     const revision = layer.editRevision;
     engine.applyLayerPreview(layer.id, revision, layer.drawingCanvas, { requestId: 'ready' });
     const before = history.undoCount;
@@ -1370,8 +1368,8 @@ test('Rasterize commits the visible, current preview of the active layer in one 
       toggle(true);
       assert.equal(button.disabled, false);
     }
-    const other = layerStore.getLayers()[1];
-    engine.setActiveLayer(other.id);
+    engine.addLayer();
+    const other = layerStore.getActiveLayer();
     const otherRevision = other.editRevision;
     assert.equal(button.disabled, true);
     engine.setActiveLayer(layer.id);
@@ -1579,12 +1577,7 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
       assert.ok(slot && slot.children.length > 0, `#${slotId} remains mounted across tab switches`);
     }
 
-    // Pre-populated 10 layers keep the live dock badge synced on delete & add
-    assert.equal(dockLayersBadge.textContent, '10');
-    assert.equal(dockLayersBadge.classList.contains('is-hidden'), false);
-    while (app.layerStore.getLayers().length > 1) {
-      app.engine.deleteLayer(app.layerStore.getLayers().at(-1).id);
-    }
+    // Adding a layer updates live dock badge
     assert.equal(dockLayersBadge.classList.contains('is-hidden'), true);
     app.engine.addLayer();
     assert.equal(dockLayersBadge.textContent, '2');

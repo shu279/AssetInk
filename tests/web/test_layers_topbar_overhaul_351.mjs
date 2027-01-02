@@ -1,9 +1,9 @@
 /**
  * Automated verification suite for Issue #351:
  *   1. Topbar Clear Previews (`×` button `#btn-clear-previews` right next to `✓` `#btn-rasterize`).
- *   2. Streamlined Layers panel (no duplicate heading, no `+` button, no `Show previews` toggle,
+ *   2. Streamlined Layers panel (no duplicate heading, `+` button below the list, no `Show previews` toggle,
  *      `Generate` label unchecked by default).
- *   3. 10 pre-created layers (`Layer 1`..`Layer 10`, bottom-to-top, `Layer 1` active) with
+ *   3. One initial layer and up to nine new layers with
  *      `autoPreviewEnabled: false` default (both initial & `addLayer()` & `buildBlankProjectBundle()`).
  *   4. Place Image compatibility on 10 pre-created layers (reuses empty unused layer with full
  *      1-step Undo/Redo restoring name/pixels/mask/revision, and hits `max_layers_reached` only
@@ -676,6 +676,9 @@ test('Issue #351 (1): Topbar #btn-clear-previews sits right after #btn-rasterize
     assert.equal(clearBtn.getAttribute('aria-label'), 'Clear Previews');
     assert.equal(clearBtn.disabled, true, 'Initially disabled when no layer has preview');
 
+    engine.addLayer();
+    engine.addLayer();
+    engine.setActiveLayer('layer_01');
     // Paint artwork on Layer 1 and Layer 3, attach previews to BOTH (including non-active Layer 3)
     const l1 = layerStore.getLayer('layer_01');
     const l3 = layerStore.getLayer('layer_03');
@@ -723,10 +726,10 @@ test('Issue #351 (1): Topbar #btn-clear-previews sits right after #btn-rasterize
 });
 
 // =============================================================================
-// 2. Layers Panel Streamlining & 10 Pre-Created Layers (`Generate` default off)
+// 2. Layers Panel Streamlining & Layer Addition (`Generate` default off)
 // =============================================================================
 
-test('Issue #351 (2): Layers panel omits duplicate heading, +, and Show previews; pre-creates 10 layers with Generate unchecked by default', async () => {
+test('Issue #351 (2): Layers starts with one layer and adds up to 10 with Generate unchecked by default', async () => {
   await withMockApp({}, async ({ app, doc }) => {
     const { engine, layerStore } = app;
     const panel = doc.getElementById('layers-panel');
@@ -734,25 +737,40 @@ test('Issue #351 (2): Layers panel omits duplicate heading, +, and Show previews
 
     // Removed legacy elements
     assert.equal(panel.querySelector('.panel-title'), null, 'No duplicate Layers sub-heading');
-    assert.equal(doc.getElementById('btn-layer-add'), null, 'No + Add Layer button');
     assert.equal(doc.getElementById('input-show-previews'), null, 'No Show previews checkbox');
     assert.equal(panel.querySelector('.layers-preview-bar'), null, 'No .layers-preview-bar');
 
-    // 10 pre-created layers bottom-to-top, Layer 1 active, all autoPreviewEnabled === false
+    const add = doc.getElementById('btn-layer-add');
+    assert.equal(list.children.length, 1);
+    assert.equal(layerStore.activeLayerId, 'layer_01');
+    for (let i = 2; i <= 10; i += 1) {
+      assert.equal(add.disabled, false);
+      add.click();
+      assert.equal(list.children.length, i);
+      assert.equal(list.children[0].dataset.layerId, layerStore.activeLayerId);
+    }
+    assert.equal(add.disabled, true);
+    add.click();
+    assert.equal(list.children.length, 10);
+    engine.undo();
+    assert.equal(list.children.length, 9);
+    assert.equal(add.disabled, false);
+    engine.redo();
+    assert.equal(add.disabled, true);
     const layers = layerStore.getLayers();
     assert.equal(layers.length, 10);
     assert.deepEqual(
       layers.map((l) => l.name),
       ['Layer 1', 'Layer 2', 'Layer 3', 'Layer 4', 'Layer 5', 'Layer 6', 'Layer 7', 'Layer 8', 'Layer 9', 'Layer 10']
     );
-    assert.equal(layerStore.activeLayerId, 'layer_01');
+    assert.equal(layerStore.activeLayerId, 'layer_10');
     assert.ok(layers.every((l) => l.autoPreviewEnabled === false));
 
-    // UI renders top-down (Layer 10 first, Layer 1 last & active) with "Generate" checkbox unchecked
+    // UI renders top-down (Layer 10 first & active, Layer 1 last) with "Generate" checkbox unchecked
     assert.equal(list.children.length, 10);
     assert.equal(list.children[0].dataset.layerId, 'layer_10');
     assert.equal(list.children[9].dataset.layerId, 'layer_01');
-    assert.equal(list.children[9].classList.contains('is-active'), true);
+    assert.equal(list.children[0].classList.contains('is-active'), true);
 
     for (const row of list.children) {
       const toggleLabel = row.querySelector('.layer-auto-toggle');
@@ -771,6 +789,7 @@ test('Issue #351 (2): Layers panel omits duplicate heading, +, and Show previews
     // Deleting a layer and calling addLayer() respects default autoPreviewEnabled: false and explicit true
     assert.equal(engine.deleteLayer('layer_10').ok, true);
     assert.equal(layerStore.getLayers().length, 9);
+    assert.equal(add.disabled, false);
     const addedDefault = engine.addLayer({ name: 'Default Off' });
     assert.equal(addedDefault.ok, true);
     assert.equal(addedDefault.layer.autoPreviewEnabled, false);
@@ -779,10 +798,10 @@ test('Issue #351 (2): Layers panel omits duplicate heading, +, and Show previews
     assert.equal(addedExplicit.ok, true);
     assert.equal(addedExplicit.layer.autoPreviewEnabled, true);
 
-    // Blank project bundle also creates all 10 layers with auto_preview_enabled: false
+    // Blank project bundle also starts with one layer with auto_preview_enabled: false
     const bundle = buildBlankProjectBundle({ width: 64, height: 64 });
-    assert.equal(bundle.projectData.layers.length, 10);
-    assert.equal(bundle.projectData.layer_seq, 10);
+    assert.equal(bundle.projectData.layers.length, 1);
+    assert.equal(bundle.projectData.layer_seq, 1);
     assert.equal(bundle.projectData.active_layer_id, 'layer_01');
     assert.equal(bundle.projectData.settings.show_previews, false);
     assert.ok(bundle.projectData.layers.every((l) => l.auto_preview_enabled === false));
@@ -798,7 +817,9 @@ test('Issue #351 (3): Place Image reuses empty pre-created layers cleanly with e
     const { engine, layerStore, paletteStore } = app;
     const placeBtn = doc.getElementById('btn-place-image');
 
-    // Fresh 10-layer document keeps Place Image enabled
+    // At capacity, Place Image can still use empty layers.
+    for (let i = 1; i < 10; i += 1) engine.addLayer();
+    engine.setActiveLayer('layer_01');
     assert.equal(layerStore.getLayers().length, 10);
     assert.equal(engine.getState().hasPlaceableLayer, true);
     assert.equal(placeBtn.disabled, false);
@@ -891,7 +912,7 @@ test('Issue #351 (4): Standalone CanvasEngine keeps showPreviews=true while live
   });
   try {
     assert.equal(standaloneEngine.showPreviews, true, 'Standalone engine defaults showPreviews=true');
-    assert.equal(standaloneEngine.layerStore.getLayers().length, 10);
+    assert.equal(standaloneEngine.layerStore.getLayers().length, 1);
     assert.ok(standaloneEngine.layerStore.getLayers().every((l) => l.autoPreviewEnabled === false));
   } finally {
     standaloneEngine.destroy();
@@ -905,6 +926,9 @@ test('Issue #351 (4): Standalone CanvasEngine keeps showPreviews=true while live
   await withMockApp({}, async ({ app, doc }) => {
     const { engine, layerStore, connectionManager: manager, manualFinish } = app;
 
+    engine.addLayer();
+    engine.addLayer();
+    engine.setActiveLayer('layer_01');
     // Starts offline + all Generate unchecked -> showPreviews === false
     assert.equal(manager.isConnected(), false);
     assert.equal(engine.showPreviews, false);

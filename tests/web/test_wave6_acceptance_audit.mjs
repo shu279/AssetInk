@@ -1072,8 +1072,8 @@ test('WAVE 6 AUDIT #262: Trash button clears object pixels & semanticMask across
     paintRect(layer1, 5, 40, 10, 10, '#3B82F6', 0); // Unassigned pixels
 
     // Layer 2 (Hidden): Umbrella pixels + committed AI pixels
-    const layer2 = layerStore.getLayers()[1];
-    layerStore.renameLayer(layer2.id, 'Hidden Layer');
+    const addRes2 = layerStore.addLayer({ name: 'Hidden Layer' });
+    const layer2 = addRes2.layer || addRes2;
     layerStore.setLayerVisible(layer2.id, false);
     paintRect(layer2, 10, 10, 10, 10, SHARED_COLOR, umbrella.maskIndex, { target: 'committed' });
     paintRect(layer2, 40, 40, 10, 10, SHARED_COLOR, ribbon.maskIndex, { target: 'committed' });
@@ -1138,8 +1138,8 @@ test('WAVE 6 AUDIT #251: Unified Export tab, composite & individual export, offl
     layer1.name = 'Potion Bottle';
     paintRect(layer1, 10, 10, 20, 20, '#E11D48', 1);
 
-    const layer2 = layerStore.getLayers()[1];
-    layerStore.renameLayer(layer2.id, 'Wooden Shelf');
+    const addRes2 = layerStore.addLayer({ name: 'Wooden Shelf' });
+    const layer2 = addRes2.layer || addRes2;
     paintRect(layer2, 5, 40, 50, 10, '#8B5A2B', 1);
 
     // Export tab UI elements exist
@@ -1154,8 +1154,8 @@ test('WAVE 6 AUDIT #251: Unified Export tab, composite & individual export, offl
     assert.ok(origComposite, 'Direct composite PNG must be generated');
 
     // Test individual export with duplicate names disambiguation & ZIP batch export
-    const layer3 = layerStore.getLayers()[2];
-    layerStore.renameLayer(layer3.id, 'Wooden Shelf'); // duplicate name
+    const addRes3 = layerStore.addLayer({ name: 'Wooden Shelf' }); // duplicate name
+    const layer3 = addRes3.layer || addRes3;
     paintRect(layer3, 20, 20, 10, 10, '#10B981', 1);
 
     const filenames = buildUniqueExportFilenames([layer1, layer2, layer3]);

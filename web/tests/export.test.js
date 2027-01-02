@@ -284,10 +284,6 @@ function createExportHarness({ width = 64, height = 64, fetchImpl = null, initia
     height,
     dprProvider: () => currentDpr,
   });
-  while (engine.layerStore.layers.length > 1) {
-    engine.layerStore.deleteLayer(engine.layerStore.layers[engine.layerStore.layers.length - 1].id);
-  }
-  engine.layerStore._layerSeq = 1;
 
   const fetchCalls = [];
   const wrappedFetch = async (url, init = {}) => {

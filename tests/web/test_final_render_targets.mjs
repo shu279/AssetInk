@@ -630,11 +630,6 @@ const { ASPECT_RATIOS, fitLongEdge } = await import('../../web/src/canvas/render
 
 function createDocument(width = 64, height = 64) {
   const layerStore = new LayerStore({ width, height, createCanvas: createSoftCanvas });
-  // Start each export fixture from a single base layer so tests build exact custom stacks.
-  while (layerStore.layers.length > 1) {
-    layerStore.deleteLayer(layerStore.layers[layerStore.layers.length - 1].id);
-  }
-  layerStore._layerSeq = 1;
   const paletteStore = new PaletteStore();
   layerStore.setPaletteStore(paletteStore);
   return { layerStore, paletteStore };

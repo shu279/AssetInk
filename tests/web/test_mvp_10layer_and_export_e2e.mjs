@@ -1244,10 +1244,6 @@ function createE2EWorkspace({
     height,
     dprProvider: () => 1,
   });
-  while (engine.layerStore.layers.length > 1) {
-    engine.layerStore.deleteLayer(engine.layerStore.layers[engine.layerStore.layers.length - 1].id);
-  }
-  engine.layerStore._layerSeq = 1;
   engine.setLayerAutoPreview(engine.layerStore.activeLayerId, true);
 
   // Assert real LayerStore & PaletteStore instances are backing the engine

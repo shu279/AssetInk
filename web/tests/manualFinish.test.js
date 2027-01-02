@@ -272,10 +272,6 @@ function createManualFinishHarness({ width = 64, height = 64, fetchImpl = null, 
     height,
     dprProvider: () => currentDpr,
   });
-  while (engine.layerStore.layers.length > 1) {
-    engine.layerStore.deleteLayer(engine.layerStore.layers[engine.layerStore.layers.length - 1].id);
-  }
-  engine.layerStore._layerSeq = 1;
   engine.setLayerAutoPreview(engine.layerStore.activeLayerId, true);
 
   const unsubMockAppUi = engine.on('state', (st) => {
