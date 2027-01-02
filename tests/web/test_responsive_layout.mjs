@@ -190,7 +190,7 @@ test('Floating studio controls keep their icons opaque and respect reduced trans
   assert.equal(style('.sidebar .panel').get('background'), 'transparent');
   for (const selector of ['.tool-rail', '.sidebar', '.studio-dock-rail']) {
     const group = style(selector);
-    assert.equal(group.get('align-self'), selector === '.tool-rail' ? 'center' : 'flex-start', selector);
+    assert.equal(group.get('align-self'), 'center', selector);
     assert.equal(group.get('background'), 'var(--studio-glass)', selector);
     assert.equal(group.get('backdrop-filter'), 'var(--studio-blur)', selector);
     assert.equal(group.has('opacity'), false, selector);
@@ -344,6 +344,16 @@ test('Responsive media queries cover Sidecar (1069x744) and narrow windows (1024
 
     if (vp.expectDrawer) {
       assert.equal(sidebar.get('position'), 'absolute', `${vp.name}: .sidebar should switch to overlay drawer`);
+      assert.equal(sidebar.get('inset-block'), '0');
+      assert.equal(sidebar.get('margin-block'), 'auto');
+      assert.equal(sidebar.get('height'), 'fit-content');
+      assert.equal(
+        sidebar.get('max-height'),
+        vp.width <= 820
+          ? 'calc(100% - 2 * (var(--topbar-height) + var(--studio-inset)))'
+          : dockRail.get('max-height'),
+        `${vp.name}: the drawer leaves equal clearance above and below`
+      );
       assert.equal(
         sidebar.get('right'),
         'calc(var(--studio-dock-width) + 2 * var(--studio-inset))',
@@ -1000,24 +1010,21 @@ test('Programmatic DOM: iPad Sidecar (1069x744 @ 2x) inline studio sidebar, sync
       const appEl = doc.getElementById('app');
       assert.ok(
         observedElements.some((o) => o.el === toolRailEl),
-        'app.js must observe .tool-rail to keep --tool-rail-top aligned with the right dock'
+        'app.js must observe .tool-rail to reposition the shape flyout'
       );
       assert.ok(
         observedElements.some((o) => o.el === workspace),
-        'app.js must observe .workspace to update --tool-rail-top on viewport height changes'
+        'app.js must observe .workspace to reposition the shape flyout'
       );
 
-      // Verify --tool-rail-top updates dynamically to match toolRail.top - workspace.top
+      // Resizing the left rail must not position the right dock.
       workspace._rectProvider = () => ({ left: 0, top: 0, width: 1069, height: 744, right: 1069, bottom: 744 });
       toolRailEl._rectProvider = () => ({ left: 9, top: 177, width: 46, height: 390, right: 55, bottom: 567 });
       const railObs = observedElements.find((o) => o.el === toolRailEl);
       railObs.cb();
-      assert.equal(appEl.style.getPropertyValue('--tool-rail-top'), '177px');
-
-      toolRailEl._rectProvider = () => ({ left: 9, top: 245, width: 48, height: 410, right: 57, bottom: 655 });
       const wsObs = observedElements.find((o) => o.el === workspace);
       wsObs.cb();
-      assert.equal(appEl.style.getPropertyValue('--tool-rail-top'), '245px');
+      assert.equal(appEl.style.getPropertyValue('--tool-rail-top'), '');
 
       // 3. On Sidecar (1069px > 960px), sidebar starts open inline
       assert.equal(doc.getElementById('btn-toggle-sidebar'), null);
