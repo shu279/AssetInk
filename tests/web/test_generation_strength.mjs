@@ -1485,10 +1485,7 @@ test('4. Live mock_server & gpu_server (--backend stub): preview & finish streng
       l1.drawingCtx.fillRect(32, 16, 24, 32);
       h.engine.layerStore.incrementEditRevision(l1.id);
 
-      const l2 = h.engine.layerStore.getLayers()[1];
-      h.engine.renameLayer(l2.id, 'Other Layer');
-      h.engine.setActiveLayer(l2.id);
-      h.engine.setLayerAutoPreview(l2.id, true);
+      const l2 = h.engine.addLayer({ name: 'Other Layer', autoPreviewEnabled: true }).layer;
       l2.drawingCtx.fillStyle = '#2563EB';
       l2.drawingCtx.fillRect(10, 2, 44, 8);
       h.engine.layerStore.incrementEditRevision(l2.id);

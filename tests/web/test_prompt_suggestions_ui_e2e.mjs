@@ -1562,9 +1562,9 @@ test('AutoPreviewScheduler holds new auto-preview dispatches while typing, coale
     async ({ app, doc, clock }) => {
       await app.connectionManager.connect();
 
-      const [layer1, layer2] = app.layerStore.getLayers();
-      app.engine.renameLayer(layer2.id, 'Disabled Preview Layer');
+      const layer1 = app.layerStore.getActiveLayer();
       app.layerStore.setLayerAutoPreview(layer1.id, true);
+      const layer2 = app.engine.addLayer({ name: 'Disabled Preview Layer' }).layer;
       app.layerStore.setLayerAutoPreview(layer2.id, false);
       app.engine.setActiveLayer(layer1.id);
 

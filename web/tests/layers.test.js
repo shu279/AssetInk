@@ -76,10 +76,6 @@ function createLayerTestEngine({ width = 120, height = 120 } = {}) {
     height,
     dprProvider: () => 1,
   });
-  while (engine.layerStore.layers.length > 1) {
-    engine.layerStore.deleteLayer(engine.layerStore.layers[engine.layerStore.layers.length - 1].id);
-  }
-  engine.layerStore._layerSeq = 1;
 
   return {
     engine,
@@ -579,9 +575,8 @@ export function registerLayerTests(test) {
     }
   });
 
-  test('19. (#5/#351) LayersPanel UI mounts cleanly with 10 pre-created layers, top-down order, no +/Show previews/heading, and Generate unchecked by default', () => {
+  test('19. (#5/#351) LayersPanel UI mounts cleanly with one layer, top-down additions, no Show previews/heading, and Generate unchecked by default', () => {
     const ctx = createLayerTestEngine({ width: 64, height: 64 });
-    // Restore default fresh document (10 pre-created layers)
     ctx.engine.newDocument(64, 64);
     const panelHost = document.createElement('div');
     document.getElementById('test-sandbox').appendChild(panelHost);
@@ -591,19 +586,19 @@ export function registerLayerTests(test) {
     try {
       const listEl = panel.element.querySelector('#layers-list');
 
-      // Issue #351: streamlined Layers panel omits +, Show previews, Clear Previews, and duplicate heading
-      assertEqual(panel.element.querySelector('#btn-layer-add'), null, 'no + Add Layer button');
+      const add = panel.element.querySelector('#btn-layer-add');
       assertEqual(panel.element.querySelector('#input-show-previews'), null, 'no Show previews toggle');
       assertEqual(panel.element.querySelector('#btn-clear-previews'), null, 'Clear Previews moved to topbar');
       assertEqual(panel.element.querySelector('.panel-title'), null, 'no duplicate Layers heading');
 
-      // Fresh document starts with 10 pre-created layers
-      assertEqual(ctx.engine.layerStore.getLayers().length, 10, 'fresh document has 10 layers');
+      assertEqual(listEl.children.length, 1, 'one initial layer');
+      for (let i = 1; i < 10; i += 1) add.click();
+      assertEqual(add.disabled, true, 'cannot exceed layer limit');
       assertEqual(listEl.children.length, 10, 'UI renders 10 layer rows');
 
       // Top-most layer (layer_10) appears first in UI list
       assertEqual(listEl.firstElementChild.dataset.layerId, 'layer_10', 'top-most layer rendered first');
-      assertEqual(ctx.engine.layerStore.activeLayerId, 'layer_01', 'Layer 1 active by default');
+      assertEqual(ctx.engine.layerStore.activeLayerId, 'layer_10', 'added layer becomes active');
 
       // Toggle Generate (autoPreviewEnabled) checkbox on layer_10: defaults to false
       const autoLabel = listEl.firstElementChild.querySelector('.layer-auto-toggle');

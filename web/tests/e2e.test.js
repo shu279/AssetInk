@@ -313,10 +313,6 @@ function createIntegratedAppHarness({
     height,
     dprProvider: () => currentDpr,
   });
-  while (engine.layerStore.layers.length > 1) {
-    engine.layerStore.deleteLayer(engine.layerStore.layers[engine.layerStore.layers.length - 1].id);
-  }
-  engine.layerStore._layerSeq = 1;
   engine.setLayerAutoPreview(engine.layerStore.activeLayerId, true);
 
   const fetchLog = [];

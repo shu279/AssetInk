@@ -333,25 +333,20 @@ test('5. LayerStore CRUD, exportLayerMaterials, and exportLayerApiInput contract
   assert.equal(apiInput.materials.length, 1);
   assert.equal(apiInput.materials[0].id, 'mat_1');
 
-  // CRUD tests (fresh document pre-creates 10 layers; delete one to verify add/move/delete)
-  assert.equal(store.layers.length, 10);
-  const delTopRes = store.deleteLayer('layer_10');
-  assert.equal(delTopRes.ok, true);
-  assert.equal(store.layers.length, 9);
-
-  const addRes = store.addLayer({ name: 'Layer 11' });
+  // CRUD tests
+  const addRes = store.addLayer({ name: 'Layer 2' });
   assert.equal(addRes.ok, true);
-  assert.equal(store.layers.length, 10);
-  assert.equal(store.activeLayerId, 'layer_11');
+  assert.equal(store.layers.length, 2);
+  assert.equal(store.activeLayerId, 'layer_02');
 
-  const moveRes = store.moveLayer('layer_11', 0);
+  const moveRes = store.moveLayer('layer_02', 0);
   assert.equal(moveRes.ok, true);
-  assert.equal(store.getLayerIndex('layer_11'), 0);
+  assert.equal(store.getLayerIndex('layer_02'), 0);
 
   const delRes = store.deleteLayer('layer_01');
   assert.equal(delRes.ok, true);
-  assert.equal(store.layers.length, 9);
-  assert.equal(store.activeLayerId, 'layer_11');
+  assert.equal(store.layers.length, 1);
+  assert.equal(store.activeLayerId, 'layer_02');
 });
 
 test('6. Microbenchmark: 1024x1024 mask inspection and bounds performance', () => {

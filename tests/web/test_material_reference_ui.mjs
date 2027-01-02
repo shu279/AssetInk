@@ -1015,10 +1015,7 @@ test('2. Auto-Preview, Stream Preview, Test Send, and Manual Finish NEVER send p
     await manualFinish.cancelCandidate();
 
     // 2d. StreamPreviewController Mode C/B dispatch omits per-material reference AND keeps global reference_image absent
-    const l2 = h.layerStore.getLayers()[1];
-    h.engine.renameLayer(l2.id, 'Stream Layer');
-    h.engine.setActiveLayer(l2.id);
-    h.engine.setLayerAutoPreview(l2.id, true);
+    const l2 = h.engine.addLayer({ name: 'Stream Layer', autoPreviewEnabled: true }).layer;
     paintMaterialRect(h.layerStore, l2.id, woodMat, 8, 8, 24, 24);
     streamCtrl.start();
     streamCtrl.notifyStrokeStart({ layerId: l2.id, tool: 'brush' });

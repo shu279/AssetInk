@@ -1588,10 +1588,6 @@ function populateTwoLayerTranslucencyScene(h) {
   const height = 64;
   const { engine, layerStore, paletteStore } = h;
   engine.newDocument(width, height);
-  while (layerStore.layers.length > 1) {
-    layerStore.deleteLayer(layerStore.layers[layerStore.layers.length - 1].id);
-  }
-  layerStore._layerSeq = 1;
   engine.setLayerAutoPreview(layerStore.activeLayerId, true);
 
   paletteStore.setGlobalPrompt('stylized fantasy game prop illustration, crisp edges');

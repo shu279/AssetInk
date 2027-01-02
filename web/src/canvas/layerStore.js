@@ -311,12 +311,8 @@ export class LayerStore {
     this.width = dims.width;
     this.height = dims.height;
     this._layerSeq = 0;
-    this.layers = [];
-
-    for (let i = 1; i <= this.maxLayers; i += 1) {
-      this.layers.push(this._createLayerRecord(`Layer ${i}`));
-    }
-    const initialLayer = this.layers[0];
+    const initialLayer = this._createLayerRecord('Layer 1');
+    this.layers = [initialLayer];
     this.activeLayerId = initialLayer.id;
     this._emit('document:reset', {
       width: this.width,

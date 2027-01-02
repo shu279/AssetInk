@@ -814,7 +814,7 @@ test('Server tab uses a 2-unit front-facing rack server SVG with left status LED
 // 3. Panel Order, Tab Isolation, Zero Duplicate Inputs, & Layers Actions
 // =============================================================================
 
-test('The object list scrolls with its add button and the streamlined Layers panel pre-populates 10 layers without + or duplicate heading', async () => {
+test('The object list scrolls with its add button and Layers has a labelled add button below the list', async () => {
   await withMockStudioApp({ width: 1069, height: 744 }, async ({ doc }) => {
     const header = doc.getElementById('object-palette-panel').querySelector('.panel-header-row');
     const title = header.querySelector('.panel-title');
@@ -844,14 +844,19 @@ test('The object list scrolls with its add button and the streamlined Layers pan
     assert.equal(title.textContent, 'Object');
     assert.equal(countLabel.textContent, '3 / 16');
 
-    // Issue #351 streamlined Layers panel: no duplicate heading, no +, no Show previews, 10 pre-created layers
+    // The add button is outside the reorderable list.
     const layersPanel = doc.getElementById('layers-panel');
     const layersList = doc.getElementById('layers-list');
     assert.equal(layersPanel.querySelector('.panel-title'), null);
-    assert.equal(doc.getElementById('btn-layer-add'), null);
+    const add = doc.getElementById('btn-layer-add');
+    assert.equal(add.getAttribute('aria-label'), 'Add Layer');
+    const siblings = Array.from(layersPanel.children);
+    assert.equal(siblings[siblings.indexOf(layersList) + 1], add);
     assert.equal(doc.getElementById('input-show-previews'), null);
     assert.equal(layersPanel.querySelector('#btn-clear-previews'), null);
-    assert.equal(layersList.children.length, 10);
+    assert.equal(layersList.children.length, 1);
+    add.click();
+    assert.equal(layersList.children.length, 2);
     const firstAutoToggle = layersList.children[0].querySelector('.layer-auto-toggle');
     assert.equal(firstAutoToggle.querySelector('span').textContent, 'Generate');
     assert.equal(firstAutoToggle.querySelector('input').checked, false);
@@ -1082,10 +1087,6 @@ test('Dragging the left handle reorders top-first rows once and preserves the se
     const list = doc.getElementById('layers-list');
     const handle = (i) => list.children[i].querySelector('.layer-drag-handle');
     const order = () => Array.from(list.children, (row) => row.dataset.layerId);
-    // Reduce to 1 layer briefly to verify handle disabled at 1 layer, then restore to 4 layers for drag test.
-    while (app.layerStore.getLayers().length > 1) {
-      app.layerStore.deleteLayer(app.layerStore.getLayers().at(-1).id);
-    }
     assert.ok(handle(0).disabled);
     for (let i = 0; i < 3; i++) app.engine.addLayer();
     assert.equal(list.querySelector('.layer-order-btn'), null);
@@ -1202,13 +1203,11 @@ test('Palette uses one Object panel; Layers tab is isolated; Global Prompt puts 
     assert.equal(paletteSlot.querySelector('#layers-panel'), null);
     assert.equal(brushPanel.querySelector('#layers-panel'), null);
 
-    assert.equal(app.layerStore.getLayers().length, 10);
+    doc.getElementById('btn-layer-add').click();
+    assert.equal(app.layerStore.getLayers().length, 2);
     let items = layersSlot.querySelectorAll('.layer-item');
-    assert.equal(items.length, 10);
-    assert.equal(items[9].classList.contains('is-active'), true, 'Bottom Layer 1 starts highlighted active');
-    items[0].click();
-    items = layersSlot.querySelectorAll('.layer-item');
-    assert.equal(items[0].classList.contains('is-active'), true, 'Clicked top layer is highlighted active');
+    assert.equal(items.length, 2);
+    assert.equal(items[0].classList.contains('is-active'), true, 'Newly added top layer is highlighted active');
     items[0].querySelector('.layer-vis-btn').click();
     assert.equal(app.layerStore.getActiveLayer().visible, false, 'Visibility toggle works in Layers tab');
     items = layersSlot.querySelectorAll('.layer-item');
@@ -1220,10 +1219,10 @@ test('Palette uses one Object panel; Layers tab is isolated; Global Prompt puts 
     items = layersSlot.querySelectorAll('.layer-item');
     items[0].querySelector('.layer-drag-handle').dispatchEvent({ type: 'keydown', key: 'ArrowDown' });
     assert.equal(doc.activeElement, layersSlot.querySelectorAll('.layer-drag-handle')[1]);
-    assert.equal(app.layerStore.getLayers()[8].id, topLayerId, 'Reorder down works in Layers tab');
+    assert.equal(app.layerStore.getLayers()[0].id, topLayerId, 'Reorder down works in Layers tab');
     items = layersSlot.querySelectorAll('.layer-item');
     items[1].querySelector('.layer-del-btn').click();
-    assert.equal(app.layerStore.getLayers().length, 9, 'Delete layer works in Layers tab');
+    assert.equal(app.layerStore.getLayers().length, 1, 'Delete layer works in Layers tab');
 
     // 4. Global Prompt tab: Global Style Prompts BEFORE Style Reference, with ZERO duplicate inputs
     const globalPanel = doc.getElementById('global-prompt-panel');
@@ -1317,14 +1316,11 @@ test('Tab switching preserves prompts, material, layer, reference image & streng
     refWeightInput.dispatchEvent({ type: 'input' });
     assert.equal(app.paletteStore.referenceImage.weight, 0.75);
 
-    // 2. Select 2nd pre-populated layer in Layers tab
+    // 2. Add & select a 2nd layer in Layers tab
     doc.getElementById('dock-tab-layers').click();
-    const layerItems = doc.getElementById('layers-list').querySelectorAll('.layer-item');
-    assert.equal(layerItems.length, 10);
-    layerItems[8].click(); // Layer 2 (index 1 bottom-up -> row 8 top-down)
+    doc.getElementById('btn-layer-add').click();
     const activeLayerId = app.layerStore.activeLayerId;
-    assert.equal(activeLayerId, 'layer_02');
-    assert.equal(app.layerStore.getLayers().length, 10);
+    assert.equal(app.layerStore.getLayers().length, 2);
 
     // 3. Add & configure a 3rd material in Palette tab
     doc.getElementById('dock-tab-essentials').click();
@@ -1394,7 +1390,7 @@ test('Tab switching preserves prompts, material, layer, reference image & streng
     assert.equal(activeName().textContent, 'Silk Ribbon');
     assert.equal(matPromptInput.value, 'glossy crimson silk ribbon with stitched hem');
     assert.equal(app.layerStore.activeLayerId, activeLayerId);
-    assert.equal(app.layerStore.getLayers().length, 10);
+    assert.equal(app.layerStore.getLayers().length, 2);
     assert.equal(app.paletteStore.referenceImage.image_png_base64, refB64Before);
     assert.equal(app.paletteStore.referenceImage.weight, 0.75);
     assert.equal(app.generationSettings.getStrengthOverride(), 0.42);

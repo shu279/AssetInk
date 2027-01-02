@@ -1485,8 +1485,8 @@ test('Eraser button clears a lasso in one step, retains the outline and otherwis
     const lower = engine.layerStore.getActiveLayer();
     lower.drawingCtx.fillStyle = '#FF0000';
     lower.drawingCtx.fillRect(0, 0, 64, 64);
-    const layer = engine.layerStore.getLayers()[1];
-    engine.setActiveLayer(layer.id);
+    engine.addLayer();
+    const layer = engine.layerStore.getActiveLayer();
     layer.drawingCtx.fillStyle = '#00FF00';
     layer.drawingCtx.fillRect(0, 0, 64, 64);
     const before = engine.history.undoCount;

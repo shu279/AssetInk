@@ -838,9 +838,9 @@ test('Main Menu mounts over the editor and supports thumbnail open, inline renam
     assert.equal(app.projectSession.activeProjectId, (await libraryStore.listProjects())[0].id);
     assert.equal(app.projectMenu.isAnyModalOpen(), false);
 
-    // Edit Potion prompt & delete top layer, then return to Main Menu via top-left brand button
+    // Edit Potion prompt & add a 2nd layer, then return to Main Menu via top-left brand button
     app.paletteStore.setGlobalPrompt('magical glass potion bottle');
-    app.engine.deleteLayer('layer_10');
+    app.engine.addLayer();
     advanceClockMs(60_000);
     doc.getElementById('btn-project-menu').click();
     await flushMicrotasks();
@@ -858,7 +858,7 @@ test('Main Menu mounts over the editor and supports thumbnail open, inline renam
     assert.equal(doc.getElementById('doc-badge'), null);
     assert.equal(app.layerStore.width, 512);
     assert.equal(app.layerStore.height, 1024);
-    assert.equal(app.layerStore.getLayers().length, 10);
+    assert.equal(app.layerStore.getLayers().length, 1);
     assert.equal(app.paletteStore.globalPrompt, '');
 
     await app.returnToProjectMenu();
@@ -893,7 +893,7 @@ test('Main Menu mounts over the editor and supports thumbnail open, inline renam
     await flushMicrotasks();
     assert.equal(app.projectSession.view, WORKSPACE_VIEWS.EDITOR);
     assert.equal(app.layerStore.width, 1024);
-    assert.equal(app.layerStore.getLayers().length, 9);
+    assert.equal(app.layerStore.getLayers().length, 2);
     assert.equal(app.paletteStore.globalPrompt, 'magical glass potion bottle');
     assert.equal(doc.getElementById('active-project-name').textContent, 'Potion');
 
@@ -928,7 +928,7 @@ test('Main Menu mounts over the editor and supports thumbnail open, inline renam
     assert.match(downloads[0].filename, /\.assetink\.json$/);
     const parsedExport = JSON.parse(downloads[0].jsonText);
     assert.equal(inspectForForbiddenSecrets(parsedExport).clean, true);
-    assert.equal(parsedExport.layers.length, 9);
+    assert.equal(parsedExport.layers.length, 2);
 
     const impRes = await app.projectMenu.handleImportFile(downloads[0].jsonText, {
       name: 'Imported Potion.assetink.json',
@@ -1055,7 +1055,7 @@ test('A visited canvas has a card without a save label or a blank project in sto
     assert.equal(grid.querySelector('.project-card-actions'), null);
     grid.querySelector('.project-card-thumb-btn').click();
     assert.equal(app.projectSession.view, WORKSPACE_VIEWS.EDITOR);
-    app.engine.deleteLayer('layer_10');
+    app.engine.addLayer();
     await app.returnToProjectMenu();
     await app.projectMenu.refreshProjects();
     assert.equal((await libraryStore.listProjects()).length, 1);
@@ -1120,7 +1120,7 @@ test('Editor title changes in place without losing artwork or edits during autos
     };
     const draft = edit();
     draft.value = 'Shield';
-    app.engine.deleteLayer('layer_10');
+    app.engine.addLayer();
     const layer = app.layerStore.activeLayerId;
     const save = app.projectSession.flushAutoSave();
     assert.equal(draft.value, 'Shield');
@@ -1203,7 +1203,7 @@ test('A title rename during autosave preserves both updates in the library', asy
       if (record.name === 'Sword') await gate;
       return put(record);
     };
-    app.engine.deleteLayer('layer_10');
+    app.engine.addLayer();
     const save = app.projectSession.flushAutoSave();
     await flushMicrotasks();
     title.dispatchEvent({ type: 'dblclick' });
@@ -1215,7 +1215,7 @@ test('A title rename during autosave preserves both updates in the library', asy
     await app.returnToProjectMenu();
     const saved = await libraryStore.getProject(id);
     assert.equal(saved.name, 'Dagger');
-    assert.equal(saved.layerCount, 9);
+    assert.equal(saved.layerCount, 2);
     assert.equal(title.textContent, saved.name);
   });
 });
@@ -1295,7 +1295,7 @@ test('Top-left AssetInk brand icon -> Main Menu -> project card preserves live a
       assert.equal(app.projectSession.view, WORKSPACE_VIEWS.EDITOR);
 
       app.paletteStore.setGlobalPrompt('enchanted crystal sword');
-      app.engine.deleteLayer('layer_10');
+      app.engine.addLayer();
       const layerCountBefore = app.layerStore.getLayers().length;
       const epochBefore = conn.getConnectionEpoch();
 
@@ -1401,7 +1401,7 @@ test('Auto-save stays silent and only shows Retry and Export Project on failure'
       // 2. Simulate QuotaExceededError on next edit -> NEVER show "Saved", show Retry + Export backup
       shouldFailPut = true;
       app.paletteStore.setGlobalPrompt('golden phoenix crest shield');
-      app.engine.deleteLayer('layer_10');
+      app.engine.addLayer();
       const failRes = await app.projectSession.flushAutoSave({ trigger: 'test_quota_failure' });
       assert.equal(failRes.ok, false);
       assert.equal(app.projectSession.saveStatus, SAVE_STATUSES.FAILED);
@@ -1421,7 +1421,7 @@ test('Auto-save stays silent and only shows Retry and Export Project on failure'
 
       // Live canvas artwork & prompt remain 100% preserved
       assert.equal(app.paletteStore.globalPrompt, 'golden phoenix crest shield');
-      assert.equal(app.layerStore.getLayers().length, 9);
+      assert.equal(app.layerStore.getLayers().length, 2);
 
       // Clicking topbar Export Project downloads live artwork backup cleanly even while storage fails
       btnTopbarBackup.click();
@@ -1429,7 +1429,7 @@ test('Auto-save stays silent and only shows Retry and Export Project on failure'
       assert.match(downloads[0].filename, /Shield\.assetink\.json$/);
       const backupObj = JSON.parse(downloads[0].jsonText);
       assert.equal(backupObj.palette.globalPrompt, 'golden phoenix crest shield');
-      assert.equal(backupObj.layers.length, 9);
+      assert.equal(backupObj.layers.length, 2);
       assert.equal(inspectForForbiddenSecrets(backupObj).clean, true);
 
       // One live card replaces the older stored version until the write succeeds.
@@ -1447,7 +1447,7 @@ test('Auto-save stays silent and only shows Retry and Export Project on failure'
       grid.querySelector('.project-card-thumb-btn').click();
       assert.equal(app.projectSession.view, WORKSPACE_VIEWS.EDITOR);
       assert.equal(app.paletteStore.globalPrompt, 'golden phoenix crest shield');
-      assert.equal(app.layerStore.getLayers().length, 9);
+      assert.equal(app.layerStore.getLayers().length, 2);
 
       // 3. Free storage and click Retry -> recovers cleanly to "Saved" and hides recovery buttons
       shouldFailPut = false;
@@ -1782,7 +1782,7 @@ test('Startup scratch auto-persistence coalesces mid-flight edits during async c
 
       // Edit #2 arrives mid-flight while createProject() is still awaiting IndexedDB I/O!
       app.paletteStore.setGlobalPrompt('second stroke mid-flight prompt');
-      app.engine.deleteLayer('layer_10');
+      app.engine.addLayer();
 
       // Release createProject() -> attachActiveProject(isDirty: true) + flushAutoSave() MUST save edit #2!
       releaseFirstPut();
@@ -1798,7 +1798,7 @@ test('Startup scratch auto-persistence coalesces mid-flight edits during async c
         'second stroke mid-flight prompt',
         'Mid-flight edit #2 must be persisted rather than silently dropped'
       );
-      assert.equal(stored.project.layers.length, 9, 'Mid-flight layer deletion must be persisted');
+      assert.equal(stored.project.layers.length, 2, 'Mid-flight 2nd layer must be persisted');
     }
   );
 });
@@ -1851,7 +1851,7 @@ test('Startup scratch QuotaExceededError surfaces "Save failed" (never "Saved") 
 
       // Additional edit while failed must NOT spam infinite failing createProject() retries
       const attemptsAfterFirstFail = putAttempts;
-      app.engine.deleteLayer('layer_10');
+      app.engine.addLayer();
       await flushMicrotasks();
       assert.equal(putAttempts, attemptsAfterFirstFail, 'No auto-retry loop while scratch save is failed');
       assert.equal(topbarSaveText.textContent, 'Save failed');
@@ -1861,7 +1861,7 @@ test('Startup scratch QuotaExceededError surfaces "Save failed" (never "Saved") 
       assert.equal(downloads.length, 1);
       const backupObj = JSON.parse(downloads[0].jsonText);
       assert.equal(backupObj.palette.globalPrompt, 'unsaved scratch artwork');
-      assert.equal(backupObj.layers.length, 9);
+      assert.equal(backupObj.layers.length, 2);
 
       // 2. Click top-left brand icon -> opens Main Menu, keeps Save failed visible, focuses #project-menu-view
       //    so hidden Editor shortcuts (like Tab) do NOT fire behind the Main Menu!
@@ -1888,11 +1888,11 @@ test('Startup scratch QuotaExceededError surfaces "Save failed" (never "Saved") 
       assert.equal(app.projectSession.view, WORKSPACE_VIEWS.EDITOR);
       assert.equal(app.projectSession.activeProjectId, null);
       assert.equal(app.paletteStore.globalPrompt, 'unsaved scratch artwork');
-      assert.equal(app.layerStore.getLayers().length, 9);
+      assert.equal(app.layerStore.getLayers().length, 2);
       await app.returnToProjectMenu();
       assert.equal(putAttempts, attemptsAfterFirstFail);
       btnMenuBackup.click();
-      assert.equal(JSON.parse(downloads.at(-1).jsonText).layers.length, 9);
+      assert.equal(JSON.parse(downloads.at(-1).jsonText).layers.length, 2);
 
       // 3. Free storage and click Main Menu Retry -> saves scratch project, transitions to Saved, renders card!
       shouldFailPut = false;
@@ -1913,7 +1913,7 @@ test('Startup scratch QuotaExceededError surfaces "Save failed" (never "Saved") 
       assert.equal(list[0].name, 'Untitled Project');
       const stored = await libraryStore.getProject(list[0].id);
       assert.equal(stored.project.palette.globalPrompt, 'unsaved scratch artwork');
-      assert.equal(stored.project.layers.length, 9);
+      assert.equal(stored.project.layers.length, 2);
       assert.equal(grid.querySelectorAll('.project-card').length, 1);
       assertCurrentCard(grid);
     }

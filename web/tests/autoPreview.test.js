@@ -325,10 +325,6 @@ function createAutoPreviewHarness({
     height,
     dprProvider: () => 2,
   });
-  while (engine.layerStore.layers.length > 1) {
-    engine.layerStore.deleteLayer(engine.layerStore.layers[engine.layerStore.layers.length - 1].id);
-  }
-  engine.layerStore._layerSeq = 1;
   engine.setLayerAutoPreview(engine.layerStore.activeLayerId, true);
 
   const app = {

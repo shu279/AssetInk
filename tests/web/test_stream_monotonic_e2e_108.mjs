@@ -1017,10 +1017,6 @@ export async function runStreamMonotonicBenchmark({
       height: canvasSize,
       dprProvider: () => 1,
     });
-    while (engine.layerStore.layers.length > 1) {
-      engine.layerStore.deleteLayer(engine.layerStore.layers[engine.layerStore.layers.length - 1].id);
-    }
-    engine.layerStore._layerSeq = 1;
     engine.setLayerAutoPreview(engine.layerStore.activeLayerId, true);
     engine.resetZoom100();
     engine.viewport.panX = 0;
