@@ -20,6 +20,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { watchDisplayZoom } from '../../web/src/canvas/displayZoom.js';
 
 // ---------------------------------------------------------------------------
 // Minimal faithful software 2D RGBA Canvas + DOM/Window harness for Node.js
@@ -586,6 +587,100 @@ function measureVerticalThickness(img, x, yCenter, halfWindow = 20) {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+test('Moving displays invalidates stale Sidecar replies and detection failures preserve scroll zoom', async () => {
+  const win = new EventTarget();
+  const canvas = new EventTarget();
+  canvas.ownerDocument = { defaultView: win };
+  win.screen = { width: 1512, height: 982 };
+  win.location = { hostname: '127.0.0.1' };
+  const calls = [];
+  win.fetch = (url, options) => new Promise((resolve, reject) => {
+    calls.push({ url, size: options.headers['X-AssetInk-Screen'], resolve, reject });
+  });
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const match = sidecar => ({ ok: true, json: async () => ({ sidecar }) });
+  const watcher = watchDisplayZoom(canvas);
+  assert.equal(watcher.pinchOnly(), false);
+  win.screen = { width: 1069, height: 744 };
+  canvas.dispatchEvent(new Event('pointerenter'));
+  win.dispatchEvent(new Event('resize'));
+  assert.deepEqual(calls.map(c => c.size), ['1512x982', '1069x744']);
+  assert.equal(calls[1].url, '/canvas/sidecar');
+  calls[1].resolve(match(true));
+  await tick();
+  calls[0].resolve(match(false));
+  await tick();
+  assert.equal(watcher.pinchOnly(), true);
+  win.dispatchEvent(new Event('focus'));
+  calls[2].reject(new Error('offline'));
+  await tick();
+  assert.equal(watcher.pinchOnly(), false);
+  win.dispatchEvent(new Event('focus'));
+  calls[3].resolve(match(true));
+  await tick();
+  assert.equal(watcher.pinchOnly(), true);
+  win.screen = { width: 1512, height: 982 };
+  assert.equal(watcher.pinchOnly(), false);
+  calls[4].resolve(match(false));
+  await tick();
+  watcher.destroy();
+  win.screen = { width: 1069, height: 744 };
+  win.dispatchEvent(new Event('focus'));
+  win.dispatchEvent(new Event('resize'));
+  canvas.dispatchEvent(new Event('pointerenter'));
+  assert.equal(calls.length, 5);
+});
+
+test('Chrome scroll zoom on Mac and pinch-only on Sidecar preserve the canvas anchor', () => {
+  const { engine, displayCanvas, cleanup } = createEngineHarness();
+  try {
+    const wheel = (ctrlKey, deltaY) => displayCanvas.dispatchEvent({
+      type: 'wheel', clientX: 95, clientY: 115, deltaY, ctrlKey, preventDefault() {},
+    });
+    wheel(false, -100);
+    const macZoom = engine.viewport.zoom;
+    assert.ok(macZoom > 1);
+    engine._displayZoom.pinchOnly = () => true;
+    wheel(false, 100);
+    assert.equal(engine.viewport.zoom, macZoom);
+    wheel(true, -20);
+    assert.ok(engine.viewport.zoom > macZoom);
+    wheel(true, 40);
+    assert.ok(engine.viewport.zoom < macZoom);
+    const pos = engine.screenToCanvas(95, 115);
+    assert.ok(Math.abs(pos.x - 95) < 1e-6 && Math.abs(pos.y - 115) < 1e-6);
+    assert.equal(engine.history.undoCount, 0);
+  } finally {
+    cleanup();
+  }
+});
+
+test('Safari pinch uses cumulative scale at the initial anchor without a second wheel zoom', () => {
+  const { engine, displayCanvas, cleanup } = createEngineHarness();
+  try {
+    const gesture = (type, scale, x = 80) => displayCanvas.dispatchEvent({
+      type, scale, clientX: x, clientY: 40, preventDefault() {},
+    });
+    gesture('gesturestart', 1);
+    gesture('gesturechange', 1.2);
+    gesture('gesturechange', 1.5, 125);
+    displayCanvas.dispatchEvent({ type: 'wheel', ctrlKey: true, deltaY: -10, preventDefault() {} });
+    assert.equal(engine.viewport.zoom, 1.5);
+    assert.equal(engine.viewport.panX, -40);
+    assert.equal(engine.viewport.panY, -20);
+    gesture('gesturechange', 0);
+    gesture('gesturechange', NaN);
+    assert.equal(engine.viewport.zoom, 1.5);
+    gesture('gesturechange', 0.75);
+    gesture('gestureend', 0.75);
+    gesture('gesturechange', 2);
+    assert.equal(engine.viewport.zoom, 0.75);
+    assert.equal(engine.history.undoCount, 0);
+  } finally {
+    cleanup();
+  }
+});
 
 test('1. Chrome Apple Pencil variable width (0.06 -> 0.44 -> 0.70 -> 1.0) & light-lift tail-blob guard', () => {
   // Verify exact computeEffectiveSize curve at 12px brush (real-device setting)

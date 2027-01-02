@@ -27,6 +27,7 @@ import {
 } from './stroke.js';
 import { HistoryManager, createPixelPatchCommand } from './history.js';
 import { PointerDiagnosticsTracker } from './diagnostics.js';
+import { watchDisplayZoom } from './displayZoom.js';
 import {
   LayerStore,
   DEFAULT_CANVAS_WIDTH,
@@ -493,7 +494,9 @@ export class CanvasEngine {
     this._onPointerLeave = () => this._handlePointerLeave();
     this._onDblClick = (e) => this._handleDblClick(e);
     this._onWheel = (e) => this._handleWheel(e);
-    this._onGesture = (e) => e.preventDefault();
+    this._displayZoom = watchDisplayZoom(this.displayCanvas);
+    this._pinch = null;
+    this._onGesture = (e) => this._handleGesture(e);
     this._onContextMenu = (e) => e.preventDefault();
     this._onKeyDown = (e) => this._handleKeyDown(e);
     this._onWindowBlur = () => this._handleInterruption('window-blur');
@@ -514,6 +517,7 @@ export class CanvasEngine {
     this.displayCanvas.addEventListener('wheel', this._onWheel, { passive: false });
     this.displayCanvas.addEventListener('gesturestart', this._onGesture, { passive: false });
     this.displayCanvas.addEventListener('gesturechange', this._onGesture, { passive: false });
+    this.displayCanvas.addEventListener('gestureend', this._onGesture, { passive: false });
     this.displayCanvas.addEventListener('contextmenu', this._onContextMenu);
 
     if (typeof window !== 'undefined') {
@@ -4398,6 +4402,7 @@ export class CanvasEngine {
   }
 
   _handleInterruption(reason) {
+    this._pinch = null;
     this._spacePressed = false;
     if (this._panState) {
       const pid = this._panState.pointerId;
@@ -5328,8 +5333,23 @@ export class CanvasEngine {
     this.scheduleRender();
   }
 
+  _handleGesture(e) {
+    // Safari reports cumulative scale, not the ratio since the preceding frame.
+    e.preventDefault();
+    if (e.type === 'gestureend') {
+      this._pinch = null;
+    } else if (e.type === 'gesturestart') {
+      const rect = this.displayCanvas.getBoundingClientRect();
+      this._pinch = { zoom: this.viewport.zoom, x: e.clientX - rect.left, y: e.clientY - rect.top };
+    } else if (this._pinch && Number.isFinite(e.scale) && e.scale > 0) {
+      const { zoom, x, y } = this._pinch;
+      this.setZoom(zoom * e.scale, x, y);
+    }
+  }
+
   _handleWheel(e) {
     e.preventDefault();
+    if (this._pinch || (!e.ctrlKey && this._displayZoom.pinchOnly())) return;
     const rect = this.displayCanvas.getBoundingClientRect();
     const localX = e.clientX - rect.left;
     const localY = e.clientY - rect.top;
@@ -5959,6 +5979,8 @@ export class CanvasEngine {
     this.displayCanvas.removeEventListener('wheel', this._onWheel);
     this.displayCanvas.removeEventListener('gesturestart', this._onGesture);
     this.displayCanvas.removeEventListener('gesturechange', this._onGesture);
+    this.displayCanvas.removeEventListener('gestureend', this._onGesture);
+    this._displayZoom.destroy();
     this.displayCanvas.removeEventListener('contextmenu', this._onContextMenu);
 
     if (typeof window !== 'undefined') {

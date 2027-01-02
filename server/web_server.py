@@ -244,6 +244,24 @@ class AssetInkWebHandler(SimpleHTTPRequestHandler):
             return
         parsed = urlparse(self.path)
         path = parsed.path
+        if path == "/canvas/sidecar":
+            port = self.server.server_port
+            size = self.headers.get("X-AssetInk-Screen")
+            if (self.client_address[0] != "127.0.0.1"
+                    or self.headers.get("Host") not in {f"localhost:{port}", f"127.0.0.1:{port}"}
+                    or self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"
+                    or not size):
+                self.send_error(403)
+                return
+            from .sidecar import is_sidecar
+            body = json.dumps({"sidecar": is_sidecar(size)}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if path in ("/api-probe", "/api-probe/"):
             body = API_PROBE_HTML.encode("utf-8")
             self.send_response(200)
