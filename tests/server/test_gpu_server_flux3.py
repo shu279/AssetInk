@@ -140,7 +140,7 @@ class TestGpuServerFlux3CliAndFactory(unittest.TestCase):
         self.assertEqual(args.backend, "diffusers")
         self.assertEqual(args.model_id, DEFAULT_SDXL_MODEL_ID)
         self.assertEqual(args.preview_preset, DEFAULT_PREVIEW_PRESET)
-        self.assertFalse(args.enable_texture_prior)
+        self.assertFalse(hasattr(args, "enable_texture_prior"))
         self.assertEqual(args.flux3_cpu_offload, "auto")
         self.assertFalse(args.flux3_disable_prompt_upsampler)
         self.assertEqual(args.flux3_pup_model_id, DEFAULT_FLUX3_PUP_MODEL_ID)
@@ -161,13 +161,11 @@ class TestGpuServerFlux3CliAndFactory(unittest.TestCase):
                 "--flux3-disable-prompt-upsampler",
                 "--flux3-pup-model-id",
                 "org/custom-flux3-pup",
-                "--enable-texture-prior",
             ]
         )
         self.assertEqual(custom.flux3_cpu_offload, "always")
         self.assertTrue(custom.flux3_disable_prompt_upsampler)
         self.assertEqual(custom.flux3_pup_model_id, "org/custom-flux3-pup")
-        self.assertTrue(custom.enable_texture_prior)
 
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             parser.parse_args(["--backend", "flux3", "--flux3-cpu-offload", "invalid_mode"])
@@ -224,24 +222,21 @@ class TestGpuServerFlux3CliAndFactory(unittest.TestCase):
             model_id=DEFAULT_SDXL_MODEL_ID,
             device="cuda",
         )
-        eng = create_engine_from_config(
-            sdxl_cfg,
-            enable_texture_prior=True,
-        )
+        eng = create_engine_from_config(sdxl_cfg)
         self.assertIsInstance(eng, DiffusersInferenceEngine)
         assert isinstance(eng, DiffusersInferenceEngine)
-        self.assertTrue(eng.enable_texture_prior)
+        self.assertFalse(hasattr(eng, "enable_texture_prior"))
         self.assertEqual(eng.preview_preset, DEFAULT_PREVIEW_PRESET)
 
-        runtime = GpuServerRuntime(eng, enable_texture_prior=True, quiet=True)
+        runtime = GpuServerRuntime(eng, quiet=True)
         _, health = runtime.health_snapshot()
-        self.assertTrue(health["texture_prior_enabled"])
+        self.assertNotIn("texture_prior_enabled", health)
         self.assertFalse(runtime.capabilities["features"]["flux3"])
         self.assertNotIn("flux3", runtime.capabilities)
 
 
 class TestGpuServerFlux3CapabilitiesAndIssue346(unittest.TestCase):
-    def test_flux3_forces_texture_prior_false_even_when_flag_passed(self) -> None:
+    def test_flux3_exposes_no_texture_prior_fields(self) -> None:
         eng = Flux3InferenceEngine(
             Flux3EngineConfig(
                 backend="flux3_stub",
@@ -250,7 +245,7 @@ class TestGpuServerFlux3CapabilitiesAndIssue346(unittest.TestCase):
                 prompt_upsampler_model_id=None,
             )
         )
-        runtime = GpuServerRuntime(eng, enable_texture_prior=True, quiet=True)
+        runtime = GpuServerRuntime(eng, quiet=True)
         runtime.start(load_sync=True)
         srv = AssetInkGpuServer(("127.0.0.1", 0), runtime)
         port = srv.server_address[1]
@@ -260,7 +255,7 @@ class TestGpuServerFlux3CapabilitiesAndIssue346(unittest.TestCase):
             base_url = f"http://127.0.0.1:{port}"
             st_h, health = _http_json(f"{base_url}/health")
             self.assertEqual(st_h, 200)
-            self.assertFalse(health["texture_prior_enabled"])
+            self.assertNotIn("texture_prior_enabled", health)
 
             st_c, caps = _http_json(f"{base_url}/capabilities")
             self.assertEqual(st_c, 200)
@@ -271,9 +266,9 @@ class TestGpuServerFlux3CapabilitiesAndIssue346(unittest.TestCase):
             self.assertEqual(flux3["cpu_offload_policy"], "always")
             self.assertFalse(flux3["cpu_offload_enabled"])
             self.assertEqual(flux3["execution_strategy"], "regional_multidiffusion")
-            self.assertFalse(flux3["depends_on_texture_prior"])
+            self.assertNotIn("depends_on_texture_prior", flux3)
 
-            # /generate applied_settings must also report texture_prior_enabled == False
+            # /generate applied_settings must also omit texture_prior fields
             img = RgbaImage(width=64, height=64, pixels=bytes((180, 120, 90, 255)) * (64 * 64))
             payload = {
                 "request_id": "flux3-tp-check-1",
@@ -286,19 +281,19 @@ class TestGpuServerFlux3CapabilitiesAndIssue346(unittest.TestCase):
             }
             st_g, gen = _http_json(f"{base_url}/generate", method="POST", payload=payload)
             self.assertEqual(st_g, 200)
-            self.assertFalse(gen["applied_settings"]["texture_prior_enabled"])
-            self.assertFalse(gen["applied_settings"]["depends_on_texture_prior"])
+            self.assertNotIn("texture_prior_enabled", gen["applied_settings"])
+            self.assertNotIn("depends_on_texture_prior", gen["applied_settings"])
         finally:
             srv.shutdown()
             srv.server_close()
             runtime.shutdown()
             thread.join(timeout=5.0)
 
-    def test_stub_non_flux3_keeps_texture_prior_opt_in(self) -> None:
+    def test_stub_non_flux3_omits_texture_prior_fields(self) -> None:
         stub_eng = StubInferenceEngine(InferenceEngineConfig(backend="stub", device="cpu"))
-        runtime = GpuServerRuntime(stub_eng, enable_texture_prior=True, quiet=True)
+        runtime = GpuServerRuntime(stub_eng, quiet=True)
         _, health = runtime.health_snapshot()
-        self.assertTrue(health["texture_prior_enabled"])
+        self.assertNotIn("texture_prior_enabled", health)
 
     def test_capabilities_refresh_after_modular_pipeline_load_a100_vs_h100(self) -> None:
         # Case 1: Mocked NVIDIA A100 40 GB -> auto CPU offload activates on load()
@@ -317,11 +312,11 @@ class TestGpuServerFlux3CapabilitiesAndIssue346(unittest.TestCase):
             diffusers_module=d_a100,
             pil_image_module=p_a100,
         )
-        rt_a100 = GpuServerRuntime(eng_a100, enable_texture_prior=True, quiet=True)
+        rt_a100 = GpuServerRuntime(eng_a100, quiet=True)
         # Pre-load capabilities
         self.assertEqual(rt_a100.capabilities["flux3"]["pipeline_architecture"], "legacy")
         self.assertFalse(rt_a100.capabilities["flux3"]["cpu_offload_enabled"])
-        self.assertFalse(rt_a100.capabilities["flux3"]["depends_on_texture_prior"])
+        self.assertNotIn("depends_on_texture_prior", rt_a100.capabilities["flux3"])
         # Post-load refresh
         rt_a100.start(load_sync=True)
         try:
@@ -334,10 +329,10 @@ class TestGpuServerFlux3CapabilitiesAndIssue346(unittest.TestCase):
             self.assertEqual(caps_a100["cpu_offload_policy"], "auto")
             self.assertTrue(caps_a100["cpu_offload_enabled"])
             self.assertEqual(caps_a100["execution_strategy"], "single_pass_native")
-            self.assertFalse(caps_a100["depends_on_texture_prior"])
+            self.assertNotIn("depends_on_texture_prior", caps_a100)
             self.assertEqual(log_a100["offload_devices"], ["cuda:0"])
             _, health_a100 = rt_a100.health_snapshot()
-            self.assertFalse(health_a100["texture_prior_enabled"])
+            self.assertNotIn("texture_prior_enabled", health_a100)
         finally:
             rt_a100.shutdown()
 
@@ -357,7 +352,7 @@ class TestGpuServerFlux3CapabilitiesAndIssue346(unittest.TestCase):
             diffusers_module=d_h100,
             pil_image_module=p_h100,
         )
-        rt_h100 = GpuServerRuntime(eng_h100, enable_texture_prior=True, quiet=True)
+        rt_h100 = GpuServerRuntime(eng_h100, quiet=True)
         rt_h100.start(load_sync=True)
         try:
             self.assertEqual(rt_h100.wait_until_ready(timeout=5.0), "ready")
@@ -369,13 +364,13 @@ class TestGpuServerFlux3CapabilitiesAndIssue346(unittest.TestCase):
             self.assertEqual(caps_h100["cpu_offload_policy"], "auto")
             self.assertFalse(caps_h100["cpu_offload_enabled"])
             self.assertEqual(caps_h100["execution_strategy"], "single_pass_native")
-            self.assertFalse(caps_h100["depends_on_texture_prior"])
+            self.assertNotIn("depends_on_texture_prior", caps_h100)
             self.assertEqual(log_h100["offload_devices"], [])
             self.assertIn(("main", "cuda:0"), log_h100["to_devices"])
         finally:
             rt_h100.shutdown()
 
-    def test_main_cli_wires_flux3_flags_and_disables_texture_prior(self) -> None:
+    def test_main_cli_wires_flux3_flags(self) -> None:
         captured: dict[str, Any] = {}
 
         class _FakeServer:
@@ -404,7 +399,6 @@ class TestGpuServerFlux3CapabilitiesAndIssue346(unittest.TestCase):
                     "--flux3-disable-prompt-upsampler",
                     "--flux3-pup-model-id",
                     "org/custom-pup",
-                    "--enable-texture-prior",
                     "--quiet",
                 ]
             )
@@ -417,13 +411,13 @@ class TestGpuServerFlux3CapabilitiesAndIssue346(unittest.TestCase):
         self.assertFalse(eng.config.enable_prompt_upsampler)
         self.assertIsNone(eng.config.prompt_upsampler_model_id)
         _, health = runtime.health_snapshot()
-        self.assertFalse(health["texture_prior_enabled"])
-        self.assertFalse(runtime.capabilities["flux3"]["depends_on_texture_prior"])
+        self.assertNotIn("texture_prior_enabled", health)
+        self.assertNotIn("depends_on_texture_prior", runtime.capabilities["flux3"])
         self.assertEqual(runtime.capabilities["flux3"]["cpu_offload_policy"], "always")
         self.assertFalse(runtime.capabilities["flux3"]["prompt_upsampler_enabled"])
         self.assertIsNone(runtime.capabilities["flux3"]["prompt_upsampler_model_id"])
 
-        # Verify --dual-gpu + --backend flux3 + custom PUP model ID + --enable-texture-prior
+        # Verify --dual-gpu + --backend flux3 + custom PUP model ID
         captured.clear()
         with (
             mock.patch("server.gpu_server.AssetInkGpuServer", _FakeServer),
@@ -441,7 +435,6 @@ class TestGpuServerFlux3CapabilitiesAndIssue346(unittest.TestCase):
                     "never",
                     "--flux3-pup-model-id",
                     "org/custom-dual-pup",
-                    "--enable-texture-prior",
                     "--quiet",
                 ]
             )
@@ -455,8 +448,8 @@ class TestGpuServerFlux3CapabilitiesAndIssue346(unittest.TestCase):
             self.assertTrue(slot_eng.config.enable_prompt_upsampler)
             self.assertEqual(slot_eng.config.prompt_upsampler_model_id, "org/custom-dual-pup")
         _, health_dual = rt_dual.health_snapshot()
-        self.assertFalse(health_dual["texture_prior_enabled"])
-        self.assertFalse(rt_dual.capabilities["flux3"]["depends_on_texture_prior"])
+        self.assertNotIn("texture_prior_enabled", health_dual)
+        self.assertNotIn("depends_on_texture_prior", rt_dual.capabilities["flux3"])
         self.assertEqual(rt_dual.capabilities["flux3"]["cpu_offload_policy"], "never")
         self.assertTrue(rt_dual.capabilities["flux3"]["prompt_upsampler_enabled"])
         self.assertEqual(

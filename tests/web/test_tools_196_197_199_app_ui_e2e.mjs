@@ -1122,6 +1122,7 @@ test('Issue #350: #size-tool-options and #fill-tool-options toggle strictly per 
     const clickTransitions = [
       ['tool-eraser', { size: true, fill: false, shape: false, blur: false, liquify: false }],
       ['tool-fill', { size: false, fill: true, shape: false, blur: false, liquify: false }],
+      ['tool-eyedropper', { size: false, fill: false, shape: false, blur: false, liquify: false }],
       ['tool-shape', { size: false, fill: false, shape: true, blur: false, liquify: false }],
       ['tool-blur', { size: true, fill: false, shape: false, blur: true, liquify: false }],
       ['tool-liquify', { size: true, fill: false, shape: false, blur: false, liquify: true }],
