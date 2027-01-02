@@ -32,6 +32,7 @@ import { CanvasEngine } from '../../web/src/canvas/engine.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
+const INDEX_HTML_PATH = path.join(REPO_ROOT, 'web', 'index.html');
 const STYLES_CSS_PATH = path.join(REPO_ROOT, 'web', 'styles.css');
 
 function readText(filePath) {
@@ -235,8 +236,7 @@ test('CSS full-bleed stage sits at z-index 0 behind all floating Liquid Glass ch
 
   for (const sel of [
     '.topbar-brand',
-    '.topbar-actions',
-    '.topbar-utilities',
+    '.topbar-center-pill',
     '.topbar-transform-actions',
     '.tool-rail',
     '.studio-dock-rail',
@@ -264,8 +264,72 @@ test('CSS full-bleed stage sits at z-index 0 behind all floating Liquid Glass ch
 
   // Zoom indicator clears the floating topbar pills cleanly
   const zoomIndicator = base('.zoom-indicator');
-  assert.match(zoomIndicator.get('top') || '', /56px/);
+  assert.match(zoomIndicator.get('top') || '', /var\(--topbar-height\)/);
   assert.ok(Number(zoomIndicator.get('z-index')) > 0);
+});
+
+test('Merged Undo/Redo + utilities pill is centered at top and right sidebar/dock sit flush at the top edge (#325)', () => {
+  const html = readText(INDEX_HTML_PATH);
+  const rules = parseCssRules(readText(STYLES_CSS_PATH));
+  const base = (sel) => getEffectiveDeclarations(rules, sel, null);
+
+  // HTML structure: .topbar-center wraps unified .topbar-center-pill containing .topbar-actions + divider + .topbar-utilities
+  const centerMatch = html.match(/<div\s+class="topbar-center">([\s\S]*?)<\/header>/);
+  assert.ok(centerMatch, 'web/index.html must wrap centered topbar controls in .topbar-center');
+  const centerHtml = centerMatch[1];
+  const pillPos = centerHtml.indexOf('class="topbar-group topbar-center-pill"');
+  const actionsPos = centerHtml.indexOf('class="topbar-group topbar-actions"');
+  const utilitiesPos = centerHtml.indexOf('class="topbar-group topbar-utilities"');
+  const transformPos = centerHtml.indexOf('id="topbar-transform-actions"');
+  assert.ok(pillPos !== -1, 'Unified .topbar-center-pill must exist inside .topbar-center');
+  assert.ok(actionsPos > pillPos && utilitiesPos > actionsPos, '.topbar-actions and .topbar-utilities sit side by side inside .topbar-center-pill');
+  assert.ok(
+    centerHtml.slice(actionsPos, utilitiesPos).includes('class="btn-divider"'),
+    'A subtle divider separates Undo/Redo from preview/status controls inside the unified pill'
+  );
+  assert.ok(transformPos > utilitiesPos, '#topbar-transform-actions stays inside .topbar-center');
+
+  // .topbar sits absolutely at top-left and stops before right docked panels so right column rises to top edge
+  const topbar = base('.topbar');
+  assert.equal(topbar.get('position'), 'absolute');
+  assert.equal(topbar.get('top'), '0');
+  assert.equal(topbar.get('left'), '0');
+  assert.match(topbar.get('right') || '', /--sidebar-width/);
+  assert.match(topbar.get('right') || '', /--studio-dock-width/);
+
+  // Collapsed sidebar and narrow <=960px breakpoints expand .topbar right bound up to .studio-dock-rail
+  const collapsedTopbar = base('.app-shell.is-sidebar-collapsed .topbar');
+  assert.match(collapsedTopbar.get('right') || '', /--studio-dock-width/);
+  assert.doesNotMatch(collapsedTopbar.get('right') || '', /--sidebar-width/);
+
+  const narrowTopbar = getEffectiveDeclarations(rules, '.topbar', '(max-width: 960px)');
+  assert.match(narrowTopbar.get('right') || '', /--studio-dock-width/);
+  assert.doesNotMatch(narrowTopbar.get('right') || '', /--sidebar-width/);
+
+  // .topbar-center centers the unified pill; inner .topbar-actions & .topbar-utilities are seamless
+  const topbarCenter = base('.topbar-center');
+  assert.equal(topbarCenter.get('margin-inline'), 'auto');
+  assert.equal(topbarCenter.get('pointer-events'), 'none');
+
+  for (const innerSel of ['.topbar-actions', '.topbar-utilities']) {
+    const inner = base(innerSel);
+    assert.equal(inner.get('background'), 'transparent', `${innerSel} must stay seamless inside .topbar-center-pill`);
+    assert.equal(inner.get('border'), '0', `${innerSel} must not draw a nested pill border`);
+    assert.equal(inner.get('margin-left'), '0', `${innerSel} must not push away from its sibling group`);
+  }
+
+  // Right sidebar and studio dock rail rise flush to the top edge (margin-block: var(--studio-inset))
+  for (const rightSel of ['.sidebar', '.studio-dock-rail']) {
+    const decls = base(rightSel);
+    assert.equal(decls.get('margin-block'), 'var(--studio-inset)', `${rightSel} aligns flush with top inset`);
+    assert.equal(decls.get('max-height'), 'calc(100% - 2 * var(--studio-inset))', `${rightSel} spans full vertical height`);
+    assert.equal(decls.has('margin-top'), false, `${rightSel} must not leave empty vertical gap for .topbar`);
+  }
+
+  // Left .tool-rail clears .topbar cleanly via --topbar-height
+  const toolRail = base('.tool-rail');
+  assert.match(toolRail.get('margin-top') || '', /var\(--topbar-height\)/);
+  assert.match(toolRail.get('max-height') || '', /var\(--topbar-height\)/);
 });
 
 test('Liquid Glass tokens define vivid blur, specular rim highlights, and solid reduced-transparency fallback', () => {

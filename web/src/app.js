@@ -228,6 +228,7 @@ export function createAssetInkApp(root = document, options = {}) {
   const btnToggleDiag = root.getElementById('btn-toggle-diagnostics');
 
   const workspaceEl = typeof root.querySelector === 'function' ? root.querySelector('.workspace') : null;
+  const topbarEl = typeof root.querySelector === 'function' ? root.querySelector('.topbar') : null;
   const sidebarEl =
     root.getElementById('inspector-sidebar') ||
     (typeof root.querySelector === 'function' ? root.querySelector('.sidebar') : null);
@@ -624,6 +625,9 @@ export function createAssetInkApp(root = document, options = {}) {
 
   function setSidebarOpen(open, { reason = 'sidebar-toggle', syncViewport = true } = {}) {
     sidebarOpen = Boolean(open);
+    if (appEl) {
+      appEl.classList.toggle('is-sidebar-collapsed', !sidebarOpen);
+    }
     if (sidebarEl) {
       sidebarEl.classList.toggle('is-collapsed', !sidebarOpen);
     }
@@ -641,6 +645,27 @@ export function createAssetInkApp(root = document, options = {}) {
       scheduleViewportSync(reason);
     }
     return sidebarOpen;
+  }
+
+  function syncTopbarHeightVar() {
+    if (!appEl || !topbarEl || !appEl.style || typeof appEl.style.setProperty !== 'function') {
+      return;
+    }
+    const rect =
+      typeof topbarEl.getBoundingClientRect === 'function'
+        ? topbarEl.getBoundingClientRect()
+        : null;
+    if (rect && Number.isFinite(rect.height) && rect.height > 0) {
+      appEl.style.setProperty('--topbar-height', `${Math.ceil(rect.height)}px`);
+    }
+  }
+  syncTopbarHeightVar();
+  let topbarResizeObserver = null;
+  if (topbarEl && typeof ResizeObserver !== 'undefined') {
+    topbarResizeObserver = new ResizeObserver(() => {
+      syncTopbarHeightVar();
+    });
+    topbarResizeObserver.observe(topbarEl);
   }
 
   setSidebarOpen(sidebarOpen, { reason: 'sidebar-init', syncViewport: false });
@@ -943,6 +968,10 @@ export function createAssetInkApp(root = document, options = {}) {
       if (sidebarSyncRafId !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(sidebarSyncRafId);
         sidebarSyncRafId = null;
+      }
+      if (topbarResizeObserver) {
+        topbarResizeObserver.disconnect();
+        topbarResizeObserver = null;
       }
       if (narrowMediaQuery) {
         if (typeof narrowMediaQuery.removeEventListener === 'function') {

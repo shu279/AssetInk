@@ -33,48 +33,54 @@
         </div>
       </div>
 
-      <div class="topbar-group topbar-actions" role="toolbar" aria-label="Primary actions">
-        <button id="btn-undo" class="btn btn-icon" type="button" disabled aria-label="Undo (⌘Z)">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M20 12H4m7-7-7 7 7 7" />
-          </svg>
-        </button>
+      <div class="topbar-center">
+        <div class="topbar-group topbar-center-pill">
+          <div class="topbar-group topbar-actions" role="toolbar" aria-label="Primary actions">
+            <button id="btn-undo" class="btn btn-icon" type="button" disabled aria-label="Undo (⌘Z)">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M20 12H4m7-7-7 7 7 7" />
+              </svg>
+            </button>
 
-        <button id="btn-redo" class="btn btn-icon" type="button" disabled aria-label="Redo (⇧⌘Z)">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M4 12h16m-7-7 7 7-7 7" />
-          </svg>
-        </button>
-      </div>
+            <button id="btn-redo" class="btn btn-icon" type="button" disabled aria-label="Redo (⇧⌘Z)">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 12h16m-7-7 7 7-7 7" />
+              </svg>
+            </button>
+          </div>
 
-      <div id="topbar-transform-actions" class="topbar-group topbar-transform-actions is-hidden" role="group" aria-label="Transform actions">
-        <span id="topbar-transform-readout" class="topbar-transform-readout" data-tooltip-title="Transform Preview" data-tooltip-desc="Current scale or rotation angle" data-tooltip-placement="bottom">100%</span>
-        <button id="btn-transform-cancel" class="btn btn-icon btn-xs btn-subtle" type="button" aria-label="Cancel Transform (Esc)" data-tooltip-title="Cancel Transform" data-tooltip-desc="Discard the current transform and restore original pixels and selection" data-tooltip-shortcut="Esc" data-tooltip-placement="bottom">
-          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
-            <line x1="18" y1="6" x2="6" y2="18" />
-            <line x1="6" y1="6" x2="18" y2="18" />
-          </svg>
-        </button>
-        <button id="btn-transform-apply" class="btn btn-icon btn-xs btn-primary" type="button" aria-label="Apply Transform (Enter)" data-tooltip-title="Apply Transform" data-tooltip-desc="Commit the current transform onto the current layer" data-tooltip-shortcut="Enter" data-tooltip-placement="bottom">
-          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <polyline points="20 6 9 17 4 12" />
-          </svg>
-        </button>
-      </div>
+          <div class="btn-divider" aria-hidden="true"></div>
 
-      <div class="topbar-group topbar-utilities">
-        <!-- Preview actions, pause and stop -->
-        <div id="topbar-ext-slot" class="ext-slot-inline"></div>
-        <div id="topbar-status-slot" class="ext-slot-inline"></div>
+          <div class="topbar-group topbar-utilities">
+            <!-- Preview actions, pause and stop -->
+            <div id="topbar-ext-slot" class="ext-slot-inline"></div>
+            <div id="topbar-status-slot" class="ext-slot-inline"></div>
 
-        <div class="btn-divider" aria-hidden="true"></div>
+            <div class="btn-divider" aria-hidden="true"></div>
 
-        <a id="btn-help" class="btn btn-icon btn-help-circle" href="./help.html" target="_blank" rel="noopener noreferrer" aria-label="Help" data-tooltip-title="Help" data-tooltip-placement="bottom">
-          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" />
-            <line x1="12" y1="17" x2="12.01" y2="17" />
-          </svg>
-        </a>
+            <a id="btn-help" class="btn btn-icon btn-help-circle" href="./help.html" target="_blank" rel="noopener noreferrer" aria-label="Help" data-tooltip-title="Help" data-tooltip-placement="bottom">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" />
+                <line x1="12" y1="17" x2="12.01" y2="17" />
+              </svg>
+            </a>
+          </div>
+        </div>
+
+        <div id="topbar-transform-actions" class="topbar-group topbar-transform-actions is-hidden" role="group" aria-label="Transform actions">
+          <span id="topbar-transform-readout" class="topbar-transform-readout" data-tooltip-title="Transform Preview" data-tooltip-desc="Current scale or rotation angle" data-tooltip-placement="bottom">100%</span>
+          <button id="btn-transform-cancel" class="btn btn-icon btn-xs btn-subtle" type="button" aria-label="Cancel Transform (Esc)" data-tooltip-title="Cancel Transform" data-tooltip-desc="Discard the current transform and restore original pixels and selection" data-tooltip-shortcut="Esc" data-tooltip-placement="bottom">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
+          <button id="btn-transform-apply" class="btn btn-icon btn-xs btn-primary" type="button" aria-label="Apply Transform (Enter)" data-tooltip-title="Apply Transform" data-tooltip-desc="Commit the current transform onto the current layer" data-tooltip-shortcut="Enter" data-tooltip-placement="bottom">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="20 6 9 17 4 12" />
+            </svg>
+          </button>
+        </div>
       </div>
     </header>
 
