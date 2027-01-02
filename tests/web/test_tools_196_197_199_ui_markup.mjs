@@ -14,10 +14,8 @@
  * 5. Exact input IDs, types, and min/max/value bounds exist for:
  *    - Shape Stroke Width (1..64, default 4)
  *    - Shape Stroke Color (color input, default #1f2937)
- *    - Blur Size (4..256, default 32)
- *    - Blur Strength (5..100, default 35)
- *    - Liquify Size (4..256, default 48)
- *    - Liquify Strength (5..100, default 60)
+ *    - Blur Strength (5..100, default 35; size shares Palette Brush Size #335)
+ *    - Liquify Strength (5..100, default 60; size shares Palette Brush Size #335)
  * 6. web/styles.css defines .tool-options-section, .tool-sub-options, .segmented-group,
  *    .segmented-btn, .color-swatch-input, and ensures .tool-rail is scrollable
  *    (overflow-y: auto) on compact viewports.
@@ -355,23 +353,7 @@ test('Shape, Blur, and Liquify option controls define exact input IDs, types, an
       value: '#1f2937',
       classIncludes: 'color-swatch-input',
     },
-    // Blur Size: 4..256, default 32
-    {
-      id: 'input-blur-size-num',
-      type: 'number',
-      min: '4',
-      max: '256',
-      value: '32',
-      classIncludes: 'num-input',
-    },
-    {
-      id: 'input-blur-size',
-      type: 'range',
-      min: '4',
-      max: '256',
-      value: '32',
-    },
-    // Blur Strength: 5..100, default 35
+    // Blur Strength: 5..100, default 35 (Blur shares Palette Brush Size #335)
     {
       id: 'input-blur-strength-num',
       type: 'number',
@@ -387,23 +369,7 @@ test('Shape, Blur, and Liquify option controls define exact input IDs, types, an
       max: '100',
       value: '35',
     },
-    // Liquify Size: 4..256, default 48
-    {
-      id: 'input-liquify-size-num',
-      type: 'number',
-      min: '4',
-      max: '256',
-      value: '48',
-      classIncludes: 'num-input',
-    },
-    {
-      id: 'input-liquify-size',
-      type: 'range',
-      min: '4',
-      max: '256',
-      value: '48',
-    },
-    // Liquify Strength: 5..100, default 60
+    // Liquify Strength: 5..100, default 60 (Liquify shares Palette Brush Size #335)
     {
       id: 'input-liquify-strength-num',
       type: 'number',
@@ -420,6 +386,16 @@ test('Shape, Blur, and Liquify option controls define exact input IDs, types, an
       value: '60',
     },
   ];
+
+  // Duplicate Blur Size / Liquify Size inputs are omitted in favor of shared Palette Size (#335)
+  for (const removedId of [
+    'input-blur-size',
+    'input-blur-size-num',
+    'input-liquify-size',
+    'input-liquify-size-num',
+  ]) {
+    assert.equal(extractElementById(html, removedId), null, `#${removedId} must be removed when linked to Brush Size`);
+  }
 
   for (const contract of inputContracts) {
     const el = extractElementById(html, contract.id);

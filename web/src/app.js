@@ -277,14 +277,10 @@ export function createAssetInkApp(root = document, options = {}) {
   const inputShapeStrokeColor = root.getElementById('input-shape-stroke-color');
 
   const blurToolOptions = root.getElementById('blur-tool-options');
-  const inputBlurSize = root.getElementById('input-blur-size');
-  const inputBlurSizeNum = root.getElementById('input-blur-size-num');
   const inputBlurStrength = root.getElementById('input-blur-strength');
   const inputBlurStrengthNum = root.getElementById('input-blur-strength-num');
 
   const liquifyToolOptions = root.getElementById('liquify-tool-options');
-  const inputLiquifySize = root.getElementById('input-liquify-size');
-  const inputLiquifySizeNum = root.getElementById('input-liquify-size-num');
   const inputLiquifyStrength = root.getElementById('input-liquify-strength');
   const inputLiquifyStrengthNum = root.getElementById('input-liquify-strength-num');
 
@@ -373,11 +369,6 @@ export function createAssetInkApp(root = document, options = {}) {
     if (blurToolOptions) {
       blurToolOptions.classList.toggle('is-hidden', state.tool !== TOOLS.BLUR);
     }
-    if (Number.isFinite(state.blurSize)) {
-      const blurSize = Math.round(state.blurSize);
-      if (inputBlurSize) inputBlurSize.value = String(blurSize);
-      if (inputBlurSizeNum) inputBlurSizeNum.value = String(blurSize);
-    }
     if (Number.isFinite(state.blurStrength)) {
       const blurStrengthPct = Math.round(state.blurStrength * 100);
       if (inputBlurStrength) inputBlurStrength.value = String(blurStrengthPct);
@@ -386,11 +377,6 @@ export function createAssetInkApp(root = document, options = {}) {
 
     if (liquifyToolOptions) {
       liquifyToolOptions.classList.toggle('is-hidden', state.tool !== TOOLS.LIQUIFY);
-    }
-    if (Number.isFinite(state.liquifySize)) {
-      const liquifySize = Math.round(state.liquifySize);
-      if (inputLiquifySize) inputLiquifySize.value = String(liquifySize);
-      if (inputLiquifySizeNum) inputLiquifySizeNum.value = String(liquifySize);
     }
     if (Number.isFinite(state.liquifyStrength)) {
       const liquifyStrengthPct = Math.round(state.liquifyStrength * 100);
@@ -559,16 +545,6 @@ export function createAssetInkApp(root = document, options = {}) {
     inputShapeStrokeColor.addEventListener('change', onStrokeColorChange);
   }
 
-  if (inputBlurSize) {
-    inputBlurSize.addEventListener('input', () =>
-      engine.setBlurSize(Number(inputBlurSize.value))
-    );
-  }
-  if (inputBlurSizeNum) {
-    inputBlurSizeNum.addEventListener('change', () =>
-      engine.setBlurSize(Number(inputBlurSizeNum.value))
-    );
-  }
   if (inputBlurStrength) {
     inputBlurStrength.addEventListener('input', () =>
       engine.setBlurStrength(clamp(Number(inputBlurStrength.value), 5, 100) / 100)
@@ -580,16 +556,6 @@ export function createAssetInkApp(root = document, options = {}) {
     );
   }
 
-  if (inputLiquifySize) {
-    inputLiquifySize.addEventListener('input', () =>
-      engine.setLiquifySize(Number(inputLiquifySize.value))
-    );
-  }
-  if (inputLiquifySizeNum) {
-    inputLiquifySizeNum.addEventListener('change', () =>
-      engine.setLiquifySize(Number(inputLiquifySizeNum.value))
-    );
-  }
   if (inputLiquifyStrength) {
     inputLiquifyStrength.addEventListener('input', () =>
       engine.setLiquifyStrength(clamp(Number(inputLiquifyStrength.value), 5, 100) / 100)
