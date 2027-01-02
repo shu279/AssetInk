@@ -229,6 +229,7 @@ export function createAssetInkApp(root = document, options = {}) {
 
   const workspaceEl = typeof root.querySelector === 'function' ? root.querySelector('.workspace') : null;
   const topbarEl = typeof root.querySelector === 'function' ? root.querySelector('.topbar') : null;
+  const toolRailEl = typeof root.querySelector === 'function' ? root.querySelector('.tool-rail') : null;
   const sidebarEl =
     root.getElementById('inspector-sidebar') ||
     (typeof root.querySelector === 'function' ? root.querySelector('.sidebar') : null);
@@ -659,13 +660,55 @@ export function createAssetInkApp(root = document, options = {}) {
       appEl.style.setProperty('--topbar-height', `${Math.ceil(rect.height)}px`);
     }
   }
-  syncTopbarHeightVar();
-  let topbarResizeObserver = null;
-  if (topbarEl && typeof ResizeObserver !== 'undefined') {
-    topbarResizeObserver = new ResizeObserver(() => {
-      syncTopbarHeightVar();
+
+  function syncToolRailTopVar() {
+    if (
+      !appEl ||
+      !toolRailEl ||
+      !workspaceEl ||
+      !appEl.style ||
+      typeof appEl.style.setProperty !== 'function'
+    ) {
+      return;
+    }
+    const railRect =
+      typeof toolRailEl.getBoundingClientRect === 'function'
+        ? toolRailEl.getBoundingClientRect()
+        : null;
+    const wsRect =
+      typeof workspaceEl.getBoundingClientRect === 'function'
+        ? workspaceEl.getBoundingClientRect()
+        : null;
+    if (!railRect || !wsRect || railRect.height <= 0 || wsRect.height <= 0) {
+      return;
+    }
+    const rawTop = railRect.top - wsRect.top;
+    if (Number.isFinite(rawTop) && rawTop > 0) {
+      const topOffset = Math.round(rawTop * 100) / 100;
+      appEl.style.setProperty('--tool-rail-top', `${topOffset}px`);
+    }
+  }
+
+  function syncChromeLayoutVars() {
+    syncTopbarHeightVar();
+    syncToolRailTopVar();
+  }
+
+  syncChromeLayoutVars();
+  let chromeResizeObserver = null;
+  if (typeof ResizeObserver !== 'undefined') {
+    chromeResizeObserver = new ResizeObserver(() => {
+      syncChromeLayoutVars();
     });
-    topbarResizeObserver.observe(topbarEl);
+    if (topbarEl) chromeResizeObserver.observe(topbarEl);
+    if (workspaceEl) chromeResizeObserver.observe(workspaceEl);
+    if (toolRailEl) chromeResizeObserver.observe(toolRailEl);
+  }
+  const handleChromeWindowResize = () => {
+    syncChromeLayoutVars();
+  };
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('resize', handleChromeWindowResize);
   }
 
   setSidebarOpen(sidebarOpen, { reason: 'sidebar-init', syncViewport: false });
@@ -968,9 +1011,12 @@ export function createAssetInkApp(root = document, options = {}) {
         cancelAnimationFrame(sidebarSyncRafId);
         sidebarSyncRafId = null;
       }
-      if (topbarResizeObserver) {
-        topbarResizeObserver.disconnect();
-        topbarResizeObserver = null;
+      if (chromeResizeObserver) {
+        chromeResizeObserver.disconnect();
+        chromeResizeObserver = null;
+      }
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('resize', handleChromeWindowResize);
       }
       if (narrowMediaQuery) {
         if (typeof narrowMediaQuery.removeEventListener === 'function') {
@@ -1046,6 +1092,7 @@ export function createAssetInkApp(root = document, options = {}) {
   app.registerPanel('palette', palettePanel.element);
   app.registerPanel('reference', globalPromptPanel.element);
   initEditorConnection(app, { root, ...(options.editorOptions || {}) });
+  syncChromeLayoutVars();
   if (app.lassoTool) {
     engine.setSelectionController(app.lassoTool);
     if (typeof app.lassoTool.subscribe === 'function') {
@@ -1343,6 +1390,7 @@ export function createAssetInkApp(root = document, options = {}) {
     if (!projectSession) return { ok: false, reason: 'destroyed' };
     const res = projectSession.returnToEditor();
     if (res && res.ok) {
+      syncChromeLayoutVars();
       scheduleViewportSync('return-to-editor');
     }
     return res;
@@ -1379,6 +1427,7 @@ export function createAssetInkApp(root = document, options = {}) {
     scratchSaveError = null;
     syncAllSaveStatusUi();
     updateUI(engine.getState());
+    syncChromeLayoutVars();
     scheduleViewportSync('project-switch');
   });
 

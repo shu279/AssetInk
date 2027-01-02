@@ -16,6 +16,7 @@
   --danger: #dc2626;
   --radius: 8px;
   --tool-rail-width: 48px;
+  --studio-dock-width: 44px;
   --sidebar-width: 288px;
   --font-sans: "Google Sans Flex", "Google Sans", "Inter", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
   --font-mono: "Google Sans Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -113,7 +114,7 @@ body {
   left: 0;
   right: 0;
   --left-clearance: calc(var(--tool-rail-width) + var(--studio-inset));
-  --right-clearance: calc(var(--sidebar-width) + var(--studio-inset));
+  --right-clearance: calc(var(--sidebar-width) + var(--studio-dock-width) + 2 * var(--studio-inset));
   display: grid;
   grid-template-columns: minmax(var(--left-clearance), 1fr) minmax(0, max-content) minmax(var(--right-clearance), 1fr);
   align-items: flex-start;
@@ -125,6 +126,10 @@ body {
   max-width: 100%;
   pointer-events: none;
   z-index: 20;
+}
+
+.app-shell.is-sidebar-collapsed .topbar {
+  --right-clearance: calc(var(--studio-dock-width) + var(--studio-inset));
 }
 
 .topbar-group {
@@ -499,7 +504,8 @@ button.project-title:hover {
 .topbar-pill,
 .topbar-transform-actions,
 .tool-rail,
-.studio-inspector {
+.sidebar,
+.studio-dock-rail {
   background: var(--studio-glass);
   border: 1px solid var(--studio-glass-border);
   box-shadow: var(--studio-shadow);
@@ -549,7 +555,7 @@ button.project-title:hover {
 
 /* The rail stays vertically centered and scrolls when the window is short. */
 .tool-rail,
-.studio-inspector {
+.sidebar {
   margin-block: var(--studio-inset);
   max-height: calc(100% - 2 * var(--studio-inset));
   border-radius: 22px;
@@ -731,20 +737,7 @@ button.project-title:hover {
   display: none;
 }
 
-/* The tabs and current panel share a surface. Only the panel contents scroll. */
-.studio-inspector {
-  align-self: flex-start;
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  flex-shrink: 0;
-  width: var(--sidebar-width);
-  max-width: calc(100% - 2 * var(--studio-inset));
-  margin-right: var(--studio-inset);
-  z-index: 18;
-  overflow: hidden;
-}
-
+/* Floating inspector panel sits left of the far-right vertical tab dock. */
 .sidebar {
   --bg-surface: rgb(255 255 255 / 54%);
   --bg-surface-2: rgb(255 255 255 / 32%);
@@ -753,7 +746,11 @@ button.project-title:hover {
   --border-strong: rgb(15 23 42 / 18%);
   --text: #0f172a;
   --text-muted: #475569;
+  align-self: flex-start;
   position: relative;
+  flex-shrink: 0;
+  width: var(--sidebar-width);
+  max-width: calc(100% - var(--studio-dock-width) - 3 * var(--studio-inset));
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
@@ -763,6 +760,7 @@ button.project-title:hover {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  z-index: 18;
 }
 
 .sidebar.is-collapsed {
@@ -831,19 +829,29 @@ button.project-title:hover {
   display: none;
 }
 
-/* Horizontal studio tabs remain accessible when the inspector is collapsed. */
+/* Vertical right-edge studio tab capsule aligned to the top of the left tool rail. */
 .studio-dock-rail {
+  align-self: flex-start;
+  position: relative;
   display: flex;
-  flex-direction: row;
+  flex-direction: column;
   align-items: center;
-  justify-content: space-around;
+  gap: 4px;
   flex-shrink: 0;
-  min-height: 36px;
-  padding: 3px 6px;
-}
-
-.is-sidebar-open .studio-dock-rail {
-  border-bottom: 1px solid rgb(15 23 42 / 12%);
+  width: var(--studio-dock-width);
+  margin-top: var(--tool-rail-top, var(--studio-inset));
+  margin-bottom: var(--studio-inset);
+  margin-left: var(--studio-inset);
+  margin-right: var(--studio-inset);
+  max-height: calc(100% - var(--tool-rail-top, var(--studio-inset)) - var(--studio-inset));
+  padding: 6px 5px;
+  border-radius: 22px;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  z-index: 32;
 }
 
 .studio-dock-rail .studio-dock-btn:focus-visible {
@@ -1625,11 +1633,16 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
 @media (max-width: 1080px) {
   :root {
     --tool-rail-width: 46px;
+    --studio-dock-width: 42px;
   }
 
   .tool-rail {
     padding: 6px 4px;
     gap: 4px;
+  }
+
+  .studio-dock-rail {
+    padding: 5px 4px;
   }
 
   .tool-btn {
@@ -1644,50 +1657,18 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
 }
 
 @media (max-width: 960px) {
-  .studio-inspector {
+  .sidebar {
     position: absolute;
     top: 0;
-    right: 0;
+    right: calc(var(--studio-dock-width) + 2 * var(--studio-inset));
     z-index: 30;
-  }
-}
-
-/* Only cover the canvas when there is no room for the drawer beside the tools. */
-@media (max-width: 719px) {
-  .is-sidebar-open .studio-inspector {
-    background-color: var(--studio-drawer);
-  }
-
-  .sidebar-backdrop {
-    display: block;
-    position: absolute;
-    inset: 0;
-    background: rgb(15 23 42 / 14%);
-    pointer-events: auto;
-    z-index: 25;
-  }
-
-  .sidebar-backdrop.is-hidden {
-    display: none;
-  }
-
-  .topbar {
-    --right-clearance: 0px;
-  }
-
-  .studio-inspector {
-    top: var(--topbar-height);
-    max-height: calc(100% - var(--topbar-height) - 2 * var(--studio-inset));
-  }
-
-  .topbar-pill {
-    flex-wrap: wrap;
   }
 }
 
 @media (max-width: 900px) {
   :root {
     --tool-rail-width: 44px;
+    --studio-dock-width: 38px;
   }
 
   .topbar .btn {
@@ -1723,6 +1704,47 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   .studio-dock-btn svg {
     width: 15px;
     height: 15px;
+  }
+}
+
+/* Below 820px, drop the overlay drawer beneath the centered topbar so controls never collide. */
+@media (max-width: 820px) {
+  .topbar {
+    --right-clearance: calc(var(--studio-dock-width) + var(--studio-inset));
+  }
+
+  .sidebar {
+    top: var(--topbar-height);
+    max-height: calc(100% - var(--topbar-height) - 2 * var(--studio-inset));
+  }
+}
+
+/* Only cover the canvas when there is no room for the drawer beside the tools. */
+@media (max-width: 719px) {
+  .is-sidebar-open .sidebar {
+    background-color: var(--studio-drawer);
+  }
+
+  .sidebar-backdrop {
+    display: block;
+    position: absolute;
+    inset: 0;
+    background: rgb(15 23 42 / 14%);
+    pointer-events: auto;
+    z-index: 25;
+  }
+
+  .sidebar-backdrop.is-hidden {
+    display: none;
+  }
+
+  .topbar,
+  .app-shell.is-sidebar-collapsed .topbar {
+    --right-clearance: 0px;
+  }
+
+  .topbar-pill {
+    flex-wrap: wrap;
   }
 }
 

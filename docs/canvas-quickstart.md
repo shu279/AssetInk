@@ -33,7 +33,7 @@ python3 -m http.server 4173 --bind 127.0.0.1 --directory web
    - パン: `Space` + ドラッグまたは中ボタンドラッグでキャンバスの表示位置を移動します。
    - ズーム: ホイール、トラックパッドのピンチ、`+` / `-` キーで拡大・縮小します。ズームするとキャンバス上部の中央に倍率が一時的に表示されます。`1` キーで 100%、`0` キーで全体表示に切り替えられます。元画像のピクセル寸法は変わりません。
    - 元に戻す / やり直す: 上部中央ピルの `←` / `→` または `⌘Z` / `⇧⌘Z`（Windows/Linux は `Ctrl+Z` / `Ctrl+Y`）で戻します。
-5. 右側パネル上部には 5 つの横並びタブ（`Palette`、`Layers`、`Server`、`Global Prompt`、`Export`）があります。
+5. 右端には左ツールバーと上端をそろえた 5 つの縦並びタブ（`Palette`、`Layers`、`Server`、`Global Prompt`、`Export`）があり、選択中のタブをもう一度押すと右側パネルだけを開閉できます。
 
 ## 3. Sidecar + iPad Apple Pencil 実機確認手順（Chrome / Safari）
 

@@ -4,7 +4,7 @@
  * Responsibilities:
  * - Studio Dock Tabs (`essentials` | `layers` | `ai` | `reference` | `export`): keeps every
  *   extension mount slot alive in the DOM while switching which studio panels are displayed.
- * - A second click on the active tab hides the panel at every width. The tab row stays in place.
+ * - A second click on the active tab hides the panel at every width. The right-edge tab dock stays in place.
  */
 
 export const STUDIO_TABS = Object.freeze({

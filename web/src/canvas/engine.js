@@ -443,20 +443,21 @@ export class CanvasEngine {
 
     const topbarRect = measureVisible('.topbar');
     const railRect = measureVisible('.tool-rail');
-    // Collapsed tabs share the top row. Only the open inspector uses canvas width.
     const sidebarRect = measureVisible('.sidebar');
-    const inspectorRect = sidebarRect && (measureVisible('.studio-inspector') || sidebarRect);
-    const tabsRect = measureVisible('.studio-dock-rail');
+    const dockRect = measureVisible('.studio-dock-rail');
 
     const vpRight = vpRect.left + vpRect.width;
-    const topEdge = Math.max(topbarRect?.bottom ?? vpRect.top, tabsRect?.bottom ?? vpRect.top);
-    const top = Math.max(0, Math.min(vpRect.height * 0.35, topEdge - vpRect.top));
+    const top = topbarRect
+      ? Math.max(0, Math.min(vpRect.height * 0.35, topbarRect.bottom - vpRect.top))
+      : 0;
     const left = railRect
       ? Math.max(0, Math.min(vpRect.width * 0.3, railRect.right - vpRect.left))
       : 0;
-    const right = inspectorRect
-      ? Math.max(0, Math.min(vpRect.width * 0.5, vpRight - inspectorRect.left))
-      : 0;
+    const rightEdge = Math.min(
+      sidebarRect ? sidebarRect.left : vpRight,
+      dockRect ? dockRect.left : vpRight
+    );
+    const right = Math.max(0, Math.min(vpRect.width * 0.5, vpRight - rightEdge));
 
     return { top, right, bottom: 0, left };
   }
