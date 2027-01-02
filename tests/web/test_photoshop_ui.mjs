@@ -1542,6 +1542,19 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
     assert.equal(dockLayersBadge.classList.contains('is-hidden'), false);
 
     // Only the active tool is highlighted on the rail, including selection tools.
+    const railToolIds = doc.querySelector('.tool-rail').querySelectorAll('.tool-btn').map((btn) => btn.id);
+    assert.deepEqual(railToolIds, [
+      'tool-brush',
+      'tool-eraser',
+      'tool-fill',
+      'tool-shape',
+      'tool-blur',
+      'tool-liquify',
+      'tool-move',
+      'tool-rect-select',
+      'tool-lasso',
+      'btn-place-image',
+    ]);
     for (const [key, tool] of [['m', 'rect-select'], ['l', 'lasso'], ['g', 'fill'], ['v', 'move'], ['b', 'brush']]) {
       win.dispatchKeyDown({ key });
       assert.equal(app.lassoTool.isActive(), key === 'm' || key === 'l');

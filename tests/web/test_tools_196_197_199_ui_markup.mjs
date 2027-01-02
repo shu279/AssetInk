@@ -201,6 +201,29 @@ test('Tool rail contains Shape, Blur, and Liquify buttons with valid tool attrib
     const hasSvg = /<svg\b[^>]*>[\s\S]*?<\/svg>/i.test(btn.innerHtml);
     assert.ok(hasSvg, `#${tool.id} must contain an inline SVG icon element`);
   }
+
+  // Liquify (#333) uses the pointing-finger-pushing-curve SVG (2 paths: warped curve + closed hand), not 3 wave lines
+  const liquifyBtn = extractElementById(toolRailHtml, 'tool-liquify');
+  const liquifyPaths = [...liquifyBtn.innerHtml.matchAll(/<path\b[^>]*\bd="([^"]+)"/gi)].map((m) => m[1]);
+  assert.equal(liquifyPaths.length, 2, '#tool-liquify icon must consist of 2 paths (warped curve + pushing hand)');
+  assert.ok(
+    liquifyPaths.some((d) => /Z$/i.test(d.trim())),
+    '#tool-liquify icon must include a closed pointing-hand silhouette path'
+  );
+  assert.ok(
+    liquifyPaths.some((d) => !/Z$/i.test(d.trim())),
+    '#tool-liquify icon must include an open warped-curve path'
+  );
+
+  // Move / Transform (#333) sits directly above #tool-rail-ext-slot (Rectangular Marquee / Lasso), grouped below a divider
+  const liquifyIdx = toolRailHtml.indexOf('id="tool-liquify"');
+  const dividerIdx = toolRailHtml.indexOf('class="tool-rail-divider"');
+  const moveIdx = toolRailHtml.indexOf('id="tool-move"');
+  const extSlotIdx = toolRailHtml.indexOf('id="tool-rail-ext-slot"');
+  assert.ok(
+    liquifyIdx > 0 && dividerIdx > liquifyIdx && moveIdx > dividerIdx && extSlotIdx > moveIdx,
+    'Tool rail order must place .tool-rail-divider after #tool-liquify, then #tool-move directly above #tool-rail-ext-slot'
+  );
 });
 
 test('Zero permanent Shape, Blur, or Liquify controls exist inside <header class="topbar"> (strict Issue #196 requirement)', () => {

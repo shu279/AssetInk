@@ -609,6 +609,14 @@ button.project-title:hover {
   flex-shrink: 0;
 }
 
+.tool-rail-divider {
+  width: 22px;
+  height: 1px;
+  margin: 2px 0;
+  background: rgb(15 23 42 / 14%);
+  flex-shrink: 0;
+}
+
 .tool-btn:disabled {
   opacity: 0.4;
   cursor: not-allowed;
