@@ -435,9 +435,10 @@ button.project-title:hover {
   flex-shrink: 0;
 }
 
-/* During a polygon draft, replace the preview pair without moving pause or stop. */
+/* During a polygon draft, replace the preview controls without moving pause or stop. */
 #polygon-actions[hidden],
 #btn-rasterize[hidden],
+#btn-clear-previews[hidden],
 #btn-regenerate[hidden] {
   display: none;
 }
@@ -1886,19 +1887,7 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   }
 }
 
-/* Layers Panel (#5) */
-.layers-preview-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.layers-preview-toggle {
-  font-size: 11px;
-}
-
+/* Layers Panel (#5, #351) */
 .layers-feedback {
   font-size: 11px;
   color: var(--accent);
@@ -1920,7 +1909,7 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  max-height: 260px;
+  max-height: 460px;
   overflow-y: auto;
   overflow-anchor: none;
 }

@@ -2003,7 +2003,9 @@ test('4. 1024x1024 Selection Delete (#71, #80): #btn-lasso-clear strictly absent
     layerStore.incrementEditRevision(layer1.id);
 
     // Layer 2 (untouched isolation check)
-    const layer2 = engine.addLayer({ name: 'Untouched Layer' }).layer;
+    const layer2 = layerStore.getLayers()[1];
+    engine.renameLayer(layer2.id, 'Untouched Layer');
+    engine.setActiveLayer(layer2.id);
     paintRectWithMaterial(layer2, 250, 250, 400, 400, '#2B6CB0', woodMat.maskIndex);
     layerStore.incrementEditRevision(layer2.id);
     const layer2DrawBefore = cloneCanvasPixels(layer2.drawingCanvas);
@@ -2172,7 +2174,9 @@ test('5. 1024x1024 Cross-Arrow Move & Transform (#89): whole-layer move+scale an
     // Layer 2 (upper foreground): multi-object group spanning committedCanvas + drawingCanvas
     // Left AI block: (100..259, 120..279) 160x160 wood; Right drawing block: (340..419, 160..279) 80x120 metal
     // Combined group bbox: x=100..419 (w=320), y=120..279 (h=160), exact aspect = 2.0
-    const fgLayer = engine.addLayer({ name: 'Foreground Props' }).layer;
+    const fgLayer = layerStore.getLayers()[1];
+    engine.renameLayer(fgLayer.id, 'Foreground Props');
+    engine.setActiveLayer(fgLayer.id);
     paintRectWithMaterial(fgLayer, 100, 120, 160, 160, '#0F5474', woodMat.maskIndex, { committed: true });
     paintRectWithMaterial(fgLayer, 340, 160, 80, 120, '#EAB308', metalMat.maskIndex, { committed: false });
     layerStore.incrementEditRevision(fgLayer.id);
@@ -2584,7 +2588,9 @@ test('7. 1024x1024 Chained E2E Workflow (#71, #80, #89, #91): draw -> Rect Marqu
     }
 
     // Layer 2 (Props): execute full chained Photoshop tool workflow!
-    const l2 = engine.addLayer({ name: 'Chained Props' }).layer;
+    const l2 = layerStore.getLayers()[1];
+    engine.renameLayer(l2.id, 'Chained Props');
+    engine.setActiveLayer(l2.id);
     assert.equal(layerStore.activeLayerId, l2.id);
 
     // Step 1: DRAW (real Brush pointer drag on 1024x1024 with mat_wood)
@@ -2699,7 +2705,7 @@ test('7. 1024x1024 Chained E2E Workflow (#71, #80, #89, #91): draw -> Rect Marqu
     const parsedObj = JSON.parse(savedProjectJson);
     assert.equal(parsedObj.format, 'assetink-project');
     assert.deepEqual(parsedObj.canvas, { width: STRESS_W, height: STRESS_H });
-    assert.equal(parsedObj.layers.length, 2);
+    assert.equal(parsedObj.layers.length, 10);
     assertProjectContainsNoSecretsOrTransient(parsedObj);
 
     expectedL1Draw = cloneCanvasPixels(l1.drawingCanvas);

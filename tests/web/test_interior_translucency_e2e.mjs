@@ -1588,6 +1588,11 @@ function populateTwoLayerTranslucencyScene(h) {
   const height = 64;
   const { engine, layerStore, paletteStore } = h;
   engine.newDocument(width, height);
+  while (layerStore.layers.length > 1) {
+    layerStore.deleteLayer(layerStore.layers[layerStore.layers.length - 1].id);
+  }
+  layerStore._layerSeq = 1;
+  engine.setLayerAutoPreview(layerStore.activeLayerId, true);
 
   paletteStore.setGlobalPrompt('stylized fantasy game prop illustration, crisp edges');
   paletteStore.setNegativePrompt('blurry, watermark, lowres');
@@ -1654,7 +1659,7 @@ function populateTwoLayerTranslucencyScene(h) {
   layerStore.incrementEditRevision(l1.id);
 
   // Layer 2 (top): lace + tinted glass + gold metal + dark wood
-  const add2 = engine.addLayer({ name: 'Translucent Upper' });
+  const add2 = engine.addLayer({ name: 'Translucent Upper', autoPreviewEnabled: true });
   assert.equal(add2.ok, true);
   const l2 = add2.layer;
   const l2Buf = new Uint8ClampedArray(width * height * 4);

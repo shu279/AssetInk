@@ -1017,6 +1017,11 @@ export async function runStreamMonotonicBenchmark({
       height: canvasSize,
       dprProvider: () => 1,
     });
+    while (engine.layerStore.layers.length > 1) {
+      engine.layerStore.deleteLayer(engine.layerStore.layers[engine.layerStore.layers.length - 1].id);
+    }
+    engine.layerStore._layerSeq = 1;
+    engine.setLayerAutoPreview(engine.layerStore.activeLayerId, true);
     engine.resetZoom100();
     engine.viewport.panX = 0;
     engine.viewport.panY = 0;
@@ -1127,7 +1132,10 @@ export async function runStreamMonotonicBenchmark({
         streamPreview.resetMetrics();
 
         // Create a fresh layer per replay so each replay starts clean with 0 cross-layer residue
-        const added = engine.layerStore.addLayer({ name: `bench_${cond.id}_r${r + 1}` });
+        const added = engine.layerStore.addLayer({
+          name: `bench_${cond.id}_r${r + 1}`,
+          autoPreviewEnabled: true,
+        });
         assert.equal(added.ok, true, 'addLayer succeeded');
         const layer = added.layer;
         engine.layerStore.setActiveLayer(layer.id);

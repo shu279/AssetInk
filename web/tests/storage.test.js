@@ -469,6 +469,7 @@ function populateRichSampleProject(h) {
   engine.layerStore.incrementEditRevision(l2.id);
 
   // Customize layer ordering, visibility, autoPreviewEnabled, and active layer
+  engine.setLayerAutoPreview(l1.id, true);
   engine.setLayerVisible(l2.id, false);
   engine.setLayerAutoPreview(l2.id, false);
   engine.moveLayer(l2.id, 0); // layer_02 bottom, layer_01 top!

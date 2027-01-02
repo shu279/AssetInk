@@ -1244,6 +1244,11 @@ function createE2EWorkspace({
     height,
     dprProvider: () => 1,
   });
+  while (engine.layerStore.layers.length > 1) {
+    engine.layerStore.deleteLayer(engine.layerStore.layers[engine.layerStore.layers.length - 1].id);
+  }
+  engine.layerStore._layerSeq = 1;
+  engine.setLayerAutoPreview(engine.layerStore.activeLayerId, true);
 
   // Assert real LayerStore & PaletteStore instances are backing the engine
   assert.ok(engine.layerStore instanceof LayerStore);
@@ -1561,7 +1566,7 @@ test('E2E #1: 1-layer & 3-layer auto-preview dispatch, OFF/unchanged skip, Gener
     assert.equal(t2.dispatched.length, 0);
 
     // --- 3-layer dispatch (layer_01 unchanged ON, layer_02 dirty ON, layer_03 dirty OFF) ---
-    const l2 = ws.engine.addLayer({ name: 'Layer 2 Active' }).layer;
+    const l2 = ws.engine.addLayer({ name: 'Layer 2 Active', autoPreviewEnabled: true }).layer;
     const l3 = ws.engine.addLayer({ name: 'Layer 3 Draft OFF' }).layer;
     ws.engine.setLayerAutoPreview(l3.id, false);
     paintRectOnLayer(ws.layerStore, l2.id, 34, 8, 20, 20, '#F472B6');
@@ -1644,7 +1649,10 @@ test('E2E #2: 10-layer stress auto-preview dispatch + monotonic metrics snapshot
     // - 2 OFF & edited: layer_03, layer_07  (MUST send 0 requests)
     // - 2 ON & untouched: layer_05, layer_09 (MUST send 0 requests)
     for (let i = 2; i <= MAX_LAYERS; i += 1) {
-      const added = ws.engine.addLayer({ name: `Layer ${String(i).padStart(2, '0')}` });
+      const added = ws.engine.addLayer({
+        name: `Layer ${String(i).padStart(2, '0')}`,
+        autoPreviewEnabled: true,
+      });
       assert.equal(added.ok, true);
     }
     assert.equal(ws.layerStore.getLayers().length, 10);
@@ -1925,7 +1933,7 @@ test('E2E #3: >5s slow-delay coalescing dispatches only latest revision, out-of-
     );
 
     // --- Part C: Deleted-layer mid-flight response proactively cancelled AND late response discarded ---
-    const l3 = ws.engine.addLayer({ name: 'Soon Deleted' }).layer;
+    const l3 = ws.engine.addLayer({ name: 'Soon Deleted', autoPreviewEnabled: true }).layer;
     assert.equal(l3.id, 'layer_03');
     paintRectOnLayer(ws.layerStore, l3.id, 10, 10, 20, 20, '#8B5CF6');
     const delTick = ws.autoPreview.tick({ reason: 'delete_midflight' });
@@ -1997,7 +2005,7 @@ test('E2E #4: Mid-flight stopGeneration(), disconnect() / 100% offline editing /
 
   try {
     assert.equal((await ws.connectionManager.connect()).ok, true);
-    const l2 = ws.engine.addLayer({ name: 'Layer 2' }).layer;
+    const l2 = ws.engine.addLayer({ name: 'Layer 2', autoPreviewEnabled: true }).layer;
     paintRectOnLayer(ws.layerStore, 'layer_01', 6, 6, 20, 20, '#66CCEE');
     paintRectOnLayer(ws.layerStore, l2.id, 30, 6, 20, 20, '#F59E0B');
 

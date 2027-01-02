@@ -843,6 +843,7 @@ function setupPotionBottleScene() {
     width: W,
     height: H,
   });
+  engine.setLayerAutoPreview(engine.layerStore.activeLayerId, true);
 
   const { layerStore, paletteStore } = engine;
   const defaultIds = paletteStore.getMaterials().map((m) => m.id);

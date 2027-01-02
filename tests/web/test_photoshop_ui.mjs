@@ -1050,9 +1050,9 @@ test('Layer changes stay in Layers and leave the project title unchanged', async
     const projectName = title.textContent;
     const first = app.layerStore.activeLayerId;
     assert.equal(doc.getElementById('layer-badge'), null);
-    app.engine.addLayer();
-    const second = app.layerStore.activeLayerId;
-    app.engine.renameLayer(second, 'Glass');
+    const top = app.layerStore.getLayers().at(-1);
+    app.engine.setActiveLayer(top.id);
+    app.engine.renameLayer(top.id, 'Glass');
     assert.equal(doc.querySelector('.layer-name').textContent, 'Glass');
     assert.equal(title.textContent, projectName);
     app.engine.setActiveLayer(first);
@@ -1087,8 +1087,8 @@ test('Undo and Redo show arrows without counts or tooltips and stay in sync with
     }
 
     checkButtons(false, false);
-    assert.ok(app.engine.addLayer().ok);
-    assert.ok(app.engine.addLayer().ok);
+    assert.ok(app.engine.deleteLayer('layer_10').ok);
+    assert.ok(app.engine.deleteLayer('layer_09').ok);
     checkButtons(true, false);
     undo.click();
     checkButtons(true, true);
@@ -1098,7 +1098,7 @@ test('Undo and Redo show arrows without counts or tooltips and stay in sync with
     checkButtons(true, true);
     redo.click();
     checkButtons(true, false);
-    assert.equal(app.layerStore.getLayers().length, 3);
+    assert.equal(app.layerStore.getLayers().length, 8);
   });
 });
 
@@ -1172,6 +1172,9 @@ test('Rasterize explains the whole-layer action on disabled hover and keyboard f
     assert.equal(app.tooltip.isVisible(), false);
 
     const layer = app.layerStore.getActiveLayer();
+    app.connectionManager.connectionState = 'connected';
+    app.connectionManager._emitState();
+    app.engine.setLayerAutoPreview(layer.id, true);
     app.engine.applyLayerPreview(layer.id, layer.editRevision, layer.drawingCanvas, { requestId: 'tip' });
     assert.equal(button.disabled, false);
     button.focus();
@@ -1183,6 +1186,9 @@ test('Rasterize ignores intermediate frames and previews from an earlier prompt'
   await withMockStudioApp({}, async ({ app, doc }) => {
     const button = doc.getElementById('btn-rasterize');
     const layer = app.layerStore.getActiveLayer();
+    app.connectionManager.connectionState = 'connected';
+    app.connectionManager._emitState();
+    app.engine.setLayerAutoPreview(layer.id, true);
     function preview(meta = {}) {
       const settingsFingerprint = computeLayerSettingsFingerprint(layer, app.paletteStore, app.generationSettings);
       app.engine.applyLayerPreview(layer.id, layer.editRevision, layer.drawingCanvas, { settingsFingerprint, ...meta });
@@ -1225,9 +1231,12 @@ test('Regenerate follows Rasterize and requires a connected server and a current
     const widget = doc.getElementById('editor-topbar-widget');
     assert.equal(widget.parentNode, previewSlot);
     assert.deepEqual(widget.children.map(child => child.id), [
-      'btn-rasterize', 'btn-regenerate',
+      'btn-rasterize', 'btn-clear-previews', 'btn-regenerate',
       'editor-btn-topbar-pause', 'editor-btn-topbar-stop',
     ]);
+    const clearBtn = doc.getElementById('btn-clear-previews');
+    assert.equal(clearBtn.getAttribute('aria-label'), 'Clear Previews');
+    assert.equal(clearBtn.disabled, true);
     assert.equal(button.getAttribute('aria-label'), 'Regenerate');
     assert.equal(button.querySelector('svg').getAttribute('aria-hidden'), 'true');
     assert.equal(button.disabled, true);
@@ -1237,10 +1246,14 @@ test('Regenerate follows Rasterize and requires a connected server and a current
     const preview = (meta = {}) => engine.applyLayerPreview(layer.id, layer.editRevision, layer.drawingCanvas, {
       settingsFingerprint: computeLayerSettingsFingerprint(layer, paletteStore, generationSettings), ...meta,
     });
+    engine.setLayerAutoPreview(layer.id, true);
     preview();
     assert.equal(button.disabled, true, 'offline');
+    assert.equal(clearBtn.disabled, false, 'clear previews enabled whenever any layer has preview');
+    manager.connectionState = 'connected';
     manager.isGeneratable = () => true;
     manager.capabilities = { modes: { finish: { supported: false } } };
+    manager._emitState();
     preview();
     assert.equal(button.disabled, true, 'finish unsupported');
     manager.capabilities.modes.finish.supported = true;
@@ -1272,9 +1285,13 @@ test('Regenerate targets the current layer or selection, blocks double sends and
   await withMockStudioApp({}, async ({ app, doc }) => {
     const { engine, connectionManager: manager, history, manualFinish, lassoTool } = app;
     const button = doc.getElementById('btn-regenerate');
+    manager.connectionState = 'connected';
     manager.isGeneratable = () => true;
     manager.capabilities = { modes: { finish: { supported: true } } };
-    const { layer } = engine.addLayer();
+    manager._emitState();
+    const layer = app.layerStore.getLayers()[1];
+    engine.setActiveLayer(layer.id);
+    engine.setLayerAutoPreview(layer.id, true);
     const revision = layer.editRevision;
     engine.applyLayerPreview(layer.id, revision, layer.drawingCanvas, { requestId: 'ready' });
     const before = history.undoCount;
@@ -1336,6 +1353,9 @@ test('Rasterize commits the visible, current preview of the active layer in one 
     assert.equal(button.disabled, true);
 
     const layer = layerStore.getActiveLayer();
+    app.connectionManager.connectionState = 'connected';
+    app.connectionManager._emitState();
+    engine.setLayerAutoPreview(layer.id, true);
     const revision = layer.editRevision;
     const apply = () => engine.applyLayerPreview(layer.id, revision, layer.drawingCanvas, { requestId: 'test-1' });
     assert.ok(apply().accepted);
@@ -1350,8 +1370,8 @@ test('Rasterize commits the visible, current preview of the active layer in one 
       toggle(true);
       assert.equal(button.disabled, false);
     }
-    engine.addLayer();
-    const other = layerStore.getActiveLayer();
+    const other = layerStore.getLayers()[1];
+    engine.setActiveLayer(other.id);
     const otherRevision = other.editRevision;
     assert.equal(button.disabled, true);
     engine.setActiveLayer(layer.id);
@@ -1559,7 +1579,12 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
       assert.ok(slot && slot.children.length > 0, `#${slotId} remains mounted across tab switches`);
     }
 
-    // Adding a layer updates live dock badge
+    // Pre-populated 10 layers keep the live dock badge synced on delete & add
+    assert.equal(dockLayersBadge.textContent, '10');
+    assert.equal(dockLayersBadge.classList.contains('is-hidden'), false);
+    while (app.layerStore.getLayers().length > 1) {
+      app.engine.deleteLayer(app.layerStore.getLayers().at(-1).id);
+    }
     assert.equal(dockLayersBadge.classList.contains('is-hidden'), true);
     app.engine.addLayer();
     assert.equal(dockLayersBadge.textContent, '2');

@@ -1057,6 +1057,7 @@ function createAppHarness({
     height,
     dprProvider: () => 1,
   });
+  engine.setLayerAutoPreview(engine.layerStore.activeLayerId, true);
 
   const app = {
     engine,

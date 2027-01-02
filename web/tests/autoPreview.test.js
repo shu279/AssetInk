@@ -325,6 +325,11 @@ function createAutoPreviewHarness({
     height,
     dprProvider: () => 2,
   });
+  while (engine.layerStore.layers.length > 1) {
+    engine.layerStore.deleteLayer(engine.layerStore.layers[engine.layerStore.layers.length - 1].id);
+  }
+  engine.layerStore._layerSeq = 1;
+  engine.setLayerAutoPreview(engine.layerStore.activeLayerId, true);
 
   const app = {
     engine,
@@ -426,7 +431,7 @@ test('1. 1枚・複数枚・上限10枚の5秒間隔更新と、自動OFF・未�
     assertEqual(sentRequests.length, 1, 'unchanged layer_01 sends 0 redundant requests');
 
     // B) Multi-layer (3 layers): layer_02 ON+edited (metal), layer_03 OFF+edited
-    const add2 = h.engine.addLayer({ name: '金属飾り' });
+    const add2 = h.engine.addLayer({ name: '金属飾り', autoPreviewEnabled: true });
     assertEqual(add2.ok, true);
     h.engine.selectMaterial('mat_metal');
     drawCanvasStroke(h.engine, h.displayCanvas, [[20, 50], [70, 50]]);
@@ -458,7 +463,7 @@ test('1. 1枚・複数枚・上限10枚の5秒間隔更新と、自動OFF・未�
     // C) Scale up to MAX_LAYERS (10 layers): add 7 more (layer_04..layer_10), draw on layer_04..layer_09,
     // leave layer_10 untouched, keep layer_03 OFF -> exactly 6 new dirty layers dispatched!
     for (let i = 4; i <= MAX_LAYERS; i += 1) {
-      const added = h.engine.addLayer({ name: `レイヤー ${i}` });
+      const added = h.engine.addLayer({ name: `レイヤー ${i}`, autoPreviewEnabled: true });
       assertEqual(added.ok, true, `added layer ${i}`);
       if (i < MAX_LAYERS) {
         drawCanvasStroke(h.engine, h.displayCanvas, [[10 + i * 4, 15], [10 + i * 4, 80]]);
@@ -682,7 +687,7 @@ test('4. 逆順応答（新応答の後に届いた旧応答）・削除済み�
 
     // A) Deleted layer late response must NEVER apply or bleed onto another layer
     drawCanvasStroke(h.engine, h.displayCanvas, [[15, 25], [60, 25]]);
-    const add2 = h.engine.addLayer({ name: '削除対象' });
+    const add2 = h.engine.addLayer({ name: '削除対象', autoPreviewEnabled: true });
     drawCanvasStroke(h.engine, h.displayCanvas, [[15, 55], [60, 55]]);
     const tick1 = h.scheduler.tick();
     assertEqual(tick1.dispatched.length, 2, 'dispatched layer_01 and layer_02');
@@ -1062,7 +1067,7 @@ function buildLiveAutoPreviewTests(liveUrl, probe) {
           await h.manager.selectServer(srv.id, { autoConnect: true });
 
           drawCanvasStroke(h.engine, h.displayCanvas, [[14, 30], [74, 30]]);
-          const l2 = h.engine.addLayer({ name: 'レイヤー 2' });
+          const l2 = h.engine.addLayer({ name: 'レイヤー 2', autoPreviewEnabled: true });
           drawCanvasStroke(h.engine, h.displayCanvas, [[14, 60], [74, 60]]);
           const l3 = h.engine.addLayer({ name: '自動OFF' });
           h.engine.setLayerAutoPreview(l3.layer.id, false);

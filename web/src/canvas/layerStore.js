@@ -188,6 +188,28 @@ export function computeMaskDataBounds(data, width, height, targetMaskIndex = nul
   };
 }
 
+function isCanvasTransparent(ctx, width, height) {
+  if (!ctx || width <= 0 || height <= 0) return true;
+  const imgData = ctx.getImageData(0, 0, width, height);
+  const data = imgData && imgData.data;
+  if (!data || data.length === 0) return true;
+  const byteOffset = data.byteOffset;
+  const byteLength = data.byteLength;
+  if ((byteOffset & 3) === 0 && (byteLength & 3) === 0) {
+    const u32 = new Uint32Array(data.buffer, byteOffset, byteLength >>> 2);
+    for (let i = 0; i < u32.length; i += 1) {
+      if (u32[i] !== 0 && data[(i << 2) + 3] !== 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+  for (let i = 3; i < data.length; i += 4) {
+    if (data[i] !== 0) return false;
+  }
+  return true;
+}
+
 function discardPreview(layer) {
   layer.previewCanvas = null;
   layer.previewCtx = null;
@@ -291,8 +313,10 @@ export class LayerStore {
     this._layerSeq = 0;
     this.layers = [];
 
-    const initialLayer = this._createLayerRecord('Layer 1');
-    this.layers.push(initialLayer);
+    for (let i = 1; i <= this.maxLayers; i += 1) {
+      this.layers.push(this._createLayerRecord(`Layer ${i}`));
+    }
+    const initialLayer = this.layers[0];
     this.activeLayerId = initialLayer.id;
     this._emit('document:reset', {
       width: this.width,
@@ -325,7 +349,7 @@ export class LayerStore {
       visible: true,
       opacity: 1.0,
       editRevision: 0,
-      autoPreviewEnabled: true,
+      autoPreviewEnabled: false,
       drawingCanvas,
       drawingCtx,
       committedCanvas,
@@ -452,13 +476,56 @@ export class LayerStore {
     return { ok: true, layerId: layer.id, prevActiveLayerId, changed: true };
   }
 
+  isLayerEmptyUnused(layerOrId, { checkPixels = true } = {}) {
+    const layer = typeof layerOrId === 'string' ? this.getLayer(layerOrId) : layerOrId;
+    if (!layer) return false;
+    if (layer.editRevision !== 0) return false;
+    if (!isMaskDataEmpty(layer.semanticMask.data)) return false;
+    if (!checkPixels) return true;
+    return (
+      isCanvasTransparent(layer.drawingCtx, this.width, this.height) &&
+      isCanvasTransparent(layer.committedCtx, this.width, this.height)
+    );
+  }
+
+  findEmptyUnusedLayer({ preferNonActive = true, checkPixels = true } = {}) {
+    if (this.layers.length === 0) return null;
+    const activeIdx = this.getLayerIndex(this.activeLayerId);
+    if (preferNonActive && activeIdx >= 0) {
+      for (let i = activeIdx + 1; i < this.layers.length; i += 1) {
+        if (this.isLayerEmptyUnused(this.layers[i], { checkPixels })) {
+          return this.layers[i];
+        }
+      }
+      for (let i = 0; i < activeIdx; i += 1) {
+        if (this.isLayerEmptyUnused(this.layers[i], { checkPixels })) {
+          return this.layers[i];
+        }
+      }
+      if (this.isLayerEmptyUnused(this.layers[activeIdx], { checkPixels })) {
+        return this.layers[activeIdx];
+      }
+      return null;
+    }
+    for (let i = 0; i < this.layers.length; i += 1) {
+      if (this.isLayerEmptyUnused(this.layers[i], { checkPixels })) {
+        return this.layers[i];
+      }
+    }
+    return null;
+  }
+
+  hasEmptyUnusedLayer({ checkPixels = false } = {}) {
+    return Boolean(this.findEmptyUnusedLayer({ preferNonActive: false, checkPixels }));
+  }
+
   /**
    * Add a new layer, optionally initialized with placed pixels (up to maxLayers = 10).
    * Attempting to add beyond maxLayers returns { ok: false, reason: 'max_layers_reached' }
    * without touching any existing layer.
    */
   addLayer({
-    name, insertAboveActive = true, index = null, initialPixels = null, autoPreviewEnabled = true,
+    name, insertAboveActive = true, index = null, initialPixels = null, autoPreviewEnabled = false,
   } = {}) {
     if (this.layers.length >= this.maxLayers) {
       return {
@@ -472,7 +539,7 @@ export class LayerStore {
     const prevActiveLayerId = this.activeLayerId;
     const layer = this._createLayerRecord(name);
     // Populate the layer before notifying autosave, preview scheduling and history.
-    layer.autoPreviewEnabled = autoPreviewEnabled;
+    layer.autoPreviewEnabled = Boolean(autoPreviewEnabled);
     if (initialPixels) {
       layer.drawingCtx.putImageData(initialPixels, 0, 0);
       layer.editRevision = 1;

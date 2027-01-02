@@ -2128,6 +2128,11 @@ function createLiveGpuHarness({ width = 64, height = 64 } = {}) {
     height,
     dprProvider: () => 2,
   });
+  while (engine.layerStore.layers.length > 1) {
+    engine.layerStore.deleteLayer(engine.layerStore.layers[engine.layerStore.layers.length - 1].id);
+  }
+  engine.layerStore._layerSeq = 1;
+  engine.setLayerAutoPreview(engine.layerStore.activeLayerId, true);
 
   const connectionManager = new ConnectionManager({
     engine,
@@ -2320,9 +2325,14 @@ test('Live gpu_server (--backend stub) #6 & #12: multi-layer auto-preview with s
 
     // Layer 1: adjacent wood + metal sharing IDENTICAL #8B5A2B color with disjoint semantic masks (#6)
     createWoodMetalSample(h.engine, { sameColor: true, withLassoRegion: false });
+    while (h.engine.layerStore.layers.length > 1) {
+      h.engine.layerStore.deleteLayer(h.engine.layerStore.layers[h.engine.layerStore.layers.length - 1].id);
+    }
+    h.engine.layerStore._layerSeq = 1;
+    h.engine.setLayerAutoPreview('layer_01', true);
 
     // Layer 2: ON + painted
-    const l2 = h.engine.addLayer({ name: '宝石' }).layer;
+    const l2 = h.engine.addLayer({ name: '宝石', autoPreviewEnabled: true }).layer;
     l2.drawingCtx.fillStyle = '#2563EB';
     l2.drawingCtx.fillRect(20, 4, 24, 10);
     h.engine.layerStore.incrementEditRevision(l2.id);
@@ -2391,6 +2401,10 @@ test('Live gpu_server (--backend stub) #13: whole+lasso manual finish, outside-m
 
     // Layer 1: wood + semi-transparent edge + metal ornament
     createWoodMetalSample(h.engine, { sameColor: false, withLassoRegion: false });
+    while (h.engine.layerStore.layers.length > 1) {
+      h.engine.layerStore.deleteLayer(h.engine.layerStore.layers[h.engine.layerStore.layers.length - 1].id);
+    }
+    h.engine.layerStore._layerSeq = 1;
     const l1 = h.engine.layerStore.getLayer('layer_01');
     l1.drawingCtx.fillStyle = 'rgba(139, 90, 43, 0.5)';
     l1.drawingCtx.fillRect(6, 16, 2, 32); // semi-transparent alpha outside lasso
@@ -2515,6 +2529,10 @@ test('Live gpu_server (--backend stub) #14 & #15: save/offline-reload parity + d
     assert.equal((await h.connectionManager.connect()).ok, true);
 
     createWoodMetalSample(h.engine, { sameColor: true, withLassoRegion: false });
+    while (h.engine.layerStore.layers.length > 1) {
+      h.engine.layerStore.deleteLayer(h.engine.layerStore.layers[h.engine.layerStore.layers.length - 1].id);
+    }
+    h.engine.layerStore._layerSeq = 1;
     const l1 = h.engine.layerStore.getLayer('layer_01');
     l1.drawingCtx.fillStyle = 'rgba(220, 38, 38, 0.45)';
     l1.drawingCtx.fillRect(6, 4, 14, 10);

@@ -988,6 +988,7 @@ test('Polygon replaces the preview buttons with cancel and finish only while pla
     const checkActions = (active, ready) => {
       assert.equal(byId('polygon-actions').hidden, !active);
       assert.equal(byId('btn-rasterize').hidden, active);
+      assert.equal(byId('btn-clear-previews').hidden, active);
       assert.equal(byId('btn-regenerate').hidden, active);
       assert.equal(finish.disabled, !ready);
     };
@@ -995,6 +996,9 @@ test('Polygon replaces the preview buttons with cancel and finish only while pla
     byId('tool-shape').click();
     byId('shape-type-polygon').click();
     const layer = app.layerStore.getActiveLayer();
+    app.connectionManager.connectionState = 'connected';
+    app.connectionManager._emitState();
+    engine.setLayerAutoPreview(layer.id, true);
     engine.applyLayerPreview(layer.id, layer.editRevision, layer.drawingCanvas, { requestId: 'draft' });
     checkActions(false, false);
     assert.equal(byId('btn-rasterize').disabled, false);

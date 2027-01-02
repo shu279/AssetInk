@@ -1161,7 +1161,7 @@ test('4. (#349) Brush strokes, bucket fills, selection fills, and shapes render 
     assert.equal(alphaShape2, 255, 'Expected opaque 255 alpha for 100% Swatch 2 shape fill');
 
     // (e) Paint Bucket flood fill on a fresh layer using Swatch 1 (35%)
-    engine.addLayer({ name: 'Fill Layer' });
+    engine.setActiveLayer(layerStore.getLayers()[1].id);
     getSwatchBtns()[0].click();
     assert.equal(engine.brushOpacity, 0.35);
     engine.setTool(TOOLS.FILL);
@@ -1174,7 +1174,7 @@ test('4. (#349) Brush strokes, bucket fills, selection fills, and shapes render 
     );
 
     // (f) Foreground selection fill on another fresh layer using Swatch 3 (68%)
-    engine.addLayer({ name: 'Selection Fill Layer' });
+    engine.setActiveLayer(layerStore.getLayers()[2].id);
     getSwatchBtns()[2].click();
     assert.equal(engine.brushOpacity, 0.68);
     const selFillRes = engine.fillSelectionWithColor(null);

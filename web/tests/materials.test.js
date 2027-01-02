@@ -86,6 +86,10 @@ function createMatTestEngine({ width = 120, height = 120, dpr = 2 } = {}) {
     height,
     dprProvider: () => currentDpr,
   });
+  while (engine.layerStore.layers.length > 1) {
+    engine.layerStore.deleteLayer(engine.layerStore.layers[engine.layerStore.layers.length - 1].id);
+  }
+  engine.layerStore._layerSeq = 1;
 
   return {
     engine,
