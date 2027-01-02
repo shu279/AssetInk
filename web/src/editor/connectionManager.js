@@ -145,14 +145,13 @@ export function normalizePromptEmbedCacheHealthTelemetry(health) {
 }
 
 /**
- * Cleanly normalize optional server preview preset and texture prior flags
+ * Cleanly normalize optional server preview preset flag
  * from /health responses (Issue #75).
  */
 export function normalizePreviewPresetHealthTelemetry(health) {
   if (!health || typeof health !== 'object') {
     return {
       previewPreset: null,
-      texturePriorEnabled: null,
     };
   }
 
@@ -162,15 +161,8 @@ export function normalizePreviewPresetHealthTelemetry(health) {
       ? rawPreset.trim()
       : null;
 
-  const rawTexture = health.texture_prior_enabled;
-  const texturePriorEnabled =
-    typeof rawTexture === 'boolean'
-      ? rawTexture
-      : null;
-
   return {
     previewPreset,
-    texturePriorEnabled,
   };
 }
 
@@ -1542,7 +1534,6 @@ export class ConnectionManager {
       promptEmbedCacheEntries: promptEmbedCacheTelemetry.promptEmbedCacheEntries,
       promptEmbedCacheMaxsize: promptEmbedCacheTelemetry.promptEmbedCacheMaxsize,
       previewPreset: previewPresetTelemetry.previewPreset,
-      texturePriorEnabled: previewPresetTelemetry.texturePriorEnabled,
       supportsPerMaterialReference: this.supportsPerMaterialReference(),
       lastMaterialReferenceWarnings: this.lastMaterialReferenceWarnings.slice(),
       autoPreviewPaused: this.autoPreviewPaused,

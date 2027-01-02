@@ -168,7 +168,7 @@ class Safety(unittest.TestCase):
         self.assertIn("--presets-path experiments/presets/mvp_inference_presets.json", prepare_text)
         self.assertIn("--preload-ip-adapter background", prepare_text)
         self.assertIn("--preview-preset nonlcm_karras_fast", prepare_text)
-        self.assertIn("--enable-texture-prior", prepare_text)
+        self.assertNotIn("--enable-texture-prior", prepare_text)
         self.assertIn('"$@"', prepare_text)
 
         args = build_arg_parser().parse_args([
@@ -179,7 +179,6 @@ class Safety(unittest.TestCase):
             "--presets-path", "experiments/presets/mvp_inference_presets.json",
             "--preload-ip-adapter", "background",
             "--preview-preset", "nonlcm_karras_fast",
-            "--enable-texture-prior",
         ])
         self.assertEqual(args.host, "127.0.0.1")
         self.assertEqual(args.port, 8000)
@@ -187,7 +186,6 @@ class Safety(unittest.TestCase):
         self.assertEqual(args.dtype, "bf16")
         self.assertEqual(args.preload_ip_adapter, "background")
         self.assertEqual(args.preview_preset, "nonlcm_karras_fast")
-        self.assertTrue(args.enable_texture_prior)
 
 
 class Lifecycle(unittest.TestCase):

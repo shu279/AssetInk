@@ -1,16 +1,15 @@
-"""Regression tests for Issue #75 / #72: `--preview-preset` and `--enable-texture-prior` CLI flags.
+"""Regression tests for Issue #75 / #72: `--preview-preset` CLI flag.
 
 Verifies:
-1. CLI defaults (`preview_preset == "lcm_default"`, `enable_texture_prior == False`).
+1. CLI defaults (`preview_preset == "lcm_default"`).
 2. CLI parsing for `--preview-preset nonlcm_karras_fast`, `--preview-preset nonlcm_karras_detail`,
-   `--enable-texture-prior`, and rejection of invalid `--preview-preset` values.
-3. Forwarding of `preview_preset` and `enable_texture_prior` in `create_engine_from_config`
+   rejection of invalid `--preview-preset` values, and rejection of removed `--enable-texture-prior`.
+3. Forwarding of `preview_preset` in `create_engine_from_config`
    for `diffusers` and clean handling for `stub`.
-4. `GpuServerRuntime.health_snapshot()` exposes `preview_preset` and `texture_prior_enabled`
+4. `GpuServerRuntime.health_snapshot()` exposes `preview_preset`
    non-blockingly with backward-compatible defaults.
-5. Ephemeral `python3 -m server.gpu_server --backend stub --preview-preset nonlcm_karras_fast
-   --enable-texture-prior` `/health` returns HTTP 200 with `preview_preset == "nonlcm_karras_fast"`
-   and `texture_prior_enabled is True`.
+5. Ephemeral `python3 -m server.gpu_server --backend stub --preview-preset nonlcm_karras_fast`
+   `/health` returns HTTP 200 with `preview_preset == "nonlcm_karras_fast"`.
 """
 
 from __future__ import annotations
@@ -77,22 +76,23 @@ class TestPreviewPresetCli75(unittest.TestCase):
         args_default = parser.parse_args([])
         self.assertEqual(args_default.preview_preset, DEFAULT_PREVIEW_PRESET)
         self.assertEqual(args_default.preview_preset, "lcm_default")
-        self.assertFalse(args_default.enable_texture_prior)
+        self.assertFalse(hasattr(args_default, "enable_texture_prior"))
 
         args_fast = parser.parse_args(["--preview-preset", "nonlcm_karras_fast"])
         self.assertEqual(args_fast.preview_preset, "nonlcm_karras_fast")
-        self.assertFalse(args_fast.enable_texture_prior)
 
-        args_detail = parser.parse_args(
-            ["--preview-preset", "nonlcm_karras_detail", "--enable-texture-prior"]
-        )
+        args_detail = parser.parse_args(["--preview-preset", "nonlcm_karras_detail"])
         self.assertEqual(args_detail.preview_preset, "nonlcm_karras_detail")
-        self.assertTrue(args_detail.enable_texture_prior)
 
         with contextlib.redirect_stderr(StringIO()):
             with self.assertRaises(SystemExit) as ctx:
                 parser.parse_args(["--preview-preset", "invalid_preset"])
             self.assertNotEqual(ctx.exception.code, 0)
+
+        with contextlib.redirect_stderr(StringIO()):
+            with self.assertRaises(SystemExit) as ctx_tp:
+                parser.parse_args(["--enable-texture-prior"])
+            self.assertNotEqual(ctx_tp.exception.code, 0)
 
     def test_02_runtime_health_snapshot_defaults_and_overrides(self) -> None:
         stub_engine = StubInferenceEngine(InferenceEngineConfig(backend="stub", device="cpu"))
@@ -102,14 +102,13 @@ class TestPreviewPresetCli75(unittest.TestCase):
             status, body = runtime_default.health_snapshot()
             self.assertEqual(status, 200)
             self.assertEqual(body["preview_preset"], "lcm_default")
-            self.assertIs(body["texture_prior_enabled"], False)
+            self.assertNotIn("texture_prior_enabled", body)
         finally:
             runtime_default.shutdown()
 
         runtime_custom = GpuServerRuntime(
             stub_engine,
             preview_preset="nonlcm_karras_detail",
-            enable_texture_prior=True,
             quiet=True,
         )
         runtime_custom.start(load_sync=True)
@@ -117,7 +116,7 @@ class TestPreviewPresetCli75(unittest.TestCase):
             status, body = runtime_custom.health_snapshot()
             self.assertEqual(status, 200)
             self.assertEqual(body["preview_preset"], "nonlcm_karras_detail")
-            self.assertIs(body["texture_prior_enabled"], True)
+            self.assertNotIn("texture_prior_enabled", body)
         finally:
             runtime_custom.shutdown()
 
@@ -129,7 +128,6 @@ class TestPreviewPresetCli75(unittest.TestCase):
         stub_eng = create_engine_from_config(
             stub_cfg,
             preview_preset="nonlcm_karras_fast",
-            enable_texture_prior=True,
         )
         self.assertIsInstance(stub_eng, StubInferenceEngine)
 
@@ -139,13 +137,11 @@ class TestPreviewPresetCli75(unittest.TestCase):
                 diffusers_cfg,
                 preload_ip_adapter=True,
                 preview_preset="nonlcm_karras_fast",
-                enable_texture_prior=True,
             )
             mock_diffusers_cls.assert_called_once_with(
                 diffusers_cfg,
                 preload_ip_adapter=True,
                 preview_preset="nonlcm_karras_fast",
-                enable_texture_prior=True,
             )
 
     def test_04_ephemeral_cli_server_health_reports_flags(self) -> None:
@@ -169,7 +165,6 @@ class TestPreviewPresetCli75(unittest.TestCase):
                 "stub",
                 "--preview-preset",
                 "nonlcm_karras_fast",
-                "--enable-texture-prior",
                 "--quiet",
             ],
             cwd=str(REPO_ROOT),
@@ -180,7 +175,7 @@ class TestPreviewPresetCli75(unittest.TestCase):
         try:
             body = _wait_for_health_200(base_url, timeout_s=10.0)
             self.assertEqual(body["preview_preset"], "nonlcm_karras_fast")
-            self.assertIs(body["texture_prior_enabled"], True)
+            self.assertNotIn("texture_prior_enabled", body)
             self.assertIn("prompt_embed_cache", body)
             self.assertIsInstance(body["prompt_embed_cache"], dict)
             self.assertIn("hits", body["prompt_embed_cache"])

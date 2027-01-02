@@ -351,7 +351,6 @@ class GpuServerRuntime:
         enable_prompt_suggestions: bool = False,
         preload_ip_adapter_mode: str = "off",
         preview_preset: str | None = None,
-        enable_texture_prior: bool | None = None,
         prompt_suggester: PromptSuggesterBackend | None = None,
         prompt_suggester_backend: str = "heuristic",
         prompt_suggester_model: str = DEFAULT_LLM_MODEL_ID,
@@ -478,15 +477,6 @@ class GpuServerRuntime:
                 f"expected one of {VALID_PREVIEW_PRESETS}"
             )
         self._preview_preset = resolved_preview_preset
-        if self._is_flux3:
-            # Issue #346: FLUX 3 must never depend on or advertise Material Texture Prior.
-            self._texture_prior_enabled = False
-        else:
-            self._texture_prior_enabled = (
-                bool(enable_texture_prior)
-                if enable_texture_prior is not None
-                else bool(getattr(engine, "enable_texture_prior", False))
-            )
 
         engine_presets = getattr(engine, "presets", None)
         enable_stream_preview = bool(getattr(engine, "enable_stream_preview", False))
@@ -631,7 +621,6 @@ class GpuServerRuntime:
             "execution_strategy": flux3_caps.get(
                 "execution_strategy", "regional_multidiffusion"
             ),
-            "depends_on_texture_prior": False,
             "supports_global_reference_image": True,
             "supports_per_material_reference": False,
             "auto_commit": False,
@@ -1068,7 +1057,6 @@ class GpuServerRuntime:
             "ip_adapter_preload_state": preload_state,
             "ip_adapter_preload_ms": preload_ms,
             "preview_preset": self._preview_preset,
-            "texture_prior_enabled": self._texture_prior_enabled,
             "prompt_embed_cache": prompt_embed_cache_stats,
             "preset_id": meta.preset_id if meta is not None else self.capabilities.get("preset_id"),
             "active_jobs": active_jobs,
@@ -1123,7 +1111,6 @@ class GpuServerRuntime:
             applied.update(extra_applied_settings)
 
         applied.setdefault("preview_preset", self._preview_preset)
-        applied.setdefault("texture_prior_enabled", self._texture_prior_enabled)
         if "prompt_embed_cache" not in applied or applied["prompt_embed_cache"] is None:
             cache_stats_fn = getattr(self._engine, "prompt_embed_cache_stats", None)
             if callable(cache_stats_fn):
@@ -2402,7 +2389,6 @@ def create_engine_from_config(
     *,
     preload_ip_adapter: bool = False,
     preview_preset: str = DEFAULT_PREVIEW_PRESET,
-    enable_texture_prior: bool = False,
     gpu_slot_id: str = "gpu0",
     flux3_stub: bool = False,
     flux3_cpu_offload: str = "auto",
@@ -2416,7 +2402,6 @@ def create_engine_from_config(
             config,
             preload_ip_adapter=preload_ip_adapter,
             preview_preset=preview_preset,
-            enable_texture_prior=enable_texture_prior,
         )
     if config.backend == "flux3":
         flux_model_id = (
@@ -2453,7 +2438,6 @@ def create_dual_gpu_engines_from_config(
     devices: tuple[str, str] = ("cuda:0", "cuda:1"),
     preload_ip_adapter: bool = False,
     preview_preset: str = DEFAULT_PREVIEW_PRESET,
-    enable_texture_prior: bool = False,
     flux3_stub: bool = False,
     flux3_cpu_offload: str = "auto",
     flux3_enable_prompt_upsampler: bool = True,
@@ -2466,14 +2450,12 @@ def create_dual_gpu_engines_from_config(
             replace(config, device="cpu"),
             preload_ip_adapter=preload_ip_adapter,
             preview_preset=preview_preset,
-            enable_texture_prior=enable_texture_prior,
             gpu_slot_id="gpu0",
         )
         eng1 = create_engine_from_config(
             replace(config, device="cpu"),
             preload_ip_adapter=preload_ip_adapter,
             preview_preset=preview_preset,
-            enable_texture_prior=enable_texture_prior,
             gpu_slot_id="gpu1",
         )
         return eng0, eng1
@@ -2482,7 +2464,6 @@ def create_dual_gpu_engines_from_config(
             replace(config, device=dev0),
             preload_ip_adapter=preload_ip_adapter,
             preview_preset=preview_preset,
-            enable_texture_prior=enable_texture_prior,
             gpu_slot_id="gpu0",
             flux3_stub=flux3_stub,
             flux3_cpu_offload=flux3_cpu_offload,
@@ -2493,7 +2474,6 @@ def create_dual_gpu_engines_from_config(
             replace(config, device=dev1),
             preload_ip_adapter=preload_ip_adapter,
             preview_preset=preview_preset,
-            enable_texture_prior=enable_texture_prior,
             gpu_slot_id="gpu1",
             flux3_stub=flux3_stub,
             flux3_cpu_offload=flux3_cpu_offload,
@@ -2506,14 +2486,12 @@ def create_dual_gpu_engines_from_config(
             replace(config, device="cuda"),
             preload_ip_adapter=preload_ip_adapter,
             preview_preset=preview_preset,
-            enable_texture_prior=enable_texture_prior,
             gpu_slot_id="gpu0",
         )
         base1 = create_engine_from_config(
             replace(config, device="cuda"),
             preload_ip_adapter=preload_ip_adapter,
             preview_preset=preview_preset,
-            enable_texture_prior=enable_texture_prior,
             gpu_slot_id="gpu1",
         )
         return (
@@ -2588,15 +2566,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "'lcm_default' (default, 100%% backward-compatible), "
             "'nonlcm_karras_fast' (DPM++ 2M Karras 8-step CFG 5.0), or "
             "'nonlcm_karras_detail' (DPM++ 2M Karras 10-step CFG 5.0)."
-        ),
-    )
-    parser.add_argument(
-        "--enable-texture-prior",
-        action="store_true",
-        default=False,
-        help=(
-            "Opt-in texture prior conditioning during inference (Issue #75 / #72; "
-            "default: False)."
         ),
     )
     parser.add_argument(
@@ -2833,9 +2802,6 @@ def main(argv: list[str] | None = None) -> int:
     preload_mode = str(args.preload_ip_adapter or "off")
     preload_sync = preload_mode == "sync"
     preview_preset = str(args.preview_preset or DEFAULT_PREVIEW_PRESET)
-    enable_texture_prior = (
-        False if args.backend == "flux3" else bool(args.enable_texture_prior)
-    )
     flux3_cpu_offload = str(args.flux3_cpu_offload or "auto")
     flux3_enable_prompt_upsampler = not bool(args.flux3_disable_prompt_upsampler)
     flux3_pup_model_id = (
@@ -2849,7 +2815,6 @@ def main(argv: list[str] | None = None) -> int:
             devices=dual_devices,
             preload_ip_adapter=preload_sync,
             preview_preset=preview_preset,
-            enable_texture_prior=enable_texture_prior,
             flux3_cpu_offload=flux3_cpu_offload,
             flux3_enable_prompt_upsampler=flux3_enable_prompt_upsampler,
             flux3_pup_model_id=flux3_pup_model_id,
@@ -2859,7 +2824,6 @@ def main(argv: list[str] | None = None) -> int:
             engine_cfg,
             preload_ip_adapter=preload_sync,
             preview_preset=preview_preset,
-            enable_texture_prior=enable_texture_prior,
             flux3_cpu_offload=flux3_cpu_offload,
             flux3_enable_prompt_upsampler=flux3_enable_prompt_upsampler,
             flux3_pup_model_id=flux3_pup_model_id,
@@ -2888,7 +2852,6 @@ def main(argv: list[str] | None = None) -> int:
         enable_prompt_suggestions=args.enable_prompt_suggestions,
         preload_ip_adapter_mode=preload_mode,
         preview_preset=preview_preset,
-        enable_texture_prior=enable_texture_prior,
         prompt_suggester=prompt_suggester,
         prompt_suggester_backend=args.prompt_suggester_backend,
         prompt_suggester_model=args.prompt_suggester_model,

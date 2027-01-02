@@ -16,11 +16,11 @@ Covers:
    - Inference exceptions (`RuntimeError` -> `EngineRuntimeError`, CUDA OOM -> `GpuOutOfMemoryError`,
      mid-step `JobCancelledError`, and `#76` crop-detail failures) NEVER leak scheduler, LoRA,
      or VAE state across subsequent preview or finish calls.
-4. Integration with `material_texture_prior` and `detail_metrics`:
-   - Flat lace / wood / metal swatches receive deterministic micro-structure priors under
-     both `nonlcm_karras_fast` and `nonlcm_karras_detail` while plain `#FFD4D4` control cloth
-     preserves strictly 0 bytes mutated (plus opt-out `enable_texture_prior=False` and zero
-     outside-lasso mutation in both `preserve` and `refine` silhouette modes).
+4. Raw input preservation & lasso safety under non-LCM presets (Issue #346):
+   - Raw sketch pixels are passed byte-identically into SDXL under both `nonlcm_karras_fast`
+     and `nonlcm_karras_detail` with zero synthetic texture prior injection, while per-material
+     regional prompt/mask conditioning and zero outside-lasso mutation in both `preserve` and
+     `refine` silhouette modes remain 100% intact.
 """
 
 from __future__ import annotations
@@ -1165,12 +1165,12 @@ class TestTryFinallySchedulerAndLoraRestoration(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# 4. Integration with Material Texture Prior & Detail Metrics
+# 4. Raw Input Preservation & Lasso Safety under Non-LCM Presets (Issue #346)
 # ---------------------------------------------------------------------------
 
 
-class TestNonLcmPresetMaterialTexturePriorIntegration(unittest.TestCase):
-    def test_texture_prior_with_nonlcm_presets_and_plain_control_zero_mutation(self) -> None:
+class TestNonLcmPresetRawInputAndLassoIntegration(unittest.TestCase):
+    def test_nonlcm_presets_pass_raw_rgb_unchanged_without_synthetic_texture_prior(self) -> None:
         req, masks = _build_four_material_request(mode="preview", interior_alpha_mode="auto")
         raw_rgb = composite_rgba_over_rgb(req.image, (255, 255, 255))
 
@@ -1195,7 +1195,7 @@ class TestNonLcmPresetMaterialTexturePriorIntegration(unittest.TestCase):
                     pil_image_module=fp,
                     preview_preset=preset_name,
                 )
-                self.assertTrue(eng.enable_texture_prior)
+                self.assertFalse(hasattr(eng, "enable_texture_prior"))
                 eng.load()
 
                 out = eng.generate(req, cancel_event=threading.Event())
@@ -1207,52 +1207,27 @@ class TestNonLcmPresetMaterialTexturePriorIntegration(unittest.TestCase):
                 self.assertAlmostEqual(app["strength"], expected_strength)
                 self.assertAlmostEqual(app["guidance_scale"], 5.0)
                 self.assertEqual(app["active_vae"], "full")
-                self.assertTrue(app["texture_prior_enabled"])
-                self.assertTrue(app["texture_prior_applied"])
-                self.assertEqual(
-                    app["texture_prior_materials"],
-                    {"mat_wood": "wood", "mat_metal": "metal", "mat_lace": "lace"},
-                )
+                self.assertNotIn("texture_prior_enabled", app)
+                self.assertNotIn("texture_prior_applied", app)
+                self.assertNotIn("texture_prior_materials", app)
 
-                # Plain #FFD4D4 control region received strictly 0 bytes mutated in SDXL input!
-                pipe_in_rgb = state["pipe_calls"][0]["input_rgb"]
-                plain_diffs = sum(
-                    1
-                    for i, mv in enumerate(masks["mat_plain"])
-                    if mv > 0 and pipe_in_rgb[i * 3 : i * 3 + 3] != raw_rgb[i * 3 : i * 3 + 3]
-                )
-                self.assertEqual(plain_diffs, 0)
+                # Every regional call received exact raw RGB bytes (0 synthetic wood/metal/lace injection)
+                self.assertEqual(len(state["pipe_calls"]), 4)
+                for call in state["pipe_calls"]:
+                    self.assertEqual(call["input_rgb"], raw_rgb)
 
-                # Quantitative detail metrics verify crisp wood/metal/lace detail vs flat plain control
-                hf_lace = compute_high_freq_texture_energy(out.image, masks["mat_lace"])
-                hf_plain = compute_high_freq_texture_energy(out.image, masks["mat_plain"])
-                self.assertGreater(hf_lace["high_freq_energy"], 0.01)
-                self.assertEqual(hf_plain["high_freq_energy"], 0.0)
+                # Per-material prompts & masks remained intact
+                prompts = [c["prompt"].lower() for c in state["pipe_calls"]]
+                self.assertTrue(any("oak" in p or "wood" in p for p in prompts))
+                self.assertTrue(any("metal" in p or "silver" in p for p in prompts))
+                self.assertTrue(any("lace" in p for p in prompts))
+                self.assertEqual(app["material_ids_applied"], ["mat_wood", "mat_metal", "mat_lace", "mat_plain"])
 
-                aniso_wood = compute_directional_anisotropy(out.image, masks["mat_wood"])
-                self.assertGreater(aniso_wood["directional_grain_score"], 0.4)
-
-                hl_metal = compute_highlight_contrast(out.image, masks["mat_metal"])
-                self.assertGreater(hl_metal["highlight_contrast_score"], 0.01)
-
-                # End-to-end #77 lace pore carving (> 8%) with 0 opaque holes on wood/metal/plain
-                self.assertGreater(_count_transparent_ratio(out.image, masks["mat_lace"]), 0.08)
+                # No spurious holes carved into flat input without synthetic texture injection
                 self.assertEqual(_count_transparent_ratio(out.image, masks["mat_wood"]), 0.0)
                 self.assertEqual(_count_transparent_ratio(out.image, masks["mat_metal"]), 0.0)
                 self.assertEqual(_count_transparent_ratio(out.image, masks["mat_plain"]), 0.0)
-
-                # Per-request opt-out enable_texture_prior=False passes raw flat RGB cleanly
-                prev_calls = len(state["pipe_calls"])
-                out_opt_out = eng.generate(
-                    req,
-                    cancel_event=threading.Event(),
-                    enable_texture_prior=False,
-                )
-                self.assertFalse(out_opt_out.applied_settings["texture_prior_enabled"])
-                self.assertFalse(out_opt_out.applied_settings["texture_prior_applied"])
-                self.assertEqual(out_opt_out.applied_settings["texture_prior_materials"], {})
-                self.assertEqual(state["pipe_calls"][prev_calls]["input_rgb"], raw_rgb)
-                self.assertEqual(_count_transparent_ratio(out_opt_out.image, masks["mat_lace"]), 0.0)
+                self.assertEqual(_count_transparent_ratio(out.image, masks["mat_lace"]), 0.0)
 
     def test_nonlcm_preset_lasso_zero_outside_mutation_preserve_and_refine(self) -> None:
         lasso = _make_rect_mask(128, 128, 0, 0, 64, 128)
@@ -1285,7 +1260,6 @@ class TestNonLcmPresetMaterialTexturePriorIntegration(unittest.TestCase):
                 self.assertEqual(out.applied_settings["scheduler"], "dpmpp_2m_karras")
                 self.assertFalse(out.applied_settings["lcm_lora_active"])
                 self.assertEqual(_count_diff_outside_mask(req.image, out.image, lasso), 0)
-                self.assertGreater(_count_transparent_ratio(out.image, masks["mat_lace"]), 0.08)
                 self.assertEqual(_count_transparent_ratio(out.image, masks["mat_wood"]), 0.0)
 
 
