@@ -1032,7 +1032,9 @@ test('9. UIパネル操作統合テスト（登録フォーム・エラーバナ
     const topbarPause = h.topbarSlot.querySelector('#editor-btn-topbar-pause');
     topbarPause.click();
     assertEqual(h.manager.isAutoPreviewPaused(), true, 'topbar pause button toggles pause');
-    assert(topbarPause.textContent.includes('Paused'), 'topbar pause label updated');
+    assert(topbarPause.textContent.includes('Resume Generate'), 'topbar pause label updated');
+    assertEqual(topbarPause.getAttribute('aria-label'), 'Resume Generate', 'topbar pause aria-label updated');
+    assert(topbarPause.classList.contains('is-paused'), 'topbar pause button shows paused state');
 
     const btnConnect = h.generationSlot.querySelector('#editor-btn-connect');
     btnConnect.click();

@@ -239,8 +239,9 @@ export class AutoPreviewScheduler {
     this._destroyed = false;
     this._listeners = new Set();
 
-    // Monotonic settings version & stop guard epoch
+    // Monotonic settings version, pause guard epoch & stop guard epoch
     this.settingsVersion = 0;
+    this._pauseEpoch = 0;
     this._stopEpoch = 0;
     this._layerTrackers = new Map();
 
@@ -550,6 +551,9 @@ export class AutoPreviewScheduler {
             if (matched) {
               tracker.guardEpoch += 1;
               tracker.needsLatestDispatch = false;
+              if (tracker.inFlight && (reqSet.size === 0 || reqSet.has(tracker.inFlight.requestId))) {
+                tracker.inFlight = null;
+              }
               // Prevent immediate re-resurrection of the stopped snapshot until a new edit/setting change
               // or explicit resume/manual trigger.
               const layer = this._layerStore.getLayer(tracker.layerId);
@@ -566,6 +570,14 @@ export class AutoPreviewScheduler {
       this._unsubs.push(
         this._conn.on('autoPreview:change', ({ paused }) => {
           if (this._destroyed) return;
+          if (paused) {
+            this._pauseEpoch += 1;
+            for (const tracker of this._layerTrackers.values()) {
+              tracker.guardEpoch += 1;
+              tracker.inFlight = null;
+              tracker.needsLatestDispatch = false;
+            }
+          }
           this._emitState();
           if (!paused && this._dispatchOnResume && this._conn.isGeneratable()) {
             this.tick({ reason: 'resume' });
@@ -888,6 +900,7 @@ export class AutoPreviewScheduler {
     const settingsVersion = this.settingsVersion;
     const connEpoch = this._conn.getConnectionEpoch();
     const docEpoch = this._getDocumentEpoch();
+    const pauseEpoch = this._pauseEpoch;
     const stopEpoch = this._stopEpoch;
     const guardEpoch = tracker.guardEpoch;
     const previewFenceEpoch =
@@ -951,6 +964,7 @@ export class AutoPreviewScheduler {
       settingsFingerprint,
       connEpoch,
       docEpoch,
+      pauseEpoch,
       stopEpoch,
       guardEpoch,
       previewFenceEpoch,
@@ -977,6 +991,9 @@ export class AutoPreviewScheduler {
 
   _checkFreshness(tracker, entry) {
     if (this._destroyed) return { ok: false, reason: 'destroyed' };
+    if (this._conn.isAutoPreviewPaused() || this._pauseEpoch !== entry.pauseEpoch) {
+      return { ok: false, reason: 'auto_preview_paused' };
+    }
     if (this._conn.getConnectionEpoch() !== entry.connEpoch) {
       return { ok: false, reason: 'stale_connection_epoch' };
     }

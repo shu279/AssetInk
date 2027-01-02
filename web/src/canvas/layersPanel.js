@@ -388,7 +388,7 @@ export function createLayersPanel(engine, { previewGuard = null } = {}) {
       const autoLabel = document.createElement('label');
       autoLabel.className = 'layer-auto-toggle';
       setTooltipAttrs(autoLabel, {
-        title: 'Generate Preview',
+        title: 'Generate',
         desc: 'Enable automatic AI preview generation for this layer when connected to the server',
         placement: 'left',
       });

@@ -387,28 +387,43 @@ export function mountEditorPanels({
 
   const btnTopbarPause = createEl(doc, 'button', {
     id: 'editor-btn-topbar-pause',
-    className: 'btn btn-icon btn-xs editor-topbar-btn',
+    className: 'btn btn-icon btn-xs editor-topbar-btn editor-generate-toggle',
     attrs: {
       type: 'button',
       'aria-pressed': 'false',
+      'data-generate-state': 'idle',
     },
   });
   const pauseIconWrap = createEl(doc, 'span', {
-    className: 'editor-topbar-icon-wrap',
+    className: 'editor-topbar-icon-wrap editor-generate-icon-wrap',
     attrs: { 'aria-hidden': 'true' },
   });
   const pauseSrLabel = createEl(doc, 'span', {
     className: 'sr-only',
-    text: 'Auto-Preview: ON',
+    text: 'Pause Generate',
   });
-  const iconPauseSvg = createSvgIcon(['M10 4H6v16h4V4z', 'M18 4h-4v16h4V4z'], 14);
-  const iconPlaySvg = createSvgIcon(['M6 4l14 8-14 8V4z'], 14);
-  pauseIconWrap.appendChild(iconPauseSvg);
+  const iconGearSvg = createSvgIcon(
+    [
+      'M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0z',
+      'M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z',
+    ],
+    16
+  );
+  iconGearSvg.setAttribute('class', 'editor-generate-gear-icon');
+  const iconPauseSlashSvg = createSvgIcon(['M4 4l16 16'], 16);
+  iconPauseSlashSvg.setAttribute('class', 'editor-generate-pause-slash');
+  const gearActiveDot = createEl(doc, 'span', {
+    className: 'editor-generate-active-dot',
+    attrs: { 'aria-hidden': 'true' },
+  });
+  pauseIconWrap.appendChild(iconGearSvg);
+  pauseIconWrap.appendChild(iconPauseSlashSvg);
+  pauseIconWrap.appendChild(gearActiveDot);
   btnTopbarPause.appendChild(pauseIconWrap);
   btnTopbarPause.appendChild(pauseSrLabel);
   setTooltipAttrs(btnTopbarPause, {
-    title: 'Auto-Preview: ON',
-    desc: 'Click to pause 5-second automatic preview updates (manual generation stays available)',
+    title: 'Pause Generate',
+    desc: 'Pause automatic generation across all layers',
     placement: 'bottom',
   });
 
@@ -760,17 +775,22 @@ export function mountEditorPanels({
   cancelNoticeBanner.appendChild(cancelNoticeMsg);
   panelEl.appendChild(cancelNoticeBanner);
 
-  // --- Separate Auto-Preview Pause vs Active Stop Controls ---
+  // --- Separate Generate Pause vs Active Stop Controls ---
   developer.body.appendChild(
-    createEl(doc, 'div', { className: 'editor-subhead', text: 'Auto-Preview & Job Control' })
+    createEl(doc, 'div', { className: 'editor-subhead', text: 'Generate & Job Control' })
   );
 
   const controlsStack = createEl(doc, 'div', { className: 'editor-controls-stack' });
   const btnTogglePause = createEl(doc, 'button', {
     id: 'editor-btn-toggle-pause',
     className: 'btn btn-xs editor-btn-full',
-    text: 'Pause Auto-Preview',
-    attrs: { type: 'button' },
+    text: 'Pause Generate',
+    attrs: { type: 'button', 'aria-pressed': 'false' },
+  });
+  setTooltipAttrs(btnTogglePause, {
+    title: 'Pause Generate',
+    desc: 'Pause automatic generation across all layers',
+    placement: 'left',
   });
   const btnStopGeneration = createEl(doc, 'button', {
     id: 'editor-btn-stop-generation',
@@ -847,7 +867,7 @@ export function mountEditorPanels({
   const autoPreviewStatus = createEl(doc, 'div', {
     id: 'editor-autopreview-status',
     className: 'editor-autopreview-status editor-mono',
-    text: 'Auto-preview: 5s interval · Idle',
+    text: 'Generate: 5s interval · Idle',
   });
   const btnAutoTickNow = createEl(doc, 'button', {
     id: 'editor-btn-autopreview-tick',
@@ -2087,7 +2107,7 @@ export function mountEditorPanels({
           : 'Timer stopped';
     const c = apState.counters;
     autoPreviewStatus.textContent =
-      `Auto-preview: ${modeLabel} · In-flight ${apState.inFlightCount} · Applied ${c.applied} / Stale ${c.discarded_stale}`;
+      `Generate: ${modeLabel} · In-flight ${apState.inFlightCount} · Applied ${c.applied} / Stale ${c.discarded_stale}`;
 
     btnAutoTickNow.disabled = !apState.generatable || apState.paused;
 
@@ -2149,7 +2169,7 @@ export function mountEditorPanels({
     const c = spState.counters || {};
 
     autoPreviewStatus.textContent =
-      `Stream preview: ${modeName} · ${runLabel} · In-flight ${spState.inFlightCount} · ` +
+      `Generate (Stream): ${modeName} · ${runLabel} · In-flight ${spState.inFlightCount} · ` +
       `fps ${fps.toFixed(1)} · edit->send ${fmtMs(e2s.median)} · edit->display ${fmtMs(e2d.median)} · pen-up->final ${fmtMs(p2f.median)}`;
 
     btnAutoTickNow.disabled = !spState.generatable || spState.paused;
@@ -2186,6 +2206,73 @@ export function mountEditorPanels({
     }
   }
 
+  let lastGearPaused = null;
+  let lastGearGenerating = null;
+
+  function computeAutoGenerating(connState = null) {
+    const st =
+      connState ||
+      (manager && typeof manager.getState === 'function' ? manager.getState() : null);
+    if (!st || st.autoPreviewPaused || !st.isConnected) {
+      return false;
+    }
+    const autoInFlight =
+      autoPreview && typeof autoPreview.getState === 'function'
+        ? Number(autoPreview.getState().inFlightCount || 0)
+        : 0;
+    const streamInFlight =
+      streamPreview && typeof streamPreview.getState === 'function'
+        ? Number(streamPreview.getState().inFlightCount || 0)
+        : 0;
+    const managerAutoJobs = Array.isArray(st.activeJobs)
+      ? st.activeJobs.filter((j) => j && j.trigger === 'auto_preview').length
+      : 0;
+    return autoInFlight > 0 || streamInFlight > 0 || managerAutoJobs > 0;
+  }
+
+  function syncGenerateGearState(connState = null) {
+    const st =
+      connState ||
+      (manager && typeof manager.getState === 'function' ? manager.getState() : null);
+    const isPaused = Boolean(st && st.autoPreviewPaused);
+    const isGenerating = !isPaused && computeAutoGenerating(st);
+
+    if (isPaused !== lastGearPaused) {
+      lastGearPaused = isPaused;
+      const actionLabel = isPaused ? 'Resume Generate' : 'Pause Generate';
+      const actionDesc = isPaused
+        ? 'Resume automatic generation for layers with Generate checked'
+        : 'Pause automatic generation across all layers';
+      pauseSrLabel.textContent = actionLabel;
+      btnTopbarPause.classList.toggle('is-paused', isPaused);
+      btnTopbarPause.setAttribute('aria-pressed', String(isPaused));
+      setTooltipAttrs(btnTopbarPause, {
+        title: actionLabel,
+        desc: actionDesc,
+        placement: 'bottom',
+      });
+      if (
+        app &&
+        app.tooltip &&
+        typeof app.tooltip.getActiveTarget === 'function' &&
+        app.tooltip.getActiveTarget() === btnTopbarPause &&
+        typeof app.tooltip.refresh === 'function'
+      ) {
+        app.tooltip.refresh();
+      }
+    }
+
+    if (isGenerating !== lastGearGenerating) {
+      lastGearGenerating = isGenerating;
+      btnTopbarPause.classList.toggle('is-generating', isGenerating);
+    }
+
+    const nextGenerateState = isPaused ? 'paused' : isGenerating ? 'generating' : 'idle';
+    if (btnTopbarPause.getAttribute('data-generate-state') !== nextGenerateState) {
+      btnTopbarPause.setAttribute('data-generate-state', nextGenerateState);
+    }
+  }
+
   // --- Reactive render ---
   function renderState(state) {
     // 1. Topbar badge, studio dock AI status dot, & quick icon buttons
@@ -2197,24 +2284,7 @@ export function mountEditorPanels({
     if (dockAiDot) {
       dockAiDot.className = `dock-status-dot ${badge.cls}`;
     }
-    const isPaused = Boolean(state.autoPreviewPaused);
-    pauseSrLabel.textContent = isPaused ? 'Auto-Preview: Paused' : 'Auto-Preview: ON';
-    pauseIconWrap.innerHTML = '';
-    pauseIconWrap.appendChild(isPaused ? iconPlaySvg : iconPauseSvg);
-    btnTopbarPause.classList.toggle('is-paused', isPaused);
-    btnTopbarPause.setAttribute('aria-pressed', String(isPaused));
-    const streamActive = isStreamModeActive();
-    setTooltipAttrs(btnTopbarPause, {
-      title: isPaused ? 'Auto-Preview: Paused (click to resume)' : 'Auto-Preview: ON (click to pause)',
-      desc: streamActive
-        ? isPaused
-          ? 'Stream auto-preview is paused (manual generation still works)'
-          : 'Stream auto-preview is active (pausing does not block manual generation)'
-        : isPaused
-          ? '5-second auto-preview is paused (manual generation still works)'
-          : '5-second auto-preview is active (pausing does not block manual generation)',
-      placement: 'bottom',
-    });
+    syncGenerateGearState(state);
 
     btnTopbarStop.disabled = !state.hasActiveJobs;
     btnStopGeneration.disabled = !state.hasActiveJobs;
@@ -2393,11 +2463,18 @@ export function mountEditorPanels({
       }
     }
 
-    // 5. Auto-preview pause vs active job stop
-    btnTogglePause.textContent = state.autoPreviewPaused
-      ? 'Resume Auto-Preview'
-      : 'Pause Auto-Preview';
+    // 5. Generate pause vs active job stop
+    const pausedLabel = state.autoPreviewPaused ? 'Resume Generate' : 'Pause Generate';
+    btnTogglePause.textContent = pausedLabel;
     btnTogglePause.classList.toggle('is-paused', state.autoPreviewPaused);
+    btnTogglePause.setAttribute('aria-pressed', String(Boolean(state.autoPreviewPaused)));
+    setTooltipAttrs(btnTogglePause, {
+      title: pausedLabel,
+      desc: state.autoPreviewPaused
+        ? 'Resume automatic generation for layers with Generate checked'
+        : 'Pause automatic generation across all layers',
+      placement: 'left',
+    });
 
     activeJobsEl.innerHTML = '';
     if (state.hasActiveJobs) {
@@ -2601,8 +2678,18 @@ export function mountEditorPanels({
         }
       })
     : null;
-  const unsubAutoPreview = autoPreview ? autoPreview.subscribe(renderAutoPreviewState) : null;
-  const unsubStreamPreview = streamPreview ? streamPreview.subscribe(renderStreamPreviewState) : null;
+  const unsubAutoPreview = autoPreview
+    ? autoPreview.subscribe((apState) => {
+        renderAutoPreviewState(apState);
+        syncGenerateGearState();
+      })
+    : null;
+  const unsubStreamPreview = streamPreview
+    ? streamPreview.subscribe((spState) => {
+        renderStreamPreviewState(spState);
+        syncGenerateGearState();
+      })
+    : null;
   const unsubPaletteRef = paletteStore
     ? paletteStore.subscribe((event) => {
         const type = event && event.type;
