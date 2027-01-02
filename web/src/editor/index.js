@@ -632,11 +632,14 @@ export function initEditorConnection(app, options = {}) {
 
     if (lassoTool) {
       if (typeof lassoTool.clearSelection === 'function') {
-        lassoTool.clearSelection();
+        lassoTool.clearSelection({ commitTransform: false });
       }
       if (typeof lassoTool.deactivate === 'function') {
         lassoTool.deactivate();
       }
+    }
+    if (app.engine && typeof app.engine.clearClipboard === 'function') {
+      app.engine.clearClipboard();
     }
     if (manualFinish && typeof manualFinish.setCompareMode === 'function') {
       manualFinish.setCompareMode('candidate');

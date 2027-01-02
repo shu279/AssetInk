@@ -33,11 +33,20 @@ import { bindProjectNameEditor, mountProjectMenuView, describeSaveStatus } from 
 const NARROW_SIDEBAR_BREAKPOINT_PX = 960;
 const SIZE_TOOLS = new Set([TOOLS.BRUSH, TOOLS.ERASER, TOOLS.BLUR, TOOLS.LIQUIFY]);
 
-function isTextInputFocused(doc = document) {
-  const el = doc && doc.activeElement;
+function isTextInputElement(el) {
   if (!el) return false;
-  const tag = el.tagName;
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(el.isContentEditable);
+  const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (Boolean(el.isContentEditable)) return true;
+  if (typeof el.getAttribute === 'function') {
+    const ce = el.getAttribute('contenteditable');
+    if (ce === '' || ce === 'true' || ce === 'plaintext-only') return true;
+  }
+  return false;
+}
+
+function isTextInputFocused(doc = document, eventTarget = null) {
+  return isTextInputElement(doc && doc.activeElement) || isTextInputElement(eventTarget);
 }
 
 function isNarrowViewport() {
@@ -251,6 +260,12 @@ export function createAssetInkApp(root = document, options = {}) {
   const topbarTransformReadout = root.getElementById('topbar-transform-readout');
   const btnTransformApply = root.getElementById('btn-transform-apply');
   const btnTransformCancel = root.getElementById('btn-transform-cancel');
+
+  const toolRailSelectionActions = root.getElementById('tool-rail-selection-actions');
+  const btnFlipHorizontal = root.getElementById('btn-flip-horizontal');
+  const btnFlipVertical = root.getElementById('btn-flip-vertical');
+  const btnCopySelection = root.getElementById('btn-copy-selection');
+  const btnPasteSelection = root.getElementById('btn-paste-selection');
 
   const zoomIndicator = root.getElementById('zoom-indicator');
   const btnToggleDiag = root.getElementById('btn-toggle-diagnostics');
@@ -511,6 +526,27 @@ export function createAssetInkApp(root = document, options = {}) {
           : `${Math.round((state.transform.scale || 1) * 100)}%`;
       }
     }
+    if (toolRailSelectionActions) {
+      const hasSelection = Boolean(state.transform && state.transform.hasSelection);
+      const isPlacingImage = Boolean(state.transform && state.transform.placingImage);
+      const isTransformActive = Boolean(
+        state.transform && state.transform.active && !isPlacingImage
+      );
+      const hasTargetPixels = Boolean(state.hasTransformTarget);
+      const showSelectionActions =
+        !isPlacingImage &&
+        (hasSelection || (isMoveMode && hasTargetPixels) || isTransformActive);
+      toolRailSelectionActions.classList.toggle('is-hidden', !showSelectionActions);
+      toolRailSelectionActions.hidden = !showSelectionActions;
+
+      const disableTargetOps = !hasTargetPixels;
+      if (btnFlipHorizontal) btnFlipHorizontal.disabled = disableTargetOps;
+      if (btnFlipVertical) btnFlipVertical.disabled = disableTargetOps;
+      if (btnCopySelection) btnCopySelection.disabled = disableTargetOps;
+      if (btnPasteSelection) {
+        btnPasteSelection.disabled = !Boolean(state.clipboard && state.clipboard.canPaste);
+      }
+    }
     if (dockLayersBadge) {
       dockLayersBadge.textContent = String(state.layerCount);
       dockLayersBadge.classList.toggle('is-hidden', state.layerCount <= 1);
@@ -622,6 +658,18 @@ export function createAssetInkApp(root = document, options = {}) {
   }
   if (btnTransformCancel) {
     btnTransformCancel.addEventListener('click', () => engine.cancelTransform());
+  }
+  if (btnFlipHorizontal) {
+    btnFlipHorizontal.addEventListener('click', () => engine.flipHorizontal());
+  }
+  if (btnFlipVertical) {
+    btnFlipVertical.addEventListener('click', () => engine.flipVertical());
+  }
+  if (btnCopySelection) {
+    btnCopySelection.addEventListener('click', () => engine.copySelection());
+  }
+  if (btnPasteSelection) {
+    btnPasteSelection.addEventListener('click', () => engine.pasteSelection());
   }
 
   // Only zoom changes show the percentage. Panning and resizing also emit viewport events.
@@ -972,9 +1020,19 @@ export function createAssetInkApp(root = document, options = {}) {
         typeof doc.activeElement.closest === 'function' &&
         doc.activeElement.closest('#project-menu-view')
     );
-    if (menuDialogOpen || isTextInputFocused(doc) || focusInMenu) return;
+    if (menuDialogOpen || isTextInputFocused(doc, e.target) || focusInMenu) return;
 
     const mod = e.metaKey || e.ctrlKey;
+    if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'c') {
+      e.preventDefault();
+      engine.copySelection();
+      return;
+    }
+    if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'v') {
+      e.preventDefault();
+      engine.pasteSelection();
+      return;
+    }
     if (mod && e.key.toLowerCase() === 'z') {
       e.preventDefault();
       if (e.shiftKey) engine.redo();
@@ -1277,12 +1335,14 @@ export function createAssetInkApp(root = document, options = {}) {
       const eraser = root.getElementById('tool-eraser');
       const eraserDesc = eraser?.getAttribute('data-tooltip-desc');
       let erasesSelection = false;
+      let lastHasSelection = false;
       unsubLassoTool = app.lassoTool.subscribe((lassoState) => {
-        eraserBrush.hidden = !lassoState.hasSelection;
-        const label = lassoState.hasSelection ? 'Fill Selection' : 'Fill Layer';
+        const hasSel = Boolean(lassoState && lassoState.hasSelection);
+        eraserBrush.hidden = !hasSel;
+        const label = hasSel ? 'Fill Selection' : 'Fill Layer';
         if (fillArea.textContent !== label) fillArea.textContent = label;
-        if (eraser && lassoState.hasSelection !== erasesSelection) {
-          erasesSelection = lassoState.hasSelection;
+        if (eraser && hasSel !== erasesSelection) {
+          erasesSelection = hasSel;
           setTooltipAttrs(eraser, {
             title: erasesSelection ? 'Erase Selection' : 'Eraser',
             desc: erasesSelection ? 'Clear selected pixels on this layer. For strokes, use Eraser Brush in Palette or press E.' : eraserDesc,
@@ -1291,8 +1351,9 @@ export function createAssetInkApp(root = document, options = {}) {
         }
         const nextMode =
           lassoState && lassoState.active ? lassoState.mode || 'lasso' : null;
-        if (nextMode !== activeSelectionMode) {
+        if (nextMode !== activeSelectionMode || hasSel !== lastHasSelection) {
           activeSelectionMode = nextMode;
+          lastHasSelection = hasSel;
           updateUI(engine.getState());
         }
       });
