@@ -271,14 +271,12 @@ export function describeSharedGpuStatus(gpu) {
   const safe = gpu || {};
   const phase = safe.sessionState || 'off';
   const elapsed = safe.formattedElapsed || '00:00:00';
-  const cost = Number.isFinite(safe.estimatedUsd) ? safe.estimatedUsd.toFixed(2) : '0.00';
 
   if (STOPPING_STUDIO_PHASES.has(phase)) {
     return {
       cls: 'is-starting',
       label: 'Stopping GPU...',
       elapsed,
-      costText: `≈ $${cost}`,
       note: safe.message || 'Waiting for shutdown confirmation',
       canStop: false,
     };
@@ -293,7 +291,6 @@ export function describeSharedGpuStatus(gpu) {
       cls: 'is-starting',
       label: 'Starting GPU...',
       elapsed,
-      costText: `≈ $${cost}`,
       note: safe.message || 'Preparing GPU session',
       canStop: Boolean(safe.canStop),
     };
@@ -311,14 +308,13 @@ export function describeSharedGpuStatus(gpu) {
       cls: 'is-ready',
       label: 'GPU Connected',
       elapsed,
-      costText: `≈ $${cost}`,
       note,
       canStop: true,
     };
   }
 
   let stopNote = 'Works offline';
-  if (safe.stopReason === 'manual') stopNote = 'Stopped manually';
+  if (safe.stopReason === 'manual') stopNote = '';
   else if (safe.stopReason === 'idle') stopNote = 'Auto-stopped (idle)';
   else if (safe.stopReason === 'limit') stopNote = 'Stopped (session limit)';
   else if (safe.stopReason === 'error' || phase === 'error') stopNote = safe.message || 'GPU error';
@@ -327,7 +323,6 @@ export function describeSharedGpuStatus(gpu) {
     cls: phase === 'error' ? 'is-error' : 'is-stopped',
     label: 'GPU Stopped',
     elapsed,
-    costText: `≈ $${cost}`,
     note: stopNote,
     canStop: false,
   };
@@ -519,18 +514,12 @@ export function mountProjectMenuView({
     className: 'menu-gpu-elapsed',
     text: '00:00:00',
   });
-  const gpuCostEl = createEl(doc, 'span', {
-    id: 'menu-gpu-cost',
-    className: 'menu-gpu-cost',
-    text: '≈ $0.00',
-  });
   const gpuNoteEl = createEl(doc, 'span', {
     id: 'menu-gpu-note',
     className: 'menu-gpu-note',
     text: 'Works offline',
   });
   gpuMetrics.appendChild(gpuElapsedEl);
-  gpuMetrics.appendChild(gpuCostEl);
   gpuMetrics.appendChild(gpuNoteEl);
 
   const btnMenuGpuStop = createEl(doc, 'button', {
@@ -859,8 +848,8 @@ export function mountProjectMenuView({
     gpuBar.className = `menu-gpu-bar ${info.cls}`;
     gpuStatusText.textContent = info.label;
     gpuElapsedEl.textContent = info.elapsed;
-    gpuCostEl.textContent = info.costText;
-    gpuNoteEl.textContent = info.note;
+    gpuNoteEl.textContent = info.note || '';
+    gpuNoteEl.classList.toggle('is-hidden', !info.note);
 
     btnMenuGpuStop.disabled = !info.canStop;
     btnMenuGpuStop.classList.toggle('is-hidden', !info.canStop);

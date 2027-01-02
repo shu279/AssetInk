@@ -36,6 +36,7 @@ import {
 } from '../../web/src/storage/projectLibraryStore.js';
 import { WORKSPACE_VIEWS, SAVE_STATUSES } from '../../web/src/editor/projectSessionCoordinator.js';
 import { CONNECTION_STATES } from '../../web/src/editor/connectionManager.js';
+import { describeSharedGpuStatus } from '../../web/src/ui/projectMenuView.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1470,7 +1471,7 @@ test('Auto-save stays silent and only shows Retry and Export Project on failure'
 // 4. Shared GPU Status & Manual Stop Synced Across Main Menu & Editor Server Tab
 // =============================================================================
 
-test('Shared GPU status (starting / connected / stopped, elapsed, cost) and Stop GPU button stay synced across Menu and Editor with zero auto-restart', async () => {
+test('Shared GPU status (starting / connected / stopped, elapsed, no cost or manual-stop note) and Stop GPU button stay synced across Menu and Editor with zero auto-restart', async () => {
   const studioListeners = new Set();
   let startCalls = 0;
   let stopCalls = 0;
@@ -1526,7 +1527,7 @@ test('Shared GPU status (starting / connected / stopped, elapsed, cost) and Stop
       const gpuBar = doc.getElementById('menu-gpu-bar');
       const gpuStatusText = doc.getElementById('menu-gpu-status-text');
       const gpuElapsed = doc.getElementById('menu-gpu-elapsed');
-      const gpuCost = doc.getElementById('menu-gpu-cost');
+      const gpuNote = doc.getElementById('menu-gpu-note');
       const btnMenuGpuStop = doc.getElementById('btn-menu-gpu-stop');
       const editorTopbarStatusText = doc.getElementById('editor-topbar-status-text');
       const editorInfoConn = doc.getElementById('editor-info-conn');
@@ -1542,11 +1543,12 @@ test('Shared GPU status (starting / connected / stopped, elapsed, cost) and Stop
       assert.equal(footer.querySelector('#btn-menu-gpu-stop'), btnMenuGpuStop);
       assert.equal(btnMenuGpuStop.getAttribute('data-tooltip-placement'), 'top');
 
-      // 1. Starting phase reflected in the library footer
+      // 1. Starting phase reflected in the library footer (no estimated cost)
       assert.equal(gpuStatusText.textContent, 'Starting GPU...');
       assert.equal(gpuBar.classList.contains('is-starting'), true);
       assert.equal(gpuElapsed.textContent, '00:02:00');
-      assert.equal(gpuCost.textContent, '≈ $0.14');
+      assert.equal(doc.getElementById('menu-gpu-cost'), null);
+      assert.doesNotMatch(gpuBar.textContent, /≈|\$/);
       assert.equal(btnMenuGpuStop.disabled, false);
       assert.equal(btnMenuGpuStop.classList.contains('is-hidden'), false);
 
@@ -1563,7 +1565,8 @@ test('Shared GPU status (starting / connected / stopped, elapsed, cost) and Stop
       assert.equal(gpuStatusText.textContent, 'GPU Connected');
       assert.equal(gpuBar.classList.contains('is-ready'), true);
       assert.equal(gpuElapsed.textContent, '00:06:00');
-      assert.equal(gpuCost.textContent, '≈ $0.41');
+      assert.equal(doc.getElementById('menu-gpu-cost'), null);
+      assert.doesNotMatch(gpuBar.textContent, /≈|\$/);
       assert.equal(btnMenuGpuStop.disabled, false);
       assert.match(editorTopbarStatusText.textContent, /Connected/);
 
@@ -1574,6 +1577,9 @@ test('Shared GPU status (starting / connected / stopped, elapsed, cost) and Stop
       assert.equal(stopCalls, 1);
       assert.equal(gpuStatusText.textContent, 'GPU Stopped');
       assert.equal(gpuBar.classList.contains('is-stopped'), true);
+      assert.equal(gpuNote.textContent, '');
+      assert.equal(gpuNote.classList.contains('is-hidden'), true);
+      assert.doesNotMatch(gpuBar.textContent, /Stopped manually|≈|\$/);
       assert.equal(btnMenuGpuStop.disabled, true);
       assert.equal(btnMenuGpuStop.classList.contains('is-hidden'), true);
       assert.equal(app.connectionManager.connectionState, CONNECTION_STATES.DISCONNECTED);
@@ -1720,14 +1726,17 @@ test('Startup scratch canvas auto-persists first edit on Menu return, isolates i
       advanceClockMs(10 * 60 * 1000);
       await app.returnToProjectMenu();
       assert.equal(doc.getElementById('menu-gpu-elapsed').textContent, '00:10:00');
-      assert.equal(doc.getElementById('menu-gpu-cost').textContent, '≈ $0.68');
+      assert.equal(doc.getElementById('menu-gpu-cost'), null);
+      assert.doesNotMatch(doc.getElementById('menu-gpu-bar').textContent, /≈|\$/);
 
       doc.getElementById('btn-menu-gpu-stop').click();
       await flushMicrotasks();
 
       assert.equal(app.connectionManager.connectionState, CONNECTION_STATES.DISCONNECTED);
       assert.equal(doc.getElementById('menu-gpu-status-text').textContent, 'GPU Stopped');
-      assert.equal(doc.getElementById('menu-gpu-note').textContent, 'Stopped manually');
+      assert.equal(doc.getElementById('menu-gpu-note').textContent, '');
+      assert.equal(doc.getElementById('menu-gpu-note').classList.contains('is-hidden'), true);
+      assert.doesNotMatch(doc.getElementById('menu-gpu-bar').textContent, /Stopped manually|≈|\$/);
       assert.equal(doc.getElementById('editor-topbar-status-text').textContent, 'Offline');
       assert.equal(doc.getElementById('editor-info-conn').textContent, 'Offline');
     }
@@ -1978,4 +1987,200 @@ test('All runtime web/ files (HTML, CSS, JS) and rendered Main Menu DOM contain 
       'Rendered Main Menu + Editor DOM must contain zero Japanese characters'
     );
   });
+});
+
+// =============================================================================
+// 10. Issue #364: Library GPU Footer Never Shows Estimated Cost or "Stopped manually"
+// =============================================================================
+
+test('describeSharedGpuStatus omits costText and "Stopped manually" across all states while preserving timer, notices, and errors', () => {
+  const states = [
+    { sessionState: 'starting', formattedElapsed: '00:01:05', estimatedUsd: 0.12, canStop: true },
+    { sessionState: 'stopping', formattedElapsed: '00:04:10', estimatedUsd: 0.45 },
+    { sessionState: 'ready', isConnected: true, formattedElapsed: '00:12:34', estimatedUsd: 1.62, idleRemainingSeconds: 600 },
+    { sessionState: 'off', stopReason: 'manual', formattedElapsed: '00:23:59', estimatedUsd: 1.62 },
+    { sessionState: 'off', stopReason: 'idle', formattedElapsed: '00:30:00', estimatedUsd: 2.01 },
+    { sessionState: 'off', stopReason: 'limit', formattedElapsed: '02:00:00', estimatedUsd: 8.10 },
+    { sessionState: 'error', stopReason: 'error', formattedElapsed: '00:00:42', estimatedUsd: 0.05, message: 'Pod terminated unexpectedly' },
+    { sessionState: 'off', formattedElapsed: '00:00:00', estimatedUsd: 0 },
+  ];
+
+  for (const gpu of states) {
+    const info = describeSharedGpuStatus(gpu);
+    assert.equal('costText' in info, false, `costText must not exist for ${gpu.sessionState}/${gpu.stopReason}`);
+    assert.doesNotMatch(info.label, /≈|\$/);
+    assert.doesNotMatch(info.note, /≈|\$|Stopped manually/);
+  }
+
+  const manual = describeSharedGpuStatus({
+    sessionState: 'off',
+    stopReason: 'manual',
+    formattedElapsed: '00:23:59',
+    estimatedUsd: 1.62,
+  });
+  assert.equal(manual.label, 'GPU Stopped');
+  assert.equal(manual.elapsed, '00:23:59');
+  assert.equal(manual.note, '');
+  assert.equal(manual.canStop, false);
+
+  assert.equal(
+    describeSharedGpuStatus({ sessionState: 'off', stopReason: 'idle', formattedElapsed: '00:30:00' }).note,
+    'Auto-stopped (idle)'
+  );
+  assert.equal(
+    describeSharedGpuStatus({ sessionState: 'off', stopReason: 'limit', formattedElapsed: '02:00:00' }).note,
+    'Stopped (session limit)'
+  );
+  assert.equal(
+    describeSharedGpuStatus({ sessionState: 'error', stopReason: 'error', message: 'Pod terminated unexpectedly' }).note,
+    'Pod terminated unexpectedly'
+  );
+});
+
+test('Project Library footer never renders estimated cost or "Stopped manually" across all states, library reopen, and auto-refresh ticks', async () => {
+  const studioListeners = new Set();
+  let studioState = {
+    state: 'starting',
+    session: 'sess-364',
+    seconds: 65,
+    estimatedUsd: 1.62,
+    hourlyUsd: 4.05,
+    diskMonthlyUsd: 13.0,
+    remaining: 1800,
+    maxMinutes: 120,
+    message: 'Preparing GPU session',
+  };
+
+  const emitStudio = (next) => {
+    studioState = { ...studioState, ...next };
+    for (const fn of studioListeners) fn({ ...studioState });
+  };
+
+  const mockStudio = {
+    getState: () => ({ ...studioState }),
+    subscribe(fn) {
+      studioListeners.add(fn);
+      return () => studioListeners.delete(fn);
+    },
+    async start() {
+      emitStudio({ state: 'ready', session: 'sess-364' });
+      return this.getState();
+    },
+    async stop({ reason = 'manual' } = {}) {
+      emitStudio({ state: 'off', session: null, reason, message: '' });
+      return this.getState();
+    },
+  };
+
+  const intervalCallbacks = [];
+  const origSetInterval = globalThis.setInterval;
+  const origClearInterval = globalThis.clearInterval;
+  globalThis.setInterval = (fn) => {
+    const id = intervalCallbacks.length + 1;
+    intervalCallbacks.push(fn);
+    return id;
+  };
+  globalThis.clearInterval = () => {};
+
+  try {
+    await withMockProjectMenuApp(
+      {
+        studioSession: mockStudio,
+        editorOptions: {
+          apiClient: {
+            checkHealth: async () => ({
+              status: 'ready',
+              data: { server_kind: 'gpu', gpu: { available: true, device_name: 'NVIDIA A100' } },
+            }),
+            getCapabilities: async () => ({ data: {} }),
+          },
+        },
+      },
+      async ({ app, doc, advanceClockMs }) => {
+        const gpuBar = doc.getElementById('menu-gpu-bar');
+        const gpuStatusText = doc.getElementById('menu-gpu-status-text');
+        const gpuElapsed = doc.getElementById('menu-gpu-elapsed');
+        const gpuNote = doc.getElementById('menu-gpu-note');
+        const btnStop = doc.getElementById('btn-menu-gpu-stop');
+
+        const assertNoCostOrManualNote = (context) => {
+          assert.equal(doc.getElementById('menu-gpu-cost'), null, `${context}: #menu-gpu-cost must not exist`);
+          assert.doesNotMatch(gpuBar.textContent, /≈|\$/, `${context}: footer must not show cost`);
+          assert.doesNotMatch(gpuBar.textContent, /Stopped manually/, `${context}: footer must not show Stopped manually`);
+        };
+
+        // Starting
+        assert.equal(gpuStatusText.textContent, 'Starting GPU...');
+        assert.equal(gpuElapsed.textContent, '00:01:05');
+        assertNoCostOrManualNote('starting');
+
+        // Ready / connected + auto-refresh tick
+        await app.connectionManager.connect();
+        emitStudio({ state: 'ready', seconds: 1439, estimatedUsd: 1.62, remaining: 1200, message: '' });
+        assert.equal(gpuStatusText.textContent, 'GPU Connected');
+        assert.equal(gpuElapsed.textContent, '00:23:59');
+        assert.equal(gpuNote.textContent, 'Idle auto-stop in 20m');
+        assert.equal(gpuNote.classList.contains('is-hidden'), false);
+        assert.equal(btnStop.disabled, false);
+        assertNoCostOrManualNote('ready');
+
+        // Auto-refresh tick updates elapsed time without reintroducing cost
+        advanceClockMs(1000);
+        for (const cb of intervalCallbacks) cb();
+        assert.equal(gpuElapsed.textContent, '00:24:00');
+        assertNoCostOrManualNote('auto-refresh tick');
+
+        // Stopping phase
+        emitStudio({ state: 'stopping', seconds: 1440, estimatedUsd: 1.62, message: '' });
+        assert.equal(gpuStatusText.textContent, 'Stopping GPU...');
+        assert.equal(gpuNote.textContent, 'Waiting for shutdown confirmation');
+        assertNoCostOrManualNote('stopping');
+
+        // Manual stop -> status dot + GPU Stopped + elapsed only (no note text, no hidden filler)
+        emitStudio({ state: 'ready', seconds: 1439, estimatedUsd: 1.62, remaining: 1200, message: '' });
+        btnStop.click();
+        await flushMicrotasks();
+        assert.equal(gpuStatusText.textContent, 'GPU Stopped');
+        assert.equal(gpuElapsed.textContent, '00:23:59');
+        assert.equal(gpuNote.textContent, '');
+        assert.equal(gpuNote.classList.contains('is-hidden'), true);
+        assert.equal(btnStop.classList.contains('is-hidden'), true);
+        assertNoCostOrManualNote('manual stop');
+
+        // Reopen library after visiting editor -> still clean
+        app.returnToEditor();
+        await app.returnToProjectMenu();
+        assert.equal(gpuStatusText.textContent, 'GPU Stopped');
+        assert.equal(gpuElapsed.textContent, '00:23:59');
+        assert.equal(gpuNote.textContent, '');
+        assert.equal(gpuNote.classList.contains('is-hidden'), true);
+        assertNoCostOrManualNote('reopen library');
+
+        // Idle auto-stop notice preserved
+        emitStudio({ state: 'off', reason: 'idle', seconds: 1800, estimatedUsd: 2.03, message: '' });
+        assert.equal(gpuStatusText.textContent, 'GPU Stopped');
+        assert.equal(gpuNote.textContent, 'Auto-stopped (idle)');
+        assert.equal(gpuNote.classList.contains('is-hidden'), false);
+        assertNoCostOrManualNote('idle auto-stop');
+
+        // Session limit notice preserved
+        emitStudio({ state: 'off', reason: 'limit', seconds: 7200, estimatedUsd: 8.10, message: '' });
+        assert.equal(gpuStatusText.textContent, 'GPU Stopped');
+        assert.equal(gpuNote.textContent, 'Stopped (session limit)');
+        assert.equal(gpuNote.classList.contains('is-hidden'), false);
+        assertNoCostOrManualNote('limit auto-stop');
+
+        // Error notice preserved
+        emitStudio({ state: 'error', reason: 'error', seconds: 42, estimatedUsd: 0.05, message: 'Pod failed to start' });
+        assert.equal(gpuStatusText.textContent, 'GPU Stopped');
+        assert.equal(gpuBar.classList.contains('is-error'), true);
+        assert.equal(gpuNote.textContent, 'Pod failed to start');
+        assert.equal(gpuNote.classList.contains('is-hidden'), false);
+        assertNoCostOrManualNote('error');
+      }
+    );
+  } finally {
+    globalThis.setInterval = origSetInterval;
+    globalThis.clearInterval = origClearInterval;
+  }
 });
