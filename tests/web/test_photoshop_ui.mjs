@@ -1183,7 +1183,9 @@ test('Rasterize ignores intermediate frames and previews from an earlier prompt'
 test('Regenerate follows Rasterize and requires a connected server and a current, visible preview', async () => {
   await withMockStudioApp({}, async ({ app, doc }) => {
     const button = doc.getElementById('btn-regenerate');
-    const [brand] = doc.querySelector('.topbar').children;
+    const [brand, brandDivider, primary] = doc.querySelector('.topbar-pill').children;
+    assert.ok(brandDivider.classList.contains('btn-divider'));
+    assert.ok(primary.classList.contains('topbar-actions'));
     assert.ok(brand.classList.contains('topbar-brand'));
     const utilities = doc.querySelector('.topbar-utilities');
     const [previewSlot, statusSlot, divider, help] = utilities.children;
@@ -1496,10 +1498,16 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
     assert.equal(headerTitle.textContent, 'Global Prompt');
     assert.equal(dockRef.classList.contains('is-active'), true);
 
-    // Clicking active dock tab on desktop (> 960px) keeps sidebar open; clicking unified Export tab switches cleanly
+    // Desktop clicks toggle the same panel as narrow viewports without losing its active tab.
+    dockRef.click();
+    assert.equal(app.isSidebarOpen(), false);
+    assert.equal(dockRef.getAttribute('aria-pressed'), 'false');
+    assert.equal(app.getStudioTab(), 'reference');
     dockRef.click();
     assert.equal(app.isSidebarOpen(), true);
-    assert.equal(app.getStudioTab(), 'reference');
+    assert.equal(dockRef.getAttribute('aria-pressed'), 'true');
+    dockRef.click();
+    assert.equal(app.isSidebarOpen(), false);
     dockExport.click();
     assert.equal(app.getStudioTab(), 'export');
     assert.equal(headerTitle.textContent, 'Export');
