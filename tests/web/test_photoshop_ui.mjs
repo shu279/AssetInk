@@ -1554,6 +1554,7 @@ test('Photoshop Studio Dock switches tabs cleanly, syncs Lasso & layer badges, a
       'tool-rect-select',
       'tool-lasso',
       'btn-place-image',
+      'btn-view',
     ]);
     for (const [key, tool] of [['m', 'rect-select'], ['l', 'lasso'], ['g', 'fill'], ['v', 'move'], ['b', 'brush']]) {
       win.dispatchKeyDown({ key });

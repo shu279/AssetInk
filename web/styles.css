@@ -620,6 +620,51 @@ button.project-title:hover {
   display: block;
 }
 
+.tool-rail:has(#btn-view[aria-pressed="true"]) .tool-btn.is-active {
+  color: #334155;
+  background: transparent;
+  box-shadow: none;
+}
+
+#view-actions:not([hidden]) {
+  position: absolute;
+  bottom: var(--studio-inset);
+  left: calc(var(--tool-rail-width) + 2 * var(--studio-inset));
+  z-index: 15;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  pointer-events: auto;
+  background: var(--studio-glass);
+  border: 1px solid var(--studio-glass-border);
+  border-radius: 20px;
+  box-shadow: var(--studio-pill-shadow);
+  -webkit-backdrop-filter: var(--studio-blur);
+  backdrop-filter: var(--studio-blur);
+}
+
+#view-actions .btn {
+  min-width: 36px;
+  min-height: 36px;
+  background: transparent;
+  border: 0;
+  border-radius: 16px;
+}
+
+#view-actions .btn:hover,
+#view-actions .btn:active {
+  background: var(--border);
+}
+
+#view-in, #view-out {
+  font-size: 19px;
+}
+
+#rotation-option[hidden], #fill-area[hidden], #eraser-brush[hidden] {
+  display: none;
+}
+
 #tool-rail-ext-slot {
   width: 100%;
   align-items: center;
@@ -647,6 +692,7 @@ button.project-title:hover {
 }
 
 .tool-btn.is-active,
+#btn-view[aria-pressed="true"],
 .studio-dock-btn.is-active {
   background: linear-gradient(155deg, rgb(59 130 246 / 92%), rgb(29 78 216 / 95%));
   box-shadow: inset 0 1px 0 rgb(255 255 255 / 48%), 0 3px 10px rgb(37 99 235 / 30%);

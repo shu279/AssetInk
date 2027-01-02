@@ -1504,11 +1504,20 @@ test('Eraser button clears a lasso in one step, retains the outline and otherwis
     engine.undo();
     assert.deepEqual(getPixel(layer.drawingCanvas, 32, 32), [0, 255, 0, 255]);
 
+    const brush = doc.getElementById('eraser-brush');
+    assert.equal(brush.hidden, false);
+    brush.click();
+    assert.equal(engine.tool, TOOLS.ERASER);
+    assert.equal(engine.history.undoCount, before, 'Switching to Eraser Brush keeps the pixels');
+    assert.equal(lassoTool.hasSelection(), true);
+    assert.deepEqual(getPixel(layer.drawingCanvas, 32, 32), [0, 255, 0, 255]);
+    win.dispatchKeyDown({ key: 'b' });
     win.dispatchKeyDown({ key: 'e' });
     assert.equal(engine.tool, TOOLS.ERASER);
     assert.equal(engine.history.undoCount, before, 'E selects the tool without deleting');
     assert.equal(lassoTool.hasSelection(), true);
     lassoTool.clearSelection();
+    assert.equal(brush.hidden, true);
     lasso.click();
     eraser.click();
     assert.equal(lassoTool.isActive(), false);

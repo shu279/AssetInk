@@ -2175,6 +2175,30 @@ test('Rotation grip and top edge use CSS pixels and preserve all four scale anch
   }
 });
 
+test('Move rotation snap can be enabled with a tap before a pen drag', async () => {
+  await withTransformStudioApp({}, async ({ app, doc, displayCanvas }) => {
+    const { engine, layerStore } = app;
+    const layer = layerStore.getActiveLayer();
+    paintRectWithMaterial(layer, 16, 24, 32, 16, '#00FF00', 1);
+    layerStore.incrementEditRevision(layer.id);
+    engine.setZoom(4);
+    doc.getElementById('tool-move').click();
+    assert.equal(doc.getElementById('rotation-option').hidden, false);
+    const snap = doc.getElementById('snap-rotation');
+    snap.checked = true;
+    snap.dispatchEvent({ type: 'change' });
+    engine.render();
+    const send = (type, x, y) => displayCanvas.dispatchEvent(makePointer(type, engine, x, y, { pointerType: 'pen' }));
+    send('pointerdown', 32, 18);
+    send('pointermove', 46, 31);
+    send('pointerup', 46, 31);
+    assert.equal(engine.getTransformState().currentBounds.angle, Math.PI / 2);
+    doc.getElementById('btn-transform-cancel').click();
+    doc.getElementById('tool-brush').click();
+    assert.equal(doc.getElementById('rotation-option').hidden, true);
+  });
+});
+
 test('Lasso rotation after zoom and pan keeps drawing, committed pixels and materials aligned through undo/redo', async () => {
   await withTransformStudioApp({}, async ({ app, doc, win, displayCanvas }) => {
     const { engine, lassoTool, layerStore } = app;

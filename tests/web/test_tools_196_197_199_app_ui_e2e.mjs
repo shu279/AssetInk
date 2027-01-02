@@ -890,6 +890,66 @@ test('Shape, Blur, and Liquify Palette options sync bidirectionally with CanvasE
   });
 });
 
+test('Pan and Zoom takes pen drags without drawing or losing a draft, selection, or tool', async () => {
+  await withMockApp(async ({ app, doc, displayCanvas, win }) => {
+    const { engine, history, lassoTool } = app;
+    const byId = id => doc.getElementById(id);
+    const tap = id => byId(id).click();
+    const drag = () => {
+      const rect = displayCanvas.getBoundingClientRect();
+      const send = (type, delta) => displayCanvas.dispatchEvent({
+        type, pointerId: 54, isPrimary: true, pointerType: 'pen', button: 0,
+        clientX: rect.left + 30 + delta, clientY: rect.top + 30 + delta,
+        buttons: type === 'pointerup' ? 0 : 1, pressure: 0.5,
+      });
+      send('pointerdown', 0);
+      send('pointermove', 16);
+      send('pointerup', 16);
+    };
+    tap('tool-shape');
+    tap('shape-type-polygon');
+    tapCanvas(displayCanvas, engine, 12, 12);
+    tap('btn-view');
+    assert.equal(byId('view-actions').hidden, false);
+    assert.equal(byId('btn-view').getAttribute('aria-pressed'), 'true');
+    tap('view-actual');
+    assert.equal(engine.viewport.zoom, 1);
+    tap('view-in');
+    assert.equal(engine.viewport.zoom, 1.25);
+    tap('view-out');
+    assert.equal(engine.viewport.zoom, 1);
+    const { panX, panY } = engine.viewport;
+    drag();
+    assert.equal(engine.viewport.panX, panX + 16);
+    assert.equal(engine.viewport.panY, panY + 16);
+    tap('view-fit');
+    tap('btn-view');
+    assert.equal(engine.getState().spacePan, false);
+    assert.equal(engine.polygonVertexCount, 1);
+    tap('btn-polygon-cancel');
+
+    lassoTool.activate('rect');
+    lassoTool.setRect({ x: 10, y: 10, width: 12, height: 12 });
+    const mask = lassoTool.getRegionMaskCanvas();
+    tap('btn-view');
+    drag();
+    assert.equal(lassoTool.getRegionMaskCanvas(), mask);
+    assert.equal(history.undoCount, 0);
+    win.dispatchKeyDown({ key: 'b' });
+    assert.equal(byId('view-actions').hidden, true);
+    assert.equal(engine.tool, TOOLS.BRUSH);
+    assert.equal(engine.getState().spacePan, false);
+    tap('tool-fill');
+    assert.equal(byId('fill-area').textContent, 'Fill Selection');
+    tap('fill-area');
+    assert.equal(history.undoCount, 1);
+    lassoTool.clearSelection();
+    assert.equal(byId('fill-area').textContent, 'Fill Layer');
+    tap('tool-brush');
+    assert.equal(byId('fill-area').hidden, true);
+  });
+});
+
 test('Polygon replaces the preview buttons with cancel and finish only while placing vertices', async () => {
   await withMockApp(async ({ app, doc, displayCanvas }) => {
     const { engine, history } = app;
