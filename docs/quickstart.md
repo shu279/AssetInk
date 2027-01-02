@@ -84,7 +84,7 @@ GPU サーバーへつなぐ前に、まず描画とレイヤー操作を Mac �
 3. macOS の Sidecar でブラウザウインドウを iPad へ移し、DPR（画面の倍率）が追従することを確認する
 4. 右側パネルの `Palette` タブで「Object」（素材名、Description、色、Opacity、Size、Fill 設定）を選び、`Global Prompt` タブ（画像アイコン）でシーン全体の「Global Prompt」と「Negative Prompt」を入力する
 5. 左ツールバーで Brush（`B`）・Eraser（`E`）・Paint Bucket（`G`）・Move / Transform（`V`）・Shape（`U`）・Blur（`R`）・Liquify（`W`）・Place Image などを切り替え、`Layers` タブでレイヤーを追加（最大 10 枚）しながら Apple Pencil で描く
-6. 左下の手のマークをタップし、Apple Pencil でドラッグして表示を移動する。下の「＋」で拡大し、手のマークをもう一度タップして元の道具に戻る。線を引いてから消し、ペン先と線の位置が合うかを確認する。「Fit」で絵全体を表示できる
+6. ブラシを選んだまま絵を拡大し、線を引いて同じ位置を消せるか確認する。iPad では2本の指を広げる。Mac ではトラックパッドを2本指で上下になぞる。絵全体を表示するには Palette の「Zoom」を開き「Fit」を押す
 7. Sidecar を切断し、Mac のマウスまたはトラックパッドで同じ絵の編集を続けられることを確認する
 
 ## 4. サーバーへ接続して自動プレビューと仕上げ確定を行う

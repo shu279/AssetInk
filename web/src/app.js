@@ -264,8 +264,6 @@ export function createAssetInkApp(root = document, options = {}) {
   let activeSelectionMode = null;
 
   const toolButtons = Array.from(root.querySelectorAll('.tool-btn[data-tool]'));
-  const viewButton = root.getElementById('btn-view');
-  const viewActions = root.getElementById('view-actions');
   const fillArea = root.getElementById('fill-area');
   const eraserBrush = root.getElementById('eraser-brush');
   const rotationOption = root.getElementById('rotation-option');
@@ -545,27 +543,6 @@ export function createAssetInkApp(root = document, options = {}) {
   }
 
   // Wire buttons & inputs
-  // Temporarily pan just like holding Space. Switching drawing tools instead
-  // would discard a polygon in progress or end an active transform.
-  function setViewMode(active) {
-    if (active) setShapeFlyoutOpen(false);
-    viewButton.setAttribute('aria-pressed', String(active));
-    viewActions.hidden = !active;
-    engine.setSpacePan(active);
-  }
-
-  function leaveViewMode() {
-    if (!viewActions.hidden) setViewMode(false);
-  }
-
-  setViewMode(false);
-  viewButton.addEventListener('click', () => setViewMode(viewActions.hidden));
-  function onRailClick(event) {
-    const button = event.target.closest?.('.tool-btn');
-    if (button && button !== viewButton) leaveViewMode();
-  }
-  toolRailEl.addEventListener('click', onRailClick, true);
-  window.addEventListener('blur', leaveViewMode);
   root.getElementById('view-in').addEventListener('click', () => engine.zoomIn());
   root.getElementById('view-out').addEventListener('click', () => engine.zoomOut());
   root.getElementById('view-actual').addEventListener('click', () => engine.resetZoom100());
@@ -576,7 +553,6 @@ export function createAssetInkApp(root = document, options = {}) {
   });
   eraserBrush.addEventListener('click', () => {
     if (!app.lassoTool?.hasSelection() || app.lassoTool.isTracing) return;
-    leaveViewMode();
     app.lassoTool.deactivate();
     engine.setTool(TOOLS.ERASER);
   });
@@ -648,7 +624,6 @@ export function createAssetInkApp(root = document, options = {}) {
 
   for (const btn of shapeTypeButtons) {
     btn.addEventListener('click', () => {
-      leaveViewMode();
       app.lassoTool?.deactivate();
       engine.setTool(TOOLS.SHAPE);
       engine.setShapeType(btn.dataset.shapeType);
@@ -959,15 +934,6 @@ export function createAssetInkApp(root = document, options = {}) {
     if (menuDialogOpen || isTextInputFocused(doc) || focusInMenu) return;
 
     const mod = e.metaKey || e.ctrlKey;
-    if (!mod && !e.altKey && !viewActions.hidden) {
-      if (e.key === 'Escape') {
-        leaveViewMode();
-        e.preventDefault();
-        return;
-      }
-      if (['b', 'e', 'g', 'v', 'u', 'r', 'w', 'm', 'l'].includes(e.key.toLowerCase())) leaveViewMode();
-    }
-
     if (mod && e.key.toLowerCase() === 'z') {
       e.preventDefault();
       if (e.shiftKey) engine.redo();
@@ -1087,7 +1053,7 @@ export function createAssetInkApp(root = document, options = {}) {
   }
 
   function handleKeyUp(e) {
-    if (e.code === 'Space' && viewActions.hidden) {
+    if (e.code === 'Space') {
       engine.setSpacePan(false);
     }
   }
@@ -1251,8 +1217,6 @@ export function createAssetInkApp(root = document, options = {}) {
       workspaceChrome.destroy();
       tooltip.destroy();
       window.removeEventListener('keydown', handleKeyDown);
-      window.removeEventListener('blur', leaveViewMode);
-      toolRailEl.removeEventListener('click', onRailClick, true);
       window.removeEventListener('keyup', handleKeyUp);
       engine.destroy();
     },
@@ -1535,7 +1499,6 @@ export function createAssetInkApp(root = document, options = {}) {
 
   async function returnToProjectMenu() {
     if (appDestroyed || !projectSession) return { ok: false, reason: 'destroyed' };
-    leaveViewMode();
     titleEditor?.commit();
     if (pendingRename) await pendingRename;
     if (appDestroyed) return { ok: false, reason: 'destroyed' };
