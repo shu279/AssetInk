@@ -127,7 +127,7 @@
           </svg>
         </button>
 
-        <button id="tool-shape" class="tool-btn" type="button" data-tool="shape" aria-label="Shape (U)" data-tooltip-title="Shape" data-tooltip-desc="Draw Rectangle, Ellipse, or Polygon with Fill or Stroke" data-tooltip-shortcut="U" data-tooltip-placement="right">
+        <button id="tool-shape" class="tool-btn" type="button" data-tool="shape" aria-label="Shape (U)" aria-haspopup="true" aria-expanded="false" aria-controls="shape-type-flyout" data-tooltip-title="Shape" data-tooltip-desc="Draw Rectangle, Ellipse, or Polygon with Fill or Stroke" data-tooltip-shortcut="U" data-tooltip-placement="right">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="3" y="3" width="10" height="10" rx="1.5" />
             <circle cx="15.5" cy="15.5" r="5.5" />
@@ -178,6 +178,27 @@
         </button>
       </aside>
 
+      <!-- Photoshop-style Shape Sub-Tool Flyout beside #tool-shape -->
+      <div id="shape-type-flyout" class="tool-flyout is-hidden" role="group" aria-label="Shape type">
+        <button id="shape-type-rect" class="tool-flyout-btn is-active" type="button" data-shape-type="rect" aria-pressed="true" aria-label="Rectangle" data-tooltip-title="Rectangle" data-tooltip-desc="Drag diagonally to draw a rectangle" data-tooltip-placement="bottom">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="4" y="5" width="16" height="14" rx="1.5" />
+          </svg>
+        </button>
+
+        <button id="shape-type-ellipse" class="tool-flyout-btn" type="button" data-shape-type="ellipse" aria-pressed="false" aria-label="Ellipse" data-tooltip-title="Ellipse" data-tooltip-desc="Drag diagonally to draw an ellipse or circle" data-tooltip-placement="bottom">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="8" />
+          </svg>
+        </button>
+
+        <button id="shape-type-polygon" class="tool-flyout-btn" type="button" data-shape-type="polygon" aria-pressed="false" aria-label="Polygon" data-tooltip-title="Polygon" data-tooltip-desc="Tap vertices and close on the first point or press Enter to draw a polygon" data-tooltip-placement="bottom">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="12 3.5 20 9.5 17 19.5 7 19.5 4 9.5" />
+          </svg>
+        </button>
+      </div>
+
       <div id="view-actions" role="group" aria-label="Canvas view" hidden>
         <button class="btn" id="view-out" type="button" aria-label="Zoom Out">−</button>
         <button class="btn" id="view-in" type="button" aria-label="Zoom In">+</button>
@@ -224,15 +245,6 @@
           </label>
 
           <div id="shape-tool-options" class="tool-options-section control-divider-top is-hidden">
-            <div class="control-block">
-              <span class="control-label">Shape</span>
-              <div class="segmented-group" role="group" aria-label="Shape type">
-                <button id="shape-type-rect" class="segmented-btn" type="button" data-shape-type="rect" aria-pressed="true">Rect</button>
-                <button id="shape-type-ellipse" class="segmented-btn" type="button" data-shape-type="ellipse" aria-pressed="false">Ellipse</button>
-                <button id="shape-type-polygon" class="segmented-btn" type="button" data-shape-type="polygon" aria-pressed="false">Polygon</button>
-              </div>
-            </div>
-
             <div class="control-block">
               <span class="control-label">Paint Mode</span>
               <div class="segmented-group" role="group" aria-label="Shape paint mode">

@@ -275,26 +275,49 @@ test('#shape-tool-options, #blur-tool-options, and #liquify-tool-options live in
   }
 });
 
-test('#shape-tool-options initializes with Rect and Fill active, and #shape-stroke-options starts .is-hidden', () => {
+test('#shape-type-flyout houses icon buttons for Rect/Ellipse/Polygon beside .tool-rail, and #shape-tool-options initializes with Fill active and #shape-stroke-options .is-hidden', () => {
   const html = readText(INDEX_HTML_PATH);
+
+  // #tool-shape advertises popup controls for #shape-type-flyout
+  const toolShape = extractElementById(html, 'tool-shape');
+  assert.ok(toolShape, '#tool-shape must exist');
+  assert.equal(toolShape.attrs['aria-haspopup'], 'true');
+  assert.equal(toolShape.attrs['aria-expanded'], 'false');
+  assert.equal(toolShape.attrs['aria-controls'], 'shape-type-flyout');
+
+  // #shape-type-flyout sits outside .tool-rail, starts hidden, and contains icon buttons for Rect, Ellipse, Polygon
+  const flyout = extractElementById(html, 'shape-type-flyout');
+  assert.ok(flyout, '#shape-type-flyout must exist in web/index.html');
+  const flyoutClasses = (flyout.attrs.class || '').split(/\s+/);
+  assert.ok(flyoutClasses.includes('tool-flyout'), '#shape-type-flyout must carry .tool-flyout class');
+  assert.ok(flyoutClasses.includes('is-hidden'), '#shape-type-flyout must start with .is-hidden');
+
+  const toolRailMatch = html.match(/<aside\s+class="[^"]*\btool-rail\b[^"]*"[^>]*>([\s\S]*?)<\/aside>/i);
+  assert.equal(
+    toolRailMatch[1].includes('id="shape-type-flyout"'),
+    false,
+    '#shape-type-flyout must sit outside overflow-x:hidden .tool-rail so it is never clipped'
+  );
+
+  for (const [id, type, pressed, title] of [
+    ['shape-type-rect', 'rect', 'true', 'Rectangle'],
+    ['shape-type-ellipse', 'ellipse', 'false', 'Ellipse'],
+    ['shape-type-polygon', 'polygon', 'false', 'Polygon'],
+  ]) {
+    const btn = extractElementById(flyout.innerHtml, id);
+    assert.ok(btn, `#${id} must exist inside #shape-type-flyout`);
+    assert.equal(btn.attrs['data-shape-type'], type);
+    assert.equal(btn.attrs['aria-pressed'], pressed);
+    assert.equal(btn.attrs['data-tooltip-title'], title);
+    assert.ok(/<svg\b[^>]*>[\s\S]*?<\/svg>/i.test(btn.innerHtml), `#${id} must render an inline SVG icon`);
+  }
+
+  // #shape-tool-options in Palette omits duplicate Shape type buttons and keeps Paint Mode + Stroke options
   const shapeSection = extractElementById(html, 'shape-tool-options');
   assert.ok(shapeSection, '#shape-tool-options must exist in web/index.html');
-
-  // Shape Types: Rect, Ellipse, Polygon
-  const rectBtn = extractElementById(shapeSection.innerHtml, 'shape-type-rect');
-  assert.ok(rectBtn, '#shape-type-rect must exist');
-  assert.equal(rectBtn.attrs['data-shape-type'], 'rect');
-  assert.equal(rectBtn.attrs['aria-pressed'], 'true', '#shape-type-rect must start active (aria-pressed="true")');
-
-  const ellipseBtn = extractElementById(shapeSection.innerHtml, 'shape-type-ellipse');
-  assert.ok(ellipseBtn, '#shape-type-ellipse must exist');
-  assert.equal(ellipseBtn.attrs['data-shape-type'], 'ellipse');
-  assert.equal(ellipseBtn.attrs['aria-pressed'], 'false');
-
-  const polygonBtn = extractElementById(shapeSection.innerHtml, 'shape-type-polygon');
-  assert.ok(polygonBtn, '#shape-type-polygon must exist');
-  assert.equal(polygonBtn.attrs['data-shape-type'], 'polygon');
-  assert.equal(polygonBtn.attrs['aria-pressed'], 'false');
+  assert.equal(extractElementById(shapeSection.innerHtml, 'shape-type-rect'), null);
+  assert.equal(extractElementById(shapeSection.innerHtml, 'shape-type-ellipse'), null);
+  assert.equal(extractElementById(shapeSection.innerHtml, 'shape-type-polygon'), null);
 
   // Paint Modes: Fill, Fill + Stroke, Stroke
   const fillBtn = extractElementById(shapeSection.innerHtml, 'shape-mode-fill');
@@ -465,6 +488,7 @@ test('Zero Japanese or CJK characters appear in any new tool labels, titles, or 
     'tool-shape',
     'tool-blur',
     'tool-liquify',
+    'shape-type-flyout',
     'shape-tool-options',
     'blur-tool-options',
     'liquify-tool-options',

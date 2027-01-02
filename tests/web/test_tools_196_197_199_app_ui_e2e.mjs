@@ -217,7 +217,14 @@ class MockElement {
     }
     this.children = [];
     this.parentNode = null;
-    this.style = {};
+    this.style = {
+      setProperty(name, value) {
+        this[name] = String(value);
+      },
+      getPropertyValue(name) {
+        return this[name] ?? '';
+      },
+    };
     this.dataset = {};
     this._listeners = new Map();
     this.classList = createMockClassList(this);
@@ -672,11 +679,16 @@ test('Tool rail clicks & U/R/W shortcuts activate Shape/Blur/Liquify, sync .is-a
 
     const topbarExtCount = topbarExt.children.length;
 
-    // Click #tool-shape
+    // Click #tool-shape -> activates Shape and opens #shape-type-flyout beside the tool rail
+    const shapeFlyout = doc.getElementById('shape-type-flyout');
+    assert.ok(shapeFlyout, '#shape-type-flyout must exist');
+    assert.equal(shapeFlyout.classList.contains('is-hidden'), true);
     btnShape.click();
     assert.equal(engine.getState().tool, TOOLS.SHAPE);
     assert.equal(btnShape.classList.contains('is-active'), true);
     assert.equal(btnShape.getAttribute('aria-pressed'), 'true');
+    assert.equal(btnShape.getAttribute('aria-expanded'), 'true');
+    assert.equal(shapeFlyout.classList.contains('is-hidden'), false);
     assert.equal(btnBrush.classList.contains('is-active'), false);
     assert.equal(btnBrush.getAttribute('aria-pressed'), 'false');
     assert.equal(shapeOpts.classList.contains('is-hidden'), false);
@@ -685,8 +697,18 @@ test('Tool rail clicks & U/R/W shortcuts activate Shape/Blur/Liquify, sync .is-a
     assert.equal(topbarExt.children.length, topbarExtCount);
     assert.equal(topbarTransform.classList.contains('is-hidden'), true);
 
-    // Click #tool-blur
+    // Clicking #tool-shape again toggles the flyout closed and back open while staying on Shape
+    btnShape.click();
+    assert.equal(engine.getState().tool, TOOLS.SHAPE);
+    assert.equal(shapeFlyout.classList.contains('is-hidden'), true);
+    assert.equal(btnShape.getAttribute('aria-expanded'), 'false');
+    btnShape.click();
+    assert.equal(shapeFlyout.classList.contains('is-hidden'), false);
+
+    // Click #tool-blur -> closes #shape-type-flyout automatically
     btnBlur.click();
+    assert.equal(shapeFlyout.classList.contains('is-hidden'), true);
+    assert.equal(btnShape.getAttribute('aria-expanded'), 'false');
     assert.equal(engine.getState().tool, TOOLS.BLUR);
     assert.equal(btnBlur.classList.contains('is-active'), true);
     assert.equal(btnBlur.getAttribute('aria-pressed'), 'true');
@@ -738,8 +760,22 @@ test('Shape, Blur, and Liquify Palette options sync bidirectionally with CanvasE
   await withMockApp(async ({ app, doc, win }) => {
     const { engine } = app;
 
-    // 1. Shape options & conditional #shape-stroke-options
-    win.dispatchKeyDown({ key: 'u' });
+    // 1. Shape options & conditional #shape-stroke-options + #shape-type-flyout selection/dismissal
+    const btnShape = doc.getElementById('tool-shape');
+    const shapeFlyout = doc.getElementById('shape-type-flyout');
+    const appEl = doc.getElementById('app');
+    const workspace = doc.querySelector('.workspace');
+    const toolRail = doc.querySelector('.tool-rail');
+    workspace._rectProvider = () => ({ left: 0, top: 0, width: 1069, height: 744, right: 1069, bottom: 744 });
+    toolRail._rectProvider = () => ({ left: 9, top: 177, width: 46, height: 390, right: 55, bottom: 567 });
+    btnShape._rectProvider = () => ({ left: 14, top: 299, width: 34, height: 34, right: 48, bottom: 333 });
+    shapeFlyout._rectProvider = () => ({ left: 63, top: 294, width: 120, height: 44, right: 183, bottom: 338 });
+
+    btnShape.click();
+    assert.equal(shapeFlyout.classList.contains('is-hidden'), false);
+    assert.equal(appEl.style.getPropertyValue('--shape-flyout-left'), '63px');
+    assert.equal(appEl.style.getPropertyValue('--shape-flyout-top'), '294px');
+
     const btnRect = doc.getElementById('shape-type-rect');
     const btnEllipse = doc.getElementById('shape-type-ellipse');
     const btnPolygon = doc.getElementById('shape-type-polygon');
@@ -761,10 +797,24 @@ test('Shape, Blur, and Liquify Palette options sync bidirectionally with CanvasE
     assert.equal(btnEllipse.getAttribute('aria-pressed'), 'true');
     assert.equal(btnEllipse.classList.contains('is-active'), true);
     assert.equal(btnRect.getAttribute('aria-pressed'), 'false');
+    assert.equal(shapeFlyout.classList.contains('is-hidden'), true, 'Picking a shape icon closes the flyout');
 
+    // Reopen flyout -> Escape closes it cleanly; reopen again -> outside canvas pointerdown closes it
+    btnShape.click();
+    assert.equal(shapeFlyout.classList.contains('is-hidden'), false);
+    win.dispatchKeyDown({ key: 'Escape' });
+    assert.equal(shapeFlyout.classList.contains('is-hidden'), true);
+
+    btnShape.click();
+    assert.equal(shapeFlyout.classList.contains('is-hidden'), false);
+    doc.getElementById('display-canvas').dispatchEvent({ type: 'pointerdown', bubbles: true });
+    assert.equal(shapeFlyout.classList.contains('is-hidden'), true, 'Pointerdown on canvas dismisses flyout');
+
+    btnShape.click();
     btnPolygon.click();
     assert.equal(engine.getState().shapeType, 'polygon');
     assert.equal(btnPolygon.getAttribute('aria-pressed'), 'true');
+    assert.equal(shapeFlyout.classList.contains('is-hidden'), true);
 
     btnFillStroke.click();
     assert.equal(engine.getState().shapePaintMode, 'fill_stroke');
