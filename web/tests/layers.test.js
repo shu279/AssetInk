@@ -76,6 +76,10 @@ function createLayerTestEngine({ width = 120, height = 120 } = {}) {
     height,
     dprProvider: () => 1,
   });
+  while (engine.layerStore.layers.length > 1) {
+    engine.layerStore.deleteLayer(engine.layerStore.layers[engine.layerStore.layers.length - 1].id);
+  }
+  engine.layerStore._layerSeq = 1;
 
   return {
     engine,
@@ -575,36 +579,40 @@ export function registerLayerTests(test) {
     }
   });
 
-  test('19. (#5) LayersPanel UI mounts cleanly, displays top-down order, enforces 10-layer feedback, and toggles settings', () => {
+  test('19. (#5/#351) LayersPanel UI mounts cleanly with 10 pre-created layers, top-down order, no +/Show previews/heading, and Generate unchecked by default', () => {
     const ctx = createLayerTestEngine({ width: 64, height: 64 });
+    // Restore default fresh document (10 pre-created layers)
+    ctx.engine.newDocument(64, 64);
     const panelHost = document.createElement('div');
     document.getElementById('test-sandbox').appendChild(panelHost);
     const panel = createLayersPanel(ctx.engine);
     panelHost.appendChild(panel.element);
 
     try {
-      const addBtn = panel.element.querySelector('#btn-layer-add');
-      const feedbackEl = panel.element.querySelector('#layers-feedback');
       const listEl = panel.element.querySelector('#layers-list');
 
-      // Add up to 10 via button clicks
-      for (let i = 0; i < 9; i += 1) addBtn.click();
-      assertEqual(ctx.engine.layerStore.getLayers().length, 10, 'UI added to 10 layers');
+      // Issue #351: streamlined Layers panel omits +, Show previews, Clear Previews, and duplicate heading
+      assertEqual(panel.element.querySelector('#btn-layer-add'), null, 'no + Add Layer button');
+      assertEqual(panel.element.querySelector('#input-show-previews'), null, 'no Show previews toggle');
+      assertEqual(panel.element.querySelector('#btn-clear-previews'), null, 'Clear Previews moved to topbar');
+      assertEqual(panel.element.querySelector('.panel-title'), null, 'no duplicate Layers heading');
+
+      // Fresh document starts with 10 pre-created layers
+      assertEqual(ctx.engine.layerStore.getLayers().length, 10, 'fresh document has 10 layers');
+      assertEqual(listEl.children.length, 10, 'UI renders 10 layer rows');
 
       // Top-most layer (layer_10) appears first in UI list
       assertEqual(listEl.firstElementChild.dataset.layerId, 'layer_10', 'top-most layer rendered first');
+      assertEqual(ctx.engine.layerStore.activeLayerId, 'layer_01', 'Layer 1 active by default');
 
-      // 11th click displays clear limit feedback without crashing or losing layers
-      addBtn.click();
-      assertEqual(ctx.engine.layerStore.getLayers().length, 10, 'still 10 layers after 11th click');
-      assert(feedbackEl.textContent.includes('10'), 'limit feedback shown');
-
-      // Toggle autoPreviewEnabled checkbox on layer_10
-      const autoCb = listEl.firstElementChild.querySelector('.layer-auto-toggle input');
-      assertEqual(autoCb.checked, true, 'autoPreviewEnabled defaults to true');
-      autoCb.checked = false;
+      // Toggle Generate (autoPreviewEnabled) checkbox on layer_10: defaults to false
+      const autoLabel = listEl.firstElementChild.querySelector('.layer-auto-toggle');
+      assertEqual(autoLabel.querySelector('span').textContent, 'Generate', 'label renamed to Generate');
+      const autoCb = autoLabel.querySelector('input');
+      assertEqual(autoCb.checked, false, 'autoPreviewEnabled defaults to false');
+      autoCb.checked = true;
       autoCb.dispatchEvent(new Event('change', { bubbles: true }));
-      assertEqual(ctx.engine.layerStore.getLayer('layer_10').autoPreviewEnabled, false, 'autoPreview toggled off');
+      assertEqual(ctx.engine.layerStore.getLayer('layer_10').autoPreviewEnabled, true, 'Generate toggled on');
     } finally {
       panel.destroy();
       panelHost.remove();

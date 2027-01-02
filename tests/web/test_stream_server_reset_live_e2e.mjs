@@ -1116,6 +1116,7 @@ function createLiveEditorHarness({
     height,
     dprProvider: () => 1,
   });
+  engine.setLayerAutoPreview(engine.layerStore.activeLayerId, true);
 
   const httpLog = {
     all: [],
@@ -1714,10 +1715,10 @@ test('3. POST /stream/reset & automatic resets on layer switch, mode switch, and
     assert.equal(firstCall.res.applied_settings.stream_preview_applied, true);
     const epochL1 = firstCall.res.applied_settings.stream_epoch;
 
-    // 3b. Layer switch: create layer2, switch active layer, verify explicit POST /stream/reset & zero cross-layer leaks
-    const addLayerRes = engine.layerStore.addLayer({ name: 'Layer 2' });
-    assert.equal(addLayerRes.ok, true);
-    const layer2 = addLayerRes.layer;
+    // 3b. Layer switch: switch to pre-created layer2, verify explicit POST /stream/reset & zero cross-layer leaks
+    const layer2 = engine.layerStore.getLayers()[1];
+    assert.ok(layer2);
+    engine.layerStore.setLayerAutoPreview(layer2.id, true);
     engine.layerStore.setActiveLayer(layer2.id);
 
     const resetLayerRes = await httpJson(srv.baseUrl, 'POST', '/stream/reset', {

@@ -320,6 +320,7 @@ export function mountEditorPanels({
   manager,
   autoPreview = null,
   streamPreview = null,
+  manualFinish = null,
   paletteStore = null,
   generationSettings = null,
   promptSuggestions = null,
@@ -439,20 +440,26 @@ export function mountEditorPanels({
     }
   });
 
-  function previewButton(id, title, desc, path) {
+  function previewButton(id, title, desc, paths) {
     const button = createEl(doc, 'button', {
       id,
       className: 'btn btn-icon editor-topbar-btn',
       attrs: { type: 'button', disabled: 'disabled', 'aria-description': desc },
     });
     setTooltipAttrs(button, { title, desc, placement: 'bottom' });
-    button.appendChild(createSvgIcon([path], 16));
+    button.appendChild(createSvgIcon(Array.isArray(paths) ? paths : [paths], 16));
     return button;
   }
 
   const rasterizeButton = previewButton(
     'btn-rasterize', 'Rasterize', 'Apply the preview to the entire active layer as editable pixels.',
     'M20 6L9 17l-5-5'
+  );
+  const clearPreviewsButton = previewButton(
+    'btn-clear-previews',
+    'Clear Previews',
+    'Discard uncommitted preview overlays without affecting artwork',
+    ['M18 6L6 18', 'M6 6l12 12']
   );
   const regenerateButton = previewButton(
     'btn-regenerate', 'Regenerate', 'Regenerate the active layer.',
@@ -462,6 +469,7 @@ export function mountEditorPanels({
   // Embedded editors with a single toolbar slot keep the status beside the controls.
   if (!app?.slots?.topbarStatus) topbarEl.appendChild(statusPill);
   topbarEl.appendChild(rasterizeButton);
+  topbarEl.appendChild(clearPreviewsButton);
   topbarEl.appendChild(regenerateButton);
   topbarEl.appendChild(btnTopbarPause);
   topbarEl.appendChild(btnTopbarStop);
@@ -2463,8 +2471,74 @@ export function mountEditorPanels({
     }
   }
 
+  function getActiveEngine() {
+    return (app && app.engine) || (manager && manager.engine) || null;
+  }
+
+  function getActiveManualFinish() {
+    return manualFinish || (app && app.manualFinish) || null;
+  }
+
+  function syncClearPreviewsButton() {
+    const ls = getActiveLayerStore();
+    if (!ls) {
+      clearPreviewsButton.disabled = true;
+      return;
+    }
+    const summaries =
+      typeof ls.getLayerSummaries === 'function'
+        ? ls.getLayerSummaries()
+        : typeof ls.getLayers === 'function'
+          ? ls.getLayers().map((l) => ({
+              hasPreview: Boolean(l.previewCanvas && l.previewRevision === l.editRevision),
+            }))
+          : [];
+    const anyPreview = summaries.some((l) => Boolean(l && l.hasPreview));
+    clearPreviewsButton.disabled = !anyPreview;
+  }
+
+  function syncAutoShowPreviews(connStateInput = null) {
+    const targetEngine = getActiveEngine();
+    if (!targetEngine || typeof targetEngine.setShowPreviews !== 'function') return;
+    const connState =
+      connStateInput ||
+      (manager && typeof manager.getState === 'function' ? manager.getState() : null);
+    const isConnected = Boolean(
+      (connState && connState.isConnected) ||
+        (manager && typeof manager.isConnected === 'function' && manager.isConnected())
+    );
+    const ls = getActiveLayerStore();
+    const layers = ls && typeof ls.getLayers === 'function' ? ls.getLayers() : [];
+    const anyLayerHasGenerateChecked = layers.some((l) => Boolean(l && l.autoPreviewEnabled));
+    const finishCtrl = getActiveManualFinish();
+    const finishState =
+      finishCtrl && typeof finishCtrl.getState === 'function'
+        ? finishCtrl.getState()
+        : finishCtrl;
+    const candidate = finishState ? finishState.candidate : null;
+    const hasPendingFinishCandidate = Boolean(candidate && !candidate.stale);
+    const shouldShow =
+      isConnected && (anyLayerHasGenerateChecked || hasPendingFinishCandidate);
+    targetEngine.setShowPreviews(shouldShow);
+  }
+
+  clearPreviewsButton.addEventListener('click', () => {
+    const targetEngine = getActiveEngine();
+    if (targetEngine && typeof targetEngine.clearAllPreviews === 'function') {
+      targetEngine.clearAllPreviews();
+    } else {
+      const ls = getActiveLayerStore();
+      if (ls && typeof ls.clearAllPreviews === 'function') {
+        ls.clearAllPreviews();
+      }
+    }
+    syncClearPreviewsButton();
+  });
+
   const unsub = manager.subscribe((st) => {
     renderState(st);
+    syncAutoShowPreviews(st);
+    syncClearPreviewsButton();
     if (genSettings) {
       renderGenStrengthState(genSettings.getState());
     }
@@ -2473,6 +2547,36 @@ export function mountEditorPanels({
       renderReferenceState();
     }
   });
+  const activeLayerStore = getActiveLayerStore();
+  const unsubLayerStorePreview =
+    activeLayerStore && typeof activeLayerStore.subscribe === 'function'
+      ? activeLayerStore.subscribe((event) => {
+          const type = event && event.type;
+          if (
+            type === 'document:reset' ||
+            type === 'layers:change' ||
+            type === 'layer:autoPreview'
+          ) {
+            syncAutoShowPreviews();
+          }
+          syncClearPreviewsButton();
+        })
+      : null;
+  const activeEngineForSync = getActiveEngine();
+  const unsubEnginePreviewState =
+    activeEngineForSync && typeof activeEngineForSync.on === 'function'
+      ? activeEngineForSync.on('state', () => {
+          syncClearPreviewsButton();
+        })
+      : null;
+  const activeFinishForSync = getActiveManualFinish();
+  const unsubManualFinishPreview =
+    activeFinishForSync && typeof activeFinishForSync.subscribe === 'function'
+      ? activeFinishForSync.subscribe(() => {
+          syncAutoShowPreviews();
+          syncClearPreviewsButton();
+        })
+      : null;
   const unsubGenSettings = genSettings
     ? genSettings.subscribe((gsState, event) => {
         renderGenStrengthState(gsState);
@@ -2500,7 +2604,10 @@ export function mountEditorPanels({
       })
     : null;
 
-  renderState(manager.getState());
+  const initialManagerState = manager.getState();
+  renderState(initialManagerState);
+  syncAutoShowPreviews(initialManagerState);
+  syncClearPreviewsButton();
   if (genSettings) {
     renderGenStrengthState(genSettings.getState());
   }
@@ -2847,7 +2954,9 @@ export function mountEditorPanels({
   return {
     topbarEl,
     rasterizeButton,
+    clearPreviewsButton,
     regenerateButton,
+    syncAutoShowPreviews,
     panelEl,
     onStudioAvailable() {
       developer.body.prepend(manualConnection);
@@ -2863,6 +2972,9 @@ export function mountEditorPanels({
       }
       suggestionCleanups.length = 0;
       unsub();
+      if (unsubLayerStorePreview) unsubLayerStorePreview();
+      if (unsubEnginePreviewState) unsubEnginePreviewState();
+      if (unsubManualFinishPreview) unsubManualFinishPreview();
       if (unsubGenSettings) unsubGenSettings();
       if (unsubAutoPreview) unsubAutoPreview();
       if (unsubStreamPreview) unsubStreamPreview();

@@ -10,8 +10,9 @@ export function mountPlaceImage(app, root) {
   const actions = [
     root.querySelector('.topbar-actions'),
     app.editor.panels.rasterizeButton,
+    app.editor.panels.clearPreviewsButton,
     app.editor.panels.regenerateButton,
-  ];
+  ].filter(Boolean);
   const apply = root.getElementById('btn-transform-apply');
   const cancel = root.getElementById('btn-transform-cancel');
   const originalHint = (element) => ({
@@ -43,7 +44,10 @@ export function mountPlaceImage(app, root) {
   }
 
   function sync(state) {
-    const layersFull = state.layerCount >= state.maxLayers;
+    const layersFull =
+      state.hasPlaceableLayer === undefined
+        ? state.layerCount >= state.maxLayers
+        : !state.hasPlaceableLayer;
     const materialsFull = state.materialCount >= state.maxMaterials;
     const disabled = Boolean(
       pending || layersFull || materialsFull || state.transform.active || state.isDrawing

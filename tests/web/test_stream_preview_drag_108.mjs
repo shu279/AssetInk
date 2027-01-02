@@ -1029,6 +1029,7 @@ function createRealDragHarness({
     height,
     dprProvider: () => 1,
   });
+  engine.setLayerAutoPreview(engine.layerStore.activeLayerId, true);
   engine.resetZoom100();
   engine.viewport.panX = 0;
   engine.viewport.panY = 0;
@@ -1932,7 +1933,8 @@ test('5. Project switch (#93), layer switch, Stop, Disconnect, and Manual Finish
     await h.connect();
     const { engine, controller, connectionManager, clock, serverCalls } = h;
     const l1 = engine.layerStore.getActiveLayer();
-    const l2 = engine.addLayer({ name: 'Layer 2' }).layer;
+    const l2 = engine.layerStore.getLayers()[1];
+    engine.setLayerAutoPreview(l2.id, true);
     engine.setActiveLayer(l1.id);
 
     // (a) Layer switch mid-drag -> cancels l1 live stream, 0 leaks to l2
@@ -2095,6 +2097,7 @@ test('6. Live HTTP E2E: real CanvasEngine + initEditorConnection drag against re
       height: 64,
       dprProvider: () => 1,
     });
+    engine.setLayerAutoPreview(engine.layerStore.activeLayerId, true);
     engine.resetZoom100();
     engine.viewport.panX = 0;
     engine.viewport.panY = 0;

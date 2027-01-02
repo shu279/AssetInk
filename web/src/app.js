@@ -55,7 +55,7 @@ function isNarrowViewport() {
 
 function bindPreviewActions(app, root) {
   const { engine, generationSettings, manualFinish, lassoTool, connectionManager: manager } = app;
-  const { rasterizeButton: button, regenerateButton: retry } = app.editor.panels;
+  const { rasterizeButton: button, clearPreviewsButton, regenerateButton: retry } = app.editor.panels;
   const polygonActions = root.getElementById('polygon-actions');
   const finishPolygon = root.getElementById('btn-polygon-apply');
   const cancelPolygon = root.getElementById('btn-polygon-cancel');
@@ -100,6 +100,7 @@ function bindPreviewActions(app, root) {
     if (button.hidden !== drafting || polygonActions.hidden === drafting) {
       polygonActions.hidden = !drafting;
       button.hidden = retry.hidden = drafting;
+      if (clearPreviewsButton) clearPreviewsButton.hidden = drafting;
     }
     if (finishPolygon.disabled !== (vertices < 3)) finishPolygon.disabled = vertices < 3;
     const disabled = drafting || !!pending || !getTarget();

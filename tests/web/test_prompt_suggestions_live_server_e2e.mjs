@@ -1920,10 +1920,12 @@ test('4. Live typing hold/release (--stub-step-delay-ms 40): holds new auto-prev
         const activeMat = app.paletteStore.getActiveMaterial();
         app.engine.updateMaterial(activeMat.id, { name: 'Potion Bottle', prompt: 'initial glass' });
 
-        // Create 3 layers: layer_01 (autoPreview ON), layer_02 (autoPreview ON), layer_03 (autoPreview OFF)
-        const layer1 = app.layerStore.getActiveLayer();
-        const layer2 = app.layerStore.getLayer(app.engine.addLayer({ name: 'Accent Layer' }).layer.id);
-        const layer3 = app.layerStore.getLayer(app.engine.addLayer({ name: 'Disabled Layer' }).layer.id);
+        // Configure 3 layers: layer_01 (autoPreview ON), layer_02 (autoPreview ON), layer_03 (autoPreview OFF)
+        const [layer1, layer2, layer3] = app.layerStore.getLayers();
+        app.engine.renameLayer(layer2.id, 'Accent Layer');
+        app.engine.renameLayer(layer3.id, 'Disabled Layer');
+        app.layerStore.setLayerAutoPreview(layer1.id, true);
+        app.layerStore.setLayerAutoPreview(layer2.id, true);
         app.layerStore.setLayerAutoPreview(layer3.id, false);
         app.engine.setActiveLayer(layer1.id);
 

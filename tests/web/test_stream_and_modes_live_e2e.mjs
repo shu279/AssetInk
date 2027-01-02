@@ -1154,6 +1154,7 @@ function createLiveAppHarness({
     height,
     dprProvider: () => 1,
   });
+  engine.setLayerAutoPreview(engine.layerStore.activeLayerId, true);
 
   const app = {
     engine,
@@ -1958,6 +1959,7 @@ test('4. #93 lifecycle over live HTTP: autoStart: false, stop(), Main Menu retur
 
     // Project B: distinct green block on identical `layer_01`, different prompt & strength
     h.engine.newDocument(64, 64);
+    h.engine.setLayerAutoPreview(h.engine.layerStore.activeLayerId, true);
     const sceneB = paintThreeMaterialScene(h.app);
     h.app.paletteStore.setGlobalPrompt('project beta emerald potion prop');
     sceneB.layer.drawingCtx.fillStyle = '#22C55E';

@@ -430,6 +430,9 @@ export async function loadProjectIntoApp(
       app.manualFinish.setScope(decoded.settings.manualFinishScope);
     }
   }
+  if (app.editor?.panels && typeof app.editor.panels.syncAutoShowPreviews === 'function') {
+    app.editor.panels.syncAutoShowPreviews();
+  }
 
   if (app.generationSettings) {
     const savedStrength =

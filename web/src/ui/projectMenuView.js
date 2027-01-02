@@ -346,10 +346,11 @@ export function buildBlankProjectBundle({ width = 512, height = 512, createCanva
   });
   const tempPaletteStore = new PaletteStore();
   const rawPalette = tempPaletteStore.serialize();
-  const layer = tempLayerStore.getLayers()[0];
-  const drawingPngBase64 = stripPngDataUrlPrefix(layer.drawingCanvas.toDataURL('image/png'));
-  const committedPngBase64 = stripPngDataUrlPrefix(layer.committedCanvas.toDataURL('image/png'));
-  const semanticMaskBase64 = layer.semanticMask.toBase64();
+  const layers = tempLayerStore.getLayers();
+  const firstLayer = layers[0];
+  const drawingPngBase64 = stripPngDataUrlPrefix(firstLayer.drawingCanvas.toDataURL('image/png'));
+  const committedPngBase64 = stripPngDataUrlPrefix(firstLayer.committedCanvas.toDataURL('image/png'));
+  const semanticMaskBase64 = firstLayer.semanticMask.toBase64();
 
   const projectData = {
     format: PROJECT_FORMAT,
@@ -359,21 +360,19 @@ export function buildBlankProjectBundle({ width = 512, height = 512, createCanva
       width: dims.width,
       height: dims.height,
     },
-    active_layer_id: layer.id,
-    layer_seq: 1,
-    layers: [
-      {
-        layer_id: layer.id,
-        name: layer.name,
-        visible: true,
-        opacity: 1.0,
-        auto_preview_enabled: true,
-        edit_revision: 0,
-        drawing_png_base64: drawingPngBase64,
-        committed_png_base64: committedPngBase64,
-        semantic_mask_u16_base64: semanticMaskBase64,
-      },
-    ],
+    active_layer_id: tempLayerStore.activeLayerId,
+    layer_seq: tempLayerStore._layerSeq,
+    layers: layers.map((layer) => ({
+      layer_id: layer.id,
+      name: layer.name,
+      visible: Boolean(layer.visible),
+      opacity: layer.opacity,
+      auto_preview_enabled: Boolean(layer.autoPreviewEnabled),
+      edit_revision: layer.editRevision,
+      drawing_png_base64: drawingPngBase64,
+      committed_png_base64: committedPngBase64,
+      semantic_mask_u16_base64: semanticMaskBase64,
+    })),
     region_mask_png_base64: null,
     palette: {
       version: 1,
@@ -397,7 +396,7 @@ export function buildBlankProjectBundle({ width = 512, height = 512, createCanva
       manual_finish_scope: 'whole',
       auto_preview_interval_ms: 5000,
       generation_strength: null,
-      show_previews: true,
+      show_previews: false,
       show_semantic_overlay: false,
       brush: {
         size: 12,

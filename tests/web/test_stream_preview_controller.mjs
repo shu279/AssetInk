@@ -488,6 +488,11 @@ function createStreamTestHarness({
   initialMaterials = null,
 } = {}) {
   const layerStore = new LayerStore({ width, height, createCanvas: makeMockCanvas });
+  while (layerStore.layers.length > 1) {
+    layerStore.deleteLayer(layerStore.layers[layerStore.layers.length - 1].id);
+  }
+  layerStore._layerSeq = 1;
+  layerStore.setLayerAutoPreview(layerStore.activeLayerId, true);
   const paletteStore = new PaletteStore({ initialMaterials });
   layerStore.setPaletteStore(paletteStore);
 
@@ -516,6 +521,7 @@ function createStreamTestHarness({
     interruptActiveStroke() {},
     newDocument(w, h) {
       layerStore.resetDocument(w, h);
+      layerStore.setLayerAutoPreview(layerStore.activeLayerId, true);
       history.clear();
     },
     setShowPreviews(v) { this.showPreviews = Boolean(v); },
@@ -1735,7 +1741,7 @@ test('5. Layer switch, Stop, Disconnect, Manual Finish, and Idle Pause produce 0
   try {
     // --- (a) Layer Switch isolation ---
     const l1 = harness.layerStore.getActiveLayer();
-    const l2 = harness.layerStore.addLayer({ name: 'Layer 2' }).layer;
+    const l2 = harness.layerStore.addLayer({ name: 'Layer 2', autoPreviewEnabled: true }).layer;
     harness.layerStore.setActiveLayer(l1.id);
 
     controller.notifyStrokeStart({ layerId: l1.id, tool: 'brush' });
@@ -2064,6 +2070,7 @@ test('7. Live HTTP integration against real `python3 -B -m server.gpu_server --b
   };
 
   const layerStore = new LayerStore({ width: 64, height: 64, createCanvas: makeMockCanvas });
+  layerStore.setLayerAutoPreview(layerStore.activeLayerId, true);
   const paletteStore = new PaletteStore();
   layerStore.setPaletteStore(paletteStore);
 

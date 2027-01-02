@@ -756,9 +756,22 @@ export function createBeforeAfterCommitSample(
   );
   const beforeCommitPngBase64 = engine.layerStore.exportLayerPngBase64(l1.id);
 
-  // Add independent layer_02
-  const add2 = engine.addLayer({ name: 'Other Layer' });
-  const l2 = add2.layer;
+  // Keep exactly 2 layers for the handoff sample: reuse layer_02 when pre-created, else add one.
+  const existingLayers = engine.layerStore.getLayers().slice();
+  for (let i = existingLayers.length - 1; i >= 2; i -= 1) {
+    engine.layerStore.deleteLayer(existingLayers[i].id);
+  }
+  if (engine.layerStore.layers.length === 2) {
+    engine.layerStore._layerSeq = 2;
+  }
+  let l2 = engine.layerStore.getLayers()[1] || null;
+  if (l2) {
+    engine.renameLayer(l2.id, 'Other Layer');
+    engine.setActiveLayer(l2.id);
+  } else {
+    const add2 = engine.addLayer({ name: 'Other Layer' });
+    l2 = add2.layer;
+  }
   l2.drawingCtx.fillStyle = '#65BBE9';
   l2.drawingCtx.fillRect(10, 4, 44, 8);
   engine.layerStore.incrementEditRevision(l2.id);

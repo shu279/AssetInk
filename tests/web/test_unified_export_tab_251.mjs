@@ -1229,11 +1229,15 @@ test('Issue #251: Offline Original Composite 1-click Export auto-downloads exact
     bottom.name = 'Shelf';
     paintRect(app.layerStore, bottom.id, 10, 10, 40, 40, '#ff0000');
 
-    const middle = app.engine.addLayer({ name: 'Bottle' }).layer;
+    const middle = app.layerStore.getLayers()[1];
+    app.engine.renameLayer(middle.id, 'Bottle');
+    app.engine.setActiveLayer(middle.id);
     paintRect(app.layerStore, middle.id, 30, 20, 40, 30, 'rgba(0, 128, 255, 0.5)');
     paintRect(app.layerStore, middle.id, 80, 10, 20, 20, '#00cc44', { committed: true });
 
-    const hiddenTop = app.engine.addLayer({ name: 'Secret Notes' }).layer;
+    const hiddenTop = app.layerStore.getLayers()[2];
+    app.engine.renameLayer(hiddenTop.id, 'Secret Notes');
+    app.engine.setActiveLayer(hiddenTop.id);
     paintRect(app.layerStore, hiddenTop.id, 0, 0, 128, 72, '#ffff00');
     app.engine.setLayerVisible(hiddenTop.id, false);
 
@@ -1322,20 +1326,25 @@ test('Issue #251: Offline Original Individual Layers supports Select All toggle,
       view: WORKSPACE_VIEWS.EDITOR,
     });
 
-    const l1 = app.layerStore.getActiveLayer();
+    // Keep exact 5-layer fixture for deduplicated ZIP test
+    while (app.layerStore.getLayers().length > 5) {
+      app.layerStore.deleteLayer(app.layerStore.getLayers().at(-1).id);
+    }
+    const [l1, l2, l3, l4, l5] = app.layerStore.getLayers();
     app.layerStore.renameLayer(l1.id, 'Layer 1');
     paintRect(app.layerStore, l1.id, 4, 4, 16, 16, '#ef4444');
 
-    const l2 = app.engine.addLayer({ name: 'Layer 1' }).layer;
+    app.layerStore.renameLayer(l2.id, 'Layer 1');
     paintRect(app.layerStore, l2.id, 28, 4, 16, 16, '#22c55e');
 
-    const l3 = app.engine.addLayer({ name: 'bottle' }).layer;
+    app.layerStore.renameLayer(l3.id, 'bottle');
     paintRect(app.layerStore, l3.id, 52, 4, 16, 16, '#3b82f6');
 
-    const l4 = app.engine.addLayer({ name: 'Bottle' }).layer;
+    app.layerStore.renameLayer(l4.id, 'Bottle');
     paintRect(app.layerStore, l4.id, 74, 4, 16, 16, '#f59e0b');
 
-    const l5 = app.engine.addLayer({ name: '薬瓶' }).layer;
+    app.layerStore.renameLayer(l5.id, '薬瓶');
+    app.engine.setActiveLayer(l5.id);
     paintRect(app.layerStore, l5.id, 4, 36, 20, 20, 'rgba(168, 85, 247, 0.5)');
     app.engine.setLayerVisible(l5.id, false); // hidden, but individually selectable!
 
@@ -1447,11 +1456,15 @@ test('Issue #251: AI 1024 & 4096 tiled targeted Export sends only selected layer
       view: WORKSPACE_VIEWS.EDITOR,
     });
 
-    const l1 = app.layerStore.getActiveLayer();
+    while (app.layerStore.getLayers().length > 2) {
+      app.layerStore.deleteLayer(app.layerStore.getLayers().at(-1).id);
+    }
+    const [l1, l2] = app.layerStore.getLayers();
     app.layerStore.renameLayer(l1.id, 'Base');
     paintRect(app.layerStore, l1.id, 10, 10, 40, 40, '#ff4444');
 
-    const l2 = app.engine.addLayer({ name: 'Gem' }).layer;
+    app.layerStore.renameLayer(l2.id, 'Gem');
+    app.engine.setActiveLayer(l2.id);
     paintRect(app.layerStore, l2.id, 60, 80, 40, 40, '#38bdf8');
 
     const manager = app.connectionManager;
@@ -1555,10 +1568,14 @@ test('Issue #251: AI 1024 & 4096 tiled targeted Export sends only selected layer
     // Tiled 4096 px targeted export on wide 2048x64 canvas (4096 x 128 -> 3 tiles, ONLY selected layer!)
     submitted.length = 0;
     app.engine.newDocument(2048, 64);
-    const wBase = app.layerStore.getActiveLayer();
+    while (app.layerStore.getLayers().length > 2) {
+      app.layerStore.deleteLayer(app.layerStore.getLayers().at(-1).id);
+    }
+    const [wBase, wIcon] = app.layerStore.getLayers();
     app.layerStore.renameLayer(wBase.id, 'BannerBg');
     paintRect(app.layerStore, wBase.id, 0, 0, 2048, 64, '#ef4444');
-    const wIcon = app.engine.addLayer({ name: 'BannerIcon' }).layer;
+    app.layerStore.renameLayer(wIcon.id, 'BannerIcon');
+    app.engine.setActiveLayer(wIcon.id);
     paintRect(app.layerStore, wIcon.id, 0, 0, 2048, 64, '#3b82f6');
 
     btn4096.click();

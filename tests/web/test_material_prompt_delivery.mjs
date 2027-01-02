@@ -791,6 +791,7 @@ function create512EngineWithPanel() {
     height: 512,
     dprProvider: () => 1,
   });
+  engine.setLayerAutoPreview(engine.layerStore.activeLayerId, true);
   // Exact 1:1 viewport transform (pan=0, zoom=1) for deterministic canvas-pixel strokes
   engine.viewport.zoom = 1;
   engine.viewport.panX = 0;

@@ -116,8 +116,9 @@ function createDeferred() {
   return { promise, resolve, reject };
 }
 
-async function flushMicrotasks(rounds = 12) {
-  for (let i = 0; i < rounds; i += 1) {
+async function flushMicrotasks(rounds = 80) {
+  const count = Math.max(rounds, 80);
+  for (let i = 0; i < count; i += 1) {
     await Promise.resolve();
   }
 }
@@ -1596,6 +1597,7 @@ test('4. #156: Legacy .assetink.json with materials[0].reference preserves data 
 
       // Paint mat_wood on Layer 1 -> trigger Auto-Preview AND Manual Finish
       const matWood = app.paletteStore.getMaterial('mat_wood');
+      app.engine.setLayerAutoPreview(app.layerStore.activeLayerId, true);
       paintMaterialRect(app.layerStore, app.layerStore.activeLayerId, matWood);
 
       server.log.generateRequests.length = 0;
@@ -1635,6 +1637,7 @@ test('4. #156: Legacy .assetink.json with materials[0].reference preserves data 
       assert.equal(app.paletteStore.getMaterialReference('mat_wood'), null);
       assert.equal(app.paletteStore.referenceImage?.image_png_base64, GLOBAL_B_PNG);
 
+      app.engine.setLayerAutoPreview(app.layerStore.activeLayerId, true);
       paintMaterialRect(app.layerStore, app.layerStore.activeLayerId, app.paletteStore.getMaterial('mat_wood'));
       server.log.generateRequests.length = 0;
       const tickB = app.autoPreview.tick({ reason: 'interval' });
@@ -2099,6 +2102,7 @@ test('6. Full Cross-Issue Regression: #93 + #154 + #155 + #156 + #158 stay mutua
 
       // #158 typing hold + #156 generation payload check on Project A:
       // While prompt suggestion hold is active, interval ticks hold new auto-preview dispatches.
+      app.engine.setLayerAutoPreview(app.layerStore.activeLayerId, true);
       paintMaterialRect(app.layerStore, app.layerStore.activeLayerId, app.paletteStore.getMaterial('mat_wood'));
       server.log.generateRequests.length = 0;
       assert.equal(app.autoPreview.isInputSuggestionHeld(), true, '#158 holds auto-preview right after chip tap');

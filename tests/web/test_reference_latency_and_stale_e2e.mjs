@@ -1349,6 +1349,7 @@ function createRealEditorStack({
     width,
     height,
   });
+  engine.setLayerAutoPreview(engine.layerStore.activeLayerId, true);
   const { layerStore, paletteStore, history } = engine;
   paletteStore.setGlobalPrompt('clean stylized game prop asset, crisp shading');
   paletteStore.setNegativePrompt('blurry, watermark');
@@ -2141,6 +2142,7 @@ test('Live HTTP E2E: #93 project switch cancels Project 1 slow reference request
 
     // Build Project 2 (clean, NO references at all, SAME `layer-1` layer ID!)
     stack.engine.newDocument(64, 64);
+    stack.engine.setLayerAutoPreview(stack.layerStore.activeLayerId, true);
     stack.paletteStore.setReferenceImage(null);
     stack.paletteStore.clearMaterialReference('mat_wood');
     stack.paletteStore.clearMaterialReference('mat_metal');

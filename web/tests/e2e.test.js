@@ -313,6 +313,11 @@ function createIntegratedAppHarness({
     height,
     dprProvider: () => currentDpr,
   });
+  while (engine.layerStore.layers.length > 1) {
+    engine.layerStore.deleteLayer(engine.layerStore.layers[engine.layerStore.layers.length - 1].id);
+  }
+  engine.layerStore._layerSeq = 1;
+  engine.setLayerAutoPreview(engine.layerStore.activeLayerId, true);
 
   const fetchLog = [];
   const wrappedFetch = async (url, init = {}) => {
@@ -513,7 +518,7 @@ const e2eTests = [
 
         // Scale to 10 layers (MAX_LAYERS): layers 2..10 edited (layer 10 OFF) -> 8 dirty ON layers dispatched!
         for (let i = 2; i <= MAX_LAYERS; i += 1) {
-          const added = h.engine.addLayer({ name: `レイヤー ${i}` });
+          const added = h.engine.addLayer({ name: `レイヤー ${i}`, autoPreviewEnabled: true });
           if (i === MAX_LAYERS) h.engine.setLayerAutoPreview(added.layer.id, false);
           strokePath(h.engine, h.displayCanvas, [[10, 8 + i * 4], [54, 8 + i * 4]]);
         }
@@ -704,7 +709,7 @@ function buildLiveE2eTests(liveUrl) {
           l1.drawingCtx.fillRect(8, 16, 24, 32);
           h.engine.layerStore.incrementEditRevision(l1.id);
 
-          const l2 = h.engine.addLayer({ name: '金属飾り' }).layer;
+          const l2 = h.engine.addLayer({ name: '金属飾り', autoPreviewEnabled: true }).layer;
           l2.drawingCtx.fillStyle = '#B0B8C1';
           l2.drawingCtx.fillRect(32, 16, 24, 32);
           h.engine.layerStore.incrementEditRevision(l2.id);

@@ -372,14 +372,19 @@ export async function renderExportTargets(
       const ctx = compositeCanvas.getContext('2d');
       ctx.clearRect(0, 0, width, height);
 
+      const compositeLayers =
+        typeof layerStore.isLayerEmptyUnused === 'function'
+          ? targetLayers.filter((layer) => !layerStore.isLayerEmptyUnused(layer, { checkPixels: true }))
+          : targetLayers;
+
       // Reuse one full-resolution layer and one tile, regardless of the layer count.
-      for (const [index, layer] of targetLayers.entries()) {
+      for (const [index, layer] of compositeLayers.entries()) {
         let source = null;
         for (const [part, tile] of tiles.entries()) {
           checkCurrent();
           const input = buildFinalRenderInput(layerStore, layer.id, size, tile);
           if (!input) continue;
-          onProgress?.(index + 1, targetLayers.length, part + 1, tiles.length);
+          onProgress?.(index + 1, compositeLayers.length, part + 1, tiles.length);
           checkCurrent();
           const image = await finish(input);
           if (tile) {

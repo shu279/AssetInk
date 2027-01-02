@@ -1,11 +1,9 @@
 /**
- * Self-contained Layers Panel UI for Issue #5, mounted into the `layers` extension slot.
+ * Self-contained Layers Panel UI for Issues #5 and #351, mounted into the `layers` extension slot.
  *
- * Displays up to 10 layers top-to-bottom (top-most z-order first) with:
- * - Add layer (with clear non-destructive feedback at 10/10 limit)
+ * Displays up to 10 pre-populated layers top-to-bottom (top-most z-order first) with:
  * - Active layer selection, rename (double-click), compact eye visibility icon, drag handles, delete
- * - Per-layer autoPreviewEnabled toggle (for #12)
- * - Global preview display toggle & clear-all-previews button
+ * - Per-layer `Generate` (`autoPreviewEnabled`) toggle (unchecked by default)
  */
 
 import { setTooltipAttrs } from '../ui/tooltip.js';
@@ -37,50 +35,6 @@ export function createLayersPanel(engine) {
   section.id = 'layers-panel';
   section.setAttribute('aria-label', 'Layers');
 
-  const title = document.createElement('h2');
-  title.className = 'panel-title';
-  title.textContent = 'Layers (1 / 10)';
-
-  const addBtn = document.createElement('button');
-  addBtn.type = 'button';
-  addBtn.className = 'btn list-add-btn';
-  addBtn.id = 'btn-layer-add';
-  addBtn.textContent = '+';
-  setTooltipAttrs(addBtn, {
-    title: 'Add Layer',
-    desc: 'Create a new transparent layer above the active layer (up to 10)',
-    placement: 'left',
-  });
-
-  // Preview visibility controls
-  const previewBar = document.createElement('div');
-  previewBar.className = 'layers-preview-bar';
-
-  const previewToggleLabel = document.createElement('label');
-  previewToggleLabel.className = 'checkbox-row layers-preview-toggle';
-  const previewToggle = document.createElement('input');
-  previewToggle.type = 'checkbox';
-  previewToggle.id = 'input-show-previews';
-  previewToggle.checked = engine.showPreviews;
-  const previewToggleText = document.createElement('span');
-  previewToggleText.textContent = 'Show previews';
-  previewToggleLabel.appendChild(previewToggle);
-  previewToggleLabel.appendChild(previewToggleText);
-
-  const clearPreviewBtn = document.createElement('button');
-  clearPreviewBtn.type = 'button';
-  clearPreviewBtn.className = 'btn btn-xs btn-subtle';
-  clearPreviewBtn.id = 'btn-clear-previews';
-  clearPreviewBtn.textContent = 'Clear Previews';
-  setTooltipAttrs(clearPreviewBtn, {
-    title: 'Clear Previews',
-    desc: 'Remove uncommitted preview overlays without affecting artwork',
-    placement: 'left',
-  });
-
-  previewBar.appendChild(previewToggleLabel);
-  previewBar.appendChild(clearPreviewBtn);
-
   const feedbackEl = document.createElement('div');
   feedbackEl.className = 'layers-feedback';
   feedbackEl.id = 'layers-feedback';
@@ -91,10 +45,7 @@ export function createLayersPanel(engine) {
   listEl.className = 'layers-list';
   listEl.id = 'layers-list';
 
-  section.appendChild(title);
-  section.appendChild(previewBar);
   section.appendChild(listEl);
-  section.appendChild(addBtn);
   section.appendChild(feedbackEl);
 
   let feedbackTimer = null;
@@ -109,29 +60,6 @@ export function createLayersPanel(engine) {
       }, 4000);
     }
   }
-
-  addBtn.addEventListener('click', () => {
-    const res = engine.addLayer();
-    if (!res.ok && res.reason === 'max_layers_reached') {
-      showFeedback(`Max ${res.maxLayers} layers reached.`, true);
-    } else if (res.ok) {
-      showFeedback('');
-      listEl.querySelector('.is-active')?.scrollIntoView?.({ block: 'nearest' });
-    }
-  });
-
-  previewToggle.addEventListener('change', () => {
-    engine.setShowPreviews(previewToggle.checked);
-  });
-
-  clearPreviewBtn.addEventListener('click', () => {
-    const count = engine.clearAllPreviews();
-    showFeedback(
-      count > 0
-        ? `Cleared ${count} preview overlay${count === 1 ? '' : 's'}.`
-        : 'No preview overlays active.'
-    );
-  });
 
   // Keep the captured handle mounted while previews refresh. Only the drop changes history.
   let drag = null;
@@ -287,12 +215,6 @@ export function createLayersPanel(engine) {
       clearDrag();
     }
     const count = state.layerCount;
-    const max = state.maxLayers;
-    title.textContent = `Layers (${count} / ${max})`;
-    previewToggle.checked = state.showPreviews;
-
-    const anyPreview = state.layers.some((l) => l.hasPreview);
-    clearPreviewBtn.disabled = !anyPreview;
 
     listEl.innerHTML = '';
 
@@ -380,8 +302,8 @@ export function createLayersPanel(engine) {
       const autoLabel = document.createElement('label');
       autoLabel.className = 'layer-auto-toggle';
       setTooltipAttrs(autoLabel, {
-        title: 'Layer Auto-Preview',
-        desc: 'Include this layer in 5-second automatic preview updates',
+        title: 'Generate Preview',
+        desc: 'Enable automatic AI preview generation for this layer when connected to the server',
         placement: 'left',
       });
       autoLabel.addEventListener('click', (e) => e.stopPropagation());
@@ -393,7 +315,7 @@ export function createLayersPanel(engine) {
         engine.setLayerAutoPreview(layer.id, autoCb.checked);
       });
       const autoText = document.createElement('span');
-      autoText.textContent = 'Auto';
+      autoText.textContent = 'Generate';
       autoLabel.appendChild(autoCb);
       autoLabel.appendChild(autoText);
 
