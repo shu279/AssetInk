@@ -482,6 +482,7 @@ export class LassoTool {
       key === 'b' ||
       key === 'e' ||
       key === 'g' ||
+      key === 'i' ||
       key === 'v' ||
       key === 'h' ||
       key === 'u' ||

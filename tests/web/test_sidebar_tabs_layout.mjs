@@ -1256,6 +1256,32 @@ test('Palette uses one Object panel; Layers tab is isolated; Global Prompt puts 
   });
 });
 
+test('Issue #359: Global Prompt tab removes duplicate Global Style Prompts sub-heading and visible Global Prompt label while preserving aria-label, placeholder, Negative Prompt, and Style Reference', async () => {
+  await withMockStudioApp({ width: 1069, height: 744 }, async ({ app, doc }) => {
+    doc.getElementById('dock-tab-reference').click();
+    assert.equal(doc.getElementById('studio-panel-header-title').textContent, 'Global Prompt');
+
+    const globalPanel = doc.getElementById('global-prompt-panel');
+    const refPanel = doc.getElementById('editor-ref-panel');
+    const globalInput = doc.getElementById('input-global-prompt');
+    const negInput = doc.getElementById('input-negative-prompt');
+
+    assert.equal(globalPanel.querySelector('.panel-title'), null, 'Duplicate Global Style Prompts sub-heading must be removed');
+    assert.equal(globalPanel.textContent.includes('Global Style Prompts'), false, 'Global Style Prompts text must not appear');
+    assert.equal(globalPanel.textContent.includes('Global Prompt'), false, 'Visible Global Prompt label must not appear');
+    assert.equal(globalInput.getAttribute('aria-label'), 'Global Prompt', 'Textarea must preserve accessible name');
+    assert.equal(globalInput.placeholder, 'Stylized game prop, clean shading...');
+    assert.ok(globalPanel.textContent.includes('Negative Prompt'), 'Negative Prompt label remains intact');
+    assert.ok(refPanel.textContent.includes('Style Reference'), 'Style Reference remains intact');
+    assert.ok(globalPanel.querySelector('#global-prompt-suggestions'), 'Prompt suggestions container remains mounted');
+
+    globalInput.value = 'crisp cel shading';
+    globalInput.dispatchEvent({ type: 'input', isComposing: false });
+    assert.equal(app.paletteStore.globalPrompt, 'crisp cel shading');
+    assert.ok(negInput);
+  });
+});
+
 // =============================================================================
 // 4. Tab Switching State Preservation & .assetink.json Save/Reload Round-Trip
 // =============================================================================

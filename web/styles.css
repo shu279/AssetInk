@@ -453,22 +453,6 @@ button.project-title:hover {
   color: var(--text);
 }
 
-#btn-regenerate[aria-busy="true"] {
-  color: var(--accent);
-  opacity: 1;
-  cursor: progress;
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  #btn-regenerate[aria-busy="true"] svg {
-    animation: regenerate-spin 1s linear infinite;
-  }
-}
-
-@keyframes regenerate-spin {
-  to { transform: rotate(360deg); }
-}
-
 .btn-help-circle {
   width: 30px;
   height: 30px;
@@ -793,6 +777,10 @@ button.project-title:hover {
   cursor: crosshair;
 }
 
+.display-canvas.cursor-eyedropper {
+  cursor: crosshair;
+}
+
 .display-canvas.cursor-move {
   cursor: move;
 }
@@ -862,6 +850,10 @@ button.project-title:hover {
   border: 0;
   background: transparent;
   padding: 3px 6px 6px;
+}
+
+.sidebar .palette-global-panel {
+  padding-top: 0;
 }
 
 .studio-sidebar-header {
