@@ -411,6 +411,10 @@ export function createAssetInkApp(root = document, options = {}) {
       'cursor-fill',
       !isPanCursor && !activeSelectionMode && state.tool === TOOLS.FILL
     );
+    displayCanvas.classList.toggle(
+      'cursor-eyedropper',
+      !isPanCursor && !activeSelectionMode && state.tool === TOOLS.EYEDROPPER
+    );
     displayCanvas.classList.toggle('cursor-move', isMoveMode && moveHit === 'move');
     displayCanvas.classList.toggle('cursor-rotate', isMoveMode && moveHit === 'rotate');
     const angle = state.transform?.currentBounds?.angle || 0;
@@ -1052,6 +1056,9 @@ export function createAssetInkApp(root = document, options = {}) {
         break;
       case 'g':
         engine.setTool(TOOLS.FILL);
+        break;
+      case 'i':
+        engine.setTool(TOOLS.EYEDROPPER);
         break;
       case 'v':
         engine.setTool(TOOLS.MOVE);

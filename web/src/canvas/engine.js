@@ -153,6 +153,7 @@ export const TOOLS = Object.freeze({
   BRUSH: 'brush',
   ERASER: 'eraser',
   FILL: 'fill',
+  EYEDROPPER: 'eyedropper',
   SHAPE: 'shape',
   BLUR: 'blur',
   LIQUIFY: 'liquify',
@@ -958,6 +959,7 @@ export class CanvasEngine {
       switchToBrush &&
       this.tool !== TOOLS.BRUSH &&
       this.tool !== TOOLS.FILL &&
+      this.tool !== TOOLS.EYEDROPPER &&
       this.tool !== TOOLS.SHAPE
     ) {
       this.tool = TOOLS.BRUSH;
@@ -2932,6 +2934,147 @@ export class CanvasEngine {
   }
 
   /**
+   * Sample the rendered visible artwork composite at exact canvas coordinates `(canvasX, canvasY)`.
+   * Composites all visible layers' `committedCanvas` + `drawingCanvas` bottom-to-top in straight-alpha
+   * RGBA (respecting `layer.visible` and `layer.opacity`) — strictly excluding checkerboard,
+   * selection marquee/lasso outlines, semantic overlays, and unconfirmed previews.
+   */
+  sampleVisibleColorAt(canvasX, canvasY) {
+    const cx = Number(canvasX);
+    const cy = Number(canvasY);
+    if (!Number.isFinite(cx) || !Number.isFinite(cy)) {
+      return { ok: false, reason: 'out_of_bounds', x: NaN, y: NaN };
+    }
+    const px = Math.floor(cx);
+    const py = Math.floor(cy);
+    if (px < 0 || py < 0 || px >= this.layerStore.width || py >= this.layerStore.height) {
+      return { ok: false, reason: 'out_of_bounds', x: px, y: py };
+    }
+
+    let outR = 0;
+    let outG = 0;
+    let outB = 0;
+    let outA = 0;
+
+    for (const layer of this.layerStore.getLayers()) {
+      if (!layer.visible) continue;
+      const layerOpacity = clamp(Number(layer.opacity), 0, 1);
+      if (layerOpacity <= 0) continue;
+
+      const committed = layer.committedCtx.getImageData(px, py, 1, 1).data;
+      const drawing = layer.drawingCtx.getImageData(px, py, 1, 1).data;
+
+      let lr = 0;
+      let lg = 0;
+      let lb = 0;
+      let la = 0;
+
+      const ca = committed[3] / 255;
+      if (ca > 0) {
+        lr = committed[0];
+        lg = committed[1];
+        lb = committed[2];
+        la = ca;
+      }
+
+      const da = drawing[3] / 255;
+      if (da > 0) {
+        const nextLa = da + la * (1 - da);
+        if (nextLa > 0) {
+          const dw = la * (1 - da);
+          lr = (drawing[0] * da + lr * dw) / nextLa;
+          lg = (drawing[1] * da + lg * dw) / nextLa;
+          lb = (drawing[2] * da + lb * dw) / nextLa;
+          la = nextLa;
+        }
+      }
+
+      if (la <= 0) continue;
+
+      const effA = la * layerOpacity;
+      const nextOutA = effA + outA * (1 - effA);
+      if (nextOutA > 0) {
+        const ow = outA * (1 - effA);
+        outR = (lr * effA + outR * ow) / nextOutA;
+        outG = (lg * effA + outG * ow) / nextOutA;
+        outB = (lb * effA + outB * ow) / nextOutA;
+        outA = nextOutA;
+      }
+    }
+
+    const alpha = Math.round(outA * 255);
+    if (alpha <= 0) {
+      return { ok: false, reason: 'transparent', x: px, y: py, alpha: 0 };
+    }
+
+    const r = clamp(Math.round(outR), 0, 255);
+    const g = clamp(Math.round(outG), 0, 255);
+    const b = clamp(Math.round(outB), 0, 255);
+    const hex = rgbToHex(r, g, b);
+    return { ok: true, x: px, y: py, r, g, b, alpha, hex };
+  }
+
+  /**
+   * Eyedropper tool action at exact canvas coordinates `(canvasX, canvasY)`:
+   * - Samples the rendered visible artwork composite (all visible layers' committed + drawing pixels).
+   * - Out-of-bounds or fully transparent pixels are strict no-ops.
+   * - Searches ONLY the currently selected object's swatches (`active.paletteColors`) for an exact
+   *   RGB hex match without switching active object, active layer, pixels, or semantic masks:
+   *     * Matched: selects that existing swatch and restores its saved per-swatch opacity (#349).
+   *     * Unmatched: appends the color to the active object's swatches inheriting current brush
+   *       opacity and selects it immediately without creating duplicates.
+   */
+  pickColorAt(canvasX, canvasY) {
+    const sample = this.sampleVisibleColorAt(canvasX, canvasY);
+    if (!sample.ok) {
+      return {
+        ok: false,
+        picked: false,
+        reason: sample.reason,
+        x: sample.x,
+        y: sample.y,
+      };
+    }
+
+    const active = this.paletteStore.getActiveMaterial();
+    if (!active) {
+      return {
+        ok: false,
+        picked: false,
+        reason: 'no_active_material',
+        x: sample.x,
+        y: sample.y,
+      };
+    }
+
+    const matchedExisting = active.paletteColors.includes(sample.hex);
+    const res = matchedExisting
+      ? this.selectMaterialPaletteColor(active.id, sample.hex)
+      : this.addMaterialPaletteColor(active.id, sample.hex);
+    if (!res.ok) {
+      return {
+        ok: false,
+        picked: false,
+        reason: res.reason || 'palette_update_failed',
+        x: sample.x,
+        y: sample.y,
+      };
+    }
+
+    const detail = {
+      materialId: active.id,
+      color: sample.hex,
+      opacity: res.material.opacity,
+      added: !matchedExisting,
+      matchedExisting,
+      x: sample.x,
+      y: sample.y,
+    };
+    this._emit('eyedropper:pick', detail);
+    return { ok: true, picked: true, ...detail };
+  }
+
+  /**
    * Photoshop-behavior foreground fill (`Alt+Backspace` / `Option+Delete`):
    * fills the entire active selection (even across internal strokes), or the entire active layer
    * when no selection is active, as ONE atomic Undo/Redo step.
@@ -4762,6 +4905,24 @@ export class CanvasEngine {
         role: 'fill',
       });
       this.floodFillAt(canvasPos.x, canvasPos.y);
+      return;
+    }
+
+    if (this.tool === TOOLS.EYEDROPPER) {
+      e.preventDefault();
+      this._trackedPointers.set(e.pointerId, {
+        role: 'eyedropper',
+        pointerType: incomingType,
+        strokeId: null,
+        active: false,
+        endReason: 'eyedropper-click',
+      });
+      this._pruneTrackedPointers();
+      this.diagnostics.recordPointerEvent('pointerdown', e, canvasPos, {
+        isDrawing: false,
+        role: 'eyedropper',
+      });
+      this.pickColorAt(canvasPos.x, canvasPos.y);
       return;
     }
 
