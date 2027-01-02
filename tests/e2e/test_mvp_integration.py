@@ -243,11 +243,13 @@ def _audit_web_static_and_http() -> dict[str, Any]:
     index_html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
     required_slots = (
         "topbar-ext-slot",
+        "topbar-status-slot",
         "tool-rail-ext-slot",
         "layers-panel-slot",
         "palette-panel-slot",
         "generation-panel-slot",
-        "storage-panel-slot",
+        "reference-panel-slot",
+        "export-panel-slot",
     )
     missing_slots = [s for s in required_slots if f'id="{s}"' not in index_html]
 
