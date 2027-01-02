@@ -322,6 +322,7 @@ export class CanvasEngine {
     this._trackedPointers = new Map();
     this._handledPointerEvents = new WeakSet();
     this._spacePressed = false;
+    this.snapRotation = false;
     this._hoverCanvasPos = null;
     this._renderScheduled = false;
     this._destroyed = false;
@@ -2578,7 +2579,7 @@ export class CanvasEngine {
       const rect = drag.startRect;
       const radius = Math.hypot(canvasPos.x - rect.x - rect.width / 2, canvasPos.y - rect.y - rect.height / 2);
       if (radius * this.viewport.zoom < 2) return;
-      nextBounds = { ...rect, angle: computeRotation(rect, drag.startPointer, canvasPos, shiftKey) };
+      nextBounds = { ...rect, angle: computeRotation(rect, drag.startPointer, canvasPos, shiftKey || this.snapRotation) };
     } else if (drag.mode === 'move') {
       const isUnscaled =
         Math.abs(drag.startRect.width - session.sourceBounds.width) < 1e-4 &&

@@ -171,7 +171,19 @@
           </svg>
         </button>
         <input id="place-image-file" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+        <button id="btn-view" class="tool-btn" type="button" aria-label="Pan and Zoom" aria-pressed="false" aria-controls="view-actions" data-tooltip-title="Pan and Zoom" data-tooltip-desc="Drag to pan. Tap again to return to your tool." data-tooltip-placement="right">
+          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M7.5 12V5a1.75 1.75 0 0 1 3.5 0v5m0-5V3.75a1.75 1.75 0 0 1 3.5 0V10m0-4.5a1.75 1.75 0 0 1 3.5 0V11m0-3a1.75 1.75 0 0 1 3.5 0v6a8 8 0 0 1-8 8h-.7a8 8 0 0 1-6.1-2.8L2.6 14a1.9 1.9 0 0 1 2.7-2.6L7.5 14z" />
+          </svg>
+        </button>
       </aside>
+
+      <div id="view-actions" role="group" aria-label="Canvas view" hidden>
+        <button class="btn" id="view-out" type="button" aria-label="Zoom Out">−</button>
+        <button class="btn" id="view-in" type="button" aria-label="Zoom In">+</button>
+        <button class="btn" id="view-actual" type="button" aria-label="Actual Size">100%</button>
+        <button class="btn" id="view-fit" type="button" aria-label="Fit to Screen">Fit</button>
+      </div>
 
       <!-- Canvas workspace -->
       <section class="stage" aria-label="Canvas workspace">
@@ -202,6 +214,13 @@
           <label class="checkbox-row" data-tooltip-title="Pen Pressure Size" data-tooltip-desc="Scale stroke width by stylus pressure (mouse stays fixed width)" data-tooltip-placement="left">
             <input id="input-pressure-size" type="checkbox">
             <span>Pen pressure size</span>
+          </label>
+
+          <button id="fill-area" class="btn" type="button" hidden>Fill Layer</button>
+          <button id="eraser-brush" class="btn" type="button" hidden>Eraser Brush</button>
+          <label id="rotation-option" class="checkbox-row" hidden>
+            <input id="snap-rotation" type="checkbox">
+            <span>Snap rotation to 15°</span>
           </label>
 
           <div id="shape-tool-options" class="tool-options-section control-divider-top is-hidden">

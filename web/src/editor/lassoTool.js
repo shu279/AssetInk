@@ -1167,7 +1167,7 @@ export function mountLassoToolButton({ app, lassoTool, root = document }) {
   btnRect.setAttribute('aria-pressed', 'false');
   setTooltipAttrs(btnRect, {
     title: 'Rectangular Marquee',
-    desc: 'Drag a rectangular selection (hold Shift for a square) for Move/Transform, Paint Bucket fill, or partial AI finish',
+    desc: 'Drag to select a rectangle for moving, filling, or regenerating',
     shortcut: 'M',
     placement: 'right',
   });
