@@ -6,7 +6,7 @@
  *   canvas dimensions, active layer ID, monotonic layer sequence, all layers in exact
  *   bottom-to-top z-order (separate 8-bit straight-alpha RGBA PNGs for drawingCanvas and
  *   committedCanvas + lossless Uint16 per-layer semantic mask), active lasso region mask PNG,
- *   object palette (immutable id + maskIndex, name, prompt, color, palette_colors, opacity),
+ *   object palette (immutable id + maskIndex, name, prompt, color, palette_colors, palette_opacities, opacity),
  *   global/negative prompts, optional reference image (image_png_base64, mode, weight),
  *   and non-secret editor/generation UI settings.
  * - NEVER saves display-only previewCanvas, unconfirmed manual-finish candidates,
@@ -575,15 +575,23 @@ export function serializeProject(app, { savedAt = null } = {}) {
         }
       : null;
 
-  const materials = rawPalette.materials.map((m) => ({
-    id: m.id,
-    maskIndex: m.maskIndex,
-    name: m.name,
-    prompt: m.prompt,
-    color: m.color,
-    palette_colors: Array.isArray(m.paletteColors) ? m.paletteColors.slice() : [m.color],
-    opacity: m.opacity,
-  }));
+  const materials = rawPalette.materials.map((m) => {
+    const colors = Array.isArray(m.paletteColors) ? m.paletteColors.slice() : [m.color];
+    const opacities =
+      Array.isArray(m.paletteOpacities) && m.paletteOpacities.length === colors.length
+        ? m.paletteOpacities.slice()
+        : colors.map(() => m.opacity);
+    return {
+      id: m.id,
+      maskIndex: m.maskIndex,
+      name: m.name,
+      prompt: m.prompt,
+      color: m.color,
+      palette_colors: colors,
+      palette_opacities: opacities,
+      opacity: m.opacity,
+    };
+  });
 
   const materialIdSet = new Set(materials.map((m) => m.id));
   const rawMatRefsById =
@@ -791,8 +799,38 @@ function validatePaletteObject(rawPalette) {
         `Material "${id}" palette_colors is invalid.`
       );
     }
+
+    if (typeof m.opacity !== 'number' || !Number.isFinite(m.opacity) || m.opacity < 0.01 || m.opacity > 1.0) {
+      throw new ProjectValidationError(
+        'INVALID_MATERIAL',
+        `Material "${id}" opacity (${String(m.opacity)}) is out of range (0.01–1.0).`
+      );
+    }
+
+    const rawOpacities =
+      m.palette_opacities !== undefined ? m.palette_opacities : m.paletteOpacities;
+    if (rawOpacities !== undefined && rawOpacities !== null) {
+      if (!Array.isArray(rawOpacities)) {
+        throw new ProjectValidationError(
+          'INVALID_MATERIAL',
+          `Material "${id}" palette_opacities must be an array.`
+        );
+      }
+      for (let oi = 0; oi < rawOpacities.length; oi += 1) {
+        const rawOp = rawOpacities[oi];
+        if (typeof rawOp !== 'number' || !Number.isFinite(rawOp) || rawOp < 0.01 || rawOp > 1.0) {
+          throw new ProjectValidationError(
+            'INVALID_MATERIAL',
+            `Material "${id}" swatch opacity (${String(rawOp)}) is out of range (0.01–1.0).`
+          );
+        }
+      }
+    }
+
     const normPaletteColors = [];
-    for (const hex of rawColors) {
+    const normPaletteOpacities = [];
+    for (let ci = 0; ci < rawColors.length; ci += 1) {
+      const hex = rawColors[ci];
       if (typeof hex !== 'string' || !HEX_COLOR_PATTERN.test(hex.trim())) {
         throw new ProjectValidationError(
           'INVALID_MATERIAL',
@@ -800,16 +838,12 @@ function validatePaletteObject(rawPalette) {
         );
       }
       const nh = normalizeHexColor(hex);
+      const swatchOpacity =
+        Array.isArray(rawOpacities) && ci < rawOpacities.length ? rawOpacities[ci] : m.opacity;
       if (!normPaletteColors.includes(nh)) {
         normPaletteColors.push(nh);
+        normPaletteOpacities.push(swatchOpacity);
       }
-    }
-
-    if (typeof m.opacity !== 'number' || !Number.isFinite(m.opacity) || m.opacity < 0.01 || m.opacity > 1.0) {
-      throw new ProjectValidationError(
-        'INVALID_MATERIAL',
-        `Material "${id}" opacity (${String(m.opacity)}) is out of range (0.01–1.0).`
-      );
     }
 
     normalizedMaterials.push({
@@ -819,6 +853,7 @@ function validatePaletteObject(rawPalette) {
       prompt: m.prompt,
       color: normColor,
       paletteColors: normPaletteColors,
+      paletteOpacities: normPaletteOpacities,
       opacity: m.opacity,
     });
   }
