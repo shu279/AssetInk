@@ -10,7 +10,6 @@
  */
 
 import { clamp } from './coordinates.js';
-import { MIN_BRUSH_SIZE, MAX_BRUSH_SIZE } from './stroke.js';
 import { hexToHsv, hsvToHex } from './paletteStore.js';
 import { setTooltipAttrs } from '../ui/tooltip.js';
 import {
@@ -578,23 +577,6 @@ export function createPalettePanel(
     },
   });
 
-  const size = createBrushControl(doc, {
-    id: 'input-size',
-    label: 'Size (px)',
-    min: MIN_BRUSH_SIZE,
-    max: MAX_BRUSH_SIZE,
-    onChange: (px) => engine.setBrushSize(px),
-  });
-
-  const tolerance = createBrushControl(doc, {
-    id: 'input-fill-tolerance',
-    label: 'Fill Tolerance',
-    description: 'Color and alpha similarity range (0–255) for Paint Bucket fills',
-    min: 0,
-    max: 255,
-    onChange: (value) => engine.setFillTolerance(value),
-  });
-
   const overlayLabel = doc.createElement('label');
   overlayLabel.className = 'checkbox-row palette-overlay-toggle';
   const overlayCb = doc.createElement('input');
@@ -614,8 +596,6 @@ export function createPalettePanel(
   editor.appendChild(promptField);
   editor.appendChild(matSuggest.container);
   editor.appendChild(opacity.block);
-  editor.appendChild(size.block);
-  editor.appendChild(tolerance.block);
   editor.appendChild(overlayLabel);
   if (brushPanel) editor.appendChild(brushPanel);
 
@@ -1396,8 +1376,6 @@ export function createPalettePanel(
     // Older projects can restore a brush opacity override after the palette.
     opacity.sync(engine.brushOpacity * 100);
     matSwatches.style.setProperty?.('--swatch-opacity', String(engine.brushOpacity));
-    size.sync(engine.brushSize);
-    tolerance.sync(engine.fillTolerance);
     overlayCb.checked = engine.showSemanticOverlay;
   }
 
