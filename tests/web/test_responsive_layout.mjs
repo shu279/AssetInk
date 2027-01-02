@@ -188,13 +188,14 @@ test('Floating studio controls keep their icons opaque and respect reduced trans
   assert.equal(style('.app-shell').get('background'), 'var(--bg-stage)');
   assert.equal(style('.sidebar .panel').get('border'), '0');
   assert.equal(style('.sidebar .panel').get('background'), 'transparent');
-  for (const selector of ['.tool-rail', '.studio-dock-rail', '.sidebar']) {
+  for (const selector of ['.tool-rail', '.studio-inspector']) {
     const group = style(selector);
     assert.equal(group.get('align-self'), 'flex-start', selector);
     assert.equal(group.get('background'), 'var(--studio-glass)', selector);
     assert.equal(group.get('backdrop-filter'), 'var(--studio-blur)', selector);
     assert.equal(group.has('opacity'), false, selector);
-    assert.equal(group.get('overflow-y'), 'auto', selector);
+    const scroller = selector === '.studio-inspector' ? style('.sidebar') : group;
+    assert.equal(scroller.get('overflow-y'), 'auto', selector);
   }
   const reduced = rules.filter(r => r.media === '(prefers-reduced-transparency: reduce)');
   const fallback = getEffectiveDeclarations(reduced.map(r => ({ ...r, media: null })), '.app-shell');
@@ -216,10 +217,12 @@ test('Core layout CSS invariants (.app-shell, .topbar, .workspace, .tool-rail, .
   assert.equal(appShell.get('height'), '100dvh');
   assert.equal(appShell.get('overflow'), 'hidden');
 
-  // .topbar: wrappable, auto height, never clips with overflow: hidden
+  // .topbar: left-aligned controls, auto height, wrapping fallback on very small screens
   const topbar = getEffectiveDeclarations(combinedRules, '.topbar');
   assert.equal(topbar.get('display'), 'flex');
-  assert.equal(topbar.get('flex-wrap'), 'wrap');
+  const small = { width: 480, height: 600 };
+  assert.equal(getEffectiveDeclarations(combinedRules, '.topbar-pill', small).get('flex-wrap'), 'wrap');
+  assert.equal(getEffectiveDeclarations(combinedRules, '.sidebar-backdrop', small).get('display'), 'block');
   assert.equal(topbar.get('height'), 'auto');
   assert.equal(topbar.get('flex-shrink'), '0');
   for (const ov of getAllDeclaredValues(combinedRules, '.topbar', 'overflow')) {
@@ -318,7 +321,7 @@ test('Responsive media queries cover Sidecar (1069x744) and narrow windows (1024
     const projectTitle = getEffectiveDeclarations(combinedRules, '.project-title', vp);
     const toolRail = getEffectiveDeclarations(combinedRules, '.tool-rail', vp);
     const toolBtn = getEffectiveDeclarations(combinedRules, '.tool-btn', vp);
-    const sidebar = getEffectiveDeclarations(combinedRules, '.sidebar', vp);
+    const inspector = getEffectiveDeclarations(combinedRules, '.studio-inspector', vp);
     const diag = getEffectiveDeclarations(combinedRules, '.diagnostics-panel', vp);
 
     // Compact topbar & bounded badges/pills activate at all 4 viewports
@@ -336,11 +339,11 @@ test('Responsive media queries cover Sidecar (1069x744) and narrow windows (1024
     assert.ok(sidebarWidthVar <= 256, `${vp.name}: compact --sidebar-width should be <= 256px, got ${sidebarWidthVar}px`);
 
     if (vp.expectDrawer) {
-      assert.equal(sidebar.get('position'), 'absolute', `${vp.name}: .sidebar should switch to overlay drawer`);
+      assert.equal(inspector.get('position'), 'absolute', `${vp.name}: .studio-inspector should switch to overlay drawer`);
       const backdrop = getEffectiveDeclarations(combinedRules, '.sidebar-backdrop', vp);
-      assert.equal(backdrop.get('display'), 'block', `${vp.name}: .sidebar-backdrop should activate for overlay drawer`);
+      assert.equal(backdrop.get('display'), 'none', `${vp.name}: drawer must leave the canvas interactive`);
     } else {
-      assert.notEqual(sidebar.get('position'), 'absolute', `${vp.name}: .sidebar stays inline beside canvas`);
+      assert.notEqual(inspector.get('position'), 'absolute', `${vp.name}: .studio-inspector stays inline beside canvas`);
       const railW = parsePx(rootVars.get('--tool-rail-width'), 68);
       const stageW = vp.width - railW - sidebarWidthVar;
       assert.ok(stageW >= 700, `${vp.name}: canvas stage width (${stageW}px) should stay spacious (>= 700px)`);
@@ -978,7 +981,7 @@ test('Programmatic DOM: iPad Sidecar (1069x744 @ 2x) inline studio sidebar, sync
         'CanvasEngine must keep ResizeObserver on #canvas-viewport'
       );
 
-      // 3. On Sidecar (1069px > 960px), sidebar starts open inline and stays open across dock clicks
+      // 3. On Sidecar (1069px > 960px), sidebar starts open inline
       assert.equal(doc.getElementById('btn-toggle-sidebar'), null);
       assert.equal(app.isSidebarOpen(), true);
       assert.equal(sidebar.classList.contains('is-collapsed'), false);

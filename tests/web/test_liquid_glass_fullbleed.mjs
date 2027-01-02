@@ -4,12 +4,12 @@
  *
  * Verifies:
  * 1. Full-bleed `.stage` (`position: fixed; inset: 0; z-index: 0`) sits behind every floating
- *    topbar capsule, left tool rail, right inspector sidebar, and far-right studio dock rail.
+ *    topbar capsule, left tool rail, right inspector and its horizontal tab row.
  * 2. Pointer passthrough (`pointer-events: none` on `.topbar` and `.workspace`, `pointer-events: auto`
  *    on `.stage`, floating chrome capsules/panels, and narrow `.sidebar-backdrop`) so open margins
  *    stay directly drawable/pannable/zoomable.
  * 3. Liquid Glass design tokens & accessibility invariants (`-webkit-backdrop-filter`, `backdrop-filter`,
- *    vivid `saturate(...)`, specular inset rim shadows, `.topbar-brand` glass capsule, and solid
+ *    vivid `saturate(...)`, specular inset rim shadows, shared title and actions capsule, and solid
  *    `@media (prefers-reduced-transparency: reduce)` fallback).
  * 4. `fitCanvasInViewport()` and `CanvasEngine` safe-inset framing keeps initial fit & `0` clear
  *    of floating chrome while zooming/panning expands canvas pixels directly behind every tab & panel.
@@ -220,27 +220,23 @@ test('CSS full-bleed stage sits at z-index 0 behind all floating Liquid Glass ch
   assert.equal(base('.workspace').get('pointer-events'), 'none');
   assert.equal(base('.workspace').get('overflow'), 'visible');
 
-  // .tool-rail stays left and pushes right chrome (.sidebar + .studio-dock-rail) flush right
+  // .tool-rail stays left and pushes right chrome (.studio-inspector) flush right
   const toolRail = base('.tool-rail');
   assert.equal(toolRail.get('margin-right'), 'auto');
 
   // All interactive floating chrome paints above .stage (z-index > 0) and accepts pointer events
   const zTopbar = Number(base('.topbar').get('z-index'));
   const zRail = Number(toolRail.get('z-index'));
-  const zSidebar = Number(base('.sidebar').get('z-index'));
-  const zDock = Number(base('.studio-dock-rail').get('z-index'));
+  const zSidebar = Number(base('.studio-inspector').get('z-index'));
   assert.ok(zTopbar > 0, `Expected .topbar z-index > 0, got ${zTopbar}`);
   assert.ok(zRail > 0, `Expected .tool-rail z-index > 0, got ${zRail}`);
   assert.ok(zSidebar > 0, `Expected .sidebar z-index > 0, got ${zSidebar}`);
-  assert.ok(zDock > zSidebar, `Expected .studio-dock-rail (${zDock}) > .sidebar (${zSidebar})`);
 
   for (const sel of [
-    '.topbar-brand',
-    '.topbar-center-pill',
+    '.topbar-pill',
     '.topbar-transform-actions',
     '.tool-rail',
-    '.studio-dock-rail',
-    '.sidebar',
+    '.studio-inspector',
   ]) {
     const decls = base(sel);
     assert.equal(decls.get('pointer-events'), 'auto', `${sel} must accept pointer events`);
@@ -258,8 +254,12 @@ test('CSS full-bleed stage sits at z-index 0 behind all floating Liquid Glass ch
     );
   }
 
-  // Narrow overlay drawer backdrop must explicitly accept pointer clicks to dismiss
-  const narrowBackdrop = getEffectiveDeclarations(rules, '.sidebar-backdrop', '(max-width: 960px)');
+  // Only the smallest modal drawer blocks the canvas. At 768 and 900px gaps stay interactive.
+  assert.equal(base('.sidebar-backdrop').get('display'), 'none');
+  const compactBackdrop = getEffectiveDeclarations(rules, '.sidebar-backdrop', '(max-width: 960px)');
+  assert.equal(compactBackdrop.has('display'), false);
+  const narrowBackdrop = getEffectiveDeclarations(rules, '.sidebar-backdrop', '(max-width: 719px)');
+  assert.equal(narrowBackdrop.get('display'), 'block');
   assert.equal(narrowBackdrop.get('pointer-events'), 'auto');
 
   // Zoom indicator clears the floating topbar pills cleanly
@@ -268,68 +268,68 @@ test('CSS full-bleed stage sits at z-index 0 behind all floating Liquid Glass ch
   assert.ok(Number(zoomIndicator.get('z-index')) > 0);
 });
 
-test('Merged Undo/Redo + utilities pill is centered at top and right sidebar/dock sit flush at the top edge (#325)', () => {
+test('One toolbar starts beside the left rail and tabs stay above the inspector (#325)', () => {
   const html = readText(INDEX_HTML_PATH);
   const rules = parseCssRules(readText(STYLES_CSS_PATH));
   const base = (sel) => getEffectiveDeclarations(rules, sel, null);
 
-  // HTML structure: .topbar-center wraps unified .topbar-center-pill containing .topbar-actions + divider + .topbar-utilities
-  const centerMatch = html.match(/<div\s+class="topbar-center">([\s\S]*?)<\/header>/);
-  assert.ok(centerMatch, 'web/index.html must wrap centered topbar controls in .topbar-center');
-  const centerHtml = centerMatch[1];
-  const pillPos = centerHtml.indexOf('class="topbar-group topbar-center-pill"');
-  const actionsPos = centerHtml.indexOf('class="topbar-group topbar-actions"');
-  const utilitiesPos = centerHtml.indexOf('class="topbar-group topbar-utilities"');
-  const transformPos = centerHtml.indexOf('id="topbar-transform-actions"');
-  assert.ok(pillPos !== -1, 'Unified .topbar-center-pill must exist inside .topbar-center');
-  assert.ok(actionsPos > pillPos && utilitiesPos > actionsPos, '.topbar-actions and .topbar-utilities sit side by side inside .topbar-center-pill');
+  // HTML structure: .topbar-stack wraps unified .topbar-pill containing .topbar-actions + divider + .topbar-utilities
+  const stackMatch = html.match(/<div\s+class="topbar-stack">([\s\S]*?)<\/header>/);
+  assert.ok(stackMatch, 'web/index.html must wrap topbar controls in .topbar-stack');
+  const stackHtml = stackMatch[1];
+  const pillPos = stackHtml.indexOf('class="topbar-group topbar-pill"');
+  const actionsPos = stackHtml.indexOf('class="topbar-group topbar-actions"');
+  const utilitiesPos = stackHtml.indexOf('class="topbar-group topbar-utilities"');
+  const transformPos = stackHtml.indexOf('id="topbar-transform-actions"');
+  assert.ok(pillPos !== -1, 'Unified .topbar-pill must exist inside .topbar-stack');
+  assert.ok(actionsPos > pillPos && utilitiesPos > actionsPos, '.topbar-actions and .topbar-utilities sit side by side inside .topbar-pill');
   assert.ok(
-    centerHtml.slice(actionsPos, utilitiesPos).includes('class="btn-divider"'),
+    stackHtml.slice(actionsPos, utilitiesPos).includes('class="btn-divider"'),
     'A subtle divider separates Undo/Redo from preview/status controls inside the unified pill'
   );
-  assert.ok(transformPos > utilitiesPos, '#topbar-transform-actions stays inside .topbar-center');
+  assert.ok(transformPos > utilitiesPos, '#topbar-transform-actions stays inside .topbar-stack');
 
-  // .topbar sits absolutely at top-left and stops before right docked panels so right column rises to top edge
+  // The title and controls share a surface beside the left tool rail.
+  const titlePos = stackHtml.indexOf('id="active-project-name"');
+  assert.ok(titlePos > pillPos && titlePos < actionsPos);
+  assert.equal(base('.topbar-brand').has('backdrop-filter'), false);
   const topbar = base('.topbar');
   assert.equal(topbar.get('position'), 'absolute');
   assert.equal(topbar.get('top'), '0');
-  assert.equal(topbar.get('left'), '0');
-  assert.match(topbar.get('right') || '', /--sidebar-width/);
-  assert.match(topbar.get('right') || '', /--studio-dock-width/);
+  assert.equal(topbar.get('left'), 'calc(var(--tool-rail-width) + var(--studio-inset))');
+  assert.equal(topbar.get('right'), 'calc(var(--sidebar-width) + var(--studio-inset))');
+  assert.equal(topbar.get('padding'), 'var(--studio-inset) var(--studio-inset) 0');
+  assert.equal(getEffectiveDeclarations(rules, '.topbar', '(max-width: 960px)').has('right'), false);
+  assert.equal(getEffectiveDeclarations(rules, '.topbar', '(max-width: 719px)').get('right'), '0');
 
-  // Collapsed sidebar and narrow <=960px breakpoints expand .topbar right bound up to .studio-dock-rail
-  const collapsedTopbar = base('.app-shell.is-sidebar-collapsed .topbar');
-  assert.match(collapsedTopbar.get('right') || '', /--studio-dock-width/);
-  assert.doesNotMatch(collapsedTopbar.get('right') || '', /--sidebar-width/);
-
-  const narrowTopbar = getEffectiveDeclarations(rules, '.topbar', '(max-width: 960px)');
-  assert.match(narrowTopbar.get('right') || '', /--studio-dock-width/);
-  assert.doesNotMatch(narrowTopbar.get('right') || '', /--sidebar-width/);
-
-  // .topbar-center centers the unified pill; inner .topbar-actions & .topbar-utilities are seamless
-  const topbarCenter = base('.topbar-center');
-  assert.equal(topbarCenter.get('margin-inline'), 'auto');
-  assert.equal(topbarCenter.get('pointer-events'), 'none');
+  const topbarStack = base('.topbar-stack');
+  assert.equal(topbarStack.get('align-items'), 'flex-start');
+  assert.notEqual(topbarStack.get('margin-inline'), 'auto');
+  assert.equal(topbarStack.get('flex-direction'), 'column');
+  assert.equal(topbarStack.get('pointer-events'), 'none');
 
   for (const innerSel of ['.topbar-actions', '.topbar-utilities']) {
     const inner = base(innerSel);
-    assert.equal(inner.get('background'), 'transparent', `${innerSel} must stay seamless inside .topbar-center-pill`);
+    assert.equal(inner.get('background'), 'transparent', `${innerSel} must stay seamless inside .topbar-pill`);
     assert.equal(inner.get('border'), '0', `${innerSel} must not draw a nested pill border`);
     assert.equal(inner.get('margin-left'), '0', `${innerSel} must not push away from its sibling group`);
   }
 
-  // Right sidebar and studio dock rail rise flush to the top edge (margin-block: var(--studio-inset))
-  for (const rightSel of ['.sidebar', '.studio-dock-rail']) {
-    const decls = base(rightSel);
-    assert.equal(decls.get('margin-block'), 'var(--studio-inset)', `${rightSel} aligns flush with top inset`);
-    assert.equal(decls.get('max-height'), 'calc(100% - 2 * var(--studio-inset))', `${rightSel} spans full vertical height`);
-    assert.equal(decls.has('margin-top'), false, `${rightSel} must not leave empty vertical gap for .topbar`);
-  }
+  // The tabs share the inspector's glass and stay above the independently scrolling content.
+  const inspector = base('.studio-inspector');
+  assert.equal(inspector.get('margin-block'), 'var(--studio-inset)');
+  assert.equal(inspector.get('max-height'), 'calc(100% - 2 * var(--studio-inset))');
+  assert.equal(inspector.get('flex-direction'), 'column');
+  assert.equal(base('.studio-dock-rail').get('flex-direction'), 'row');
+  assert.equal(base('.studio-dock-rail').get('flex-shrink'), '0');
+  assert.equal(base('.sidebar').get('overflow-y'), 'auto');
+  assert.equal(inspector.get('width'), 'var(--sidebar-width)');
+  assert.equal(base('.is-sidebar-collapsed .studio-inspector').has('width'), false);
+  assert.match(html, /<div class="studio-inspector">\s*<nav id="studio-dock-rail"[\s\S]*?<\/nav>\s*<aside id="inspector-sidebar"/);
 
-  // Left .tool-rail clears .topbar cleanly via --topbar-height
   const toolRail = base('.tool-rail');
-  assert.match(toolRail.get('margin-top') || '', /var\(--topbar-height\)/);
-  assert.match(toolRail.get('max-height') || '', /var\(--topbar-height\)/);
+  assert.equal(toolRail.get('margin-block'), inspector.get('margin-block'));
+  assert.equal(toolRail.get('max-height'), inspector.get('max-height'));
 });
 
 test('Liquid Glass tokens define vivid blur, specular rim highlights, and solid reduced-transparency fallback', () => {
@@ -510,5 +510,38 @@ test('CanvasEngine full-bleed viewport frames inside safe insets and extends sea
     else globalThis.requestAnimationFrame = savedRaf;
     if (savedCancelRaf === undefined) delete globalThis.cancelAnimationFrame;
     else globalThis.cancelAnimationFrame = savedCancelRaf;
+  }
+});
+
+test('Fit accounts for an absolute inspector until it closes at 768px (#323, #325)', () => {
+  const original = globalThis.window;
+  const rect = (left, width) => ({ left, width, height: 600, top: 0, right: left + width });
+  const elements = {
+    '.tool-rail': { getBoundingClientRect: () => rect(7, 44) },
+    '.studio-inspector': { position: 'absolute', getBoundingClientRect: () => rect(509, 252) },
+    '.sidebar': { getBoundingClientRect: () => rect(510, 250) },
+    '.studio-dock-rail': { getBoundingClientRect: () => ({ ...rect(510, 250), bottom: 45 }) },
+  };
+  const viewportElement = {
+    getBoundingClientRect: () => rect(0, 768),
+    ownerDocument: { querySelector: (selector) => elements[selector] },
+  };
+  try {
+    globalThis.window = { getComputedStyle: (element) => element };
+    for (const [display, boundary] of [['flex', 509], ['none', 768]]) {
+      elements['.sidebar'].display = display;
+      const safeInsets = CanvasEngine.prototype._measureChromeSafeInsets.call({ viewportElement });
+      assert.equal(safeInsets.right, 768 - boundary);
+      assert.equal(safeInsets.top, 45);
+      const view = createViewportState({
+        canvasWidth: 1024, canvasHeight: 1024, viewportWidth: 768, viewportHeight: 600, dpr: 2, safeInsets,
+      });
+      const width = view.canvasWidth * view.zoom;
+      assert.ok(view.panX + width < boundary);
+      assert.ok(Math.abs(view.panX + width / 2 - (51 + boundary) / 2) < 1e-6);
+    }
+  } finally {
+    if (original === undefined) delete globalThis.window;
+    else globalThis.window = original;
   }
 });

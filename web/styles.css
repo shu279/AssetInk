@@ -16,7 +16,6 @@
   --danger: #dc2626;
   --radius: 8px;
   --tool-rail-width: 48px;
-  --studio-dock-width: 40px;
   --sidebar-width: 288px;
   --font-sans: "Google Sans Flex", "Google Sans", "Inter", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
   --font-mono: "Google Sans Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -60,12 +59,14 @@ body {
 .app-shell {
   --studio-inset: clamp(7px, 0.8vw, 12px);
   --topbar-height: calc(38px + var(--studio-inset));
+  --studio-tint: rgb(252 253 255 / 49%);
   --studio-glass:
     radial-gradient(130% 85% at 14% 0%, rgb(255 255 255 / 26%) 0%, rgb(255 255 255 / 0%) 56%),
-    linear-gradient(155deg, rgb(255 255 255 / 42%) 0%, rgb(245 249 255 / 22%) 50%, rgb(255 255 255 / 34%) 100%);
+    linear-gradient(155deg, rgb(255 255 255 / 42%) 0%, rgb(245 249 255 / 22%) 50%, rgb(255 255 255 / 34%) 100%),
+    var(--studio-tint);
   --studio-blur: blur(16px) saturate(210%) brightness(1.06);
   --studio-glass-border: rgb(255 255 255 / 76%);
-  --studio-drawer: rgb(246 249 255 / 48%);
+  --studio-drawer: rgb(246 249 255 / 68%);
   --studio-shadow:
     inset 0 1px 0.5px 0 rgb(255 255 255 / 92%),
     inset 1px 0 0.5px 0 rgb(255 255 255 / 58%),
@@ -105,18 +106,15 @@ body {
   }
 }
 
-/* Floating top action pills over the full-bleed canvas; right edge clears docked panels. */
+/* Reserve the tool column and leave one inset between neighboring surfaces. */
 .topbar {
   position: absolute;
   top: 0;
-  left: 0;
-  right: calc(var(--sidebar-width) + var(--studio-dock-width) + 3 * var(--studio-inset));
+  left: calc(var(--tool-rail-width) + var(--studio-inset));
+  right: calc(var(--sidebar-width) + var(--studio-inset));
   display: flex;
-  align-items: center;
-  justify-content: flex-start;
-  flex-wrap: wrap;
+  align-items: flex-start;
   flex-shrink: 0;
-  gap: 5px 8px;
   height: auto;
   min-height: 42px;
   padding: var(--studio-inset) var(--studio-inset) 0;
@@ -124,10 +122,6 @@ body {
   max-width: 100%;
   pointer-events: none;
   z-index: 20;
-}
-
-.app-shell.is-sidebar-collapsed .topbar {
-  right: calc(var(--studio-dock-width) + 2 * var(--studio-inset));
 }
 
 .topbar-group {
@@ -139,13 +133,11 @@ body {
   max-width: 100%;
 }
 
-.topbar-center {
+.topbar-stack {
   display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-wrap: wrap;
+  flex-direction: column;
+  align-items: flex-start;
   gap: 6px;
-  margin-inline: auto;
   min-width: 0;
   max-width: 100%;
   pointer-events: none;
@@ -153,6 +145,7 @@ body {
 
 .topbar-actions,
 .topbar-utilities {
+  flex-shrink: 0;
   margin-left: 0;
   padding: 0;
   border: 0;
@@ -236,6 +229,9 @@ button.project-title:hover {
 
 .save-status-group {
   display: inline-flex;
+  pointer-events: auto;
+  max-width: 100%;
+  justify-content: center;
   align-items: center;
   flex-wrap: wrap;
   gap: 4px;
@@ -496,12 +492,10 @@ button.project-title:hover {
 }
 
 /* Liquid Glass floating chrome over the full-bleed canvas. Icons stay at full opacity. */
-.topbar-brand,
-.topbar-center-pill,
+.topbar-pill,
 .topbar-transform-actions,
 .tool-rail,
-.studio-dock-rail,
-.sidebar {
+.studio-inspector {
   background: var(--studio-glass);
   border: 1px solid var(--studio-glass-border);
   box-shadow: var(--studio-shadow);
@@ -510,8 +504,7 @@ button.project-title:hover {
   pointer-events: auto;
 }
 
-.topbar-brand,
-.topbar-center-pill,
+.topbar-pill,
 .topbar-transform-actions {
   border-radius: 20px;
   padding: 3px;
@@ -519,19 +512,24 @@ button.project-title:hover {
 }
 
 .topbar-brand {
-  padding: 3px 10px 3px 4px;
+  flex-wrap: nowrap;
+}
+
+.topbar-pill {
+  flex-wrap: nowrap;
+  min-height: 38px;
 }
 
 .topbar-transform-actions {
   padding: 3px 6px;
 }
 
-:is(.topbar-center-pill, .topbar-actions, .topbar-utilities) :where(.btn-icon, .editor-status-pill) {
+:is(.topbar-pill, .topbar-actions, .topbar-utilities) :where(.btn-icon, .editor-status-pill) {
   background: transparent;
   border-color: transparent;
 }
 
-:is(.topbar-center-pill, .topbar-actions, .topbar-utilities, .topbar-transform-actions) :where(.btn-icon, .editor-status-pill):hover:not(:disabled) {
+:is(.topbar-pill, .topbar-actions, .topbar-utilities, .topbar-transform-actions) :where(.btn-icon, .editor-status-pill):hover:not(:disabled) {
   background: rgb(255 255 255 / 58%);
   border-color: rgb(255 255 255 / 72%);
   box-shadow: inset 0 1px 0 rgb(255 255 255 / 80%), 0 1px 3px rgb(15 23 42 / 6%);
@@ -545,33 +543,25 @@ button.project-title:hover {
   background: rgb(15 23 42 / 14%);
 }
 
-/* Compact rails and inspector. Right panels sit flush at the top; left rail clears .topbar. */
+/* Align the left tools, top controls, and inspector at the same inset. */
 .tool-rail,
-.studio-dock-rail,
-.sidebar {
+.studio-inspector {
   align-self: flex-start;
   margin-block: var(--studio-inset);
   max-height: calc(100% - 2 * var(--studio-inset));
   border-radius: 22px;
 }
 
-.tool-rail,
-.studio-dock-rail {
-  overscroll-behavior: contain;
-}
-
 .tool-rail {
+  overscroll-behavior: contain;
   position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 4px;
   width: var(--tool-rail-width);
-  margin-top: calc(var(--topbar-height) + var(--studio-inset));
-  margin-bottom: var(--studio-inset);
   margin-left: var(--studio-inset);
   margin-right: auto;
-  max-height: calc(100% - var(--topbar-height) - 2 * var(--studio-inset));
   padding: 6px 5px;
   z-index: 15;
   flex-shrink: 0;
@@ -737,7 +727,19 @@ button.project-title:hover {
   display: none;
 }
 
-/* Right Studio Inspector Sidebar */
+/* The tabs and current panel share a surface. Only the panel contents scroll. */
+.studio-inspector {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  width: var(--sidebar-width);
+  max-width: calc(100% - 2 * var(--studio-inset));
+  margin-right: var(--studio-inset);
+  z-index: 18;
+  overflow: hidden;
+}
+
 .sidebar {
   --bg-surface: rgb(255 255 255 / 54%);
   --bg-surface-2: rgb(255 255 255 / 32%);
@@ -747,11 +749,7 @@ button.project-title:hover {
   --text: #0f172a;
   --text-muted: #475569;
   position: relative;
-  width: var(--sidebar-width);
-  flex-shrink: 0;
   min-height: 0;
-  z-index: 18;
-  border-radius: 20px;
   overflow-y: auto;
   overflow-x: hidden;
   overscroll-behavior: contain;
@@ -828,22 +826,23 @@ button.project-title:hover {
   display: none;
 }
 
-/* Studio tab rail */
+/* Horizontal studio tabs remain accessible when the inspector is collapsed. */
 .studio-dock-rail {
-  position: relative;
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
   align-items: center;
-  gap: 4px;
-  width: var(--studio-dock-width);
-  margin-inline: var(--studio-inset);
-  padding: 5px 4px;
+  justify-content: space-around;
   flex-shrink: 0;
-  min-height: 0;
-  overflow-y: auto;
-  overflow-x: hidden;
-  scrollbar-width: thin;
-  z-index: 32;
+  min-height: 36px;
+  padding: 3px 6px;
+}
+
+.is-sidebar-open .studio-dock-rail {
+  border-bottom: 1px solid rgb(15 23 42 / 12%);
+}
+
+.studio-dock-rail .studio-dock-btn:focus-visible {
+  outline-offset: 0;
 }
 
 .studio-dock-btn {
@@ -1230,7 +1229,6 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
 /* Custom sleek light studio scrollbars */
 .sidebar::-webkit-scrollbar,
 .tool-rail::-webkit-scrollbar,
-.studio-dock-rail::-webkit-scrollbar,
 .layers-list::-webkit-scrollbar,
 .material-list-scroll::-webkit-scrollbar,
 .diag-log::-webkit-scrollbar {
@@ -1240,7 +1238,6 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
 
 .sidebar::-webkit-scrollbar-track,
 .tool-rail::-webkit-scrollbar-track,
-.studio-dock-rail::-webkit-scrollbar-track,
 .layers-list::-webkit-scrollbar-track,
 .material-list-scroll::-webkit-scrollbar-track,
 .diag-log::-webkit-scrollbar-track {
@@ -1249,7 +1246,6 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
 
 .sidebar::-webkit-scrollbar-thumb,
 .tool-rail::-webkit-scrollbar-thumb,
-.studio-dock-rail::-webkit-scrollbar-thumb,
 .layers-list::-webkit-scrollbar-thumb,
 .material-list-scroll::-webkit-scrollbar-thumb,
 .diag-log::-webkit-scrollbar-thumb {
@@ -1258,8 +1254,7 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
 }
 
 .sidebar::-webkit-scrollbar-thumb:hover,
-.tool-rail::-webkit-scrollbar-thumb:hover,
-.studio-dock-rail::-webkit-scrollbar-thumb:hover {
+.tool-rail::-webkit-scrollbar-thumb:hover {
   background: rgb(15 23 42 / 32%);
 }
 
@@ -1556,11 +1551,6 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
 
 /* Responsive breakpoints covering iPad Sidecar (1069x744) and narrow Mac windows (1024x700, 900x650, 768x600) */
 @media (max-width: 1200px) {
-  .topbar {
-    justify-content: flex-start;
-    gap: 4px 6px;
-  }
-
   .topbar-group,
   .ext-slot-inline {
     gap: 3px;
@@ -1630,7 +1620,6 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
 @media (max-width: 1080px) {
   :root {
     --tool-rail-width: 46px;
-    --studio-dock-width: 38px;
   }
 
   .tool-rail {
@@ -1650,17 +1639,17 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
 }
 
 @media (max-width: 960px) {
-  .topbar {
-    right: calc(var(--studio-dock-width) + 2 * var(--studio-inset));
-  }
-
-  .sidebar {
+  .studio-inspector {
     position: absolute;
     top: 0;
-    right: calc(var(--studio-dock-width) + 2 * var(--studio-inset));
-    width: min(276px, calc(100vw - var(--tool-rail-width) - var(--studio-dock-width) - 10px));
-    max-width: calc(100vw - var(--studio-dock-width) - 10px);
+    right: 0;
     z-index: 30;
+  }
+}
+
+/* Only cover the canvas when there is no room for the drawer beside the tools. */
+@media (max-width: 719px) {
+  .is-sidebar-open .studio-inspector {
     background-color: var(--studio-drawer);
   }
 
@@ -1676,16 +1665,24 @@ input[type="range"]:not(.hue-slider)::-moz-range-thumb {
   .sidebar-backdrop.is-hidden {
     display: none;
   }
+
+  .topbar {
+    right: 0;
+  }
+
+  .studio-inspector {
+    top: var(--topbar-height);
+    max-height: calc(100% - var(--topbar-height) - 2 * var(--studio-inset));
+  }
+
+  .topbar-pill {
+    flex-wrap: wrap;
+  }
 }
 
 @media (max-width: 900px) {
   :root {
     --tool-rail-width: 44px;
-    --studio-dock-width: 36px;
-  }
-
-  .topbar {
-    gap: 4px 5px;
   }
 
   .topbar .btn {

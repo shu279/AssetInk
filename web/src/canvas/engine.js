@@ -431,12 +431,11 @@ export class CanvasEngine {
       return zero;
     }
 
-    const measureVisible = (selector, { ignoreAbsolute = false } = {}) => {
+    const measureVisible = (selector) => {
       const el = shell.querySelector(selector);
       if (!el || typeof el.getBoundingClientRect !== 'function') return null;
       const cs = window.getComputedStyle(el);
       if (!cs || cs.display === 'none' || cs.visibility === 'hidden') return null;
-      if (ignoreAbsolute && cs.position === 'absolute') return null;
       const r = el.getBoundingClientRect();
       if (!r || r.width <= 0 || r.height <= 0) return null;
       return r;
@@ -444,27 +443,20 @@ export class CanvasEngine {
 
     const topbarRect = measureVisible('.topbar');
     const railRect = measureVisible('.tool-rail');
-    const dockRect = measureVisible('.studio-dock-rail');
-    const sidebarRect = measureVisible('.sidebar', { ignoreAbsolute: true });
+    // Collapsed tabs share the top row. Only the open inspector uses canvas width.
+    const sidebarRect = measureVisible('.sidebar');
+    const inspectorRect = sidebarRect && (measureVisible('.studio-inspector') || sidebarRect);
+    const tabsRect = measureVisible('.studio-dock-rail');
 
     const vpRight = vpRect.left + vpRect.width;
-    const top = topbarRect
-      ? Math.max(0, Math.min(vpRect.height * 0.35, topbarRect.bottom - vpRect.top))
-      : 0;
+    const topEdge = Math.max(topbarRect?.bottom ?? vpRect.top, tabsRect?.bottom ?? vpRect.top);
+    const top = Math.max(0, Math.min(vpRect.height * 0.35, topEdge - vpRect.top));
     const left = railRect
       ? Math.max(0, Math.min(vpRect.width * 0.3, railRect.right - vpRect.left))
       : 0;
-    const rightRects = [dockRect, sidebarRect].filter(Boolean);
-    const right =
-      rightRects.length > 0
-        ? Math.max(
-            0,
-            Math.min(
-              vpRect.width * 0.5,
-              vpRight - Math.min(...rightRects.map((r) => r.left))
-            )
-          )
-        : 0;
+    const right = inspectorRect
+      ? Math.max(0, Math.min(vpRect.width * 0.5, vpRight - inspectorRect.left))
+      : 0;
 
     return { top, right, bottom: 0, left };
   }

@@ -681,7 +681,6 @@ export function createAssetInkApp(root = document, options = {}) {
       sidebarUserToggled = true;
       return setSidebarOpen(open, opts);
     },
-    isNarrowViewport,
     initialTab: STUDIO_TABS.ESSENTIALS,
   });
 

@@ -4,9 +4,7 @@
  * Responsibilities:
  * - Studio Dock Tabs (`essentials` | `layers` | `ai` | `reference` | `export`): keeps every
  *   extension mount slot alive in the DOM while switching which studio panels are displayed.
- * - On narrow viewports (<= 960px overlay drawer), clicking the active dock icon closes the drawer
- *   and clicking any tab opens it; on wide desktop / Sidecar viewports (> 960px), the studio panel
- *   stays docked open while switching tabs.
+ * - A second click on the active tab hides the panel at every width. The tab row stays in place.
  */
 
 export const STUDIO_TABS = Object.freeze({
@@ -34,7 +32,6 @@ export function createWorkspaceChrome({
   studioHeaderTitleEl = null,
   isSidebarOpen = () => true,
   setSidebarOpen = () => {},
-  isNarrowViewport = () => false,
   initialTab = STUDIO_TABS.ESSENTIALS,
 } = {}) {
   const dockButtons =
@@ -91,7 +88,7 @@ export function createWorkspaceChrome({
       const tab = btn.dataset ? btn.dataset.studioTab : btn.getAttribute('data-studio-tab');
       setStudioTab(tab, {
         openSidebar: true,
-        toggleIfSame: Boolean(isNarrowViewport()),
+        toggleIfSame: true,
         reason: 'studio-dock-click',
       });
     };
