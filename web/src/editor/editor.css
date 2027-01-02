@@ -507,8 +507,6 @@
   align-items: center;
   gap: 4px;
   width: 100%;
-  padding-top: 6px;
-  border-top: 1px solid var(--border);
   flex-shrink: 0;
 }
 
@@ -599,7 +597,6 @@
 
 @media (max-width: 1080px), (max-height: 760px) {
   .editor-lasso-rail-wrap {
-    padding-top: 5px;
     gap: 4px;
   }
 }
