@@ -90,6 +90,8 @@ from server.inference.dual_gpu_scheduler import (
 )
 from server.inference.flux3_engine import (
     DEFAULT_FLUX3_MODEL_ID,
+    DEFAULT_FLUX3_PUP_MODEL_ID,
+    VALID_FLUX3_CPU_OFFLOAD_MODES,
     Flux3EngineConfig,
     Flux3InferenceEngine,
     probe_flux3_runtime,
@@ -1109,38 +1111,363 @@ def format_hardware_label(*, is_real_gpu: bool, gpu_device_name: str) -> str:
     return cleaned if cleaned else "CUDA GPU"
 
 
-def probe_hf_model_access(model_id: str, *, timeout_s: float = 10.0) -> dict[str, Any]:
-    """Read-only check whether a Hugging Face model repo is accessible.
+DEFAULT_HF_INDEX_CANDIDATES: tuple[str, ...] = (
+    "modular_model_index.json",
+    "model_index.json",
+)
+DEFAULT_HF_COMPANION_INDEX_CANDIDATES: tuple[str, ...] = (
+    "config.json",
+    "modular_model_index.json",
+    "model_index.json",
+)
 
-    Never accepts gated-repo terms or fabricates access. Explicitly surfaces
-    HTTP 401/403 GatedRepo errors before any paid GPU VM is launched.
+
+def _resolve_hf_token() -> tuple[str | None, str | None]:
+    """Resolve Hugging Face auth token from env vars or `hf auth login` storage.
+
+    Returns `(token_value, safe_source_label)`. Never logs or prints the token.
+    """
+    for env_key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+        raw = os.environ.get(env_key)
+        if raw and raw.strip():
+            return raw.strip(), f"env:{env_key}"
+
+    try:
+        import huggingface_hub  # type: ignore[import-not-found]
+
+        get_token_fn = getattr(huggingface_hub, "get_token", None)
+        if callable(get_token_fn):
+            hub_token = get_token_fn()
+            if isinstance(hub_token, str) and hub_token.strip():
+                return hub_token.strip(), "huggingface_hub"
+    except Exception:
+        pass
+
+    candidate_paths: list[Path] = []
+    explicit_path = os.environ.get("HF_TOKEN_PATH")
+    if explicit_path and explicit_path.strip():
+        candidate_paths.append(Path(explicit_path.strip()).expanduser())
+    hf_home = os.environ.get("HF_HOME")
+    if hf_home and hf_home.strip():
+        candidate_paths.append(Path(hf_home.strip()).expanduser() / "token")
+    xdg_cache = os.environ.get("XDG_CACHE_HOME")
+    if xdg_cache and xdg_cache.strip():
+        candidate_paths.append(Path(xdg_cache.strip()).expanduser() / "huggingface" / "token")
+    candidate_paths.append(Path.home() / ".cache" / "huggingface" / "token")
+    candidate_paths.append(Path.home() / ".huggingface" / "token")
+
+    seen: set[Path] = set()
+    for path in candidate_paths:
+        if path in seen:
+            continue
+        seen.add(path)
+        try:
+            if path.is_file():
+                for line in path.read_text(encoding="utf-8").splitlines():
+                    cleaned = line.strip()
+                    if cleaned:
+                        return cleaned, "token_file"
+        except OSError:
+            continue
+    return None, None
+
+
+def _redact_token(text: str, token: str | None) -> str:
+    """Replace any occurrence of the resolved HF token with `[REDACTED]`."""
+    if not token:
+        return text
+    return text.replace(token, "[REDACTED]")
+
+
+def _classify_hf_http_auth_error(
+    *,
+    model_id: str,
+    code: int,
+    x_err: str,
+    token_present: bool,
+    token_source: str | None,
+    checked_files: Sequence[str],
+    missing_files: Sequence[str],
+    token_value: str | None = None,
+) -> dict[str, Any]:
+    safe_x_err = _redact_token(x_err, token_value)
+    lower_err = safe_x_err.lower()
+    is_gated = ("gated" in lower_err) or (code == 403)
+    if is_gated:
+        error_code = "GatedRepo"
+    elif token_present:
+        error_code = "AuthError"
+    else:
+        error_code = "AuthRequired"
+
+    hint = (
+        "Run `hf auth login` (or set a read-only HF_TOKEN) and ensure model terms are accepted on Hugging Face."
+        if not token_present
+        else "Verify your Hugging Face token is valid and model terms are accepted for this repository."
+    )
+    return {
+        "accessible": False,
+        "auth_ok": False,
+        "file_found": False,
+        "index_file": None,
+        "pipeline_architecture": None,
+        "http_status": code,
+        "gated": is_gated or (code == 401 and not token_present),
+        "error_code": error_code,
+        "token_present": token_present,
+        "token_source": token_source,
+        "checked_files": list(checked_files),
+        "missing_files": list(missing_files),
+        "message": (
+            f"Access denied (HTTP {code} {safe_x_err or error_code}) for '{model_id}'. {hint}"
+        ),
+    }
+
+
+def probe_hf_model_access(
+    model_id: str,
+    *,
+    timeout_s: float = 10.0,
+    index_files: Sequence[str] = DEFAULT_HF_INDEX_CANDIDATES,
+    auth_probe_file: str | None = "config.json",
+) -> dict[str, Any]:
+    """Read-only check whether a Hugging Face model repo and its index file are accessible.
+
+    - Resolves credentials from `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN`, `huggingface_hub.get_token()`,
+      and `hf auth login` token files (`$HF_TOKEN_PATH`, `$HF_HOME/token`,
+      `~/.cache/huggingface/token`, `~/.huggingface/token`) without ever logging secrets.
+    - Supports both `modular_model_index.json` (FLUX 3 Image Klein) and legacy
+      `model_index.json` (SDXL), plus `config.json` for companion models (`flux-3-image-klein-pup`).
+    - Clearly distinguishes authentication/permission failures (`GatedRepo`, `AuthRequired`,
+      `AuthError`) from missing repository (`RepoNotFound`) and missing index files on an
+      accessible repository (`IndexFileMissing`).
     """
     if os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in ("1", "true", "yes"):
         return {
             "accessible": False,
+            "auth_ok": False,
+            "file_found": False,
+            "index_file": None,
+            "pipeline_architecture": None,
             "http_status": None,
             "gated": False,
             "error_code": "OfflineMode",
+            "token_present": False,
+            "token_source": None,
+            "checked_files": [],
+            "missing_files": [],
             "message": f"HF_HUB_OFFLINE is enabled; cannot probe remote access for '{model_id}'.",
         }
 
-    url = f"https://huggingface.co/{model_id}/resolve/main/model_index.json"
-    headers = {"User-Agent": "assetink-hf-access-probe/1.0"}
-    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    token, token_source = _resolve_hf_token()
+    token_present = bool(token)
+    headers = {"User-Agent": "assetink-hf-access-probe/2.0"}
     if token:
-        headers["Authorization"] = f"Bearer {token.strip()}"
+        headers["Authorization"] = f"Bearer {token}"
 
-    req = urllib.request.Request(url, headers=headers, method="HEAD")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            status = getattr(resp, "status", 200)
+    candidates = tuple(index_files) if index_files else DEFAULT_HF_INDEX_CANDIDATES
+    checked_files: list[str] = []
+    missing_files: list[str] = []
+
+    def _head_file(filename: str) -> tuple[int | None, str, Exception | None]:
+        url = f"https://huggingface.co/{model_id}/resolve/main/{filename}"
+        req = urllib.request.Request(url, headers=headers, method="HEAD")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                status = getattr(resp, "status", 200)
+                return int(status) if status is not None else 200, "", None
+        except urllib.error.HTTPError as exc:
+            x_err = ""
+            try:
+                x_err = str(exc.headers.get("X-Error-Code") or exc.headers.get("x-error-code") or "")
+            except Exception:
+                x_err = ""
+            return int(exc.code), x_err, exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            return None, "", exc
+
+    for filename in candidates:
+        checked_files.append(filename)
+        status, x_err, exc = _head_file(filename)
+        if status is None:
+            return {
+                "accessible": False,
+                "auth_ok": False,
+                "file_found": False,
+                "index_file": None,
+                "pipeline_architecture": None,
+                "http_status": None,
+                "gated": False,
+                "error_code": "NetworkError",
+                "token_present": token_present,
+                "token_source": token_source,
+                "checked_files": checked_files,
+                "missing_files": missing_files,
+                "message": _redact_token(
+                    f"Network error while probing '{model_id}' ({filename}): {exc}", token
+                ),
+            }
+        if 200 <= status < 300:
+            arch = (
+                "modular"
+                if filename == "modular_model_index.json"
+                else ("diffusers" if filename == "model_index.json" else "transformers")
+            )
             return {
                 "accessible": True,
-                "http_status": int(status) if status is not None else 200,
+                "auth_ok": True,
+                "file_found": True,
+                "index_file": filename,
+                "pipeline_architecture": arch,
+                "http_status": status,
                 "gated": False,
                 "error_code": None,
-                "message": f"Repository '{model_id}' is accessible.",
+                "token_present": token_present,
+                "token_source": token_source,
+                "checked_files": checked_files,
+                "missing_files": missing_files,
+                "message": f"Repository '{model_id}' is accessible (found '{filename}').",
             }
+        if status in (401, 403):
+            return _classify_hf_http_auth_error(
+                model_id=model_id,
+                code=status,
+                x_err=x_err,
+                token_present=token_present,
+                token_source=token_source,
+                checked_files=checked_files,
+                missing_files=missing_files,
+                token_value=token,
+            )
+        if status == 404:
+            if "reponotfound" in x_err.lower():
+                return {
+                    "accessible": False,
+                    "auth_ok": False,
+                    "file_found": False,
+                    "index_file": None,
+                    "pipeline_architecture": None,
+                    "http_status": 404,
+                    "gated": False,
+                    "error_code": "RepoNotFound",
+                    "token_present": token_present,
+                    "token_source": token_source,
+                    "checked_files": checked_files,
+                    "missing_files": missing_files,
+                    "message": f"Repository '{model_id}' not found (HTTP 404 RepoNotFound).",
+                }
+            missing_files.append(filename)
+            continue
+        return {
+            "accessible": False,
+            "auth_ok": False,
+            "file_found": False,
+            "index_file": None,
+            "pipeline_architecture": None,
+            "http_status": status,
+            "gated": False,
+            "error_code": f"HTTPError_{status}",
+            "token_present": token_present,
+            "token_source": token_source,
+            "checked_files": checked_files,
+            "missing_files": missing_files,
+            "message": f"HTTP {status} while probing '{model_id}' ({filename}).",
+        }
+
+    # All candidate index files returned 404 without RepoNotFound.
+    # Probe repository access separately so auth errors vs missing files vs missing repo are unambiguous.
+    if auth_probe_file and auth_probe_file not in candidates:
+        p_status, p_x_err, p_exc = _head_file(auth_probe_file)
+        if p_status is not None and 200 <= p_status < 300:
+            return {
+                "accessible": False,
+                "auth_ok": True,
+                "file_found": False,
+                "index_file": None,
+                "pipeline_architecture": None,
+                "http_status": 404,
+                "gated": False,
+                "error_code": "IndexFileMissing",
+                "token_present": token_present,
+                "token_source": token_source,
+                "checked_files": checked_files,
+                "missing_files": missing_files,
+                "message": (
+                    f"Repository '{model_id}' is authorized and accessible ('{auth_probe_file}' OK), "
+                    f"but expected pipeline index files are missing: {', '.join(missing_files)}."
+                ),
+            }
+        if p_status in (401, 403):
+            return _classify_hf_http_auth_error(
+                model_id=model_id,
+                code=p_status,
+                x_err=p_x_err,
+                token_present=token_present,
+                token_source=token_source,
+                checked_files=checked_files,
+                missing_files=missing_files,
+                token_value=token,
+            )
+        if p_status == 404 and "reponotfound" in p_x_err.lower():
+            return {
+                "accessible": False,
+                "auth_ok": False,
+                "file_found": False,
+                "index_file": None,
+                "pipeline_architecture": None,
+                "http_status": 404,
+                "gated": False,
+                "error_code": "RepoNotFound",
+                "token_present": token_present,
+                "token_source": token_source,
+                "checked_files": checked_files,
+                "missing_files": missing_files,
+                "message": f"Repository '{model_id}' not found (HTTP 404 RepoNotFound).",
+            }
+        if p_status is None and p_exc is not None:
+            return {
+                "accessible": False,
+                "auth_ok": False,
+                "file_found": False,
+                "index_file": None,
+                "pipeline_architecture": None,
+                "http_status": None,
+                "gated": False,
+                "error_code": "NetworkError",
+                "token_present": token_present,
+                "token_source": token_source,
+                "checked_files": checked_files,
+                "missing_files": missing_files,
+                "message": _redact_token(
+                    f"Network error while verifying repository '{model_id}': {p_exc}", token
+                ),
+            }
+
+    # Final disambiguation via Hub metadata API
+    api_url = f"https://huggingface.co/api/models/{model_id}"
+    api_req = urllib.request.Request(api_url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(api_req, timeout=timeout_s) as resp:
+            api_status = int(getattr(resp, "status", 200) or 200)
+            if 200 <= api_status < 300:
+                return {
+                    "accessible": False,
+                    "auth_ok": True,
+                    "file_found": False,
+                    "index_file": None,
+                    "pipeline_architecture": None,
+                    "http_status": 404,
+                    "gated": False,
+                    "error_code": "IndexFileMissing",
+                    "token_present": token_present,
+                    "token_source": token_source,
+                    "checked_files": checked_files,
+                    "missing_files": missing_files,
+                    "message": (
+                        f"Repository '{model_id}' exists and metadata is accessible, "
+                        f"but expected index files are missing: {', '.join(missing_files)}."
+                    ),
+                }
     except urllib.error.HTTPError as exc:
         code = int(exc.code)
         x_err = ""
@@ -1149,39 +1476,71 @@ def probe_hf_model_access(model_id: str, *, timeout_s: float = 10.0) -> dict[str
         except Exception:
             x_err = ""
         if code in (401, 403):
-            return {
-                "accessible": False,
-                "http_status": code,
-                "gated": True,
-                "error_code": "GatedRepo",
-                "message": (
-                    f"Access denied (HTTP {code} {x_err or 'GatedRepo'}) for '{model_id}'. "
-                    "Accept model terms manually on Hugging Face and provide a read-only HF_TOKEN."
-                ),
-            }
-        if code == 404:
-            return {
-                "accessible": False,
-                "http_status": 404,
-                "gated": False,
-                "error_code": "RepoNotFound",
-                "message": f"Repository '{model_id}' not found (HTTP 404).",
-            }
-        return {
-            "accessible": False,
-            "http_status": code,
-            "gated": False,
-            "error_code": f"HTTPError_{code}",
-            "message": f"HTTP {code} while probing '{model_id}'.",
-        }
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        return {
-            "accessible": False,
-            "http_status": None,
-            "gated": False,
-            "error_code": "NetworkError",
-            "message": f"Network error while probing '{model_id}': {exc}",
-        }
+            return _classify_hf_http_auth_error(
+                model_id=model_id,
+                code=code,
+                x_err=x_err,
+                token_present=token_present,
+                token_source=token_source,
+                checked_files=checked_files,
+                missing_files=missing_files,
+                token_value=token,
+            )
+    except (urllib.error.URLError, TimeoutError, OSError):
+        pass
+
+    return {
+        "accessible": False,
+        "auth_ok": False,
+        "file_found": False,
+        "index_file": None,
+        "pipeline_architecture": None,
+        "http_status": 404,
+        "gated": False,
+        "error_code": "RepoNotFound",
+        "token_present": token_present,
+        "token_source": token_source,
+        "checked_files": checked_files,
+        "missing_files": missing_files,
+        "message": f"Repository '{model_id}' not found (HTTP 404).",
+    }
+
+
+def probe_flux3_access_bundle(
+    flux3_model_id: str,
+    *,
+    pup_model_id: str | None = DEFAULT_FLUX3_PUP_MODEL_ID,
+    timeout_s: float = 10.0,
+) -> dict[str, Any]:
+    """Probe both the main FLUX 3 repo and its companion Prompt Upsampler repo."""
+    main_res = probe_hf_model_access(flux3_model_id, timeout_s=timeout_s)
+    result: dict[str, Any] = {"model_id": flux3_model_id, **main_res}
+    companions: dict[str, Any] = {}
+
+    cleaned_pup = (pup_model_id or "").strip()
+    if main_res.get("accessible") and cleaned_pup and cleaned_pup != flux3_model_id:
+        pup_res = probe_hf_model_access(
+            cleaned_pup,
+            timeout_s=timeout_s,
+            index_files=DEFAULT_HF_COMPANION_INDEX_CANDIDATES,
+            auth_probe_file=None,
+        )
+        companions["prompt_upsampler"] = {"model_id": cleaned_pup, **pup_res}
+        if not pup_res.get("accessible"):
+            result["accessible"] = False
+            result["auth_ok"] = bool(main_res.get("auth_ok") and pup_res.get("auth_ok"))
+            result["file_found"] = bool(main_res.get("file_found") and pup_res.get("file_found"))
+            result["error_code"] = pup_res.get("error_code") or "CompanionModelInaccessible"
+            result["http_status"] = pup_res.get("http_status")
+            result["gated"] = bool(pup_res.get("gated"))
+            result["message"] = (
+                f"Main model '{flux3_model_id}' is accessible, but companion prompt upsampler "
+                f"'{cleaned_pup}' failed access check: {pup_res.get('message')}"
+            )
+
+    if companions:
+        result["companion_models"] = companions
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1196,6 +1555,9 @@ def _build_track_scheduler(
     device: str,
     dtype: str,
     flux3_model_id: str,
+    flux3_pup_model_id: str | None = DEFAULT_FLUX3_PUP_MODEL_ID,
+    flux3_enable_pup: bool = True,
+    flux3_cpu_offload: str = "auto",
     sdxl_model_id: str,
     local_files_only: bool,
     step_delay_ms: int,
@@ -1244,6 +1606,9 @@ def _build_track_scheduler(
         Flux3EngineConfig(
             backend=flux_backend,
             model_id=flux3_model_id,
+            prompt_upsampler_model_id=flux3_pup_model_id,
+            enable_prompt_upsampler=flux3_enable_pup,
+            cpu_offload=flux3_cpu_offload,
             device=dev0,
             dtype=dtype,
             local_files_only=local_files_only,
@@ -1263,6 +1628,9 @@ def _build_track_scheduler(
         Flux3EngineConfig(
             backend=flux_backend,
             model_id=flux3_model_id,
+            prompt_upsampler_model_id=flux3_pup_model_id,
+            enable_prompt_upsampler=flux3_enable_pup,
+            cpu_offload=flux3_cpu_offload,
             device=dev1,
             dtype=dtype,
             local_files_only=local_files_only,
@@ -1285,12 +1653,14 @@ def resolve_provenance_revisions(
     backend: str,
     flux3_model_id: str,
     sdxl_model_id: str,
+    flux3_pup_model_id: str | None = DEFAULT_FLUX3_PUP_MODEL_ID,
     loaded_revisions: dict[str, str | None] | None = None,
 ) -> tuple[str | None, dict[str, dict[str, Any]]]:
     """Return `(model_revision, auxiliary_model_revisions)` — strictly `None` on CPU dry-run!"""
-    if backend != "diffusers":
+    if backend not in ("diffusers", "flux3"):
         return None, {
             "flux3_klein": {"repo_id": flux3_model_id, "model_revision": None},
+            "flux3_pup": {"repo_id": flux3_pup_model_id, "model_revision": None},
             "sdxl_base": {"repo_id": sdxl_model_id, "model_revision": None},
             "sdxl_lcm_lora": {"repo_id": DEFAULT_SDXL_LCM_LORA_REPO, "model_revision": None},
             "sdxl_taesdxl": {"repo_id": DEFAULT_SDXL_TINY_VAE_REPO, "model_revision": None},
@@ -1299,9 +1669,14 @@ def resolve_provenance_revisions(
 
     loaded = loaded_revisions or {}
     flux3_rev = loaded.get("flux3_klein") or resolve_hf_commit_hash(flux3_model_id)
+    flux3_pup_rev = (
+        loaded.get("flux3_pup")
+        or (resolve_hf_commit_hash(flux3_pup_model_id) if flux3_pup_model_id else None)
+    )
     sdxl_rev = loaded.get("sdxl_base") or resolve_hf_commit_hash(sdxl_model_id)
     return flux3_rev, {
         "flux3_klein": {"repo_id": flux3_model_id, "model_revision": flux3_rev},
+        "flux3_pup": {"repo_id": flux3_pup_model_id, "model_revision": flux3_pup_rev},
         "sdxl_base": {"repo_id": sdxl_model_id, "model_revision": sdxl_rev},
         "sdxl_lcm_lora": {
             "repo_id": DEFAULT_SDXL_LCM_LORA_REPO,
@@ -1615,6 +1990,9 @@ def run_flux3_dual_gpu_comparison(
     ref_conditions: Sequence[str] = VALID_REF_CONDITIONS,
     tracks: Sequence[str] = VALID_TRACKS,
     flux3_model_id: str = DEFAULT_FLUX3_MODEL_ID,
+    flux3_pup_model_id: str | None = DEFAULT_FLUX3_PUP_MODEL_ID,
+    flux3_enable_pup: bool = True,
+    flux3_cpu_offload: str = "auto",
     sdxl_model_id: str = DEFAULT_SDXL_MODEL_ID,
     blind_seed: int = DEFAULT_BLIND_SEED,
     local_files_only: bool = False,
@@ -1631,36 +2009,43 @@ def run_flux3_dual_gpu_comparison(
         raise ValueError(f"Unsupported backend '{backend}'")
     if dtype not in VALID_DTYPES:
         raise ValueError(f"Unsupported dtype '{dtype}'")
+    if flux3_cpu_offload not in VALID_FLUX3_CPU_OFFLOAD_MODES:
+        raise ValueError(f"Unsupported flux3_cpu_offload '{flux3_cpu_offload}'")
 
     is_real_gpu = backend in ("diffusers", "flux3")
+    has_flux3_tracks = any("flux3" in t for t in tracks)
     if is_real_gpu:
         # Honest runtime & GPU check before writing anything
         if device.strip().lower() == "cpu":
             raise RuntimeError(
                 "Real FLUX 3 / SDXL diffusers comparison requires CUDA on NVIDIA A100/H100 (got --device cpu)."
             )
-        avail = probe_flux3_runtime(device="cuda:0")
-        if not avail.ready:
-            raise RuntimeError(
-                f"Cannot execute real CUDA FLUX 3 comparison: {avail.missing_reason} {avail.remediation or ''}".strip()
-            )
-        if any(t in ("flux3_2gpu_concurrent", "flux3_2gpu_object_shard") for t in tracks):
-            if avail.cuda_device_count < 2:
+        if backend == "flux3" or has_flux3_tracks:
+            avail = probe_flux3_runtime(device="cuda:0")
+            if not avail.ready:
                 raise RuntimeError(
-                    f"2-GPU tracks require >= 2 CUDA GPUs, detected {avail.cuda_device_count}."
+                    f"Cannot execute real CUDA FLUX 3 comparison: {avail.missing_reason} {avail.remediation or ''}".strip()
                 )
-            avail1 = probe_flux3_runtime(device="cuda:1")
-            if not avail1.ready:
-                raise RuntimeError(
-                    f"Second GPU cuda:1 unavailable: {avail1.missing_reason}"
+            if any(t in ("flux3_2gpu_concurrent", "flux3_2gpu_object_shard") for t in tracks):
+                if avail.cuda_device_count < 2:
+                    raise RuntimeError(
+                        f"2-GPU tracks require >= 2 CUDA GPUs, detected {avail.cuda_device_count}."
+                    )
+                avail1 = probe_flux3_runtime(device="cuda:1")
+                if not avail1.ready:
+                    raise RuntimeError(
+                        f"Second GPU cuda:1 unavailable: {avail1.missing_reason}"
+                    )
+            if not local_files_only:
+                access = probe_flux3_access_bundle(
+                    flux3_model_id,
+                    pup_model_id=flux3_pup_model_id if flux3_enable_pup else None,
                 )
-        if not local_files_only and (backend == "flux3" or any("flux3" in t for t in tracks)):
-            access = probe_hf_model_access(flux3_model_id)
-            if not access["accessible"]:
-                raise RuntimeError(
-                    f"Pre-flight Hugging Face access check failed for '{flux3_model_id}': "
-                    f"{access['error_code']} (HTTP {access['http_status']}): {access['message']}"
-                )
+                if not access["accessible"]:
+                    raise RuntimeError(
+                        f"Pre-flight Hugging Face access check failed for '{flux3_model_id}': "
+                        f"{access['error_code']} (HTTP {access['http_status']}): {access['message']}"
+                    )
 
     game_bg_rgba: RgbaImage | None = None
     if game_bg_image is not None:
@@ -1741,6 +2126,9 @@ def run_flux3_dual_gpu_comparison(
             device=effective_device,
             dtype=dtype,
             flux3_model_id=flux3_model_id,
+            flux3_pup_model_id=flux3_pup_model_id,
+            flux3_enable_pup=flux3_enable_pup,
+            flux3_cpu_offload=flux3_cpu_offload,
             sdxl_model_id=sdxl_model_id,
             local_files_only=local_files_only,
             step_delay_ms=step_delay_ms,
@@ -1772,6 +2160,8 @@ def run_flux3_dual_gpu_comparison(
         warm_high_detail_ms: list[float] = []
         cold_finish_ms: list[float] = []
         warm_finish_ms: list[float] = []
+        preview_ms_by_mat_count: dict[str, list[float]] = {}
+        finish_ms_by_mat_count: dict[str, list[float]] = {}
 
         failure_count = 0
         cancelled_count = 0
@@ -1818,6 +2208,8 @@ def run_flux3_dual_gpu_comparison(
                         )
                         res_live = sched.execute(req_live, dispatch_mode=dispatch_mode)
                         if res_live.status == "completed" and res_live.accepted:
+                            mat_bucket = str(len(scene.materials))
+                            preview_ms_by_mat_count.setdefault(mat_bucket, []).append(res_live.wall_ms)
                             if not first_preview_seen:
                                 cold_first_preview_ms.append(res_live.wall_ms)
                                 first_preview_seen = True
@@ -1898,6 +2290,8 @@ def run_flux3_dual_gpu_comparison(
                         res_finish = h_finish.wait()
 
                         if res_finish.status == "completed" and res_finish.accepted:
+                            mat_bucket = str(len(scene.materials))
+                            finish_ms_by_mat_count.setdefault(mat_bucket, []).append(res_finish.wall_ms)
                             if not first_finish_seen:
                                 cold_finish_ms.append(res_finish.wall_ms)
                                 first_finish_seen = True
@@ -2048,6 +2442,16 @@ def run_flux3_dual_gpu_comparison(
                 "pen_up_to_high_detail_preview_warm": _summarize_latencies(warm_high_detail_ms),
                 "finish_cold": _summarize_latencies(cold_finish_ms),
                 "finish_warm": _summarize_latencies(warm_finish_ms),
+                "by_material_count": {
+                    k: {
+                        "preview": _summarize_latencies(preview_ms_by_mat_count.get(k, [])),
+                        "finish": _summarize_latencies(finish_ms_by_mat_count.get(k, [])),
+                    }
+                    for k in sorted(
+                        set(preview_ms_by_mat_count.keys()) | set(finish_ms_by_mat_count.keys()),
+                        key=int,
+                    )
+                },
             },
             "per_gpu_vram_mb": {
                 gid: {
@@ -2089,6 +2493,7 @@ def run_flux3_dual_gpu_comparison(
         backend=backend,
         flux3_model_id=flux3_model_id,
         sdxl_model_id=sdxl_model_id,
+        flux3_pup_model_id=flux3_pup_model_id if flux3_enable_pup else None,
         loaded_revisions=loaded_revisions,
     )
 
@@ -2375,6 +2780,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"FLUX 3 Hugging Face repo ID (default: {DEFAULT_FLUX3_MODEL_ID}).",
     )
     parser.add_argument(
+        "--flux3-pup-model-id",
+        default=DEFAULT_FLUX3_PUP_MODEL_ID,
+        help=f"Companion FLUX 3 Prompt Upsampler repo ID (default: {DEFAULT_FLUX3_PUP_MODEL_ID}).",
+    )
+    parser.add_argument(
+        "--flux3-disable-prompt-upsampler",
+        action="store_true",
+        default=False,
+        help="Disable FLUX 3 Prompt Upsampler (flux-3-image-klein-pup) loading and access probe.",
+    )
+    parser.add_argument(
+        "--flux3-cpu-offload",
+        choices=VALID_FLUX3_CPU_OFFLOAD_MODES,
+        default="auto",
+        help="FLUX 3 ComponentsManager CPU offload policy: 'auto' (<48GB VRAM like A100 40GB), 'always', or 'never'.",
+    )
+    parser.add_argument(
         "--sdxl-model-id",
         default=DEFAULT_SDXL_MODEL_ID,
         help=f"SDXL baseline Hugging Face repo ID (default: {DEFAULT_SDXL_MODEL_ID}).",
@@ -2426,8 +2848,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.check_access:
-        access = probe_hf_model_access(args.flux3_model_id)
-        print(json.dumps({"model_id": args.flux3_model_id, **access}, ensure_ascii=False))
+        pup_id = None if args.flux3_disable_prompt_upsampler else args.flux3_pup_model_id
+        access = probe_flux3_access_bundle(args.flux3_model_id, pup_model_id=pup_id)
+        print(json.dumps(access, ensure_ascii=False))
         return 0 if access["accessible"] else 2
 
     if not args.output_dir:
@@ -2455,6 +2878,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             ref_conditions=ref_conditions,
             tracks=tracks,
             flux3_model_id=args.flux3_model_id,
+            flux3_pup_model_id=None if args.flux3_disable_prompt_upsampler else args.flux3_pup_model_id,
+            flux3_enable_pup=not args.flux3_disable_prompt_upsampler,
+            flux3_cpu_offload=args.flux3_cpu_offload,
             sdxl_model_id=args.sdxl_model_id,
             blind_seed=args.blind_seed,
             local_files_only=args.local_files_only,
